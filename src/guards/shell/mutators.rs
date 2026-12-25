@@ -29,7 +29,7 @@ pub(super) fn check_command_invocation(
 
     let mut local_state = state.clone();
     let (unwrapped, wrapper_decision, mutates_parent_shell) =
-        unwrap_wrappers(words, &mut local_state, engine);
+        unwrap_wrappers(words, heredocs, pipe, &mut local_state, engine);
     if wrapper_decision.kind() == DecisionKind::Deny {
         return wrapper_decision;
     }
@@ -69,7 +69,7 @@ fn dispatch_command(
     match cmd {
         "git" => check_git_command(args, heredocs, pipe, state, engine),
         "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh" | "fish" => {
-            check_nested_shell(args, heredocs, pipe, state, engine)
+            check_nested_shell(cmd, args, heredocs, pipe, state, engine)
         }
         "xargs" => check_xargs(args, pipe, state, engine),
         "find" => check_find(args, state, engine),
@@ -89,7 +89,7 @@ fn dispatch_command(
         "install" => check_install(args, state, engine),
         "truncate" => check_truncate(args, state, engine),
         "patch" => check_patch(args, heredocs, state, engine),
-        "perl" | "ruby" => check_perl_or_ruby(args, heredocs, pipe, state, engine),
+        "perl" | "ruby" => check_perl_or_ruby(cmd, args, heredocs, pipe, state, engine),
         "node" | "bun" | "deno" => check_js_interpreter(cmd, args, heredocs, pipe, state, engine),
         _ if is_python_cmd(cmd) => check_python(args, heredocs, pipe, state, engine),
         _ => Decision::allow(),

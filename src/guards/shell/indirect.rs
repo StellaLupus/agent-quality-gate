@@ -49,7 +49,8 @@ pub(super) fn check_xargs(
     }
 
     let mut local_state = state.clone();
-    let (unwrapped, wrap_d, _) = unwrap_wrappers(inner, &mut local_state, engine);
+    let no_pipe = PipeInput::default();
+    let (unwrapped, wrap_d, _) = unwrap_wrappers(inner, &[], &no_pipe, &mut local_state, engine);
     verdict = strictest(verdict, wrap_d);
     if verdict.kind() == DecisionKind::Deny {
         return verdict;
@@ -442,7 +443,8 @@ fn check_find_exec(
         return verdict;
     }
     let mut unwrap_state = state.clone();
-    let (unwrapped, wrap_d, _) = unwrap_wrappers(exec_words, &mut unwrap_state, engine);
+    let (unwrapped, wrap_d, _) =
+        unwrap_wrappers(exec_words, &[], &no_pipe, &mut unwrap_state, engine);
     verdict = strictest(verdict, wrap_d);
     if verdict.kind() == DecisionKind::Deny {
         return verdict;

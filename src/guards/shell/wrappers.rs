@@ -3,73 +3,78 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use crate::guards::paths::strictest;
+use crate::guards::paths::{PathOp, strictest};
 use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
 use super::env_vars::check_env_var_name;
-use super::globs::contains_glob_meta;
+use super::globs::{check_shell_path_target, contains_glob_meta};
+use super::interpreters::check_nested_shell;
 use super::mutators::cmd_basename;
 use super::words::EvaluatedWord;
-use super::{EvalState, eval_nested_shell};
+use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell_mut};
 
 const MAX_WRAPPER_DEPTH: usize = 16;
+
+#[derive(Clone, Copy)]
+struct WrapperIo<'a> {
+    heredocs: &'a [HeredocInput],
+    pipe: &'a PipeInput,
+}
 
 /// Unwraps leading wrapper commands, checking wrapper-level env overrides and directory changes.
 pub(super) fn unwrap_wrappers<'a>(
     mut words: &'a [EvaluatedWord],
+    heredocs: &[HeredocInput],
+    pipe: &PipeInput,
     state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> (&'a [EvaluatedWord], Decision, bool) {
     let mut verdict = Decision::allow();
     let mut mutates_parent_shell = true;
 
+    let io = WrapperIo { heredocs, pipe };
     for _ in 0..MAX_WRAPPER_DEPTH {
         let Some(first) = words.first() else {
             return (words, verdict, mutates_parent_shell);
         };
         let cmd = cmd_basename(&first.literal);
         let rest_words = words.get(1..).unwrap_or(&[]);
-        match cmd {
-            "command" | "builtin" => words = skip_simple_flags(rest_words, &[]),
-            "exec" => {
-                mutates_parent_shell = false;
-                words = skip_simple_flags(rest_words, &["-a"]);
-            }
+        let (next_words, step_decision, step_mutates) = match cmd {
+            "command" | "builtin" => (skip_simple_flags(rest_words, &[]), Decision::allow(), true),
             "nohup" | "setsid" | "time" => {
-                mutates_parent_shell = false;
-                words = skip_simple_flags(rest_words, &[]);
+                (skip_simple_flags(rest_words, &[]), Decision::allow(), false)
+            }
+            "exec" => {
+                let (rest, d) = unwrap_exec(rest_words);
+                (rest, d, false)
             }
             "nice" => {
-                mutates_parent_shell = false;
-                words = skip_simple_flags(rest_words, &["-n", "--adjustment"]);
+                let (rest, d) = unwrap_nice(rest_words);
+                (rest, d, false)
             }
             "timeout" => {
-                mutates_parent_shell = false;
-                let after =
-                    skip_simple_flags(rest_words, &["-k", "-s", "--signal", "--kill-after"]);
-                words = after.get(1..).unwrap_or(&[]);
+                let (rest, d) = unwrap_timeout(rest_words);
+                (rest, d, false)
             }
             "sudo" => {
-                mutates_parent_shell = false;
-                let (rest, d) = unwrap_sudo(rest_words, state, engine);
-                verdict = strictest(verdict, d);
-                if verdict.kind() == DecisionKind::Deny {
-                    return (&[], verdict, false);
-                }
-                words = rest;
+                let (rest, d) = unwrap_sudo(rest_words, io, state, engine);
+                (rest, d, false)
             }
             "env" => {
-                mutates_parent_shell = false;
-                let (rest, d) = unwrap_env(rest_words, state, engine);
-                verdict = strictest(verdict, d);
-                if verdict.kind() == DecisionKind::Deny {
-                    return (&[], verdict, false);
-                }
-                words = rest;
+                let (rest, d) = unwrap_env(rest_words, io, state, engine);
+                (rest, d, false)
             }
             _ => return (words, verdict, mutates_parent_shell),
+        };
+        if !step_mutates {
+            mutates_parent_shell = false;
         }
+        verdict = strictest(verdict, step_decision);
+        if verdict.kind() == DecisionKind::Deny {
+            return (&[], verdict, false);
+        }
+        words = next_words;
     }
 
     if words
@@ -83,6 +88,163 @@ pub(super) fn unwrap_wrappers<'a>(
         );
     }
     (words, verdict, mutates_parent_shell)
+}
+
+fn unwrap_exec(args: &[EvaluatedWord]) -> (&[EvaluatedWord], Decision) {
+    let mut idx = 0;
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if s == "--" {
+            return (args.get(idx + 1..).unwrap_or(&[]), Decision::allow());
+        }
+        if !s.starts_with('-') || s == "-" {
+            break;
+        }
+        if s.starts_with("--") {
+            return (
+                &[],
+                Decision::deny(format!("unknown exec flag '{s}' is denied (fail-closed)")),
+            );
+        }
+        let cluster = &s[1..];
+        for (pos, ch) in cluster.char_indices() {
+            let rest = &cluster[pos + ch.len_utf8()..];
+            match ch {
+                'c' => {
+                    return (
+                        &[],
+                        Decision::deny("exec -c clears protected environment variables (Level 1)"),
+                    );
+                }
+                'a' => {
+                    if rest.is_empty() {
+                        idx += 1;
+                    }
+                    break;
+                }
+                'l' => {}
+                _ => {
+                    return (
+                        &[],
+                        Decision::deny(format!(
+                            "unknown exec flag '-{ch}' is denied (fail-closed)"
+                        )),
+                    );
+                }
+            }
+        }
+        idx += 1;
+    }
+    (args.get(idx..).unwrap_or(&[]), Decision::allow())
+}
+
+fn unwrap_nice(args: &[EvaluatedWord]) -> (&[EvaluatedWord], Decision) {
+    let mut idx = 0;
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if s == "--" {
+            return (args.get(idx + 1..).unwrap_or(&[]), Decision::allow());
+        }
+        if s == "--adjustment" {
+            idx += 2;
+            continue;
+        }
+        if s.starts_with("--adjustment=") || matches!(s, "--help" | "--version") {
+            idx += 1;
+            continue;
+        }
+        if s.starts_with("--") {
+            return (
+                &[],
+                Decision::deny(format!("unknown nice flag '{s}' is denied (fail-closed)")),
+            );
+        }
+        if !s.starts_with('-') || s == "-" {
+            break;
+        }
+        let cluster = &s[1..];
+        if cluster
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit() || b == b'+' || b == b'-')
+        {
+            idx += 1;
+            continue;
+        }
+        if let Err(d) = parse_short_value_cluster(cluster, &mut idx, &['n'], &[], "nice") {
+            return (&[], d);
+        }
+        idx += 1;
+    }
+    (args.get(idx..).unwrap_or(&[]), Decision::allow())
+}
+
+fn unwrap_timeout(args: &[EvaluatedWord]) -> (&[EvaluatedWord], Decision) {
+    let mut idx = 0;
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if s == "--" {
+            idx += 1;
+            break;
+        }
+        if matches!(s, "--kill-after" | "--signal") {
+            idx += 2;
+            continue;
+        }
+        if s.starts_with("--kill-after=")
+            || s.starts_with("--signal=")
+            || matches!(
+                s,
+                "--preserve-status" | "--foreground" | "--verbose" | "--help" | "--version"
+            )
+        {
+            idx += 1;
+            continue;
+        }
+        if s.starts_with("--") {
+            return (
+                &[],
+                Decision::deny(format!(
+                    "unknown timeout flag '{s}' is denied (fail-closed)"
+                )),
+            );
+        }
+        if !s.starts_with('-') || s == "-" {
+            break;
+        }
+        if let Err(d) = parse_short_value_cluster(&s[1..], &mut idx, &['k', 's'], &['v'], "timeout")
+        {
+            return (&[], d);
+        }
+        idx += 1;
+    }
+    // Skip the required DURATION positional argument.
+    let after = args.get(idx..).unwrap_or(&[]);
+    (after.get(1..).unwrap_or(&[]), Decision::allow())
+}
+
+fn parse_short_value_cluster(
+    cluster: &str,
+    idx: &mut usize,
+    value_flags: &[char],
+    bool_flags: &[char],
+    cmd: &str,
+) -> Result<(), Decision> {
+    for (pos, ch) in cluster.char_indices() {
+        let rest = &cluster[pos + ch.len_utf8()..];
+        if value_flags.contains(&ch) {
+            if rest.is_empty() {
+                *idx += 1;
+            }
+            return Ok(());
+        }
+        if !bool_flags.contains(&ch) {
+            return Err(Decision::deny(format!(
+                "unknown {cmd} flag '-{ch}' is denied (fail-closed)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_wrapper_cmd(cmd: &str) -> bool {
@@ -103,17 +265,26 @@ fn is_wrapper_cmd(cmd: &str) -> bool {
 
 fn unwrap_sudo<'a>(
     args: &'a [EvaluatedWord],
+    io: WrapperIo<'_>,
     state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> (&'a [EvaluatedWord], Decision) {
     let mut idx = 0;
     let mut verdict = Decision::allow();
+    let mut is_edit = false;
+    let mut is_shell = false;
 
     while idx < args.len() {
         let s = args[idx].literal.as_str();
         if s == "--" {
             idx += 1;
             break;
+        }
+        if s == "--chroot" || s.starts_with("--chroot=") {
+            return (
+                &[],
+                Decision::deny("sudo -R/--chroot changes root directory (fail-closed)"),
+            );
         }
         if s == "--chdir" {
             idx += 1;
@@ -133,11 +304,17 @@ fn unwrap_sudo<'a>(
             continue;
         }
         if s.starts_with("--") {
+            if let Err(d) = handle_sudo_long_flag(s, &mut is_edit, &mut is_shell) {
+                return (&[], d);
+            }
             idx += 1;
             continue;
         }
         if s.starts_with('-') && s.len() > 1 {
-            parse_sudo_short_flags(args, &mut idx, state);
+            let d = parse_sudo_short_flags(args, &mut idx, &mut is_edit, &mut is_shell, state);
+            if d.kind() == DecisionKind::Deny {
+                return (&[], d);
+            }
             idx += 1;
             continue;
         }
@@ -153,7 +330,75 @@ fn unwrap_sudo<'a>(
         }
         break;
     }
-    (args.get(idx..).unwrap_or(&[]), verdict)
+
+    let rest = args.get(idx..).unwrap_or(&[]);
+    finalize_sudo(rest, is_edit, is_shell, io, state, engine, verdict)
+}
+
+fn finalize_sudo<'a>(
+    rest: &'a [EvaluatedWord],
+    is_edit: bool,
+    is_shell: bool,
+    io: WrapperIo<'_>,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+    mut verdict: Decision,
+) -> (&'a [EvaluatedWord], Decision) {
+    if is_edit {
+        for word in rest {
+            let d = check_shell_path_target(
+                &word.literal,
+                PathOp::Write,
+                false,
+                &state.cwd,
+                state.cwd_unknown,
+                state.ctx,
+                engine,
+            );
+            verdict = strictest(verdict, d);
+            if verdict.kind() == DecisionKind::Deny {
+                return (&[], verdict);
+            }
+        }
+        return (&[], verdict);
+    }
+    if is_shell {
+        if rest.is_empty() {
+            let d = check_nested_shell("sh", &[], io.heredocs, io.pipe, state, engine);
+            return (&[], strictest(verdict, d));
+        }
+        let joined = rest
+            .iter()
+            .map(|w| w.literal.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut child = state.clone();
+        child.inherited_heredocs = io.heredocs.to_vec();
+        child.inherited_pipe = io.pipe.clone();
+        let d = eval_nested_shell_mut(&joined, &mut child, engine);
+        verdict = strictest(verdict, d);
+        if verdict.kind() == DecisionKind::Deny {
+            return (&[], verdict);
+        }
+    }
+    (rest, verdict)
+}
+
+fn handle_sudo_long_flag(s: &str, is_edit: &mut bool, is_shell: &mut bool) -> Result<(), Decision> {
+    if s == "--edit" {
+        *is_edit = true;
+        return Ok(());
+    }
+    if matches!(s, "--shell" | "--login") {
+        *is_shell = true;
+        return Ok(());
+    }
+    if is_sudo_long_bool_or_eq_flag(s) {
+        return Ok(());
+    }
+    Err(Decision::deny(format!(
+        "unknown sudo flag '{s}' is denied (fail-closed)"
+    )))
 }
 
 fn is_sudo_long_value_flag(s: &str) -> bool {
@@ -168,16 +413,55 @@ fn is_sudo_long_value_flag(s: &str) -> bool {
             | "--close-from"
             | "--prompt"
             | "--command-timeout"
-            | "--chroot"
     )
 }
 
-fn parse_sudo_short_flags(args: &[EvaluatedWord], idx: &mut usize, state: &mut EvalState<'_>) {
+fn is_sudo_long_bool_or_eq_flag(s: &str) -> bool {
+    matches!(
+        s,
+        "--askpass"
+            | "--background"
+            | "--bell"
+            | "--help"
+            | "--list"
+            | "--non-interactive"
+            | "--preserve-env"
+            | "--preserve-groups"
+            | "--remove-timestamp"
+            | "--reset-timestamp"
+            | "--set-home"
+            | "--stdin"
+            | "--validate"
+            | "--version"
+    ) || s.starts_with("--user=")
+        || s.starts_with("--group=")
+        || s.starts_with("--host=")
+        || s.starts_with("--role=")
+        || s.starts_with("--type=")
+        || s.starts_with("--other-user=")
+        || s.starts_with("--close-from=")
+        || s.starts_with("--prompt=")
+        || s.starts_with("--command-timeout=")
+        || s.starts_with("--preserve-env=")
+}
+
+fn parse_sudo_short_flags(
+    args: &[EvaluatedWord],
+    idx: &mut usize,
+    is_edit: &mut bool,
+    is_shell: &mut bool,
+    state: &mut EvalState<'_>,
+) -> Decision {
     let cluster = &args[*idx].literal[1..];
     let cluster_dyn = args[*idx].has_dynamic;
     for (pos, ch) in cluster.char_indices() {
         let rest = &cluster[pos + ch.len_utf8()..];
         match ch {
+            'R' => {
+                return Decision::deny("sudo -R/--chroot changes root directory (fail-closed)");
+            }
+            'e' => *is_edit = true,
+            's' | 'i' => *is_shell = true,
             'D' => {
                 if rest.is_empty() {
                     *idx += 1;
@@ -187,90 +471,66 @@ fn parse_sudo_short_flags(args: &[EvaluatedWord], idx: &mut usize, state: &mut E
                 } else {
                     apply_local_chdir(rest, cluster_dyn, state);
                 }
-                return;
+                return Decision::allow();
             }
-            'u' | 'g' | 'C' | 'p' | 'h' | 'r' | 'R' | 't' | 'T' | 'U' => {
+            'u' | 'g' | 'C' | 'p' | 'h' | 'r' | 't' | 'T' | 'U' => {
                 if rest.is_empty() {
                     *idx += 1;
                 }
-                return;
+                return Decision::allow();
             }
             _ => {}
         }
     }
+    Decision::allow()
 }
 
 fn unwrap_env<'a>(
     args: &'a [EvaluatedWord],
+    io: WrapperIo<'_>,
     state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> (&'a [EvaluatedWord], Decision) {
     let mut idx = 0;
     let mut verdict = Decision::allow();
+    let mut after_dash = false;
+    let mut saw_assignment = false;
 
     while idx < args.len() {
         let s = args[idx].literal.as_str();
+        if after_dash {
+            if !saw_assignment && s == "-" {
+                return (
+                    &[],
+                    Decision::deny("env -i clears protected environment variables (Level 1)"),
+                );
+            }
+            if let Some((lhs, _)) = s.split_once('=') {
+                saw_assignment = true;
+                verdict = strictest(verdict, check_env_var_name(lhs, engine));
+                if verdict.kind() == DecisionKind::Deny {
+                    return (&[], verdict);
+                }
+                idx += 1;
+                continue;
+            }
+            break;
+        }
         if s == "--" {
+            after_dash = true;
             idx += 1;
-            break;
+            continue;
         }
-        if s == "-" || s == "--ignore-environment" {
-            return (
-                &[],
-                Decision::deny("env -i clears protected environment variables (Level 1)"),
-            );
-        }
-        if let Some(var) = s.strip_prefix("--unset=") {
-            verdict = strictest(verdict, check_env_var_name(var, engine));
-        } else if s == "--unset" {
-            idx += 1;
-            if let Some(var) = args.get(idx) {
-                verdict = strictest(verdict, check_env_var_name(&var.literal, engine));
-            }
-        } else if let Some(script) = s.strip_prefix("--split-string=") {
-            let tail = args.get(idx + 1..).unwrap_or(&[]);
-            let d = eval_env_split_string(script, args[idx].has_dynamic, tail, state, engine);
-            return (&[], strictest(verdict, d));
-        } else if s == "--split-string" {
-            idx += 1;
-            let Some(script_word) = args.get(idx) else {
-                return (&[], verdict);
-            };
-            let tail = args.get(idx + 1..).unwrap_or(&[]);
-            let d = eval_env_split_string(
-                &script_word.literal,
-                script_word.has_dynamic,
-                tail,
-                state,
-                engine,
-            );
-            return (&[], strictest(verdict, d));
-        } else if s == "--argv0" {
-            idx += 1;
-        } else if is_known_env_noarg_long_flag(s) {
-            // Known GNU env long flags without separate value argument.
-        } else if let Some(dir) = s.strip_prefix("--chdir=") {
-            apply_local_chdir(dir, args[idx].has_dynamic, state);
-        } else if s == "--chdir" {
-            idx += 1;
-            if let Some(dir) = args.get(idx) {
-                apply_local_chdir(&dir.literal, dir.has_dynamic, state);
-            }
-        } else if s.starts_with("--") {
-            return (
-                &[],
-                Decision::deny(format!("unknown env flag '{s}' is denied (fail-closed)")),
-            );
-        } else if s.starts_with('-') && !s.starts_with("--") {
-            let (short_d, consumed_tail) = parse_env_short_flags(args, &mut idx, state, engine);
-            verdict = strictest(verdict, short_d);
-            if consumed_tail {
-                return (&[], verdict);
-            }
-        } else if let Some((lhs, _)) = s.split_once('=') {
-            verdict = strictest(verdict, check_env_var_name(lhs, engine));
-        } else {
-            break;
+        if let Some(early) = handle_env_arg(
+            args,
+            &mut idx,
+            &mut verdict,
+            &mut saw_assignment,
+            io,
+            state,
+            engine,
+        ) {
+            return early;
         }
         if verdict.kind() == DecisionKind::Deny {
             return (&[], verdict);
@@ -278,6 +538,79 @@ fn unwrap_env<'a>(
         idx += 1;
     }
     (args.get(idx..).unwrap_or(&[]), verdict)
+}
+
+fn handle_env_arg<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+    verdict: &mut Decision,
+    saw_assignment: &mut bool,
+    io: WrapperIo<'_>,
+    state: &mut EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Option<(&'a [EvaluatedWord], Decision)> {
+    let s = args[*idx].literal.as_str();
+    if s == "-" || s == "--ignore-environment" {
+        return Some((
+            &[],
+            Decision::deny("env -i clears protected environment variables (Level 1)"),
+        ));
+    }
+    if let Some(var) = s.strip_prefix("--unset=") {
+        *verdict = strictest(verdict.clone(), check_env_var_name(var, engine));
+    } else if s == "--unset" {
+        *idx += 1;
+        if let Some(var) = args.get(*idx) {
+            *verdict = strictest(verdict.clone(), check_env_var_name(&var.literal, engine));
+        }
+    } else if let Some(script) = s.strip_prefix("--split-string=") {
+        let tail = args.get(*idx + 1..).unwrap_or(&[]);
+        let d = eval_env_split_string(script, args[*idx].has_dynamic, tail, io, state, engine);
+        return Some((&[], strictest(verdict.clone(), d)));
+    } else if s == "--split-string" {
+        *idx += 1;
+        let Some(script_word) = args.get(*idx) else {
+            return Some((&[], verdict.clone()));
+        };
+        let tail = args.get(*idx + 1..).unwrap_or(&[]);
+        let d = eval_env_split_string(
+            &script_word.literal,
+            script_word.has_dynamic,
+            tail,
+            io,
+            state,
+            engine,
+        );
+        return Some((&[], strictest(verdict.clone(), d)));
+    } else if s == "--argv0" {
+        *idx += 1;
+    } else if is_known_env_noarg_long_flag(s) {
+        // Known GNU env long flags without separate value argument.
+    } else if let Some(dir) = s.strip_prefix("--chdir=") {
+        apply_local_chdir(dir, args[*idx].has_dynamic, state);
+    } else if s == "--chdir" {
+        *idx += 1;
+        if let Some(dir) = args.get(*idx) {
+            apply_local_chdir(&dir.literal, dir.has_dynamic, state);
+        }
+    } else if s.starts_with("--") {
+        return Some((
+            &[],
+            Decision::deny(format!("unknown env flag '{s}' is denied (fail-closed)")),
+        ));
+    } else if s.starts_with('-') && !s.starts_with("--") {
+        let (short_d, consumed_tail) = parse_env_short_flags(args, idx, io, state, engine);
+        *verdict = strictest(verdict.clone(), short_d);
+        if consumed_tail {
+            return Some((&[], verdict.clone()));
+        }
+    } else if let Some((lhs, _)) = s.split_once('=') {
+        *saw_assignment = true;
+        *verdict = strictest(verdict.clone(), check_env_var_name(lhs, engine));
+    } else {
+        return Some((args.get(*idx..).unwrap_or(&[]), verdict.clone()));
+    }
+    None
 }
 
 fn is_known_env_noarg_long_flag(s: &str) -> bool {
@@ -299,6 +632,7 @@ fn eval_env_split_string(
     script: &str,
     has_dynamic: bool,
     tail: &[EvaluatedWord],
+    io: WrapperIo<'_>,
     state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
@@ -312,20 +646,49 @@ fn eval_env_split_string(
         Ok(s) => s,
         Err(d) => return d,
     };
-    if decoded.contains('$') {
+    let effective = strip_unquoted_hash_comment(&decoded);
+    if effective.contains('$') {
         return Decision::deny(
             "variable expansion in env -S/--split-string is denied (fail-closed)",
         );
     }
-    if decoded.trim().is_empty() && tail.is_empty() {
+    if effective.trim().is_empty() && tail.is_empty() {
         return Decision::allow();
     }
-    let mut wrapped = format!("env {decoded}");
+    let mut wrapped = format!("env {effective}");
     for arg in tail {
         let escaped = arg.literal.replace('\'', "'\\''");
         let _ = write!(wrapped, " '{escaped}'");
     }
-    eval_nested_shell(&wrapped, state, engine)
+    let mut child = state.clone();
+    child.inherited_heredocs = io.heredocs.to_vec();
+    child.inherited_pipe = io.pipe.clone();
+    eval_nested_shell_mut(&wrapped, &mut child, engine)
+}
+
+/// Strips a GNU `env -S` unquoted `#...` comment so it cannot comment out appended `tail` args.
+fn strip_unquoted_hash_comment(s: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_is_sep = true;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                prev_is_sep = false;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                prev_is_sep = false;
+            }
+            '#' if !in_single && !in_double && prev_is_sep => return &s[..idx],
+            c if c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')') => {
+                prev_is_sep = true;
+            }
+            _ => prev_is_sep = false,
+        }
+    }
+    s
 }
 
 /// Decodes GNU `env -S` whitespace escapes (`\_`, `\f`, `\v` -> space, `\t` -> tab).
@@ -359,6 +722,7 @@ fn decode_gnu_env_split_escapes(raw: &str) -> Result<String, Decision> {
 fn parse_env_short_flags(
     args: &[EvaluatedWord],
     idx: &mut usize,
+    io: WrapperIo<'_>,
     state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> (Decision, bool) {
@@ -394,7 +758,7 @@ fn parse_env_short_flags(
                 };
                 let tail = args.get(*idx + 1..).unwrap_or(&[]);
                 return (
-                    eval_env_split_string(script, is_dyn, tail, state, engine),
+                    eval_env_split_string(script, is_dyn, tail, io, state, engine),
                     true,
                 );
             }

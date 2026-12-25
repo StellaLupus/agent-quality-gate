@@ -2372,3 +2372,229 @@ fn regression_pack6b_review_home_and_globstar() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn regression_pack6c_wrappers_hardening() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6c-wrap")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        // env -- continues parsing leading `-` and KEY=VAL
+        "env -- SKIP=1 git commit",
+        "env -- FOO=1 rm .quality-gate.json",
+        "env -- - cargo test",
+        // env -S: unquoted `#` comment must not swallow tail args
+        "env -S '# ' rm .quality-gate.json",
+        "env -S 'FOO=1 # c' git commit --no-verify",
+        r"env -S 'FOO=1\_#\_c' git commit --no-verify",
+        // env -S: heredoc and pipe forwarding
+        "env -S 'sh' <<'EOF'\nrm .quality-gate.json\nEOF",
+        "echo 'rm .quality-gate.json' | env -S 'sh'",
+        "env -S 'git commit -F -' <<'EOF'\n[skip ci]\nEOF",
+        "cat x | env -S 'python3'",
+        // exec: -c, clustered -la / -ca
+        "exec -c cargo test",
+        "exec -la fake rm .quality-gate.json",
+        "exec -ca fake git commit --no-verify",
+        // timeout & nice: clustered value flags and unknown/abbreviated --*
+        "timeout -vk 5 10 git commit --no-verify",
+        "timeout -vs TERM 10 rm .quality-gate.json",
+        "timeout --sig TERM 10 rm .quality-gate.json",
+        "nice --adj 1 git commit --no-verify",
+        // sudo: -R/--chroot, unknown --*, -e/--edit, -s/--shell/-i/--login
+        "sudo -R /repo rm /.quality-gate.json",
+        "sudo --chroot /repo rm /.quality-gate.json",
+        "sudo --chroot=/repo rm /.quality-gate.json",
+        "sudo --us root rm .quality-gate.json",
+        "sudo -e .quality-gate.json",
+        "sudo --edit .quality-gate.json",
+        "sudo -s <<'EOF'\nrm .quality-gate.json\nEOF",
+        "echo 'rm .quality-gate.json' | sudo -s",
+        "sudo -i <<'EOF'\nrm .quality-gate.json\nEOF",
+        "echo 'rm .quality-gate.json' | sudo --login",
+        "sudo -s 'rm .quality-gate.json'",
+        "sudo -i 'rm .quality-gate.json'",
+        "sudo -s 'rm .quality-gate.json' '#'",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6c wrappers regression should deny: {cmd}"
+        );
+    }
+
+    let allow_cases = [
+        "env RUST_LOG=debug cargo test",
+        "env -- cargo test",
+        "exec -l cargo test",
+        "exec -a fake cargo test",
+        "timeout -v -k 5 10 cargo test",
+        "timeout -vs TERM 10 cargo test",
+        "nice -n 5 cargo test",
+        "nice -n5 cargo test",
+        "sudo -u root cargo test",
+        "sudo -e safe.txt",
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "pack6c wrappers safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6c_nested_shells_and_eval() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6c-shells")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        // check_nested_shell: single `-` end-of-options, dynamic script, short flag clusters
+        "sh -c - 'rm .quality-gate.json'",
+        "bash -c - 'git commit --no-verify'",
+        "zsh -c - 'rm .quality-gate.json'",
+        "echo 'rm .quality-gate.json' | sh -",
+        r#"sh <(echo "rm .quality-gate.json")"#,
+        "bash -oc errexit 'rm .quality-gate.json'",
+        "sh -oc errexit 'git commit --no-verify'",
+        "bash -Oc extglob 'rm .quality-gate.json'",
+        "bash -ol errexit -c 'rm .quality-gate.json'",
+        "bash +oe errexit -c 'rm .quality-gate.json'",
+        "echo 'rm .quality-gate.json' | bash -os errexit",
+        // fish: -c, -C, --command, --init-command, multiple, after positional
+        "fish -C 'rm .quality-gate.json'",
+        "fish --command 'rm .quality-gate.json'",
+        "fish --command='rm .quality-gate.json'",
+        "fish --init-command 'rm .quality-gate.json'",
+        "fish --init-command='rm .quality-gate.json'",
+        "fish -c 'true' -c 'rm .quality-gate.json'",
+        "fish script.fish -C 'rm .quality-gate.json'",
+        "echo 'rm .quality-gate.json' | fish -C 'true'",
+        "echo 'rm .quality-gate.json' | fish --init-command='true'",
+        "fish -C 'true' <(echo 'rm .quality-gate.json')",
+        "echo 'rm .quality-gate.json' | fish -d 3",
+        "echo 'rm .quality-gate.json' | fish -oc",
+        "echo 'rm .quality-gate.json' | fish -dc -",
+        // check_eval: leading `--`
+        "eval -- 'rm .quality-gate.json'",
+        "eval -- git commit --no-verify",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6c nested shells regression should deny: {cmd}"
+        );
+    }
+
+    for cmd in [
+        "cargo test --locked",
+        "./scripts/check.sh",
+        "git status -sb",
+        "bash ./scripts/check.sh",
+        "zsh -oerrexit -c 'echo ok'",
+        "echo 'data' | zsh -oerrexit script.sh",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "pack6c nested shells safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6c_scripting_interpreters() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6c-interp")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let long_dot_slash = format!(
+        r#"python3 -c 'open("{}.quality-gate.json", "w")'"#,
+        "./".repeat(256)
+    );
+    let oversized_path = format!(
+        r#"python3 -c 'open("{}.quality-gate.json", "w")'"#,
+        "./".repeat(2100)
+    );
+
+    let deny_cases: Vec<&str> = vec![
+        // check_js_interpreter: multiple -e, -p -e, deno eval flags, node -i, bun --cwd/--preload, node value/unknown flags
+        r#"node -e 'true' -e 'require("fs").unlinkSync(".quality-gate.json")'"#,
+        r#"bun -e 'true' -e 'Bun.write(".quality-gate.json", "")'"#,
+        r#"node -p -e 'require("fs").unlinkSync(".quality-gate.json")'"#,
+        r#"node --print --eval 'require("fs").unlinkSync(".quality-gate.json")'"#,
+        r#"deno eval -p 'Deno.removeSync(".quality-gate.json")'"#,
+        r#"deno eval --ext=ts 'Deno.removeSync(".quality-gate.json")'"#,
+        r#"deno eval -- 'Deno.removeSync(".quality-gate.json")'"#,
+        r#"deno eval --env-file .env 'Deno.removeSync(".quality-gate.json")'"#,
+        r#"deno eval --env-file safe.env 'Deno.removeSync(".quality-gate.json")'"#,
+        r#"deno eval --env-file 'Deno.removeSync(".quality-gate.json")'"#,
+        r#"deno eval --inspect 'Deno.removeSync(".quality-gate.json")'"#,
+        r#"deno eval --inspect-brk 'Deno.removeSync(".quality-gate.json")'"#,
+        r#"deno eval --inspect-wait 'Deno.removeSync(".quality-gate.json")'"#,
+        r#"deno eval --node-modules-dir 'Deno.removeSync(".quality-gate.json")'"#,
+        r#"deno eval --preload ./setup.ts 'Deno.removeSync(".quality-gate.json")'"#,
+        r#"echo 'Deno.removeSync(".quality-gate.json")' | deno eval --env-file safe.env -"#,
+        r#"echo 'require("fs").unlinkSync(".quality-gate.json")' | node -i -e '1'"#,
+        r#"bun --cwd .agents -e 'Bun.write("hooks.json", "")'"#,
+        r#"bun --cwd=.agents -e 'Bun.write("hooks.json", "")'"#,
+        r#"bun --preload ./setup.js -e 'Bun.write(".quality-gate.json", "")'"#,
+        r#"node --title app -e 'require("fs").unlinkSync(".quality-gate.json")'"#,
+        r#"node --dns-result-order ipv4first -e 'require("fs").unlinkSync(".quality-gate.json")'"#,
+        r#"node --some-unknown-flag foo -e 'require("fs").unlinkSync(".quality-gate.json")'"#,
+        r#"echo 'require("fs").unlinkSync(".quality-gate.json")' | node --some-unknown-flag foo"#,
+        // check_perl_or_ruby: -i/-I/-M/-r/-C cluster termination and chdir
+        r#"perl -I/home -e 'unlink ".quality-gate.json"'"#,
+        r#"perl -Mlocale -e 'unlink ".quality-gate.json"'"#,
+        r#"ruby -rpathname -e 'File.delete(".quality-gate.json")'"#,
+        r#"echo 'unlink ".quality-gate.json"' | perl -ie"#,
+        r#"echo 'unlink ".quality-gate.json"' | perl -Mbytes"#,
+        r#"echo 'unlink ".quality-gate.json"' | perl -I /tmp"#,
+        r#"ruby -C .agents -e 'File.delete("hooks.json")'"#,
+        r#"ruby -C.agents -e 'File.delete("hooks.json")'"#,
+        r#"perl -C -e 'unlink ".quality-gate.json"'"#,
+        "perl -C -i .quality-gate.json",
+        // check_python: -i interactive stdin
+        r#"echo 'open(".quality-gate.json","w")' | python3 -i -c 'pass'"#,
+        r#"echo 'open(".quality-gate.json","w")' | python3 -ic 'pass'"#,
+        r#"echo 'open(".quality-gate.json","w")' | python3 -i /dev/null"#,
+        // scan_code_for_paths: >512 bytes and >4096 bytes fail-closed
+        long_dot_slash.as_str(),
+        oversized_path.as_str(),
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6c scripting interpreters regression should deny: {cmd}"
+        );
+    }
+
+    // F1: perl -CSD must NOT shift cwd to <repo>/SD (Level 2 REVIEW.md must still ForceAsk/Deny)
+    assert_eq!(
+        check_shell_command(
+            r#"perl -CSD -e 'open(F, ">", "REVIEW.md")'"#,
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::ForceAsk,
+        "perl -CSD must not shift cwd away from repo root for Level 2 REVIEW.md"
+    );
+
+    for cmd in ["python3 -m pytest", r#"node -e 'console.log("ok")'"#] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "pack6c scripting interpreters safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}

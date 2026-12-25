@@ -7,6 +7,7 @@ use crate::{Decision, DecisionKind};
 use super::globs::check_shell_path_target;
 use super::mutators::{check_path_slice, cmd_basename};
 use super::words::EvaluatedWord;
+use super::wrappers::apply_local_chdir;
 use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell, eval_nested_shell_mut};
 
 /// Extracted stdin payload from an upstream pipeline command.
@@ -125,22 +126,47 @@ fn parse_printf_strict(fmt: &str, args: &[EvaluatedWord]) -> Option<String> {
 
 /// Evaluates nested POSIX/Bash shells (`sh`, `bash`, `dash`, `ash`, `ksh`, `zsh`, `fish`).
 pub(super) fn check_nested_shell(
+    cmd: &str,
     args: &[EvaluatedWord],
     heredocs: &[HeredocInput],
     pipe: &PipeInput,
     state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    if cmd == "fish" {
+        return check_fish_shell(args, heredocs, pipe, state, engine);
+    }
+
+    let prefer_attached = cmd == "zsh";
+    let (verdict, saw_attached_o) =
+        eval_posix_shell_pass(args, heredocs, pipe, prefer_attached, state, engine);
+    if verdict.kind() == DecisionKind::Deny || !saw_attached_o || cmd == "zsh" {
+        return verdict;
+    }
+    let (alt_verdict, _) =
+        eval_posix_shell_pass(args, heredocs, pipe, !prefer_attached, state, engine);
+    strictest(verdict, alt_verdict)
+}
+
+fn eval_posix_shell_pass(
+    args: &[EvaluatedWord],
+    heredocs: &[HeredocInput],
+    pipe: &PipeInput,
+    attached_o: bool,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> (Decision, bool) {
     let mut saw_c = false;
     let mut saw_s = false;
-    let mut positional: Option<&str> = None;
+    let mut saw_attached_o = false;
+    let mut positional: Option<&EvaluatedWord> = None;
     let mut after_dash = false;
     let mut idx = 0;
 
     while idx < args.len() {
         let s = args[idx].literal.as_str();
         if !after_dash {
-            if s == "--" {
+            if s == "--" || s == "-" {
                 after_dash = true;
                 idx += 1;
                 continue;
@@ -154,21 +180,93 @@ pub(super) fn check_nested_shell(
                 continue;
             }
             if (s.starts_with('-') || s.starts_with('+')) && s.len() > 1 {
-                let extra_args = parse_shell_short_flags(s, &mut saw_c, &mut saw_s);
+                let (extra_args, has_attached) =
+                    parse_shell_short_flags(s, attached_o, &mut saw_c, &mut saw_s);
+                saw_attached_o |= has_attached;
                 idx += 1 + extra_args;
                 continue;
             }
         }
-        positional = Some(s);
+        positional = Some(&args[idx]);
         break;
     }
 
     let mut verdict = Decision::allow();
     if saw_c && let Some(script) = positional {
-        verdict = strictest(verdict, eval_nested_shell(script, state, engine));
+        verdict = strictest(verdict, eval_nested_shell(&script.literal, state, engine));
         if verdict.kind() == DecisionKind::Deny {
-            return verdict;
+            return (verdict, saw_attached_o);
         }
+    } else if !saw_c && positional.is_some_and(|w| w.has_dynamic) {
+        return (
+            Decision::deny(
+                "dynamic script path passed to shell interpreter cannot be verified statically (fail-closed)",
+            ),
+            saw_attached_o,
+        );
+    }
+
+    for doc in heredocs {
+        verdict = strictest(verdict, eval_nested_shell(&doc.literal, state, engine));
+        if verdict.kind() == DecisionKind::Deny {
+            return (verdict, saw_attached_o);
+        }
+    }
+
+    let reads_stdin = !saw_c && (saw_s || positional.is_none_or(|w| w.literal == "-"));
+    if reads_stdin {
+        verdict = strictest(verdict, eval_piped_shell_stdin(pipe, state, engine));
+    }
+    (verdict, saw_attached_o)
+}
+
+fn check_fish_shell(
+    args: &[EvaluatedWord],
+    heredocs: &[HeredocInput],
+    pipe: &PipeInput,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut verdict = Decision::allow();
+    let mut saw_c = false;
+    let mut positional: Option<&EvaluatedWord> = None;
+    let mut after_dash = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if !after_dash {
+            if s == "--" {
+                after_dash = true;
+                idx += 1;
+                continue;
+            }
+            match parse_fish_flag(args, &mut idx, &mut saw_c) {
+                FishFlag::Inline(Some(code)) => {
+                    verdict = strictest(verdict, eval_nested_shell(code, state, engine));
+                    if verdict.kind() == DecisionKind::Deny {
+                        return verdict;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                FishFlag::Inline(None) | FishFlag::Consumed => {
+                    idx += 1;
+                    continue;
+                }
+                FishFlag::NotFlag => {}
+            }
+        }
+        if positional.is_none() {
+            positional = Some(&args[idx]);
+        }
+        idx += 1;
+    }
+
+    if !saw_c && positional.is_some_and(|w| w.has_dynamic) {
+        return Decision::deny(
+            "dynamic script path passed to fish interpreter cannot be verified statically (fail-closed)",
+        );
     }
     for doc in heredocs {
         verdict = strictest(verdict, eval_nested_shell(&doc.literal, state, engine));
@@ -176,18 +274,105 @@ pub(super) fn check_nested_shell(
             return verdict;
         }
     }
-
-    let reads_stdin = !saw_c && (saw_s || positional.is_none() || positional == Some("-"));
+    let reads_stdin = !saw_c && positional.is_none_or(|w| w.literal == "-");
     if reads_stdin {
         verdict = strictest(verdict, eval_piped_shell_stdin(pipe, state, engine));
     }
     verdict
 }
 
-fn parse_shell_short_flags(flag: &str, saw_c: &mut bool, saw_s: &mut bool) -> usize {
+enum FishFlag<'a> {
+    Inline(Option<&'a str>),
+    Consumed,
+    NotFlag,
+}
+
+fn parse_fish_flag<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+    saw_c: &mut bool,
+) -> FishFlag<'a> {
+    let s = args[*idx].literal.as_str();
+    if let Some(code) = s.strip_prefix("--command=") {
+        *saw_c = true;
+        return FishFlag::Inline(Some(code));
+    }
+    if let Some(code) = s.strip_prefix("--init-command=") {
+        return FishFlag::Inline(Some(code));
+    }
+    if s == "--command" {
+        *saw_c = true;
+        *idx += 1;
+        return FishFlag::Inline(args.get(*idx).map(|w| w.literal.as_str()));
+    }
+    if s == "--init-command" {
+        *idx += 1;
+        return FishFlag::Inline(args.get(*idx).map(|w| w.literal.as_str()));
+    }
+    if matches!(
+        s,
+        "--debug"
+            | "--debug-output"
+            | "--debug-stack-frames"
+            | "--features"
+            | "--profile"
+            | "--profile-startup"
+    ) {
+        *idx += 1;
+        return FishFlag::Consumed;
+    }
+    if s.starts_with("--") {
+        return FishFlag::Consumed;
+    }
+    if !s.starts_with('-') || s.len() <= 1 {
+        return FishFlag::NotFlag;
+    }
+    parse_fish_short_cluster(args, idx, saw_c)
+}
+
+fn parse_fish_short_cluster<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+    saw_c: &mut bool,
+) -> FishFlag<'a> {
+    let cluster = &args[*idx].literal[1..];
+    for (pos, ch) in cluster.char_indices() {
+        let rest = &cluster[pos + ch.len_utf8()..];
+        match ch {
+            'd' | 'D' | 'o' | 'p' | 'f' => {
+                if rest.is_empty() {
+                    *idx += 1;
+                }
+                return FishFlag::Consumed;
+            }
+            'c' | 'C' => {
+                if ch == 'c' {
+                    *saw_c = true;
+                }
+                let code = if rest.is_empty() {
+                    *idx += 1;
+                    args.get(*idx).map(|w| w.literal.as_str())
+                } else {
+                    Some(rest)
+                };
+                return FishFlag::Inline(code);
+            }
+            _ => {}
+        }
+    }
+    FishFlag::Consumed
+}
+
+fn parse_shell_short_flags(
+    flag: &str,
+    attached_o: bool,
+    saw_c: &mut bool,
+    saw_s: &mut bool,
+) -> (usize, bool) {
     let is_minus = flag.starts_with('-');
     let cluster = &flag[1..];
     let mut separate_args = 0usize;
+    let mut saw_attached_o = false;
 
     for (pos, ch) in cluster.char_indices() {
         let rest = &cluster[pos + ch.len_utf8()..];
@@ -195,17 +380,18 @@ fn parse_shell_short_flags(flag: &str, saw_c: &mut bool, saw_s: &mut bool) -> us
             'c' if is_minus => *saw_c = true,
             's' if is_minus => *saw_s = true,
             'o' | 'O' => {
-                if rest.is_empty() || rest.chars().all(|c| matches!(c, 'o' | 'O')) {
-                    separate_args += 1;
-                } else {
-                    // Attached option name like `-oerrexit` or `-coerrexit`.
-                    break;
+                if !rest.is_empty() && !rest.chars().all(|c| matches!(c, 'o' | 'O')) {
+                    saw_attached_o = true;
+                    if attached_o {
+                        break;
+                    }
                 }
+                separate_args += 1;
             }
             _ => {}
         }
     }
-    separate_args
+    (separate_args, saw_attached_o)
 }
 
 fn eval_piped_shell_stdin(
@@ -227,8 +413,13 @@ pub(super) fn check_eval(
     state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    let has_dynamic = args.iter().any(|w| w.has_dynamic);
-    let joined = args
+    let effective = if args.first().is_some_and(|w| w.literal == "--") {
+        args.get(1..).unwrap_or(&[])
+    } else {
+        args
+    };
+    let has_dynamic = effective.iter().any(|w| w.has_dynamic);
+    let joined = effective
         .iter()
         .map(|w| w.literal.as_str())
         .collect::<Vec<_>>()
@@ -255,6 +446,7 @@ pub(super) fn check_python(
 ) -> Decision {
     let mut verdict = Decision::allow();
     let mut has_code_or_module = false;
+    let mut saw_interactive = false;
     let mut positional: Option<&str> = None;
     let mut idx = 0;
 
@@ -265,8 +457,12 @@ pub(super) fn check_python(
             break;
         }
         if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
-            if let Some(code) = extract_python_inline_code(args, &mut idx, &mut has_code_or_module)
-            {
+            if let Some(code) = extract_python_inline_code(
+                args,
+                &mut idx,
+                &mut has_code_or_module,
+                &mut saw_interactive,
+            ) {
                 verdict = strictest(verdict, scan_code_for_paths(code, state, engine));
                 break;
             }
@@ -285,8 +481,8 @@ pub(super) fn check_python(
         break;
     }
 
-    let reads_code_from_stdin =
-        !has_code_or_module && (positional.is_none() || positional == Some("-"));
+    let reads_code_from_stdin = saw_interactive
+        || (!has_code_or_module && (positional.is_none() || positional == Some("-")));
     check_interpreter_stdin(
         verdict,
         heredocs,
@@ -301,11 +497,13 @@ fn extract_python_inline_code<'a>(
     args: &'a [EvaluatedWord],
     idx: &mut usize,
     has_code_or_module: &mut bool,
+    saw_interactive: &mut bool,
 ) -> Option<&'a str> {
     let cluster = &args[*idx].literal[1..];
     for (pos, ch) in cluster.char_indices() {
         let rest = &cluster[pos + ch.len_utf8()..];
         match ch {
+            'i' => *saw_interactive = true,
             'c' => {
                 *has_code_or_module = true;
                 return if rest.is_empty() {
@@ -342,8 +540,11 @@ pub(super) fn check_js_interpreter(
     state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    let mut local_state = state.clone();
     let mut verdict = Decision::allow();
     let mut has_inline = false;
+    let mut saw_interactive = false;
+    let mut saw_unknown_long_flag = false;
     let mut positional: Option<&str> = None;
     let mut idx = 0;
 
@@ -353,61 +554,266 @@ pub(super) fn check_js_interpreter(
             positional = args.get(idx + 1).map(|w| w.literal.as_str());
             break;
         }
-        if let Some(code) = extract_js_inline_code(cmd, args, &mut idx, &mut has_inline) {
-            verdict = strictest(verdict, scan_code_for_paths(code, state, engine));
+        if cmd == "deno" && s == "eval" {
+            let d = check_deno_eval(
+                args.get(idx + 1..).unwrap_or(&[]),
+                &mut has_inline,
+                &mut saw_unknown_long_flag,
+                &local_state,
+                engine,
+            );
+            verdict = strictest(verdict, d);
             break;
         }
-        if matches!(
-            s,
-            "-r" | "-C"
-                | "--require"
-                | "--import"
-                | "--loader"
-                | "--experimental-loader"
-                | "--input-type"
-                | "--env-file"
-                | "--env-file-if-exists"
-                | "--conditions"
-                | "--redirect-warnings"
-                | "--diagnostic-dir"
-                | "--openssl-config"
-                | "--test-name-pattern"
-                | "--test-reporter"
-                | "--test-reporter-destination"
-                | "--watch-path"
-        ) {
+        if cmd == "node" && matches!(s, "-i" | "--interactive") {
+            saw_interactive = true;
+            idx += 1;
+            continue;
+        }
+        if cmd == "bun" && handle_bun_cwd_flag(args, &mut idx, &mut local_state) {
+            idx += 1;
+            continue;
+        }
+        if matches!(s, "-p" | "--print")
+            && args
+                .get(idx + 1)
+                .is_some_and(|w| is_js_eval_flag(&w.literal))
+        {
+            idx += 1;
+            continue;
+        }
+        if let Some(code) = extract_js_inline_code(args, &mut idx, &mut has_inline) {
+            verdict = strictest(verdict, scan_code_for_paths(code, &local_state, engine));
+            if verdict.kind() == DecisionKind::Deny {
+                return verdict;
+            }
+            idx += 1;
+            continue;
+        }
+        if is_js_value_flag(cmd, s) {
             idx += 2;
             continue;
         }
         if s.starts_with('-') {
+            if s.starts_with("--") && !s.contains('=') && !is_known_js_bool_flag(s) {
+                saw_unknown_long_flag = true;
+            }
             idx += 1;
             continue;
         }
-        positional = Some(s);
+        if positional.is_none() {
+            positional = Some(s);
+        }
+        if saw_unknown_long_flag {
+            idx += 1;
+            continue;
+        }
         break;
     }
 
-    let reads_code_from_stdin = !has_inline && (positional.is_none() || positional == Some("-"));
+    let reads_code_from_stdin = saw_interactive
+        || (!has_inline
+            && (saw_unknown_long_flag || positional.is_none() || positional == Some("-")));
     check_interpreter_stdin(
         verdict,
         heredocs,
         pipe,
         reads_code_from_stdin,
-        state,
+        &local_state,
         engine,
     )
 }
 
+fn check_deno_eval(
+    args: &[EvaluatedWord],
+    has_inline: &mut bool,
+    saw_unknown_long_flag: &mut bool,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut idx = 0;
+    let mut after_dash = false;
+    let mut verdict = Decision::allow();
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if !after_dash {
+            if s == "--" {
+                after_dash = true;
+                idx += 1;
+                continue;
+            }
+            if is_deno_eval_value_flag(s) {
+                idx += 2;
+                continue;
+            }
+            if s.starts_with('-') && s.len() > 1 {
+                if s.starts_with("--") && !s.contains('=') && !is_known_deno_eval_bool_flag(s) {
+                    *saw_unknown_long_flag = true;
+                }
+                idx += 1;
+                continue;
+            }
+        }
+        if s == "-" {
+            if !*saw_unknown_long_flag {
+                break;
+            }
+            idx += 1;
+            continue;
+        }
+        verdict = strictest(verdict, scan_code_for_paths(s, state, engine));
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+        if !*saw_unknown_long_flag {
+            *has_inline = true;
+            break;
+        }
+        idx += 1;
+    }
+    verdict
+}
+
+fn is_deno_eval_value_flag(s: &str) -> bool {
+    matches!(
+        s,
+        "--ext"
+            | "--import-map"
+            | "--config"
+            | "-c"
+            | "--lock"
+            | "--cert"
+            | "--location"
+            | "--seed"
+            | "--log-level"
+            | "-L"
+            | "--preload"
+            | "--conditions"
+    )
+}
+
+fn is_known_deno_eval_bool_flag(s: &str) -> bool {
+    matches!(
+        s,
+        "--print"
+            | "--quiet"
+            | "--no-check"
+            | "--check"
+            | "--allow-all"
+            | "--no-lock"
+            | "--no-config"
+            | "--no-remote"
+            | "--no-npm"
+            | "--cached-only"
+            | "--reload"
+            | "--unstable"
+            | "--help"
+            | "--version"
+    )
+}
+
+fn handle_bun_cwd_flag(args: &[EvaluatedWord], idx: &mut usize, state: &mut EvalState<'_>) -> bool {
+    let s = args[*idx].literal.as_str();
+    if s == "--cwd" {
+        *idx += 1;
+        if let Some(dir) = args.get(*idx) {
+            apply_local_chdir(&dir.literal, dir.has_dynamic, state);
+        }
+        return true;
+    }
+    if let Some(dir) = s.strip_prefix("--cwd=") {
+        apply_local_chdir(dir, args[*idx].has_dynamic, state);
+        return true;
+    }
+    false
+}
+
+fn is_js_eval_flag(s: &str) -> bool {
+    s == "-e" || s == "--eval" || s.starts_with("--eval=") || (s.starts_with("-e") && s.len() > 2)
+}
+
+fn is_js_value_flag(cmd: &str, s: &str) -> bool {
+    let common = matches!(
+        s,
+        "-r" | "-C"
+            | "--require"
+            | "--import"
+            | "--loader"
+            | "--experimental-loader"
+            | "--input-type"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--conditions"
+            | "--redirect-warnings"
+            | "--diagnostic-dir"
+            | "--openssl-config"
+            | "--test-name-pattern"
+            | "--test-reporter"
+            | "--test-reporter-destination"
+            | "--watch-path"
+            | "--title"
+            | "--dns-result-order"
+            | "--unhandled-rejections"
+            | "--icu-data-dir"
+            | "--inspect-port"
+            | "--max-http-header-size"
+            | "--report-dir"
+            | "--report-directory"
+            | "--report-filename"
+            | "--report-signal"
+            | "--cpu-prof-dir"
+            | "--cpu-prof-name"
+            | "--heap-prof-dir"
+            | "--heap-prof-name"
+            | "--tls-cipher-list"
+            | "--v8-pool-size"
+    );
+    common
+        || (cmd == "bun"
+            && matches!(
+                s,
+                "--preload"
+                    | "-c"
+                    | "--config"
+                    | "--tsconfig-override"
+                    | "--main-fields"
+                    | "--extension-order"
+                    | "--port"
+                    | "--define"
+                    | "-d"
+                    | "-l"
+            ))
+}
+
+fn is_known_js_bool_flag(s: &str) -> bool {
+    matches!(
+        s,
+        "--check"
+            | "--watch"
+            | "--test"
+            | "--version"
+            | "--help"
+            | "--no-warnings"
+            | "--no-deprecation"
+            | "--trace-warnings"
+            | "--experimental-strip-types"
+            | "--experimental-vm-modules"
+            | "--enable-source-maps"
+            | "--expose-gc"
+            | "--inspect"
+            | "--inspect-brk"
+            | "--smol"
+            | "--hot"
+    )
+}
+
 fn extract_js_inline_code<'a>(
-    cmd: &str,
     args: &'a [EvaluatedWord],
     idx: &mut usize,
     has_inline: &mut bool,
 ) -> Option<&'a str> {
     let s = args[*idx].literal.as_str();
-    if matches!(s, "-e" | "-p" | "-pe" | "-ep" | "--eval" | "--print")
-        || (cmd == "deno" && s == "eval")
-    {
+    if matches!(s, "-e" | "-p" | "-pe" | "-ep" | "--eval" | "--print") {
         *has_inline = true;
         *idx += 1;
         return args.get(*idx).map(|w| w.literal.as_str());
@@ -428,12 +834,14 @@ fn extract_js_inline_code<'a>(
 }
 
 pub(super) fn check_perl_or_ruby(
+    cmd: &str,
     args: &[EvaluatedWord],
     heredocs: &[HeredocInput],
     pipe: &PipeInput,
     state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    let mut local_state = state.clone();
     let mut verdict = Decision::allow();
     let mut in_place = false;
     let mut has_inline = false;
@@ -452,10 +860,15 @@ pub(super) fn check_perl_or_ruby(
             break;
         }
         if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
-            if let Some(code) =
-                parse_perl_ruby_short_flags(args, &mut idx, &mut in_place, &mut has_inline)
-            {
-                verdict = strictest(verdict, scan_code_for_paths(code, state, engine));
+            if let Some(code) = parse_perl_ruby_short_flags(
+                cmd,
+                args,
+                &mut idx,
+                &mut in_place,
+                &mut has_inline,
+                &mut local_state,
+            ) {
+                verdict = strictest(verdict, scan_code_for_paths(code, &local_state, engine));
             }
             idx += 1;
             continue;
@@ -471,7 +884,7 @@ pub(super) fn check_perl_or_ruby(
     if in_place {
         verdict = strictest(
             verdict,
-            check_path_slice(&files, PathOp::Write, false, state, engine),
+            check_path_slice(&files, PathOp::Write, false, &local_state, engine),
         );
     }
     let reads_code_from_stdin = !has_inline && (files.is_empty() || files.first() == Some(&"-"));
@@ -480,22 +893,48 @@ pub(super) fn check_perl_or_ruby(
         heredocs,
         pipe,
         reads_code_from_stdin,
-        state,
+        &local_state,
         engine,
     )
 }
 
 fn parse_perl_ruby_short_flags<'a>(
+    cmd: &str,
     args: &'a [EvaluatedWord],
     idx: &mut usize,
     in_place: &mut bool,
     has_inline: &mut bool,
+    state: &mut EvalState<'_>,
 ) -> Option<&'a str> {
     let cluster = &args[*idx].literal[1..];
+    let cluster_dyn = args[*idx].has_dynamic;
     for (pos, ch) in cluster.char_indices() {
         let rest = &cluster[pos + ch.len_utf8()..];
         match ch {
-            'i' => *in_place = true,
+            'i' => {
+                *in_place = true;
+                return None;
+            }
+            'I' | 'r' | 'F' => {
+                if rest.is_empty() {
+                    *idx += 1;
+                }
+                return None;
+            }
+            'C' => {
+                if cmd == "ruby" {
+                    if rest.is_empty() {
+                        *idx += 1;
+                        if let Some(dir) = args.get(*idx) {
+                            apply_local_chdir(&dir.literal, dir.has_dynamic, state);
+                        }
+                    } else {
+                        apply_local_chdir(rest, cluster_dyn, state);
+                    }
+                }
+                return None;
+            }
+            'M' | 'm' | 'x' => return None,
             'e' | 'E' => {
                 *has_inline = true;
                 return if rest.is_empty() {
@@ -553,11 +992,13 @@ fn scan_code_for_paths(code: &str, state: &EvalState<'_>, engine: &PolicyEngine)
                 '\'' | '"' | '`' | '(' | ')' | ',' | ';' | '[' | ']' | '{' | '}' | '>' | '<'
             )
     }) {
-        if raw_token.is_empty() || raw_token.len() > 512 {
+        if raw_token.is_empty() || !looks_like_path_token(raw_token) {
             continue;
         }
-        if !looks_like_path_token(raw_token) {
-            continue;
+        if raw_token.len() > 4096 {
+            return Decision::deny(
+                "oversized path-like token in interpreter code cannot be verified statically (fail-closed)",
+            );
         }
         let d = check_shell_path_target(
             raw_token,
