@@ -1,0 +1,165 @@
+{
+  "allowed_tools": [
+    "ruff",
+    "mypy",
+    "pyright",
+    "pylint",
+    "nolint",
+    "eslint",
+    "biome",
+    "oxlint",
+    "rust",
+    "clippy"
+  ],
+  "bare_and_file_markers": [
+    "# noqa",
+    "# ruff: noqa",
+    "# ruff: noqa: ALL",
+    "# noqa: ALL",
+    "# flake8: noqa",
+    "# type: ignore",
+    "# pyright: ignore",
+    "# pyright: off",
+    "# mypy: ignore-errors",
+    "# mypy: disable-error-code",
+    "# fmt: off",
+    "# fmt: skip",
+    "# pylint: disable=all",
+    "# pragma: no cover",
+    "@ts-ignore",
+    "@ts-nocheck",
+    "@ts-expect-error",
+    "eslint-disable",
+    "eslint-disable-next-line",
+    "eslint-disable-line",
+    "biome-ignore",
+    "biome-ignore-all",
+    "biome-ignore-start",
+    "oxlint-disable",
+    "prettier-ignore",
+    "istanbul ignore",
+    "c8 ignore",
+    "v8 ignore",
+    "//nolint",
+    "// nolint",
+    "//nolint:all",
+    "//lint:ignore",
+    "#[allow(warnings)]",
+    "#![allow(warnings)]",
+    "#[expect(warnings)]",
+    "#![expect(warnings)]",
+    "#[allow(clippy::all)]",
+    "#![allow(clippy::all)]",
+    "#[allow(clippy::pedantic)]",
+    "#![allow(clippy::pedantic)]",
+    "#[allow(clippy::restriction)]",
+    "#![allow(clippy::restriction)]",
+    "#[allow(clippy::nursery)]",
+    "#![allow(clippy::nursery)]",
+    "#[allow(unsafe_code)]",
+    "#![allow(unsafe_code)]",
+    "#[expect(unsafe_code)]",
+    "#![expect(unsafe_code)]",
+    "#[rustfmt::skip]"
+  ],
+  "cfg_attr_directives": [
+    "allow",
+    "expect"
+  ],
+  "security_markers": [
+    "# noqa: S",
+    "# ruff: noqa: S",
+    "# nosec",
+    "/* #nosec */",
+    "nosemgrep",
+    "//nolint:gosec",
+    "//gosec:disable",
+    "biome-ignore lint/security",
+    "eslint-disable security/",
+    "eslint-disable no-eval",
+    "eslint-disable no-implied-eval",
+    "gitleaks:allow",
+    "pragma: allowlist secret",
+    "checkov:skip=",
+    "trivy:ignore:",
+    "hadolint ignore="
+  ],
+  "global_forbidden_rules": [
+    "all",
+    "warnings",
+    "unsafe_code"
+  ],
+  "forbidden_exact_rules_by_tool": {
+    "rust": [
+      "all",
+      "pedantic",
+      "restriction",
+      "nursery",
+      "warnings",
+      "unsafe_code"
+    ],
+    "clippy": [
+      "all",
+      "pedantic",
+      "restriction",
+      "nursery",
+      "warnings",
+      "unsafe_code"
+    ],
+    "mypy": [
+      "ignore-errors",
+      "disable-error-code"
+    ],
+    "pyright": [
+      "off",
+      "ignore"
+    ],
+    "pylint": [
+      "all"
+    ],
+    "eslint": [
+      "security",
+      "no-eval",
+      "no-implied-eval"
+    ],
+    "oxlint": [
+      "security",
+      "no-eval",
+      "no-implied-eval"
+    ]
+  },
+  "security_rule_prefixes_by_tool": {
+    "ruff": [
+      "S"
+    ],
+    "nolint": [
+      "gosec"
+    ],
+    "eslint": [
+      "security/"
+    ],
+    "biome": [
+      "lint/security",
+      "security/"
+    ],
+    "oxlint": [
+      "security/"
+    ]
+  },
+  "justification_keywords": [
+    "justification:",
+    "reason:"
+  ],
+  "min_justification_non_ws_chars": 8,
+  "placeholder_stop_words": [
+    "ok",
+    "todo",
+    "none",
+    ".",
+    "fix",
+    "temp",
+    "tbd",
+    "na",
+    "n/a"
+  ]
+}

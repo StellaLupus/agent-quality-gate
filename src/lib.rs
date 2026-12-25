@@ -1,6 +1,7 @@
 //! Core fail-closed primitives for `quality-guard`.
 
 pub mod decision;
+pub mod policy;
 
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
