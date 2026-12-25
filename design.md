@@ -29,14 +29,14 @@
 
 ### 2.1. Технологический стек движка (`quality-guard`)
 
-- **Язык:** Rust (edition 2024, pure Rust без C/FFI в v0.1, путь к встраиванию `ast-grep-core` / `tree-sitter` в v0.3+).
-- **Ключевые крейты v0.1:**
+- **Язык:** Rust (edition 2024, **MSRV `1.98`**, pure Rust без C/FFI в v0.1, путь к встраиванию `ast-grep-core` / `tree-sitter` в v0.3+).
+- **Ключевые крейты v0.1:** в Change 1 используются ровно **7 pure-Rust крейтов** (`clap`, `serde`, `serde_json`, `globset`, `semver`, `toml_edit`, `brush-parser`) с минимальными фичами для зелёного `cargo machete` и `cargo deny --locked check all` (с 5 точечными pinned `skip` в `deny.toml` из-за транзитивной ветки `brush-parser 0.5.0 -> cached 2.0.2`):
   - `brush-parser` — полноценный POSIX/Bash AST-парсер (замена хрупких regex и `shlex` на разбор конвейеров, subshell, присваиваний переменных, редиректов и составных команд);
   - `toml_edit` + `serde` + `serde_json` — in-memory AST-diff смешанных манифестов (`pyproject.toml`, `Cargo.toml`, `package.json`) и идемпотентное слияние JSON/TOML-конфигов с сохранением комментариев;
   - `globset` — быстрый и предсказуемый матчинг защищённых глобов;
-  - `clap` — строгий CLI-интерфейс;
+  - `clap` — строгий CLI-интерфейс через builder API **без фичи `"derive"`** (т.к. `clap_derive` генерирует `#[allow(clippy::restriction)]`, несовместимый с `forbid`-линтами `[lints.clippy]`);
   - `semver` — проверка `min_engine_version`;
-  - `sha2` — SHA-256 хэши рабочего дерева для квитанций Proof-of-Done и сверки бинаря.
+  - `sha2` *(подключается в Change 3)* — SHA-256 хэши рабочего дерева для квитанций Proof-of-Done / `check-diff` receipts и сверки бинаря.
 - **Политики внутри бинаря:** файлы из `policies/` компилируются прямо внутрь `quality-guard` через `include_str!` — на диске нет отдельных JSON-файлов базовых политик, которые агент мог бы подменить.
 - **Сборка и релизы:** **`cargo-dist`** (`dist`) на каждый git-тег `vX.Y.Z` публикует статические бинари (`linux-x86_64-musl`, `linux-aarch64-musl`, `darwin-arm64`, `windows-x86_64`), `SHA256SUMS` и проверенный `install.sh`. Для закрытых LAN-контуров (Forgejo / GitVerse) поддерживается `QUALITY_GUARD_MIRROR_URL`.
 
@@ -55,12 +55,14 @@ agent-quality-gate/
 │   ├── cli.rs                          # hook | check-diff | inspect | init | verify | doctor | upgrade | self-update
 │   ├── decision.rs                     # типобезопасный enum Decision { Allow, Ask, ForceAsk, Deny }
 │   ├── policy/
-│   │   ├── mod.rs                      # include_str! Hard Invariants + загрузка .quality-gate.json
-│   │   ├── invariants.rs               # Уровень 1: неотключаемые правила ядра
-│   │   └── project.rs                  # Уровень 2: схема .quality-gate.json и min_engine_version
+│   │   ├── mod.rs                      # PolicyEngine, Scope, GuardMode, PolicyError
+│   │   ├── embedded.rs                 # include_str! встроенных реестров policies/*.json (Уровень 1)
+│   │   ├── config.rs                   # Уровень 2: каноническая схема .quality-gate.json и min_engine_version
+│   │   ├── env.rs                      # GuardEnv для 100% safe-тестов в Edition 2024 (без unsafe set_var)
+│   │   └── json_strict.rs              # строгий JSON-десериализатор с отклонением дублирующихся ключей
 │   ├── guards/
 │   │   ├── paths.rs                    # canonicalize + symlink + hardlink (st_dev/st_ino) + самозащита
-│   │   ├── manifests.rs                # in-memory patch + AST-diff (pyproject/Cargo/package/Makefile)
+│   │   ├── manifests.rs                # чистое ядро (before, after) + apply_replace для pyproject.toml/Cargo.toml/package.json (без Makefile — целиком в protected-globs.json)
 │   │   ├── suppressions.rs             # мультиязыковой детектор голых и security-подавлений
 │   │   ├── test_tamper.rs              # детектор skip/xfail/ignore/Disabled и удаления ассертов
 │   │   └── shell.rs                    # Bash AST-анализ на brush-parser
@@ -77,7 +79,7 @@ agent-quality-gate/
 │   │   ├── verify.rs                   # адверсарный прогон в чистом /tmp-клоне
 │   │   ├── doctor.rs                   # диагностика окружения, версий, allowManagedHooksOnly, прав
 │   │   └── upgrade.rs                  # поднятие min_engine_version и pinned SHA в подключённых репо
-│   └── audit.rs                        # best-effort JSONL-лог (~/.local/state/agent-quality-gate/audit.jsonl)
+│   └── audit.rs                        # best-effort JSONL-лог (~/.local/state/agent-quality-gate/audit.jsonl; переносится в Change 3 вместе с клиентскими адаптерами хуков)
 ├── policies/                           # компилируются в бинарь через include_str!
 │   ├── hard-invariants.json            # Уровень 1: самозащита, запрещённые обходы, базовые паттерны
 │   ├── protected-globs.json            # реестр защищённых конфигов по всем языкам и форджам
@@ -234,22 +236,19 @@ agent-quality-gate/
 ### Контур 1 — Превентивный перехват (`PreToolUse` + `ConfigChange` + `permissions.deny`)
 
 1. **Самозащита (Уровень 1):** всегда `deny`, включая `ConfigChange` в Claude Code (блокирует правку настроек в середине сессии).
-2. **Защищённые конфиги проверок и CI (`policies/protected-globs.json`):**
-   - **Общие и CI:** `scripts/check*.sh`, `.github/workflows/**`, `.forgejo/**`, `.gitverse/**`, `.gitlab-ci.yml`, `.gitlab/**`, `**/CODEOWNERS`, `REVIEW.md`, `.llm-loop.toml`, `.pre-commit-config.yaml`, `prek.toml`, `lefthook*.yml`, `hk.pkl`, `.githooks/**`, `.gitleaks.toml`, `.semgrep/**`, `sgconfig.yml`, `.ast-grep/**`, `.qlty/**`, `ward.toml`, `mise.toml`.
-   - **Python:** `setup.cfg`, `ruff.toml`, `.ruff.toml`, `mypy.ini`, `.mypy.ini`, `.flake8`, `.importlinter`, `tach.toml`, `pyrightconfig.json`, `ty.toml`.
-   - **Go:** `.golangci.yml`, `.golangci.yaml`.
-   - **JS/TS:** `biome.json`, `biome.jsonc`, `eslint.config.*`, `.eslintrc*`, `tsconfig*.json`, `.prettierrc*`, `knip.json`.
-   - **Rust:** `clippy.toml`, `.clippy.toml`, `rustfmt.toml`, `.rustfmt.toml`, `deny.toml`.
-   - **Java / Kotlin / .NET:** `detekt.yml`, `spotbugs*.xml`, `checkstyle.xml`, `.editorconfig`, `Directory.Build.props`.
-   - **Infra:** `.hadolint.yaml`, `.yamllint*`, `.shellcheckrc`.
-   - **Локальные расширения:** `protect.extra_globs` из `.quality-gate.json`.
+2. **Защищённые конфиги проверок и CI (`policies/protected-globs.json`, depth-agnostic матчинг с `**/`):**
+   - **Общие, сборка и CI:** `**/Makefile`, `**/GNUmakefile`, `**/Makefile.*`, `**/*.mk`, `**/scripts/check*.sh`, `**/scripts/lib/**`, `**/.github/workflows/**`, `**/.github/actions/**`, `**/.forgejo/**`, `**/.gitverse/**`, `**/.gitlab-ci.yml`, `**/.gitlab/**`, `**/CODEOWNERS`, `**/REVIEW.md`, `**/.llm-loop.toml`, `**/.pre-commit-config.yaml`, `**/prek.toml`, `**/lefthook*.yml`, `**/lefthook*.yaml`, `**/hk.pkl`, `**/.githooks/**`, `**/.gitleaks.toml`, `**/.semgrep/**`, `**/sgconfig.yml`, `**/.ast-grep/**`, `**/.qlty/**`, `**/ward.toml`, `**/mise.toml`.
+   - **Python:** `**/ruff.toml`, `**/.ruff.toml`, `**/mypy.ini`, `**/.mypy.ini`, `**/.flake8`, `**/.pylintrc`, `**/pylintrc`, `**/pytest.ini`, `**/.coveragerc`, `**/tox.ini`, `**/tach.toml`, `**/pyrightconfig.json`, `**/ty.toml`.
+   - **Go:** `**/.golangci.yml`, `**/.golangci.yaml`.
+   - **JS/TS:** `**/biome.json`, `**/biome.jsonc`, `**/eslint.config.*`, `**/.eslintrc*`, `**/.eslintignore`, `**/prettier.config.*`, `**/.prettierrc*`, `**/.prettierignore`, `**/tsconfig*.json`, `**/vitest.config.*`, `**/jest.config.*`, `**/oxlintrc.json`, `**/.oxlintrc.json`, `**/knip.json`, `**/knip.jsonc`, `**/stylelint.config.*`, `**/.stylelintrc*`.
+   - **Rust:** `**/.cargo/config.toml`, `**/.cargo/config`, `**/rust-toolchain*`, `**/clippy.toml`, `**/deny.toml` (`Cargo.lock` намеренно исключён из встроенного `protected-globs.json`, чтобы не блокировать легитимное добавление зависимостей, и защищается через `CODEOWNERS`, `cargo-deny`, `llm-loop` и опционально `protect.extra_globs`).
+   - **Локальные и v0.3 расширения:** дополнительные конфиги (Java/Kotlin/.NET/Infra вроде `detekt.yml`, `spotbugs*.xml`, `checkstyle.xml`, `.editorconfig`, `Directory.Build.props`, `.hadolint.yaml`, `.yamllint*`, `.shellcheckrc`, `setup.cfg`, `.importlinter`, `.clippy.toml`, `rustfmt.toml`, `.rustfmt.toml`) подключаются через `protect.extra_globs` в `.quality-gate.json` (и в Language Packs v0.3).
    - **Вердикт:** `force_ask` (AGY) / `ask` (Claude) в режиме `interactive`; жёсткий **`deny`** в `strict` (`QUALITY_GUARD_MODE=strict`, `CI=true`, `LLM_LOOP_RUN=1`, `AGY_AUTONOMOUS=1`).
-3. **Смешанные манифесты (in-memory AST-diff):**
-   - Для `pyproject.toml`, `Cargo.toml`, `package.json`, `Makefile` движок применяет предполагаемый edit к текущему файлу в памяти и сравнивает распарсенные защищённые секции *до* и *после* (`toml_edit` / `serde_json` / парсер целей `Makefile`):
-     - `pyproject.toml`: `[tool.ruff*]`, `[tool.mypy*]`, `[tool.pyright*]`, `[tool.basedpyright*]`, `[tool.ty*]`, `[tool.tach*]`, `[tool.flake8*]`, `[tool.pytest*]`, `[tool.importlinter*]`, `[tool.deptry*]`, `[tool.coverage*]`, `[tool.complexipy*]`.
-     - `Cargo.toml`: `[lints*]`, `[workspace.lints*]`, `[package.metadata.cargo-machete*]`, `[workspace.metadata.cargo-machete*]`.
-     - `package.json`: `scripts.lint*`, `scripts.check*`, `scripts.typecheck*`, `scripts.format*`, `eslintConfig`, `prettier`, `biome`.
-     - `Makefile`: цели `lint:`, `linter:`, `check:`, `ci:`, `verify:`.
+3. **Смешанные манифесты (in-memory AST-diff, чистое ядро `(before, after)`):**
+   - Для `pyproject.toml`, `Cargo.toml`, `package.json` чистое ядро `check_manifest_diff(path, before, after)` (в связке с `apply_replace` для частичных правок) сравнивает канонизированные защищённые секции *до* и *после* (`toml_edit` / строгий `serde_json` без дубликатов ключей); `Makefile`/`GNUmakefile`/`*.mk` намеренно не входят в смешанные манифесты и защищаются целиком в `policies/protected-globs.json` без парсера GNU Make:
+     - `pyproject.toml`: `[tool.ruff*]`, `[tool.mypy*]`, `[tool.pyright*]`, `[tool.basedpyright*]`, `[tool.ty*]`, `[tool.tach*]`, `[tool.flake8*]`, `[tool.pytest*]`, `[tool.importlinter*]`, `[tool.deptry*]`, `[tool.coverage*]`, `[tool.complexipy*]`, `[tool.pylint*]`, `[tool.bandit*]`, `[tool.semgrep*]`, `[tool.vulture*]`.
+     - `Cargo.toml`: `[lints*]`, `[workspace.lints*]`, `[profile.*]`, `[lib].test`/`[lib].doctest`, `[[bin]].test`, `[[test]]`, `rust-version` (`package.rust-version` / `workspace.package.rust-version`), `package.build`, `[package.metadata.cargo-machete*]`, `[workspace.metadata.cargo-machete*]`.
+     - `package.json` (строгий JSON без дубликатов ключей): `scripts.{lint,check,typecheck,type-check,format,verify,ci,test,precommit,prepare,eslint,biome,tsc}*`, `eslintConfig`, `eslintIgnore`, `prettier`, `biome`, `husky`, `lint-staged`, `simple-git-hooks`, `lefthook`, `knip`, `oxlint`, `stylelint`.
    - Добавление обычной зависимости вне защищённых секций → `allow`. Правка параметра внутри `[tool.ruff]` даже без заголовка секции в `Target` → `force_ask` / `deny`.
 4. **Bash AST-анализ (`brush-parser`):**
    - Разбирает `CommandLine` / `command` в AST (обходит конвейеры, `&&`/`||`/`;`, subshell `$(...)`, присваивания env перед командой, перенаправления `>`/`>>`, аргументы `sh -c`/`bash -c`).
@@ -403,7 +402,7 @@ Applies to every repository regardless of language or stack.
 
 - **v0.1 — Rust-ядро и локальная защита (`Antigravity` + `Claude Code` + `OpenCode`):**
   - Инициализация Rust-проекта (`Cargo.toml`, `scripts/check.sh`, `Makefile`), `policies/` через `include_str!`.
-  - Реализация `hook` (`agy`, `claude` включая `MultiEdit`/`NotebookEdit`/`ConfigChange`/`TaskCompleted`, `opencode`), `check-diff` (`--staged`, working tree, `--base`), symlink+hardlink, in-memory AST-diff смешанных манифестов (`toml_edit`/`serde_json`/`Makefile`), `brush-parser` shell guard, suppressions + test-tampering, Proof-of-Done (`transcriptPath` + SHA-256 квитанции), оффлайн-shim `run-hook.sh`.
+  - Реализация `hook` (`agy`, `claude` включая `MultiEdit`/`NotebookEdit`/`ConfigChange`/`TaskCompleted`, `opencode`, вместе с `audit.rs` в Change 3), `check-diff` (`--staged`, working tree, `--base`), symlink+hardlink, in-memory AST-diff смешанных манифестов (`toml_edit`/`serde_json`; `Makefile`/`GNUmakefile`/`*.mk` целиком в `protected-globs.json`), `brush-parser` shell guard, suppressions + test-tampering, Proof-of-Done (`transcriptPath` + SHA-256 квитанции), оффлайн-shim `run-hook.sh`.
   - Полный набор адверсарных тестов (`cargo test`) и локальная установка (`make install-local`).
 - **v0.2 — One-Skill Onboarding + Иммутабельный CI (`GitHub` / `Forgejo` / `GitVerse`):**
   - Команды `inspect` (с 3-уровневой оценкой `strong` / `weak` / `missing`), `init` (режимы A `wrap-freeze`, B `brownfield-ratchet`, C `greenfield-strict`), `verify`, `doctor`, `upgrade`, `self-update`; кросс-агентный скилл `skills/setup-quality-gate/SKILL.md` (`agentskills.io`) и глобальный плагин `plugins/quality-gate/`.

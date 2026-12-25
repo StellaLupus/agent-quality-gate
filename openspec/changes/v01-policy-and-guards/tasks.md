@@ -39,7 +39,7 @@
 
 ## 8. Синхронизация корневого `design.md` и финальный аудит
 
-- [ ] 8.1 Синхронизировать корневой `design.md` с принятыми решениями (MSRV `1.98`, перенос `Makefile` целиком в `protected-globs.json`, `Cargo.lock` вне встроенного `protected-globs.json`, `manifests.rs` `(before, after)`, перенос `audit.rs` в Change 3) и выполнить полную финальную проверку Change 1 (включая `cargo machete` в CI или локально при наличии). Проверка: `./scripts/check.sh && cargo deny --locked check all && make openspec-validate`.
+- [x] 8.1 Синхронизировать корневой `design.md` с принятыми решениями (MSRV `1.98`, перенос `Makefile` целиком в `protected-globs.json`, `Cargo.lock` вне встроенного `protected-globs.json`, `manifests.rs` `(before, after)`, перенос `audit.rs` в Change 3) и выполнить полную финальную проверку Change 1 (включая `cargo machete` в CI или локально при наличии). Проверка: `./scripts/check.sh && cargo deny --locked check all && make openspec-validate`.
 
 ## Workflow follow-up
 
