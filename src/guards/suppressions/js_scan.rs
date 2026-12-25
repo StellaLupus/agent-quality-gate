@@ -439,7 +439,7 @@ fn step_jsx_text<'a>(
     branch_budget: &mut usize,
     regions: &mut Vec<CommentRegion<'a>>,
 ) -> usize {
-    if let Some(next) = try_step_jsx_text_common(line, idx, depth, st) {
+    if let Some(next) = try_step_jsx_text_common(line, idx, depth, st, Some(regions)) {
         return next;
     }
     let mut sink = JsScanSink {
@@ -470,6 +470,7 @@ fn try_step_jsx_text_common<'a>(
     idx: usize,
     depth: usize,
     st: &mut JsScanState<'a>,
+    regions: Option<&mut Vec<CommentRegion<'a>>>,
 ) -> Option<usize> {
     let bytes = line.as_bytes();
     if bytes[idx] == b'{' {
@@ -481,7 +482,7 @@ fn try_step_jsx_text_common<'a>(
         return Some(idx + 1);
     }
     if bytes.get(idx + 1) == Some(&b'/')
-        && let Some((next, close_name)) = try_skip_jsx_close_tag(line, idx)
+        && let Some((close_name, next)) = try_skip_jsx_close_tag(line, idx, regions)
     {
         if matches!(st.jsx_stack.last(), Some(JsxFrame::Text(open_name)) if *open_name == close_name)
         {
@@ -694,6 +695,13 @@ fn scan_jsx_open_tag_from<'a>(
         if matches!(b, b';' | b'<' | b',') {
             return;
         }
+        if b >= 0x80
+            && line.is_char_boundary(i)
+            && let Some(ch) = line[i..].chars().next()
+        {
+            i += ch.len_utf8();
+            continue;
+        }
         i += 1;
     }
 }
@@ -814,6 +822,13 @@ fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> Js
             Some(BraceKind::Ambiguous) | None => JsxOpenCtx::Ambiguous,
         };
     }
+    if prev == b'>' {
+        return if j >= 2 && bytes[j - 2] == b'=' {
+            JsxOpenCtx::Yes
+        } else {
+            JsxOpenCtx::Ambiguous
+        };
+    }
     if matches!(
         prev,
         b'=' | b'('
@@ -825,7 +840,6 @@ fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> Js
             | b'?'
             | b'&'
             | b'|'
-            | b'>'
             | b'*'
             | b'%'
             | b'^'
@@ -847,26 +861,74 @@ fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> Js
     }
 }
 
-fn try_skip_jsx_close_tag(line: &str, idx: usize) -> Option<(usize, &str)> {
+fn skip_jsx_trivia<'a>(
+    line: &'a str,
+    mut i: usize,
+    mut regions: Option<&mut Vec<CommentRegion<'a>>>,
+) -> Option<usize> {
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_js_ascii_whitespace(b) {
+            i += 1;
+            continue;
+        }
+        if b >= 0x80
+            && let Some(ch) = line[i..].chars().next()
+            && (ch.is_whitespace() || ch == '\u{FEFF}')
+        {
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let end = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs)?;
+            if let Some(out) = regions.as_deref_mut() {
+                push_unique_region(
+                    out,
+                    CommentRegion {
+                        kind: CommentKind::Block,
+                        raw: &line[i..end],
+                        start: i,
+                        end,
+                    },
+                );
+            }
+            i = end;
+            continue;
+        }
+        break;
+    }
+    Some(i)
+}
+
+fn try_skip_jsx_close_tag<'a>(
+    line: &'a str,
+    idx: usize,
+    mut regions: Option<&mut Vec<CommentRegion<'a>>>,
+) -> Option<(&'a str, usize)> {
     let bytes = line.as_bytes();
     if bytes.get(idx) != Some(&b'<') || bytes.get(idx + 1) != Some(&b'/') {
         return None;
     }
-    let mut i = idx + 2;
+    let mut i = skip_jsx_trivia(line, idx + 2, regions.as_deref_mut())?;
+    let name_start = i;
     while i < bytes.len() {
-        if bytes[i] == b'>' {
-            let name = line[idx + 2..i].trim();
-            return Some((i + 1, name));
-        }
-        if !bytes[i].is_ascii_alphanumeric()
-            && !is_js_ascii_whitespace(bytes[i])
-            && !matches!(bytes[i], b'_' | b'$' | b'-' | b'.' | b':')
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b':' | b'-') {
+            i += 1;
+        } else if b >= 0x80
+            && let Some(ch) = line[i..].chars().next()
+            && !ch.is_whitespace()
+            && ch != '\u{FEFF}'
         {
-            return None;
+            i += ch.len_utf8();
+        } else {
+            break;
         }
-        i += 1;
     }
-    None
+    let name_end = i;
+    let i = skip_jsx_trivia(line, name_end, regions)?;
+    (bytes.get(i) == Some(&b'>')).then_some((&line[name_start..name_end], i + 1))
 }
 
 fn scan_js_template_literal<'a>(
@@ -1245,7 +1307,9 @@ fn step_jsx_text_brace<'a>(
     sink: &mut JsScanSink<'a, '_>,
     closes: &mut Vec<usize>,
 ) -> usize {
-    if let Some(next) = try_step_jsx_text_common(line, idx, ctx.depth, st) {
+    if let Some(next) =
+        try_step_jsx_text_common(line, idx, ctx.depth, st, sink.regions.as_deref_mut())
+    {
         return next;
     }
     let tags = try_scan_jsx_open_tag(

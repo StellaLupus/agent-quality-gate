@@ -742,9 +742,11 @@ fn classify_js_brace_open(
         b')' if tracker.is_control_paren_close(prev_end - 1) => BraceKind::Block,
         b'/' if tracker.is_div_slash(prev_end - 1) => BraceKind::Object,
         b'!' if tracker.bang_kind(prev_end - 1) == Some(BangKind::Prefix) => BraceKind::Object,
-        b'{' | b';' | b')' | b'>' | b':' | b'/' | b'!' => BraceKind::Ambiguous,
-        b'=' | b'(' | b'[' | b',' | b'?' | b'+' | b'-' | b'*' | b'%' | b'&' | b'|' | b'^'
-        | b'~' | b'<' => BraceKind::Object,
+        b'+' | b'-' if !tracker.is_inc_dec_end(prev_end) => BraceKind::Object,
+        b'{' | b';' | b')' | b'>' | b':' | b'/' | b'!' | b'+' | b'-' => BraceKind::Ambiguous,
+        b'=' | b'(' | b'[' | b',' | b'?' | b'*' | b'%' | b'&' | b'|' | b'^' | b'~' | b'<' => {
+            BraceKind::Object
+        }
         _ => classify_js_brace_after_word(bytes, prev_end, prev_after_dot),
     }
 }
@@ -756,8 +758,7 @@ fn classify_js_brace_after_word(bytes: &[u8], prev_end: usize, prev_after_dot: b
         }
         if matches!(
             word,
-            b"return"
-                | b"case"
+            b"case"
                 | b"typeof"
                 | b"void"
                 | b"delete"
@@ -765,7 +766,6 @@ fn classify_js_brace_after_word(bytes: &[u8], prev_end: usize, prev_after_dot: b
                 | b"instanceof"
                 | b"new"
                 | b"throw"
-                | b"yield"
                 | b"await"
         ) {
             return BraceKind::Object;
@@ -785,7 +785,7 @@ fn classify_js_regex_start(
         return (true, false);
     }
     let prev = bytes[j - 1];
-    if opts.allow_jsx && prev == b'<' && j == idx && (j < 2 || bytes[j - 2] != b'<') {
+    if prev == b'<' && j == idx && (j < 2 || bytes[j - 2] != b'<') {
         return (opts.regex_after_brace, opts.regex_after_brace);
     }
     if matches!(prev, b'+' | b'-') {
@@ -794,7 +794,11 @@ fn classify_js_regex_start(
         return (!is_postfix_inc_dec, false);
     }
     if prev == b'>' {
-        return (j >= 2 && bytes[j - 2] == b'=', false);
+        return if j >= 2 && bytes[j - 2] == b'=' {
+            (true, false)
+        } else {
+            (opts.regex_after_brace, opts.regex_after_brace)
+        };
     }
     if prev == b'!' {
         return match state.and_then(|s| s.bang_kind(j - 1)) {
@@ -889,6 +893,13 @@ fn classify_bang_at(
                     BangKind::Prefix
                 } else {
                     BangKind::Postfix
+                };
+            }
+            b'>' => {
+                return if prev_end >= 2 && bytes[prev_end - 2] == b'=' {
+                    BangKind::Prefix
+                } else {
+                    BangKind::Ambiguous
                 };
             }
             _ => {}
