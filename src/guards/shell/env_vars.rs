@@ -94,6 +94,12 @@ fn check_declare_like(
             verdict = strictest(verdict, check_arithmetic_expr(expr, engine));
         }
 
+        if let Some(val) = rhs
+            && val.starts_with('(')
+        {
+            verdict = strictest(verdict, check_compound_array_subscripts(val, engine));
+        }
+
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
         }
@@ -250,6 +256,39 @@ fn check_let(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
         }
+    }
+    verdict
+}
+
+fn check_compound_array_subscripts(rhs: &str, engine: &PolicyEngine) -> Decision {
+    let after_open = rhs.strip_prefix('(').unwrap_or(rhs);
+    let inner = after_open.strip_suffix(')').unwrap_or(after_open);
+    let bytes = inner.as_bytes();
+    let mut open_brackets: Vec<usize> = Vec::new();
+    let mut verdict = Decision::allow();
+
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'[' => open_brackets.push(i + 1),
+            b']' => {
+                if let Some(start) = open_brackets.pop() {
+                    let is_assign = bytes.get(i + 1) == Some(&b'=')
+                        || (bytes.get(i + 1) == Some(&b'+') && bytes.get(i + 2) == Some(&b'='));
+                    if is_assign && start <= i {
+                        verdict =
+                            strictest(verdict, check_arithmetic_expr(&inner[start..i], engine));
+                        if verdict.kind() == DecisionKind::Deny {
+                            return verdict;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !open_brackets.is_empty() {
+        return Decision::deny("unbalanced '[' in compound array declaration (fail-closed)");
     }
     verdict
 }

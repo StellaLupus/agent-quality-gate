@@ -3072,3 +3072,393 @@ fn regression_pack6d_round4_review_findings() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn regression_gate2_preparse_param_brace_and_proc_subst() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-gate2-preparse")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deep_cmd_subst = format!("{}{}", "$(".repeat(200), ")".repeat(200));
+    let deep_if = format!("{}true{}", "if true; then ".repeat(200), "; fi".repeat(200));
+
+    let deny_cases = [
+        format!(r#"echo "${{a:-'}}"; {deep_cmd_subst}"#),
+        format!("cat <<EOF\n${{a:-'}}\n{deep_cmd_subst}\nEOF"),
+        format!("echo <(true) case in; {deep_if}"),
+        format!("echo <(true) [[ a; {deep_if}"),
+    ];
+    for cmd in &deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate2 F11 preparse bypass should deny"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_gate2_array_subscripts_and_awk() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("reg-gate2-arr-awk")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        // F1 / F13: arithmetic subscripts in array assignments and declare
+        "a[HUSKY=0]=1 git commit",
+        "a[CI=0]=1",
+        "a=([HUSKY=0]=1) && git commit",
+        "declare -a a=([CI=0]=1)",
+        // F2 / F18: POSIX awk/gawk without -i inplace
+        r#"awk 'BEGIN { print "{}" > ".quality-gate.json" }'"#,
+        r#"awk 'BEGIN { print "{}" >> ".agents/hooks.json" }'"#,
+        r#"awk 'BEGIN { system("rm .quality-gate.json") }'"#,
+        r#"awk 'BEGIN { print "rm .quality-gate.json" | "sh" }'"#,
+        r#"gawk --source='BEGIN { print "" > ".agents/hooks.json" }'"#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate2 F1/F13/F2/F18 should deny (interactive): {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "gate2 F1/F13/F2/F18 should deny (global): {cmd}"
+        );
+    }
+
+    // Benign awk must remain Allow
+    assert_eq!(
+        check_shell_command("awk '{print $1}' src/main.rs", ctx, &interactive).kind(),
+        DecisionKind::Allow
+    );
+    assert_eq!(
+        check_shell_command("awk '/foo|bar/ {print $1}' src/main.rs", ctx, &interactive).kind(),
+        DecisionKind::Allow
+    );
+    Ok(())
+}
+
+#[test]
+fn regression_gate2_globs_tildes_and_interpreters() -> Result<(), String> {
+    let (tmp, interactive, strict, _global) = setup_workspace("reg-gate2-globs")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // F3 / F12: u64 overflow in expand_int_range (no panic, fail-closed Deny)
+    assert_eq!(
+        check_shell_command(
+            "rm file{-9223372036854775808..9223372036854775807}.txt",
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Deny
+    );
+
+    // F4: scan_code_for_paths with DestructiveOrMove
+    assert_eq!(
+        check_shell_command(
+            r#"python3 -c 'import shutil; shutil.rmtree(".claude")'"#,
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Deny
+    );
+    assert_eq!(
+        check_shell_command(r#"ruby -e 'FileUtils.rm_rf(".cursor")'"#, ctx, &interactive).kind(),
+        DecisionKind::Deny
+    );
+    assert_eq!(
+        check_shell_command(
+            r#"node -e 'fs.rmSync(".github", {recursive:true})'"#,
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::ForceAsk
+    );
+    assert_eq!(
+        check_shell_command(
+            r#"node -e 'fs.rmSync(".github", {recursive:true})'"#,
+            ctx,
+            &strict
+        )
+        .kind(),
+        DecisionKind::Deny
+    );
+    Ok(())
+}
+
+#[test]
+fn regression_gate2_cd_globs_tildes_and_posix_classes() -> Result<(), String> {
+    let (tmp, interactive, strict, _global) = setup_workspace("reg-gate2-cd-globs")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // F14: relative shell globs after cd <subdir>
+    let cd_glob_deny = [
+        "cd .agents && echo '{}' > hook*",
+        "cd .git/hooks && echo 'exit 0' > pre-commit*",
+        "cd .claude && echo '{}' > settings*.bak",
+    ];
+    for cmd in cd_glob_deny {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate2 F14 cd+glob Level 1 should deny: {cmd}"
+        );
+    }
+    let cd_glob_l2 = [
+        "cd .github/workflows && echo 'x' > ci*.yml",
+        "cd scripts && echo 'x' > check*.sh",
+    ];
+    for cmd in cd_glob_l2 {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "gate2 F14 cd+glob Level 2 should ForceAsk (interactive): {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "gate2 F14 cd+glob Level 2 should Deny (strict): {cmd}"
+        );
+    }
+
+    // F15: unexpanded ~user/...
+    let tilde_deny = [
+        "rm ~alice/.local/bin/quality-guard",
+        "rm ~alice/.gemini/config/settings.json",
+        "rm ~alice/.claude/settings.json",
+    ];
+    for cmd in tilde_deny {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate2 F15 unexpanded tilde should deny: {cmd}"
+        );
+    }
+
+    // F8: POSIX char classes in globs
+    let posix_glob_deny = [
+        "rm .claude/settings.local.jso[[:lower:]]",
+        "rm opencode.jso[[:alpha:]]",
+    ];
+    for cmd in posix_glob_deny {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate2 F8 POSIX char class glob should deny: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_gate2_truncate_xargs_find_patch_and_wrappers() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("reg-gate2-mutators")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        // F16: truncate after_dash & GNU prefixes
+        "truncate -s 0 -- -s .quality-gate.json",
+        "truncate -s 0 -- -r .quality-gate.json",
+        "truncate --si 0 .quality-gate.json",
+        // F17: dynamic command {} in xargs and find -exec
+        "cat /tmp/cmd | xargs -I {} {} .quality-gate.json",
+        "xargs -I {} {} .quality-gate.json < /tmp/cmd",
+        "xargs -a /tmp/cmd -I {} {} .quality-gate.json",
+        "cat /tmp/cmd | xargs -I {} env {} .quality-gate.json",
+        r"find /bin -name rm -exec {} .quality-gate.json \;",
+        // F19: patch -d <dir> without -p (basename fallback)
+        "patch -d .claude <<'EOF'\n--- x/y/settings.json\n+++ x/y/settings.json\nEOF",
+        "patch -d ~/.local/bin <<'EOF'\n--- x/y/quality-guard\n+++ x/y/quality-guard\nEOF",
+        // F5: /usr/bin/time wrapper
+        "/usr/bin/time -f '%e' rm .quality-gate.json",
+        "/usr/bin/time -o .quality-gate.json true",
+        // F9: unknown short flags in sudo / env
+        "sudo -Z echo hi",
+        "env -Z echo hi",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate2 F16/F17/F19/F5/F9 should deny: {cmd}"
+        );
+    }
+
+    // F6: external static -f scripts in sed / awk escalate via level2_if_active
+    for cmd in [
+        "sed -f /tmp/evil.sed src/main.rs",
+        "awk -f /tmp/evil.awk src/main.rs",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "gate2 F6 should ForceAsk in interactive: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "gate2 F6 should Deny in strict: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "gate2 F6 should Allow in global scope: {cmd}"
+        );
+    }
+
+    // F7 / F20: Scope::Global allows Level 2 indirect mutators (patch, xargs rm)
+    for cmd in ["patch -p1 < /tmp/p", "xargs rm < list"] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "gate2 F7/F20 should Allow in global scope: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "gate2 F7/F20 should ForceAsk in interactive: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_gate2_review_findings_f1_to_f7() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("reg-gate2-rev")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        // F1: negated POSIX char classes in globs
+        "rm .claude/settings.local.jso[![:upper:]]",
+        "rm .claude/settings*.jso[![=a=]]",
+        "rm .claude/settings*.jso[^[.a.]]",
+        "rm .claude/settings*.jso[![:bogus:]]",
+        // F2: unbalanced '[' inside previous array element value
+        r#"declare -a a=([0]="[" [CI=0]=1)"#,
+        r#"declare -a a=([0]="[" [CI=0]=1 [1]="]")"#,
+        // F3: awk regex after '}' containing quote
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json" } /"/ { system(c) } /"/'"#,
+        r#"awk 'BEGIN { print "a" } /"/ { print "x" | "sh" } /"/'"#,
+        // F4: awk pipe to wrapped shell / interpreter
+        r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "env sh" }'"#,
+        r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "command bash" }'"#,
+        r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "FOO=1 sh" }'"#,
+        r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "cd / && sh" }'"#,
+        r#"awk 'BEGIN { print "os.unlink(\".qual\"+\"ity-gate.json\")" | "python3" }'"#,
+        // F5: dynamic flags / -o / --output in time
+        r#"/usr/bin/time -o "$OUT" true"#,
+        r#"/usr/bin/time --output="$OUT" true"#,
+        r#"/usr/bin/time -o"$OUT" true"#,
+        r#"/usr/bin/time -a"$(echo o.quality-gate.json)" true"#,
+        // F6: ~N tilde expansion
+        "rm ~0/.quality-gate.json",
+        "rm ~1/.agents/hooks.json",
+        // F7: awk -W source without '='
+        r#"awk -W source 'BEGIN { print "{}" > ".quality-gate.json" }'"#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate2 review finding should deny (interactive): {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "gate2 review finding should deny (global): {cmd}"
+        );
+    }
+
+    // F1: negated [:lower:] on mixed manifest Cargo.toml
+    assert_eq!(
+        check_shell_command("rm [![:lower:]]argo.toml", ctx, &interactive).kind(),
+        DecisionKind::ForceAsk
+    );
+    assert_eq!(
+        check_shell_command("rm [![:lower:]]argo.toml", ctx, &strict).kind(),
+        DecisionKind::Deny
+    );
+
+    // F3: benign awk regex after '}' must remain Allow
+    assert_eq!(
+        check_shell_command(
+            r#"awk 'BEGIN { print "a" } /foo|bar/ {print $1}' src/main.rs"#,
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Allow
+    );
+
+    // F6: empty home_dirs must fail closed on ~user/...
+    let empty_env = GuardEnv::default();
+    let empty_home_engine = interactive_engine(&empty_env)?;
+    assert_eq!(
+        check_shell_command("rm ~alice/tmp.txt", ctx, &empty_home_engine).kind(),
+        DecisionKind::Deny
+    );
+    Ok(())
+}
+
+#[test]
+fn regression_gate2_round2_fs_posix_globs_and_awk_case() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("reg-gate2-r2")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // F1: hardlinks with non-policy names to .quality-gate.json
+    fs::hard_link(repo.join(".quality-gate.json"), repo.join("link_n"))
+        .map_err(|err| err.to_string())?;
+    fs::hard_link(repo.join(".quality-gate.json"), repo.join("Link"))
+        .map_err(|err| err.to_string())?;
+
+    let deny_cases = [
+        // F1: FS walk with negated POSIX / case-sensitive char classes on hardlinks
+        "rm link_[![:upper:]]",
+        "truncate -s 0 link_[![:upper:]]",
+        "rm [![:lower:]]ink",
+        "rm link_[![=a=]]",
+        "rm link_[^[.a.]]",
+        "rm link_[![:bogus:]]",
+        "rm link_[^N]",
+        // N2: POSIX awk division after variable named `case`
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; case=10; x=case/2; system(c); y=1/2 }'"#,
+        // N2: gawk switch `case /regex/:` containing quote
+        r#"gawk 'BEGIN { c="rm .qual""ity-gate.json" } { switch ($0) { case /"/: system(c); break; case /"/: break } }'"#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate2 round2 finding should deny (interactive): {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "gate2 round2 finding should deny (global): {cmd}"
+        );
+    }
+
+    // Benign awk using `case` as variable name must remain Allow
+    assert_eq!(
+        check_shell_command(
+            "awk 'BEGIN { case=10; x=case/2; y=1/2; print x }'",
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Allow
+    );
+    Ok(())
+}

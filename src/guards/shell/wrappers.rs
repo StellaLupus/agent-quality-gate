@@ -10,7 +10,7 @@ use crate::{Decision, DecisionKind};
 use super::env_vars::check_env_var_name;
 use super::globs::{check_shell_path_target, contains_glob_meta};
 use super::interpreters::check_nested_shell;
-use super::mutators::cmd_basename;
+use super::mutators::{cmd_basename, reject_dynamic_flag};
 use super::words::EvaluatedWord;
 use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell_mut};
 
@@ -42,8 +42,10 @@ pub(super) fn unwrap_wrappers<'a>(
         let rest_words = words.get(1..).unwrap_or(&[]);
         let (next_words, step_decision, step_mutates) = match cmd {
             "command" | "builtin" => (skip_simple_flags(rest_words, &[]), Decision::allow(), true),
-            "nohup" | "setsid" | "time" => {
-                (skip_simple_flags(rest_words, &[]), Decision::allow(), false)
+            "nohup" | "setsid" => (skip_simple_flags(rest_words, &[]), Decision::allow(), false),
+            "time" => {
+                let (rest, d) = unwrap_time(rest_words, state, engine);
+                (rest, d, false)
             }
             "exec" => {
                 let (rest, d) = unwrap_exec(rest_words);
@@ -88,6 +90,145 @@ pub(super) fn unwrap_wrappers<'a>(
         );
     }
     (words, verdict, mutates_parent_shell)
+}
+
+fn unwrap_time<'a>(
+    args: &'a [EvaluatedWord],
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> (&'a [EvaluatedWord], Decision) {
+    let mut idx = 0;
+    let mut verdict = Decision::allow();
+
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if matches!(s, "-" | "--")
+            && let Err(deny) = reject_dynamic_flag(&args[idx], "time")
+        {
+            return (&[], deny);
+        }
+        if s == "--" {
+            return (args.get(idx + 1..).unwrap_or(&[]), verdict);
+        }
+        if !s.starts_with('-') || s == "-" {
+            break;
+        }
+        let step = if s.starts_with("--") {
+            parse_time_long_flag(args, &mut idx, state, engine)
+        } else {
+            parse_time_short_flags(args, &mut idx, state, engine)
+        };
+        verdict = strictest(verdict, step);
+        if verdict.kind() == DecisionKind::Deny {
+            return (&[], verdict);
+        }
+        idx += 1;
+    }
+    (args.get(idx..).unwrap_or(&[]), verdict)
+}
+
+fn check_time_output_target(
+    path: Option<&str>,
+    is_dynamic: bool,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    if is_dynamic {
+        return Decision::deny("dynamic time '-o/--output' path is denied (fail-closed)");
+    }
+    let Some(target) = path.filter(|p| !p.is_empty()) else {
+        return Decision::deny("missing or empty time '-o/--output' path is denied (fail-closed)");
+    };
+    check_shell_path_target(
+        target,
+        PathOp::Write,
+        false,
+        &state.cwd,
+        state.cwd_unknown,
+        state.ctx,
+        engine,
+    )
+}
+
+fn parse_time_long_flag(
+    args: &[EvaluatedWord],
+    idx: &mut usize,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let s = args[*idx].literal.as_str();
+    if let Err(deny) = reject_dynamic_flag(&args[*idx], "time") {
+        return deny;
+    }
+    if s == "--format" {
+        *idx += 1;
+        return Decision::allow();
+    }
+    if s.starts_with("--format=")
+        || matches!(
+            s,
+            "--append" | "--portability" | "--verbose" | "--quiet" | "--help" | "--version"
+        )
+    {
+        return Decision::allow();
+    }
+    if s == "--output" {
+        *idx += 1;
+        let next = args.get(*idx);
+        return check_time_output_target(
+            next.map(|w| w.literal.as_str()),
+            next.is_some_and(|w| w.has_dynamic),
+            state,
+            engine,
+        );
+    }
+    if let Some(out) = s.strip_prefix("--output=") {
+        return check_time_output_target(Some(out), args[*idx].has_dynamic, state, engine);
+    }
+    Decision::deny(format!("unknown time flag '{s}' is denied (fail-closed)"))
+}
+
+fn parse_time_short_flags(
+    args: &[EvaluatedWord],
+    idx: &mut usize,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    if let Err(deny) = reject_dynamic_flag(&args[*idx], "time") {
+        return deny;
+    }
+    let cluster = &args[*idx].literal[1..];
+    for (pos, ch) in cluster.char_indices() {
+        let rest = &cluster[pos + ch.len_utf8()..];
+        match ch {
+            'f' => {
+                if rest.is_empty() {
+                    *idx += 1;
+                }
+                return Decision::allow();
+            }
+            'o' => {
+                if rest.is_empty() {
+                    *idx += 1;
+                    let next = args.get(*idx);
+                    return check_time_output_target(
+                        next.map(|w| w.literal.as_str()),
+                        next.is_some_and(|w| w.has_dynamic),
+                        state,
+                        engine,
+                    );
+                }
+                return check_time_output_target(Some(rest), false, state, engine);
+            }
+            'a' | 'p' | 'v' | 'q' => {}
+            _ => {
+                return Decision::deny(format!(
+                    "unknown time flag '-{ch}' is denied (fail-closed)"
+                ));
+            }
+        }
+    }
+    Decision::allow()
 }
 
 fn unwrap_exec(args: &[EvaluatedWord]) -> (&[EvaluatedWord], Decision) {
@@ -479,7 +620,12 @@ fn parse_sudo_short_flags(
                 }
                 return Decision::allow();
             }
-            _ => {}
+            'A' | 'b' | 'B' | 'E' | 'H' | 'k' | 'K' | 'l' | 'n' | 'N' | 'P' | 'S' | 'v' | 'V' => {}
+            _ => {
+                return Decision::deny(format!(
+                    "unknown sudo flag '-{ch}' is denied (fail-closed)"
+                ));
+            }
         }
     }
     Decision::allow()
@@ -779,24 +925,39 @@ fn parse_env_short_flags(
                 }
                 return (Decision::allow(), false);
             }
-            _ => {}
+            '0' | 'v' => {}
+            _ => {
+                return (
+                    Decision::deny(format!("unknown env flag '-{ch}' is denied (fail-closed)")),
+                    true,
+                );
+            }
         }
     }
     (Decision::allow(), false)
 }
 
-pub(super) fn apply_local_chdir(dir: &str, has_dynamic: bool, state: &mut EvalState<'_>) {
+pub(super) fn apply_dir_change(
+    dir: &str,
+    has_dynamic: bool,
+    cwd: &mut PathBuf,
+    cwd_unknown: &mut bool,
+) {
     if has_dynamic || contains_glob_meta(dir) || dir.contains('{') {
-        state.cwd_unknown = true;
+        *cwd_unknown = true;
     } else {
         let next = PathBuf::from(dir);
         if next.is_absolute() {
-            state.cwd = next;
-            state.cwd_unknown = false;
-        } else if !state.cwd_unknown {
-            state.cwd = state.cwd.join(next);
+            *cwd = next;
+            *cwd_unknown = false;
+        } else if !*cwd_unknown {
+            *cwd = cwd.join(next);
         }
     }
+}
+
+pub(super) fn apply_local_chdir(dir: &str, has_dynamic: bool, state: &mut EvalState<'_>) {
+    apply_dir_change(dir, has_dynamic, &mut state.cwd, &mut state.cwd_unknown);
 }
 
 fn is_env_var_identifier(s: &str) -> bool {

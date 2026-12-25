@@ -17,11 +17,13 @@ enum Frame {
     AnsiCQuote,
     DoubleQuote,
     CmdSubst,
+    ProcSubst,
     NoforkSubst,
     Backtick,
     ParamBrace {
         paren_depth: usize,
         bracket_depth: usize,
+        in_double_quote: bool,
     },
     Paren,
     AmbiguousArithParen,
@@ -213,7 +215,7 @@ fn step_dollar_in_double_quote(
                 Ok(j + 1)
             }
         }
-        Some(&b'{') => push_dollar_brace(bytes, j, st),
+        Some(&b'{') => push_dollar_brace(bytes, j, true, st),
         Some(&b'[') => {
             push_frame(&mut st.stack, Frame::LegacyArith)?;
             st.at_word_start = false;
@@ -276,9 +278,12 @@ fn try_step_heredoc_or_multi_op(
     allow_heredocs: bool,
 ) -> Result<Option<usize>, Decision> {
     let b = bytes[i];
-    if allow_heredocs && b == b'<' && !is_in_non_heredoc_context(&st.stack) {
+    if matches!(b, b'<' | b'>')
+        && !in_extended_test(&st.stack)
+        && !is_in_non_heredoc_context(&st.stack)
+    {
         let j = skip_line_cont(bytes, i + 1);
-        if bytes.get(j) == Some(&b'<') {
+        if b == b'<' && allow_heredocs && bytes.get(j) == Some(&b'<') {
             st.at_word_start = false;
             let k = skip_line_cont(bytes, j + 1);
             if bytes.get(k) == Some(&b'<') {
@@ -290,6 +295,15 @@ fn try_step_heredoc_or_multi_op(
                 ));
             }
             return Ok(Some(parse_heredoc_header(bytes, k, st)));
+        }
+        if bytes.get(j) == Some(&b'(') {
+            push_frame(&mut st.stack, Frame::ProcSubst)?;
+            st.word_buf.clear();
+            st.word_kind = WordKind::Plain;
+            st.brace_expect = BraceExpect::None;
+            st.at_word_start = true;
+            st.at_cmd_pos = true;
+            return Ok(Some(j + 1));
         }
     }
 
@@ -377,6 +391,18 @@ fn step_unquoted_token(bytes: &[u8], i: usize, st: &mut ScanState) -> Result<usi
 }
 
 fn step_quote_or_backtick(b: u8, i: usize, st: &mut ScanState) -> Result<usize, Decision> {
+    if b == b'\''
+        && matches!(
+            st.stack.last(),
+            Some(Frame::ParamBrace {
+                in_double_quote: true,
+                ..
+            })
+        )
+    {
+        st.at_word_start = false;
+        return Ok(i + 1);
+    }
     st.word_buf.clear();
     st.word_kind = WordKind::NonKeyword;
     st.brace_expect = BraceExpect::None;
@@ -467,6 +493,7 @@ fn step_param_brace_delim(b: u8, i: usize, st: &mut ScanState) -> Result<usize, 
     if let Some(Frame::ParamBrace {
         paren_depth,
         bracket_depth,
+        ..
     }) = st.stack.last_mut()
     {
         match b {
@@ -550,7 +577,7 @@ fn step_close_paren(bytes: &[u8], i: usize, st: &mut ScanState, top: Option<Fram
             st.at_word_start = true;
             st.at_cmd_pos = true;
         }
-        Some(Frame::CmdSubst | Frame::Paren | Frame::AmbiguousArithParen) => {
+        Some(Frame::CmdSubst | Frame::ProcSubst | Frame::Paren | Frame::AmbiguousArithParen) => {
             let popped = st.stack.pop();
             prune_deeper_case_depths(st);
             st.brace_expect = if popped == Some(Frame::Paren)
@@ -656,7 +683,16 @@ fn step_dollar_token(bytes: &[u8], i: usize, st: &mut ScanState) -> Result<usize
                 Ok(j + 1)
             }
         }
-        Some(&b'{') => push_dollar_brace(bytes, j, st),
+        Some(&b'{') => {
+            let in_dq = matches!(
+                st.stack.last(),
+                Some(Frame::ParamBrace {
+                    in_double_quote: true,
+                    ..
+                })
+            );
+            push_dollar_brace(bytes, j, in_dq, st)
+        }
         Some(&b'[') => {
             push_frame(&mut st.stack, Frame::LegacyArith)?;
             st.at_word_start = false;
@@ -1000,7 +1036,7 @@ fn step_heredoc_dollar(body: &[u8], j: usize, st: &mut ScanState) -> Result<usiz
                 Ok(k + 1)
             }
         }
-        Some(&b'{') => push_dollar_brace(body, k, st),
+        Some(&b'{') => push_dollar_brace(body, k, true, st),
         Some(&b'[') => {
             push_frame(&mut st.stack, Frame::LegacyArith)?;
             st.at_word_start = false;
@@ -1051,6 +1087,7 @@ fn skip_line_cont(bytes: &[u8], mut i: usize) -> usize {
 fn push_dollar_brace(
     bytes: &[u8],
     brace_idx: usize,
+    in_double_quote: bool,
     st: &mut ScanState,
 ) -> Result<usize, Decision> {
     let k = skip_line_cont(bytes, brace_idx + 1);
@@ -1070,6 +1107,7 @@ fn push_dollar_brace(
             Frame::ParamBrace {
                 paren_depth: 0,
                 bracket_depth: 0,
+                in_double_quote,
             },
         )?;
         st.at_word_start = false;
@@ -1090,7 +1128,9 @@ fn in_arith_context(stack: &[Frame]) -> bool {
     for frame in stack.iter().rev() {
         match frame {
             Frame::Arith | Frame::LegacyArith => return true,
-            Frame::CmdSubst | Frame::NoforkSubst | Frame::Backtick => return false,
+            Frame::CmdSubst | Frame::ProcSubst | Frame::NoforkSubst | Frame::Backtick => {
+                return false;
+            }
             _ => {}
         }
     }
@@ -1105,7 +1145,9 @@ fn in_ambiguous_arith_paren(stack: &[Frame]) -> bool {
     for frame in stack.iter().rev() {
         match frame {
             Frame::AmbiguousArithParen => return true,
-            Frame::CmdSubst | Frame::NoforkSubst | Frame::Backtick => return false,
+            Frame::CmdSubst | Frame::ProcSubst | Frame::NoforkSubst | Frame::Backtick => {
+                return false;
+            }
             _ => {}
         }
     }
@@ -1138,7 +1180,9 @@ fn is_in_non_heredoc_context(stack: &[Frame]) -> bool {
     for frame in stack.iter().rev() {
         match frame {
             Frame::Arith | Frame::LegacyArith | Frame::ParamBrace { .. } => return true,
-            Frame::CmdSubst | Frame::NoforkSubst | Frame::Backtick => return false,
+            Frame::CmdSubst | Frame::ProcSubst | Frame::NoforkSubst | Frame::Backtick => {
+                return false;
+            }
             _ => {}
         }
     }

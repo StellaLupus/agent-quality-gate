@@ -101,6 +101,16 @@ pub fn check_shell_command(command: &str, ctx: PathContext<'_>, engine: &PolicyE
     eval_shell_program(command, &mut state, engine)
 }
 
+/// Escalates to Level 2 when active (`Interactive` -> `ForceAsk`, `Strict` -> `Deny`),
+/// or returns `Allow` in `Scope::Global`.
+pub(super) fn level2_if_active(engine: &PolicyEngine, reason: impl Into<String>) -> Decision {
+    if engine.is_level2_active() {
+        engine.level2_decision(reason)
+    } else {
+        Decision::allow()
+    }
+}
+
 /// Evaluates a nested shell command in an isolated child state (`sh -c`, `$(...)`, backticks, `env -S`).
 pub(super) fn eval_nested_shell(
     command: &str,
@@ -110,6 +120,21 @@ pub(super) fn eval_nested_shell(
     let mut child = parent_state.clone();
     child.inherited_heredocs.clear();
     child.inherited_pipe = PipeInput::default();
+    eval_nested_shell_mut(command, &mut child, engine)
+}
+
+/// Evaluates a nested shell command with an opaque upstream stdin pipe (e.g. `awk` `| "cmd"`).
+pub(super) fn eval_nested_shell_with_opaque_pipe(
+    command: &str,
+    parent_state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut child = parent_state.clone();
+    child.inherited_heredocs.clear();
+    child.inherited_pipe = PipeInput {
+        has_stdin: true,
+        prev_words: Vec::new(),
+    };
     eval_nested_shell_mut(command, &mut child, engine)
 }
 
@@ -650,10 +675,16 @@ fn visit_prefix_or_suffix(
         }
         CommandPrefixOrSuffixItem::AssignmentWord(assign, raw_word) => {
             if is_prefix {
-                let name = match &assign.name {
-                    AssignmentName::VariableName(n) | AssignmentName::ArrayElementName(n, _) => n,
+                let mut verdict = match &assign.name {
+                    AssignmentName::VariableName(n) => check_env_var_name(n, engine),
+                    AssignmentName::ArrayElementName(n, subscript) => {
+                        let d = check_env_var_name(n, engine);
+                        if d.kind() == DecisionKind::Deny {
+                            return d;
+                        }
+                        strictest(d, eval_arith_raw_word(subscript, state, engine))
+                    }
                 };
-                let mut verdict = check_env_var_name(name, engine);
                 if verdict.kind() == DecisionKind::Deny {
                     return verdict;
                 }
@@ -693,7 +724,10 @@ fn eval_assignment_value(
             let mut verdict = Decision::allow();
             for (k, v) in items {
                 if let Some(key) = k {
-                    verdict = strictest(verdict, eval_word_for_embedded(key, state, engine));
+                    verdict = strictest(verdict, eval_arith_raw_word(&key.value, state, engine));
+                    if verdict.kind() == DecisionKind::Deny {
+                        return verdict;
+                    }
                 }
                 verdict = strictest(verdict, eval_word_for_embedded(v, state, engine));
                 if verdict.kind() == DecisionKind::Deny {

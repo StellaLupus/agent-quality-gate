@@ -17,7 +17,7 @@ use super::mutators::{
 use super::preparse::MAX_SHELL_CMD_BYTES;
 use super::words::EvaluatedWord;
 use super::wrappers::{apply_local_chdir, unwrap_wrappers};
-use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell};
+use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell, level2_if_active};
 
 const MAX_XARGS_RECORDS: usize = 4096;
 
@@ -38,6 +38,7 @@ struct XargsFlags<'a> {
     inner: &'a [EvaluatedWord],
     replace_str: Option<String>,
     delimiter: Option<char>,
+    has_arg_file: bool,
 }
 
 pub(super) fn check_xargs(
@@ -80,12 +81,17 @@ pub(super) fn check_xargs(
     }
 
     let has_dyn_heredoc = heredocs.iter().any(|d| d.has_dynamic);
+    let has_unverified_stdin = flags.has_arg_file
+        || has_dyn_heredoc
+        || matches!(piped, PipedPayload::Opaque)
+        || static_texts.is_empty();
+    if let Some(deny) =
+        check_xargs_dynamic_cmd(&flags, unwrapped, has_unverified_stdin, has_dyn_heredoc)
+    {
+        return deny;
+    }
+
     let Some(first) = unwrapped.first() else {
-        if has_dyn_heredoc {
-            return Decision::deny(
-                "xargs with dynamic heredoc/here-string is denied (fail-closed)",
-            );
-        }
         return check_xargs_opaque_wrapper(
             flags.inner,
             &static_texts,
@@ -96,11 +102,6 @@ pub(super) fn check_xargs(
         );
     };
     let inner_cmd = cmd_basename(&first.literal);
-    if has_dyn_heredoc
-        && is_xargs_dynamic_target(inner_cmd, &first.literal, flags.replace_str.as_deref())
-    {
-        return Decision::deny("xargs with dynamic heredoc/here-string is denied (fail-closed)");
-    }
     if !is_mutator_or_shell(inner_cmd) {
         return verdict;
     }
@@ -117,6 +118,53 @@ pub(super) fn check_xargs(
             engine,
         ),
     )
+}
+
+fn check_xargs_dynamic_cmd(
+    flags: &XargsFlags<'_>,
+    unwrapped: &[EvaluatedWord],
+    has_unverified_stdin: bool,
+    has_dyn_heredoc: bool,
+) -> Option<Decision> {
+    let prefix_len = flags.inner.len().saturating_sub(unwrapped.len());
+    if has_unverified_stdin
+        && let Some(ref repl) = flags.replace_str
+        && flags
+            .inner
+            .get(..prefix_len)
+            .unwrap_or(&[])
+            .iter()
+            .any(|w| w.literal.contains(repl.as_str()))
+    {
+        return Some(Decision::deny(
+            "xargs wrapper argument populated from unverified stdin is denied (fail-closed)",
+        ));
+    }
+    let Some(first) = unwrapped.first() else {
+        return has_dyn_heredoc.then(|| {
+            Decision::deny("xargs with dynamic heredoc/here-string is denied (fail-closed)")
+        });
+    };
+    if first.has_dynamic
+        || (has_unverified_stdin
+            && flags
+                .replace_str
+                .as_deref()
+                .is_some_and(|repl| first.literal.contains(repl)))
+    {
+        return Some(Decision::deny(
+            "dynamic command in xargs is denied (fail-closed)",
+        ));
+    }
+    let inner_cmd = cmd_basename(&first.literal);
+    if has_dyn_heredoc
+        && is_xargs_dynamic_target(inner_cmd, &first.literal, flags.replace_str.as_deref())
+    {
+        return Some(Decision::deny(
+            "xargs with dynamic heredoc/here-string is denied (fail-closed)",
+        ));
+    }
+    None
 }
 
 fn check_xargs_mutator_target(
@@ -155,9 +203,10 @@ fn check_xargs_mutator_target(
 
     strictest(
         verdict,
-        engine.level2_decision(format!(
-            "indirect mutator 'xargs {inner_cmd}' requires approval"
-        )),
+        level2_if_active(
+            engine,
+            format!("indirect mutator 'xargs {inner_cmd}' requires approval"),
+        ),
     )
 }
 
@@ -556,6 +605,7 @@ fn parse_xargs_flags<'a>(
     let mut idx = 0;
     let mut replace_str: Option<String> = None;
     let mut delimiter: Option<char> = None;
+    let mut has_arg_file = false;
 
     while idx < args.len() {
         let s = args[idx].literal.as_str();
@@ -567,17 +617,31 @@ fn parse_xargs_flags<'a>(
                 inner: args.get(idx + 1..).unwrap_or(&[]),
                 replace_str,
                 delimiter,
+                has_arg_file,
             });
         }
         if !s.starts_with('-') || s == "-" {
             break;
         }
         if s.starts_with("--") {
-            parse_xargs_long_flag(args, &mut idx, &mut replace_str, &mut delimiter, engine)?;
+            parse_xargs_long_flag(
+                args,
+                &mut idx,
+                &mut replace_str,
+                &mut delimiter,
+                &mut has_arg_file,
+                engine,
+            )?;
             idx += 1;
             continue;
         }
-        let extra = parse_xargs_short_flags(args, idx, &mut replace_str, &mut delimiter)?;
+        let extra = parse_xargs_short_flags(
+            args,
+            idx,
+            &mut replace_str,
+            &mut delimiter,
+            &mut has_arg_file,
+        )?;
         idx += 1 + extra;
     }
 
@@ -585,6 +649,7 @@ fn parse_xargs_flags<'a>(
         inner: args.get(idx..).unwrap_or(&[]),
         replace_str,
         delimiter,
+        has_arg_file,
     })
 }
 
@@ -593,6 +658,7 @@ fn parse_xargs_long_flag(
     idx: &mut usize,
     replace_str: &mut Option<String>,
     delimiter: &mut Option<char>,
+    has_arg_file: &mut bool,
     engine: &PolicyEngine,
 ) -> Result<(), Decision> {
     let s = args[*idx].literal.as_str();
@@ -640,10 +706,17 @@ fn parse_xargs_long_flag(
         })?;
         return check_xargs_slot_var(&next.literal, next.has_dynamic, engine);
     }
+    if matches_long_flag(s, "--arg-file", "--arg") {
+        *has_arg_file = true;
+        if !s.contains('=') {
+            reject_dynamic_flag(&args[*idx], "xargs")?;
+            *idx += 1;
+        }
+        return Ok(());
+    }
     if matches_long_flag(s, "--max-args", "--max-a")
         || matches_long_flag(s, "--max-procs", "--max-p")
         || matches_long_flag(s, "--max-chars", "--max-c")
-        || matches_long_flag(s, "--arg-file", "--arg")
     {
         if !s.contains('=') {
             reject_dynamic_flag(&args[*idx], "xargs")?;
@@ -686,6 +759,7 @@ fn parse_xargs_short_flags(
     idx: usize,
     replace_str: &mut Option<String>,
     delimiter: &mut Option<char>,
+    has_arg_file: &mut bool,
 ) -> Result<usize, Decision> {
     reject_dynamic_flag(&args[idx], "xargs")?;
     let cluster = &args[idx].literal[1..];
@@ -730,7 +804,11 @@ fn parse_xargs_short_flags(
                 *delimiter = Some(parse_xargs_delimiter(rest, false)?);
                 return Ok(0);
             }
-            'L' | 'n' | 'P' | 'E' | 's' | 'a' => {
+            'a' => {
+                *has_arg_file = true;
+                return Ok(usize::from(rest.is_empty()));
+            }
+            'L' | 'n' | 'P' | 'E' | 's' => {
                 return Ok(usize::from(rest.is_empty()));
             }
             'e' => return Ok(0),
@@ -770,7 +848,10 @@ fn check_xargs_opaque_wrapper(
     }
     strictest(
         verdict,
-        engine.level2_decision("indirect mutator 'xargs' with opaque wrapper requires approval"),
+        level2_if_active(
+            engine,
+            "indirect mutator 'xargs' with opaque wrapper requires approval",
+        ),
     )
 }
 
@@ -1073,7 +1154,23 @@ fn check_find_exec(
     if verdict.kind() == DecisionKind::Deny {
         return verdict;
     }
+    let prefix_len = exec_words.len().saturating_sub(unwrapped.len());
+    if exec_words
+        .get(..prefix_len)
+        .unwrap_or(&[])
+        .iter()
+        .any(|w| w.literal.contains("{}"))
+    {
+        *has_mutating_action = true;
+        return Decision::deny(
+            "dynamic wrapper argument '{}' in find -exec is denied (fail-closed)",
+        );
+    }
     if let Some(first) = unwrapped.first() {
+        if first.literal.contains("{}") || first.has_dynamic {
+            *has_mutating_action = true;
+            return Decision::deny("dynamic command in find -exec is denied (fail-closed)");
+        }
         let inner_cmd = cmd_basename(&first.literal);
         if is_mutator_or_shell(inner_cmd) {
             *has_mutating_action = true;
@@ -1231,7 +1328,7 @@ pub(super) fn check_patch(
     }
     strictest(
         verdict,
-        engine.level2_decision("indirect mutator 'patch' requires approval"),
+        level2_if_active(engine, "indirect mutator 'patch' requires approval"),
     )
 }
 

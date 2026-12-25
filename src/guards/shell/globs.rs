@@ -73,6 +73,10 @@ fn check_concrete_target(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    if target.starts_with('~') {
+        return check_unexpanded_tilde_target(target, op, hardlink, cwd, ctx, engine);
+    }
+
     let target_path = Path::new(target);
     if cwd_unknown && !target_path.is_absolute() {
         return Decision::deny(format!(
@@ -99,6 +103,82 @@ fn check_concrete_target(
     if hardlink && verdict.kind() != DecisionKind::Allow {
         return Decision::deny(format!(
             "hardlink operation on protected path '{target}' is denied (Level 1)"
+        ));
+    }
+    verdict
+}
+
+fn check_unexpanded_tilde_target(
+    target: &str,
+    op: PathOp,
+    hardlink: bool,
+    cwd: &Path,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let norm = normalize_separators(target);
+    let after_tilde = &norm[1..];
+    let (prefix, rest) = match after_tilde.split_once('/') {
+        Some((p, r)) => (p, Some(r)),
+        None => (after_tilde, None),
+    };
+
+    if prefix.is_empty()
+        || prefix.starts_with('+')
+        || prefix.starts_with('-')
+        || prefix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Decision::deny(format!(
+            "unexpanded tilde path mutation '{target}' is denied (fail-closed)"
+        ));
+    }
+
+    let Some(raw_rel) = rest else {
+        return Decision::deny(format!(
+            "unexpanded user home path mutation '{target}' is denied (fail-closed)"
+        ));
+    };
+
+    let rel = normalize_glob_path(raw_rel);
+    if raw_rel.split('/').any(|seg| seg == "..") || rel.is_empty() {
+        return Decision::deny(format!(
+            "unexpanded tilde path '{target}' with parent traversal is denied (fail-closed)"
+        ));
+    }
+
+    if let Ok(rel_matcher) = compile_shell_glob(&rel) {
+        for pat in &engine.embedded().hard_invariants.global_home_globs {
+            if glob_overlaps_policy_pattern(&rel_matcher, &rel, pat, op) {
+                return Decision::deny(format!(
+                    "unexpanded tilde path '{target}' matches Level 1 global home path '~/{pat}'"
+                ));
+            }
+        }
+    } else {
+        return Decision::deny(format!(
+            "invalid unexpanded tilde path '{target}' (fail-closed)"
+        ));
+    }
+
+    if engine.env().home_dirs.is_empty() {
+        return Decision::deny(
+            "cannot determine user home directory for unexpanded tilde path (fail-closed)",
+        );
+    }
+
+    let eff_ctx = PathContext::new(ctx.repo_root, Some(cwd));
+    let mut verdict = Decision::allow();
+    for home in &engine.env().home_dirs {
+        let candidate = home.join(&rel);
+        let d = check_path(&candidate, op, eff_ctx, engine);
+        verdict = strictest(verdict, d);
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+    if hardlink && verdict.kind() != DecisionKind::Allow {
+        return Decision::deny(format!(
+            "hardlink operation on unexpanded tilde path '{target}' is denied (Level 1)"
         ));
     }
     verdict
@@ -157,9 +237,16 @@ fn check_glob_target(
         ));
     };
 
+    let spec = GlobMatchSpec {
+        matcher: &matcher,
+        norm_pattern: &norm,
+        raw_pattern: pattern,
+        op,
+        hardlink,
+    };
     verdict = strictest(
         verdict,
-        match_glob_against_policies(&matcher, &norm, pattern, op, hardlink, cwd, engine),
+        match_glob_against_policies(&spec, cwd, ctx, engine),
     );
     if verdict.kind() == DecisionKind::Deny {
         return verdict;
@@ -207,44 +294,141 @@ fn check_glob_static_prefix(
     check_concrete_target(&prefix, op, hardlink, cwd, false, ctx, engine)
 }
 
-fn match_glob_against_policies(
-    matcher: &GlobMatcher,
-    norm_pattern: &str,
-    raw_pattern: &str,
+struct GlobMatchSpec<'a> {
+    matcher: &'a GlobMatcher,
+    norm_pattern: &'a str,
+    raw_pattern: &'a str,
     op: PathOp,
     hardlink: bool,
+}
+
+fn match_glob_against_policies(
+    spec: &GlobMatchSpec<'_>,
     cwd: &Path,
+    ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    for pat in &engine.embedded().hard_invariants.project_globs {
-        if glob_overlaps_policy_pattern(matcher, norm_pattern, pat, op) {
-            return Decision::deny(format!(
-                "shell glob '{raw_pattern}' may match Level 1 protected path '{pat}'"
-            ));
+    let repo_candidates = collect_repo_relative_globs(spec.norm_pattern, cwd, ctx);
+    for candidate in &repo_candidates {
+        let compiled;
+        let cand_matcher = if candidate == spec.norm_pattern {
+            spec.matcher
+        } else {
+            let Ok(m) = compile_shell_glob(candidate) else {
+                return Decision::deny(format!(
+                    "invalid repo-relative shell glob '{}' (fail-closed)",
+                    spec.raw_pattern
+                ));
+            };
+            compiled = m;
+            &compiled
+        };
+        for pat in &engine.embedded().hard_invariants.project_globs {
+            if glob_overlaps_policy_pattern(cand_matcher, candidate, pat, spec.op) {
+                return Decision::deny(format!(
+                    "shell glob '{}' may match Level 1 protected path '{pat}'",
+                    spec.raw_pattern
+                ));
+            }
         }
     }
 
-    let home_verdict =
-        match_glob_against_home_policies(matcher, norm_pattern, raw_pattern, op, cwd, engine);
+    let home_verdict = match_glob_against_home_policies(
+        spec.matcher,
+        spec.norm_pattern,
+        spec.raw_pattern,
+        spec.op,
+        cwd,
+        engine,
+    );
     if home_verdict.kind() == DecisionKind::Deny {
         return home_verdict;
     }
 
-    if norm_pattern.starts_with('/') {
+    if spec.norm_pattern.starts_with('/') {
         for abs_raw in &engine.embedded().hard_invariants.global_absolute_paths {
             let abs_norm = normalize_separators(abs_raw);
-            if glob_overlaps_policy_pattern(matcher, norm_pattern, &abs_norm, op) {
+            if glob_overlaps_policy_pattern(spec.matcher, spec.norm_pattern, &abs_norm, spec.op) {
                 return Decision::deny(format!(
-                    "shell glob '{raw_pattern}' may match Level 1 global protected path '{abs_raw}'"
+                    "shell glob '{}' may match Level 1 global protected path '{abs_raw}'",
+                    spec.raw_pattern
                 ));
             }
         }
     }
 
     if engine.is_level2_active() {
-        return match_glob_against_level2(matcher, norm_pattern, raw_pattern, op, hardlink, engine);
+        return match_glob_against_level2(spec, &repo_candidates, engine);
     }
     Decision::allow()
+}
+
+fn collect_repo_relative_globs(
+    norm_pattern: &str,
+    cwd: &Path,
+    ctx: PathContext<'_>,
+) -> Vec<String> {
+    let mut candidates = vec![norm_pattern.to_owned()];
+    let mut repo_bases = Vec::new();
+    let root_lex = lexical_normalize_str(&normalize_separators(&ctx.repo_root.to_string_lossy()));
+    let root_trimmed = root_lex.trim_end_matches('/').to_owned();
+    if !root_trimmed.is_empty() {
+        repo_bases.push(root_trimmed);
+    }
+    if let Ok(canon) = fs::canonicalize(ctx.repo_root) {
+        let canon_norm = normalize_separators(&canon.to_string_lossy());
+        let canon_trimmed = canon_norm.trim_end_matches('/').to_owned();
+        if !canon_trimmed.is_empty() && !repo_bases.contains(&canon_trimmed) {
+            repo_bases.push(canon_trimmed);
+        }
+    }
+
+    if norm_pattern.starts_with('/') {
+        for base in &repo_bases {
+            if let Some(rest) = norm_pattern
+                .strip_prefix(base.as_str())
+                .and_then(|r| r.strip_prefix('/'))
+                && !candidates.iter().any(|c| c == rest)
+            {
+                candidates.push(rest.to_owned());
+            }
+        }
+        return candidates;
+    }
+
+    if norm_pattern.starts_with('~') {
+        return candidates;
+    }
+
+    let mut cwd_variants = vec![
+        lexical_normalize_str(&normalize_separators(&cwd.to_string_lossy()))
+            .trim_end_matches('/')
+            .to_owned(),
+    ];
+    if let Ok(canon_cwd) = fs::canonicalize(cwd) {
+        let canon_str = normalize_separators(&canon_cwd.to_string_lossy())
+            .trim_end_matches('/')
+            .to_owned();
+        if !cwd_variants.contains(&canon_str) {
+            cwd_variants.push(canon_str);
+        }
+    }
+
+    for cwd_var in &cwd_variants {
+        for base in &repo_bases {
+            if let Some(cwd_rel) = strip_dir_prefix(cwd_var, base) {
+                let joined = if cwd_rel.is_empty() {
+                    norm_pattern.to_owned()
+                } else {
+                    format!("{cwd_rel}/{norm_pattern}")
+                };
+                if !candidates.contains(&joined) {
+                    candidates.push(joined);
+                }
+            }
+        }
+    }
+    candidates
 }
 
 fn match_glob_against_home_policies(
@@ -313,8 +497,12 @@ fn collect_home_relative_globs(
     engine: &PolicyEngine,
 ) -> Vec<String> {
     let mut rels = Vec::new();
-    if let Some(rel) = norm_pattern.strip_prefix("~/") {
-        rels.push(rel.to_owned());
+    if let Some(after_tilde) = norm_pattern.strip_prefix('~') {
+        if let Some((_, rel)) = after_tilde.split_once('/')
+            && !rel.is_empty()
+        {
+            rels.push(rel.to_owned());
+        }
         return rels;
     }
     let cwd_lex = lexical_normalize_str(&normalize_separators(&cwd.to_string_lossy()));
@@ -376,6 +564,40 @@ fn strip_dir_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn match_glob_against_level2(
+    spec: &GlobMatchSpec<'_>,
+    repo_candidates: &[String],
+    engine: &PolicyEngine,
+) -> Decision {
+    for candidate in repo_candidates {
+        let compiled;
+        let cand_matcher = if candidate == spec.norm_pattern {
+            spec.matcher
+        } else {
+            let Ok(m) = compile_shell_glob(candidate) else {
+                return Decision::deny(format!(
+                    "invalid repo-relative shell glob '{}' (fail-closed)",
+                    spec.raw_pattern
+                ));
+            };
+            compiled = m;
+            &compiled
+        };
+        let d = match_single_glob_against_level2(
+            cand_matcher,
+            candidate,
+            spec.raw_pattern,
+            spec.op,
+            spec.hardlink,
+            engine,
+        );
+        if d.kind() != DecisionKind::Allow {
+            return d;
+        }
+    }
+    Decision::allow()
+}
+
+fn match_single_glob_against_level2(
     matcher: &GlobMatcher,
     norm_pattern: &str,
     raw_pattern: &str,
@@ -619,6 +841,21 @@ fn single_seg_overlaps(shell_seg: &str, policy_seg: &str) -> bool {
     let use_non_dot_star = is_pure_ext_filter(shell_seg);
     let atoms_a = parse_glob_segment(shell_seg, false);
     let atoms_b = parse_glob_segment(policy_seg, use_non_dot_star);
+    atoms_overlap(&atoms_a, &atoms_b)
+}
+
+fn glob_seg_matches_literal_name(seg: &str, seg_atoms: &[GlobAtom], name: &str) -> bool {
+    if name.starts_with('.') && !seg.starts_with('.') && !seg.starts_with('[') {
+        return false;
+    }
+    let lit_atoms: Vec<GlobAtom> = name
+        .chars()
+        .map(|c| GlobAtom::Literal(c.to_ascii_lowercase()))
+        .collect();
+    atoms_overlap(seg_atoms, &lit_atoms)
+}
+
+fn atoms_overlap(atoms_a: &[GlobAtom], atoms_b: &[GlobAtom]) -> bool {
     let m = atoms_a.len();
     let n = atoms_b.len();
     if m.saturating_mul(n) > MAX_GLOB_DP_CELLS {
@@ -746,6 +983,12 @@ fn parse_char_class(chars: &[char], open_idx: usize) -> Option<(GlobAtom, usize)
             return Some((GlobAtom::CharClass { negated, ranges }, i + 1));
         }
         first = false;
+        if chars[i] == '['
+            && let Some(next_i) = try_parse_posix_bracket_elem(chars, i, negated, &mut ranges)
+        {
+            i = next_i;
+            continue;
+        }
         let (ch, next_i) = read_class_char(chars, i);
         if chars.get(next_i) == Some(&'-') && next_i + 1 < chars.len() && chars[next_i + 1] != ']' {
             let (hi_raw, after_hi) = read_class_char(chars, next_i + 1);
@@ -760,6 +1003,86 @@ fn parse_char_class(chars: &[char], open_idx: usize) -> Option<(GlobAtom, usize)
         i = next_i;
     }
     None
+}
+
+fn try_parse_posix_bracket_elem(
+    chars: &[char],
+    start: usize,
+    negated: bool,
+    ranges: &mut Vec<(char, char)>,
+) -> Option<usize> {
+    let kind = *chars.get(start + 1)?;
+    if !matches!(kind, ':' | '=' | '.') {
+        return None;
+    }
+    let mut j = start + 2;
+    while j + 1 < chars.len() {
+        if chars[j] == kind && chars[j + 1] == ']' {
+            let name: String = chars[start + 2..j].iter().collect();
+            if kind == ':' {
+                push_posix_class_ranges(&name, negated, ranges);
+            } else if !negated {
+                // Conservatively over-approximate equivalence `[=x=]` / collating `[.x.]` elements.
+                ranges.push(('\0', char::MAX));
+            }
+            return Some(j + 2);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn push_posix_class_ranges(name: &str, negated: bool, ranges: &mut Vec<(char, char)>) {
+    match name {
+        "lower" | "upper" => {
+            // Under case-folded matching, excluding `lower` or `upper` would drop opposite-case
+            // letters that bash still matches; leave negated ranges empty to over-approximate.
+            if !negated {
+                ranges.push(('a', 'z'));
+            }
+        }
+        "alpha" => ranges.push(('a', 'z')),
+        "digit" => ranges.push(('0', '9')),
+        "alnum" => {
+            ranges.push(('0', '9'));
+            ranges.push(('a', 'z'));
+        }
+        "xdigit" => {
+            ranges.push(('0', '9'));
+            ranges.push(('a', 'f'));
+        }
+        "word" => {
+            ranges.push(('0', '9'));
+            ranges.push(('a', 'z'));
+            ranges.push(('_', '_'));
+        }
+        "blank" => {
+            ranges.push((' ', ' '));
+            ranges.push(('\t', '\t'));
+        }
+        "space" => {
+            ranges.push(('\t', '\r'));
+            ranges.push((' ', ' '));
+        }
+        "cntrl" => {
+            ranges.push(('\0', '\x1f'));
+            ranges.push(('\x7f', '\x7f'));
+        }
+        "punct" => {
+            ranges.push(('!', '/'));
+            ranges.push((':', '@'));
+            ranges.push(('[', '`'));
+            ranges.push(('{', '~'));
+        }
+        "graph" => ranges.push(('!', '~')),
+        "print" => ranges.push((' ', '~')),
+        "ascii" => ranges.push(('\0', '\x7f')),
+        _ => {
+            if !negated {
+                ranges.push(('\0', char::MAX));
+            }
+        }
+    }
 }
 
 fn read_class_char(chars: &[char], idx: usize) -> (char, usize) {
@@ -946,9 +1269,13 @@ fn walk_glob_segments(
         Err(deny) => return deny,
     };
 
-    let Ok(seg_matcher) = compile_shell_glob(seg) else {
+    let Ok(ci_matcher) = compile_shell_glob(seg) else {
         return Decision::deny(format!("invalid shell glob segment '{seg}' (fail-closed)"));
     };
+    let Ok(exact_matcher) = compile_shell_glob_case_sensitive(seg) else {
+        return Decision::deny(format!("invalid shell glob segment '{seg}' (fail-closed)"));
+    };
+    let seg_atoms = parse_glob_segment(seg, false);
 
     let mut verdict = Decision::allow();
     for entry_res in entries {
@@ -965,7 +1292,10 @@ fn walk_glob_segments(
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !seg_matcher.is_match(name_str) {
+        let matched = ci_matcher.is_match(name_str)
+            || exact_matcher.is_match(name_str)
+            || glob_seg_matches_literal_name(seg, &seg_atoms, name_str);
+        if !matched {
             continue;
         }
         let next_rel = join_rel(rel_prefix, name_str, wctx.is_abs);
@@ -1096,6 +1426,14 @@ fn compile_shell_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
     GlobBuilder::new(pattern)
         .literal_separator(true)
         .case_insensitive(true)
+        .build()
+        .map(|g| g.compile_matcher())
+}
+
+fn compile_shell_glob_case_sensitive(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+    GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .case_insensitive(false)
         .build()
         .map(|g| g.compile_matcher())
 }
@@ -1239,8 +1577,7 @@ fn expand_int_range(
         0
     };
     let span = s_num.abs_diff(e_num);
-    let count = span / step + 1;
-    if count > MAX_BRACE_EXPANSIONS as u64 {
+    if span / step >= MAX_BRACE_EXPANSIONS as u64 {
         return Err(Decision::deny(
             "shell brace range expansion exceeds safe limit (fail-closed)",
         ));
@@ -1283,8 +1620,7 @@ fn has_zero_pad(s: &str) -> bool {
 
 fn expand_char_range(sb: u8, eb: u8, step: u64) -> Result<Vec<String>, Decision> {
     let span = u64::from(sb.abs_diff(eb));
-    let count = span / step + 1;
-    if count > MAX_BRACE_EXPANSIONS as u64 {
+    if span / step >= MAX_BRACE_EXPANSIONS as u64 {
         return Err(Decision::deny(
             "shell brace range expansion exceeds safe limit (fail-closed)",
         ));

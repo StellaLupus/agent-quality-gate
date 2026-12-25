@@ -12,10 +12,14 @@ use super::globs::check_shell_path_target;
 use super::indirect::{check_find, check_patch, check_xargs};
 use super::interpreters::{
     check_eval, check_js_interpreter, check_nested_shell, check_perl_or_ruby, check_python,
+    scan_code_for_paths,
 };
 use super::words::EvaluatedWord;
 use super::wrappers::unwrap_wrappers;
-use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell, update_directory_state};
+use super::{
+    EvalState, HeredocInput, PipeInput, eval_nested_shell, eval_nested_shell_with_opaque_pipe,
+    level2_if_active, update_directory_state,
+};
 
 const CHMOD_CHOWN_KNOWN_LONG_FLAGS: &[&str] = &[
     "--changes",
@@ -760,6 +764,7 @@ fn parse_cp_short_flags<'a>(
 struct SedState<'a> {
     in_place: bool,
     has_explicit_script: bool,
+    has_external_script_file: bool,
     scripts: Vec<&'a str>,
 }
 
@@ -815,6 +820,19 @@ fn check_sed(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
         }
     }
 
+    if sed.has_external_script_file {
+        verdict = strictest(
+            verdict,
+            level2_if_active(
+                engine,
+                "sed external script file (-f/--file) requires approval",
+            ),
+        );
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+
     if sed.in_place {
         let files = if sed.has_explicit_script {
             &positionals[..]
@@ -856,6 +874,7 @@ fn parse_sed_long_flag<'a>(
     }
     if matches_long_flag(s, "--file", "--fi") {
         sed.has_explicit_script = true;
+        sed.has_external_script_file = true;
         let flag_dyn = args[*idx].has_dynamic;
         if let Some((_, val)) = s.split_once('=') {
             if flag_dyn || val.is_empty() {
@@ -912,6 +931,7 @@ fn parse_sed_short_flags<'a>(
             }
             'f' => {
                 sed.has_explicit_script = true;
+                sed.has_external_script_file = true;
                 if rest.is_empty() {
                     *idx += 1;
                     if args.get(*idx).is_none_or(|w| w.has_dynamic) {
@@ -1174,9 +1194,16 @@ fn is_awk_inplace_value(val: &str) -> bool {
     base.eq_ignore_ascii_case("inplace") || base.eq_ignore_ascii_case("inplace.awk")
 }
 
+#[derive(Default)]
+struct AwkState<'a> {
+    in_place: bool,
+    has_explicit_script: bool,
+    has_external_script_file: bool,
+    scripts: Vec<&'a str>,
+}
+
 fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
-    let mut in_place = false;
-    let mut has_explicit_script = false;
+    let mut awk = AwkState::default();
     let mut positionals = Vec::new();
     let mut idx = 0;
 
@@ -1197,18 +1224,14 @@ fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
             break;
         }
         if s.starts_with("--") {
-            if let Err(deny) =
-                parse_awk_long_flag(args, &mut idx, &mut in_place, &mut has_explicit_script)
-            {
+            if let Err(deny) = parse_awk_long_flag(args, &mut idx, &mut awk) {
                 return deny;
             }
             idx += 1;
             continue;
         }
         if s.starts_with('-') && s.len() > 1 {
-            if let Err(deny) =
-                parse_awk_short_flags(args, &mut idx, &mut in_place, &mut has_explicit_script)
-            {
+            if let Err(deny) = parse_awk_short_flags(args, &mut idx, &mut awk) {
                 return deny;
             }
             idx += 1;
@@ -1218,28 +1241,336 @@ fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
         idx += 1;
     }
 
-    if !in_place {
-        return Decision::allow();
+    if !awk.has_explicit_script
+        && let Some(&first_script) = positionals.first()
+    {
+        awk.scripts.push(first_script);
     }
-    let files = if has_explicit_script {
+
+    let mut verdict = Decision::allow();
+    for script in &awk.scripts {
+        verdict = strictest(verdict, check_awk_script(script, state, engine));
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+
+    if awk.has_external_script_file {
+        verdict = strictest(
+            verdict,
+            level2_if_active(
+                engine,
+                "awk external script file (-f/--file/-E/--exec) requires approval",
+            ),
+        );
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+
+    if !awk.in_place {
+        return verdict;
+    }
+    let files = if awk.has_explicit_script {
         &positionals[..]
     } else {
         positionals.get(1..).unwrap_or(&[])
     };
-    check_path_slice(files, PathOp::Write, false, state, engine)
+    strictest(
+        verdict,
+        check_path_slice(files, PathOp::Write, false, state, engine),
+    )
 }
 
-fn parse_awk_long_flag(
-    args: &[EvaluatedWord],
+fn check_awk_script(script: &str, state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
+    let mut verdict = scan_code_for_paths(script, state, engine);
+    if verdict.kind() == DecisionKind::Deny {
+        return verdict;
+    }
+    let (d1, saw_case_slash) = scan_awk_exec_constructs(script, false, state, engine);
+    verdict = strictest(verdict, d1);
+    if verdict.kind() == DecisionKind::Deny || !saw_case_slash {
+        return verdict;
+    }
+    let (d2, _) = scan_awk_exec_constructs(script, true, state, engine);
+    strictest(verdict, d2)
+}
+
+fn scan_awk_exec_constructs(
+    script: &str,
+    case_allows_regex: bool,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> (Decision, bool) {
+    let bytes = script.as_bytes();
+    let mut i = 0;
+    let mut prev_non_ws: Option<u8> = None;
+    let mut prev_ident: Option<&str> = None;
+    let mut saw_case_slash = false;
+    let mut verdict = Decision::allow();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            i = skip_awk_string(bytes, i);
+            prev_non_ws = Some(b'"');
+            prev_ident = None;
+            continue;
+        }
+        if b == b'#' {
+            skip_to_newline(bytes, &mut i);
+            continue;
+        }
+        if b == b'/' {
+            if prev_ident == Some("case") {
+                saw_case_slash = true;
+            }
+            if awk_slash_starts_regex(prev_non_ws, prev_ident, case_allows_regex) {
+                i = skip_awk_regex(bytes, i);
+                prev_non_ws = Some(b'/');
+                prev_ident = None;
+                continue;
+            }
+        }
+        if b == b'|' {
+            if bytes.get(i + 1) == Some(&b'|') {
+                prev_non_ws = Some(b'|');
+                prev_ident = None;
+                i += 2;
+                continue;
+            }
+            let rhs_start = if bytes.get(i + 1) == Some(&b'&') {
+                i + 2
+            } else {
+                i + 1
+            };
+            let d = check_awk_pipe_rhs(script, rhs_start, state, engine);
+            verdict = strictest(verdict, d);
+            if verdict.kind() == DecisionKind::Deny {
+                return (verdict, saw_case_slash);
+            }
+            prev_non_ws = Some(b'|');
+            prev_ident = None;
+            i = rhs_start;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let ident_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &script[ident_start..i];
+            if ident == "system"
+                && let Some((d, next_i)) = try_check_awk_system(script, i, state, engine)
+            {
+                verdict = strictest(verdict, d);
+                if verdict.kind() == DecisionKind::Deny {
+                    return (verdict, saw_case_slash);
+                }
+                prev_non_ws = Some(b')');
+                prev_ident = None;
+                i = next_i;
+                continue;
+            }
+            prev_non_ws = Some(bytes[i - 1]);
+            prev_ident = Some(ident);
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            prev_non_ws = Some(b);
+            prev_ident = None;
+        }
+        i += 1;
+    }
+    (verdict, saw_case_slash)
+}
+
+fn awk_slash_starts_regex(
+    prev: Option<u8>,
+    prev_ident: Option<&str>,
+    case_allows_regex: bool,
+) -> bool {
+    if case_allows_regex && prev_ident == Some("case") {
+        return true;
+    }
+    if matches!(
+        prev_ident,
+        Some("print" | "printf" | "return" | "else" | "do" | "exit" | "delete" | "in")
+    ) {
+        return true;
+    }
+    matches!(
+        prev,
+        None | Some(
+            b'(' | b'{'
+                | b'}'
+                | b'['
+                | b';'
+                | b','
+                | b'!'
+                | b'~'
+                | b'='
+                | b'&'
+                | b'|'
+                | b'?'
+                | b':'
+                | b'\n'
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'%'
+                | b'<'
+                | b'>'
+        )
+    )
+}
+
+fn skip_awk_string(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let done = bytes[i] == b'"';
+        i += 1;
+        if done {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_awk_regex(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'[' {
+            skip_sed_char_class(bytes, &mut i);
+            continue;
+        }
+        let done = bytes[i] == b'/' || bytes[i] == b'\n';
+        i += 1;
+        if done {
+            break;
+        }
+    }
+    i
+}
+
+fn parse_awk_quoted_string(script: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = script.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'n' => out.push('\n'),
+                b't' => out.push('\t'),
+                b'r' => out.push('\r'),
+                other => out.push(char::from(other)),
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some((out, i + 1));
+        }
+        let ch = script[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn try_check_awk_system(
+    script: &str,
+    after_name: usize,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Option<(Decision, usize)> {
+    let bytes = script.as_bytes();
+    let mut i = after_name;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    let arg_start = i + 1;
+    let mut depth = 1usize;
+    i = arg_start;
+    while i < bytes.len() && depth > 0 {
+        match bytes[i] {
+            b'"' => i = skip_awk_string(bytes, i),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if depth != 0 {
+        return Some((
+            Decision::deny("unterminated awk system() call is denied (fail-closed)"),
+            i,
+        ));
+    }
+    let inner = script[arg_start..i - 1].trim();
+    if let Some((cmd_str, end)) = parse_awk_quoted_string(inner, 0)
+        && inner[end..].trim().is_empty()
+    {
+        return Some((eval_nested_shell(&cmd_str, state, engine), i));
+    }
+    Some((
+        Decision::deny("dynamic awk system() call is denied (fail-closed)"),
+        i,
+    ))
+}
+
+fn check_awk_pipe_rhs(
+    script: &str,
+    rhs_start: usize,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let rest = script.get(rhs_start..).unwrap_or("").trim_start();
+    if let Some((cmd_str, end)) = parse_awk_quoted_string(rest, 0) {
+        let trailing = rest[end..].trim_start();
+        let is_simple_rhs = trailing.is_empty()
+            || matches!(
+                trailing.as_bytes().first(),
+                Some(b';' | b'\n' | b'}' | b')')
+            );
+        if is_simple_rhs {
+            return eval_nested_shell_with_opaque_pipe(&cmd_str, state, engine);
+        }
+    }
+    Decision::deny("awk pipe to dynamic command is denied (fail-closed)")
+}
+
+fn parse_awk_long_flag<'a>(
+    args: &'a [EvaluatedWord],
     idx: &mut usize,
-    in_place: &mut bool,
-    has_explicit_script: &mut bool,
+    awk: &mut AwkState<'a>,
 ) -> Result<(), Decision> {
     let s = args[*idx].literal.as_str();
     if let Some(val) = split_long_flag_eq(s, "--include", "--i") {
         reject_dynamic_flag(&args[*idx], "awk")?;
         if is_awk_inplace_value(val) {
-            *in_place = true;
+            awk.in_place = true;
         }
         return Ok(());
     }
@@ -1249,19 +1580,53 @@ fn parse_awk_long_flag(
         if let Some(next) = args.get(*idx) {
             reject_dynamic_flag(next, "awk")?;
             if is_awk_inplace_value(&next.literal) {
-                *in_place = true;
+                awk.in_place = true;
             }
         }
         return Ok(());
     }
-    if matches_long_flag(s, "--file", "--fil")
-        || matches_long_flag(s, "--source", "--so")
-        || matches_long_flag(s, "--exec", "--e")
-    {
-        *has_explicit_script = true;
-        if !s.contains('=') {
-            reject_dynamic_flag(&args[*idx], "awk")?;
+    if let Some(src) = split_long_flag_eq(s, "--source", "--so") {
+        awk.has_explicit_script = true;
+        awk.scripts.push(src);
+        return Ok(());
+    }
+    if !s.contains('=') && matches_long_flag(s, "--source", "--so") {
+        reject_dynamic_flag(&args[*idx], "awk")?;
+        awk.has_explicit_script = true;
+        *idx += 1;
+        if let Some(src) = args.get(*idx) {
+            awk.scripts.push(src.literal.as_str());
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--file", "--fil") || matches_long_flag(s, "--exec", "--e") {
+        awk.has_explicit_script = true;
+        awk.has_external_script_file = true;
+        let flag_dyn = args[*idx].has_dynamic;
+        if let Some((_, val)) = s.split_once('=') {
+            if flag_dyn || val.is_empty() {
+                return Err(Decision::deny(
+                    "dynamic or empty awk script file path is denied (fail-closed)",
+                ));
+            }
+            if matches_long_flag(s, "--exec", "--e") {
+                awk.scripts.push(val);
+            }
+        } else {
             *idx += 1;
+            let Some(next) = args.get(*idx) else {
+                return Err(Decision::deny(
+                    "missing awk script file path is denied (fail-closed)",
+                ));
+            };
+            if flag_dyn || next.has_dynamic {
+                return Err(Decision::deny(
+                    "dynamic awk script file path is denied (fail-closed)",
+                ));
+            }
+            if matches_long_flag(s, "--exec", "--e") {
+                awk.scripts.push(next.literal.as_str());
+            }
         }
         return Ok(());
     }
@@ -1283,11 +1648,10 @@ fn parse_awk_long_flag(
     Ok(())
 }
 
-fn parse_awk_w_option(
-    val: &str,
+fn parse_awk_w_option<'a>(
+    val: &'a str,
     has_dynamic: bool,
-    in_place: &mut bool,
-    has_explicit_script: &mut bool,
+    awk: &mut AwkState<'a>,
 ) -> Result<(), Decision> {
     if has_dynamic || val.is_empty() {
         return Err(Decision::deny(
@@ -1298,16 +1662,31 @@ fn parse_awk_w_option(
     let s = long_form.as_str();
     if let Some(inc) = split_long_flag_eq(s, "--include", "--i") {
         if is_awk_inplace_value(inc) {
-            *in_place = true;
+            awk.in_place = true;
         }
         return Ok(());
     }
-    if matches_long_flag(s, "--file", "--fil")
-        || matches_long_flag(s, "--source", "--so")
-        || matches_long_flag(s, "--exec", "--e")
-    {
-        *has_explicit_script = true;
+    if split_long_flag_eq(s, "--source", "--so").is_some() {
+        awk.has_explicit_script = true;
+        if let Some((_, src)) = val.split_once('=') {
+            awk.scripts.push(src);
+        }
         return Ok(());
+    }
+    if matches_long_flag(s, "--file", "--fil") || matches_long_flag(s, "--exec", "--e") {
+        awk.has_explicit_script = true;
+        awk.has_external_script_file = true;
+        if matches_long_flag(s, "--exec", "--e")
+            && let Some((_, exec_val)) = val.split_once('=')
+        {
+            awk.scripts.push(exec_val);
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--source", "--so") {
+        return Err(Decision::deny(format!(
+            "awk '-W {val}' requires '=value' (fail-closed)"
+        )));
     }
     if matches_long_flag(s, "--assign", "--a")
         || matches_long_flag(s, "--field-separator", "--fie")
@@ -1321,11 +1700,10 @@ fn parse_awk_w_option(
     )))
 }
 
-fn parse_awk_short_flags(
-    args: &[EvaluatedWord],
+fn parse_awk_short_flags<'a>(
+    args: &'a [EvaluatedWord],
     idx: &mut usize,
-    in_place: &mut bool,
-    has_explicit_script: &mut bool,
+    awk: &mut AwkState<'a>,
 ) -> Result<(), Decision> {
     reject_dynamic_flag(&args[*idx], "awk")?;
     let cluster = &args[*idx].literal[1..];
@@ -1345,14 +1723,32 @@ fn parse_awk_short_flags(
                     rest
                 };
                 if is_awk_inplace_value(val) {
-                    *in_place = true;
+                    awk.in_place = true;
                 }
                 return Ok(());
             }
-            'e' | 'f' | 'E' => {
-                *has_explicit_script = true;
+            'e' => {
+                awk.has_explicit_script = true;
                 if rest.is_empty() {
                     *idx += 1;
+                    if let Some(src) = args.get(*idx) {
+                        awk.scripts.push(src.literal.as_str());
+                    }
+                } else {
+                    awk.scripts.push(rest);
+                }
+                return Ok(());
+            }
+            'f' | 'E' => {
+                awk.has_explicit_script = true;
+                awk.has_external_script_file = true;
+                if rest.is_empty() {
+                    *idx += 1;
+                    if args.get(*idx).is_none_or(|w| w.has_dynamic) {
+                        return Err(Decision::deny(format!(
+                            "dynamic or missing awk '-{ch}' script path is denied (fail-closed)"
+                        )));
+                    }
                 }
                 return Ok(());
             }
@@ -1366,7 +1762,7 @@ fn parse_awk_short_flags(
                 } else {
                     (rest, false)
                 };
-                return parse_awk_w_option(val, is_dyn, in_place, has_explicit_script);
+                return parse_awk_w_option(val, is_dyn, awk);
             }
             'F' | 'v' | 'l' => {
                 if rest.is_empty() {
@@ -1558,21 +1954,85 @@ fn check_truncate(
     engine: &PolicyEngine,
 ) -> Decision {
     let mut files = Vec::new();
+    let mut after_dash = false;
     let mut idx = 0;
+
     while idx < args.len() {
         let s = args[idx].literal.as_str();
-        if matches!(s, "-s" | "--size" | "-r" | "--reference") {
-            idx += 2;
-            continue;
-        }
-        if s.starts_with('-') {
-            idx += 1;
-            continue;
+        if !after_dash {
+            if matches!(s, "-" | "--")
+                && let Err(deny) = reject_dynamic_flag(&args[idx], "truncate")
+            {
+                return deny;
+            }
+            if s == "--" {
+                after_dash = true;
+                idx += 1;
+                continue;
+            }
+            if s.starts_with("--") {
+                if let Err(deny) = parse_truncate_long_flag(args, &mut idx) {
+                    return deny;
+                }
+                idx += 1;
+                continue;
+            }
+            if s.starts_with('-') && s.len() > 1 {
+                if let Err(deny) = parse_truncate_short_flags(args, &mut idx) {
+                    return deny;
+                }
+                idx += 1;
+                continue;
+            }
         }
         files.push(s);
         idx += 1;
     }
     check_path_slice(&files, PathOp::Write, false, state, engine)
+}
+
+fn parse_truncate_long_flag(args: &[EvaluatedWord], idx: &mut usize) -> Result<(), Decision> {
+    let s = args[*idx].literal.as_str();
+    reject_dynamic_flag(&args[*idx], "truncate")?;
+    if matches_long_flag(s, "--size", "--si") || matches_long_flag(s, "--reference", "--ref") {
+        if !s.contains('=') {
+            *idx += 1;
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--no-create", "--n")
+        || matches_long_flag(s, "--io-blocks", "--i")
+        || matches_long_flag(s, "--help", "--h")
+        || matches_long_flag(s, "--version", "--v")
+    {
+        return Ok(());
+    }
+    Err(Decision::deny(format!(
+        "unknown truncate option '{s}' is denied (fail-closed)"
+    )))
+}
+
+fn parse_truncate_short_flags(args: &[EvaluatedWord], idx: &mut usize) -> Result<(), Decision> {
+    reject_dynamic_flag(&args[*idx], "truncate")?;
+    let cluster = &args[*idx].literal[1..];
+    for (pos, ch) in cluster.char_indices() {
+        let rest = &cluster[pos + ch.len_utf8()..];
+        match ch {
+            's' | 'r' => {
+                if rest.is_empty() {
+                    *idx += 1;
+                }
+                return Ok(());
+            }
+            'c' | 'o' => {}
+            _ => {
+                return Err(Decision::deny(format!(
+                    "unknown truncate option '-{ch}' is denied (fail-closed)"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_all_non_flag_paths(

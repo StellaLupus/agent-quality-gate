@@ -983,7 +983,11 @@ fn check_interpreter_stdin(
     verdict
 }
 
-fn scan_code_for_paths(code: &str, state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
+pub(super) fn scan_code_for_paths(
+    code: &str,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
     let mut verdict = Decision::allow();
     for raw_token in code.split(|c: char| {
         c.is_whitespace()
@@ -1002,7 +1006,7 @@ fn scan_code_for_paths(code: &str, state: &EvalState<'_>, engine: &PolicyEngine)
         }
         let d = check_shell_path_target(
             raw_token,
-            PathOp::Write,
+            PathOp::DestructiveOrMove,
             false,
             &state.cwd,
             state.cwd_unknown,

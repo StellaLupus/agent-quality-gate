@@ -6,10 +6,11 @@ use crate::guards::paths::{PathOp, strictest};
 use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
-use super::globs::{check_shell_path_target, contains_glob_meta};
+use super::globs::check_shell_path_target;
 use super::interpreters::{PipedPayload, extract_piped_payload};
 use super::words::EvaluatedWord;
-use super::{EvalState, HeredocInput, PipeInput};
+use super::wrappers::apply_dir_change;
+use super::{EvalState, HeredocInput, PipeInput, level2_if_active};
 
 struct GitCtx<'a> {
     cwd: &'a Path,
@@ -79,14 +80,6 @@ pub(super) fn check_git_command(
     }
 }
 
-fn level2_if_active(engine: &PolicyEngine, reason: impl Into<String>) -> Decision {
-    if engine.is_level2_active() {
-        engine.level2_decision(reason)
-    } else {
-        Decision::allow()
-    }
-}
-
 fn is_git_long_flag(s: &str, full: &str, min_len: usize) -> bool {
     s.len() >= min_len && full.starts_with(s)
 }
@@ -146,20 +139,6 @@ fn parse_git_global_flag(
         *idx += 1;
     }
     Decision::allow()
-}
-
-fn apply_dir_change(dir: &str, has_dynamic: bool, cwd: &mut PathBuf, cwd_unknown: &mut bool) {
-    if has_dynamic || contains_glob_meta(dir) || dir.contains('{') {
-        *cwd_unknown = true;
-    } else {
-        let next = PathBuf::from(dir);
-        if next.is_absolute() {
-            *cwd = next;
-            *cwd_unknown = false;
-        } else if !*cwd_unknown {
-            *cwd = cwd.join(next);
-        }
-    }
 }
 
 fn is_forbidden_git_global_flag(s: &str) -> bool {
@@ -871,11 +850,20 @@ fn strip_patch_components(
         }
     };
     let joined = sliced.join("/");
-    if keep_abs {
-        vec![format!("/{joined}")]
+    let primary = if keep_abs {
+        format!("/{joined}")
     } else {
-        vec![joined]
+        joined
+    };
+    let mut out = vec![primary];
+    if strip_p.is_none()
+        && parts.len() > 1
+        && let Some(&base) = parts.last()
+        && !out.iter().any(|existing| existing == base)
+    {
+        out.push(base.to_owned());
     }
+    out
 }
 
 /// Decodes a C-quoted string starting with `"` (supporting `\\`, `\"`, standard escapes, and
