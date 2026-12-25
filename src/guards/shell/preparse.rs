@@ -25,7 +25,9 @@ enum Frame {
         bracket_depth: usize,
         in_double_quote: bool,
     },
-    Paren,
+    Paren {
+        can_be_func_parens: bool,
+    },
     AmbiguousArithParen,
     Brace,
     Bracket,
@@ -66,6 +68,7 @@ enum BraceExpect {
     #[default]
     None,
     FuncName,
+    FuncParens,
     Body,
 }
 
@@ -77,8 +80,16 @@ struct ScanState {
     word_kind: WordKind,
     brace_expect: BraceExpect,
     word_buf: Vec<u8>,
+    word_has_eq: bool,
     saw_case_depths: Vec<usize>,
     pending_heredocs: Vec<PendingHeredoc>,
+}
+
+impl ScanState {
+    fn clear_word(&mut self) {
+        self.word_buf.clear();
+        self.word_has_eq = false;
+    }
 }
 
 /// Performs a linear-time stack-based pre-parse check for byte length and grouping depth
@@ -141,7 +152,7 @@ fn step_shell(
     }
 
     if top == Some(Frame::Backtick) {
-        st.word_buf.clear();
+        st.clear_word();
         st.at_word_start = false;
         if b == b'\\' {
             return Ok(i + 2);
@@ -156,7 +167,10 @@ fn step_shell(
         if bytes.get(i + 1) == Some(&b'\n') {
             return Ok(i + 2);
         }
-        st.word_buf.clear();
+        if let Some(Frame::Paren { can_be_func_parens }) = st.stack.last_mut() {
+            *can_be_func_parens = false;
+        }
+        st.clear_word();
         st.word_kind = WordKind::NonKeyword;
         st.brace_expect = BraceExpect::None;
         st.at_word_start = false;
@@ -256,12 +270,21 @@ fn step_unquoted(
         if !non_cmd {
             pop_coprocs(&mut st.stack);
         }
+        if st.brace_expect == BraceExpect::FuncParens {
+            st.brace_expect = BraceExpect::None;
+        }
         st.at_word_start = true;
         st.at_cmd_pos = !non_cmd && !in_case_pattern(&st.stack);
         if allow_heredocs && !st.pending_heredocs.is_empty() {
             return consume_pending_heredocs(bytes, i + 1, st);
         }
         return Ok(i + 1);
+    }
+
+    if !matches!(b, b' ' | b'\t' | b'\r' | b')')
+        && let Some(Frame::Paren { can_be_func_parens }) = st.stack.last_mut()
+    {
+        *can_be_func_parens = false;
     }
 
     if let Some(next_i) = try_step_heredoc_or_multi_op(bytes, i, st, allow_heredocs)? {
@@ -284,6 +307,7 @@ fn try_step_heredoc_or_multi_op(
     {
         let j = skip_line_cont(bytes, i + 1);
         if b == b'<' && allow_heredocs && bytes.get(j) == Some(&b'<') {
+            st.brace_expect = BraceExpect::None;
             st.at_word_start = false;
             let k = skip_line_cont(bytes, j + 1);
             if bytes.get(k) == Some(&b'<') {
@@ -298,7 +322,7 @@ fn try_step_heredoc_or_multi_op(
         }
         if bytes.get(j) == Some(&b'(') {
             push_frame(&mut st.stack, Frame::ProcSubst)?;
-            st.word_buf.clear();
+            st.clear_word();
             st.word_kind = WordKind::Plain;
             st.brace_expect = BraceExpect::None;
             st.at_word_start = true;
@@ -381,6 +405,9 @@ fn step_unquoted_token(bytes: &[u8], i: usize, st: &mut ScanState) -> Result<usi
         b'\'' | b'"' | b'`' => step_quote_or_backtick(bytes[i], i, st),
         b'(' | b')' | b'{' | b'}' | b'[' | b']' => step_delimiters(bytes, i, st, top),
         other => {
+            if other == b'=' {
+                st.word_has_eq = true;
+            }
             if st.word_buf.len() < 16 {
                 st.word_buf.push(other);
             }
@@ -403,7 +430,7 @@ fn step_quote_or_backtick(b: u8, i: usize, st: &mut ScanState) -> Result<usize, 
         st.at_word_start = false;
         return Ok(i + 1);
     }
-    st.word_buf.clear();
+    st.clear_word();
     st.word_kind = WordKind::NonKeyword;
     st.brace_expect = BraceExpect::None;
     let frame = match b {
@@ -530,7 +557,8 @@ fn step_open_paren(bytes: &[u8], i: usize, st: &mut ScanState) -> Result<usize, 
     if st.at_word_start && in_case_pattern(&st.stack) {
         return Ok(i + 1);
     }
-    let body_ready = st.brace_expect == BraceExpect::Body;
+    let prev_brace_expect = st.brace_expect;
+    let body_ready = prev_brace_expect == BraceExpect::Body;
     st.brace_expect = BraceExpect::None;
     let in_ext_test = in_extended_test(&st.stack);
     let j = skip_line_cont(bytes, i + 1);
@@ -543,7 +571,13 @@ fn step_open_paren(bytes: &[u8], i: usize, st: &mut ScanState) -> Result<usize, 
         st.at_cmd_pos = false;
         return Ok(j + 1);
     }
-    push_frame(&mut st.stack, Frame::Paren)?;
+    let can_be_func_parens = matches!(
+        prev_brace_expect,
+        BraceExpect::FuncParens | BraceExpect::Body
+    ) && !in_ext_test
+        && !in_arith_context(&st.stack)
+        && !matches!(st.stack.last(), Some(Frame::Bracket));
+    push_frame(&mut st.stack, Frame::Paren { can_be_func_parens })?;
     st.at_word_start = true;
     st.at_cmd_pos = !in_ext_test && !in_arith_context(&st.stack);
     Ok(i + 1)
@@ -577,10 +611,15 @@ fn step_close_paren(bytes: &[u8], i: usize, st: &mut ScanState, top: Option<Fram
             st.at_word_start = true;
             st.at_cmd_pos = true;
         }
-        Some(Frame::CmdSubst | Frame::ProcSubst | Frame::Paren | Frame::AmbiguousArithParen) => {
+        Some(
+            Frame::CmdSubst | Frame::ProcSubst | Frame::Paren { .. } | Frame::AmbiguousArithParen,
+        ) => {
             let popped = st.stack.pop();
             prune_deeper_case_depths(st);
-            st.brace_expect = if popped == Some(Frame::Paren)
+            st.brace_expect = if popped
+                == Some(Frame::Paren {
+                    can_be_func_parens: true,
+                })
                 && !in_arith_context(&st.stack)
                 && !in_extended_test(&st.stack)
                 && !matches!(st.stack.last(), Some(Frame::Bracket))
@@ -621,7 +660,7 @@ fn step_open_bracket(bytes: &[u8], i: usize, st: &mut ScanState) -> Result<usize
             }
         }
     }
-    st.word_buf.clear();
+    st.clear_word();
     st.word_kind = WordKind::NonKeyword;
     push_frame(&mut st.stack, Frame::Bracket)?;
     st.at_word_start = false;
@@ -655,7 +694,7 @@ fn step_close_bracket(bytes: &[u8], i: usize, st: &mut ScanState) -> usize {
 }
 
 fn step_dollar_token(bytes: &[u8], i: usize, st: &mut ScanState) -> Result<usize, Decision> {
-    st.word_buf.clear();
+    st.clear_word();
     st.word_kind = WordKind::NonKeyword;
     st.brace_expect = BraceExpect::None;
     let j = skip_line_cont(bytes, i + 1);
@@ -665,7 +704,15 @@ fn step_dollar_token(bytes: &[u8], i: usize, st: &mut ScanState) -> Result<usize
             Ok(j + 1)
         }
         Some(&b'\'') => {
-            push_frame(&mut st.stack, Frame::AnsiCQuote)?;
+            if !matches!(
+                st.stack.last(),
+                Some(Frame::ParamBrace {
+                    in_double_quote: true,
+                    ..
+                })
+            ) {
+                push_frame(&mut st.stack, Frame::AnsiCQuote)?;
+            }
             st.at_word_start = false;
             Ok(j + 1)
         }
@@ -723,6 +770,8 @@ fn finish_word(st: &mut ScanState) -> Result<(), Decision> {
     st.word_kind = WordKind::Plain;
     let prev_brace_expect = st.brace_expect;
     st.brace_expect = BraceExpect::None;
+    let word_has_eq = st.word_has_eq;
+    st.word_has_eq = false;
     let word = std::mem::take(&mut st.word_buf);
     let is_compound_opener = matches!(
         word.as_slice(),
@@ -772,10 +821,10 @@ fn finish_word(st: &mut ScanState) -> Result<(), Decision> {
         return Ok(());
     }
 
-    finish_cmd_keyword(word.as_slice(), st)
+    finish_cmd_keyword(word.as_slice(), word_has_eq, st)
 }
 
-fn finish_cmd_keyword(word: &[u8], st: &mut ScanState) -> Result<(), Decision> {
+fn finish_cmd_keyword(word: &[u8], word_has_eq: bool, st: &mut ScanState) -> Result<(), Decision> {
     match word {
         b"case" => {
             let depth = st.stack.len();
@@ -837,6 +886,8 @@ fn finish_cmd_keyword(word: &[u8], st: &mut ScanState) -> Result<(), Decision> {
             {
                 *saw_name = true;
                 st.brace_expect = BraceExpect::Body;
+            } else if !word_has_eq {
+                st.brace_expect = BraceExpect::FuncParens;
             }
             st.at_cmd_pos = false;
         }
@@ -1158,7 +1209,7 @@ fn in_extended_test(stack: &[Frame]) -> bool {
     for frame in stack.iter().rev() {
         match frame {
             Frame::ExtendedTest { .. } => return true,
-            Frame::Paren | Frame::AmbiguousArithParen | Frame::Bracket => {}
+            Frame::Paren { .. } | Frame::AmbiguousArithParen | Frame::Bracket => {}
             _ => return false,
         }
     }
@@ -1169,7 +1220,7 @@ fn in_extended_test_mut(stack: &mut [Frame]) -> Option<&mut usize> {
     for frame in stack.iter_mut().rev() {
         match frame {
             Frame::ExtendedTest { expr_depth } => return Some(expr_depth),
-            Frame::Paren | Frame::AmbiguousArithParen | Frame::Bracket => {}
+            Frame::Paren { .. } | Frame::AmbiguousArithParen | Frame::Bracket => {}
             _ => return None,
         }
     }

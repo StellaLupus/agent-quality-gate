@@ -3462,3 +3462,133 @@ fn regression_gate2_round2_fs_posix_globs_and_awk_case() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn regression_gate2b_preparse_f20() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-gate2b-f20")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // F20: preparse empty func parens & `$'` inside `"${...}"` / unquoted heredoc
+    let deep_if = format!("{}{}", "if true; then ".repeat(5000), "fi; ".repeat(5000));
+    let deep_subst = format!("{}{}", "$(".repeat(5000), ")".repeat(5000));
+    let f20_cases = [
+        format!("declare a=(1) [[ a; {deep_if}"),
+        format!("declare a=(1) case in; {deep_if}"),
+        format!("echo @(a) [[ a; {deep_if}"),
+        format!("a123456789012345=() [[ a; {deep_if}"),
+        format!("a123456789012345=() case in; {deep_if}"),
+        format!("cat <<EOF () [[ a; {deep_if}\nEOF"),
+        format!(r#"echo "${{a:-$'}}"; {deep_subst}"#),
+        format!("cat <<EOF\n${{a:-$'}}\n{deep_subst}\nEOF"),
+    ];
+    for cmd in &f20_cases {
+        let dec = check_shell_command(cmd, ctx, &interactive);
+        assert_eq!(
+            dec.kind(),
+            DecisionKind::Deny,
+            "F20 preparse bypass should deny: {}",
+            &cmd[..cmd.len().min(80)]
+        );
+        assert!(
+            dec.reason().unwrap_or("").contains("nesting depth"),
+            "F20 should fail with nesting depth, got: {:?}",
+            dec.reason()
+        );
+    }
+
+    // F20: valid function declarations must still allow
+    for cmd in [
+        "foo(){ echo ok; }",
+        "foo()(( 1 + 1 ))",
+        "foo()[[ -n a ]]",
+        "function foo() { echo ok; }",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "F20 valid function declaration should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_gate2b_awk_and_globs() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("reg-gate2b-awk-globs")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // F1 + F2 + F3 + F21: awk scanner bypasses
+    let awk_deny_cases = [
+        // F1: hex/octal escapes in system() and pipe RHS
+        r#"awk 'BEGIN { system("\x72\x6d \x2equality-gate.json") }'"#,
+        r#"awk 'BEGIN { system("\162\155 \056quality-gate.json") }'"#,
+        r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "\x73\x68" }'"#,
+        r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "\163\150" }'"#,
+        // F2: regex after `)`
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (1) /"/; system(c); print "/" }'"#,
+        // F3: escaped `]` inside awk regex char class (both gawk and --posix)
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json" } /[\]/"]/ { system(c) } /"/'"#,
+        r#"awk --posix 'BEGIN { c="rm .qual""ity-gate.json" } /[\]/ { system(c) } /"/'"#,
+        // F1 (review): chained ambiguity --posix char class + paren regex
+        r#"awk --posix 'BEGIN { c="rm .qual""ity-gate.json"; x=/[\]/; if (1) /"/; system(c); print "/" }'"#,
+        // F21: newline and `# comment\n` before regex
+        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\" }\n1\n/\"/ { system(c) }\n/\"/'",
+        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\" }\n1 # c\n/\"/ { system(c) }\n/\"/'",
+    ];
+    for cmd in awk_deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate2b awk finding should deny (interactive): {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "gate2b awk finding should deny (global): {cmd}"
+        );
+    }
+
+    // F4: negated single-case ASCII char class on absent file (both upper and lower)
+    for cmd in [
+        "rm opencode.jso[^A-Z]",
+        "rm opencode.jso[^N]",
+        "rm opencode.jso[^a-z]",
+        "rm opencode.jso[^n]",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "F4 negated char class should deny (interactive): {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "F4 negated char class should deny (global): {cmd}"
+        );
+    }
+
+    // F22: unexpanded tilde target on mixed manifest
+    assert_eq!(
+        check_shell_command("rm ~alice/repo/Cargo.toml", ctx, &interactive).kind(),
+        DecisionKind::ForceAsk,
+        "F22 rm ~alice/repo/Cargo.toml should ForceAsk in interactive"
+    );
+    assert_eq!(
+        check_shell_command("rm ~alice/repo/Cargo.toml", ctx, &strict).kind(),
+        DecisionKind::Deny,
+        "F22 rm ~alice/repo/Cargo.toml should Deny in strict"
+    );
+    assert_eq!(
+        check_shell_command("ln ~alice/repo/Cargo.toml /tmp/x", ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "F22 ln ~alice/repo/Cargo.toml should Deny in interactive"
+    );
+    assert_eq!(
+        check_shell_command("rm ~alice/repo/Cargo.toml", ctx, &global).kind(),
+        DecisionKind::Allow,
+        "F22 rm ~alice/repo/Cargo.toml should Allow in global scope"
+    );
+    Ok(())
+}

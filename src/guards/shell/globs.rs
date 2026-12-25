@@ -86,24 +86,35 @@ fn check_concrete_target(
 
     let eff_ctx = PathContext::new(ctx.repo_root, Some(cwd));
     let mut verdict = check_path(target_path, op, eff_ctx, engine);
-
-    if engine.is_level2_active() && is_mixed_manifest_target(target, target_path, eff_ctx) {
-        let mixed_decision = if hardlink {
-            Decision::deny(format!(
-                "hardlink operation on mixed manifest '{target}' is denied (Level 1)"
-            ))
-        } else {
-            engine.level2_decision(format!(
-                "shell mutation of mixed manifest '{target}' requires approval"
-            ))
-        };
-        verdict = strictest(verdict, mixed_decision);
-    }
+    verdict = apply_mixed_manifest_check(verdict, target, target_path, hardlink, eff_ctx, engine);
 
     if hardlink && verdict.kind() != DecisionKind::Allow {
         return Decision::deny(format!(
             "hardlink operation on protected path '{target}' is denied (Level 1)"
         ));
+    }
+    verdict
+}
+
+fn apply_mixed_manifest_check(
+    verdict: Decision,
+    display_target: &str,
+    target_path: &Path,
+    hardlink: bool,
+    eff_ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    if engine.is_level2_active() && is_mixed_manifest_target(display_target, target_path, eff_ctx) {
+        let mixed_decision = if hardlink {
+            Decision::deny(format!(
+                "hardlink operation on mixed manifest '{display_target}' is denied (Level 1)"
+            ))
+        } else {
+            engine.level2_decision(format!(
+                "shell mutation of mixed manifest '{display_target}' requires approval"
+            ))
+        };
+        return strictest(verdict, mixed_decision);
     }
     verdict
 }
@@ -171,6 +182,7 @@ fn check_unexpanded_tilde_target(
     for home in &engine.env().home_dirs {
         let candidate = home.join(&rel);
         let d = check_path(&candidate, op, eff_ctx, engine);
+        let d = apply_mixed_manifest_check(d, target, &candidate, hardlink, eff_ctx, engine);
         verdict = strictest(verdict, d);
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
@@ -993,13 +1005,19 @@ fn parse_char_class(chars: &[char], open_idx: usize) -> Option<(GlobAtom, usize)
         if chars.get(next_i) == Some(&'-') && next_i + 1 < chars.len() && chars[next_i + 1] != ']' {
             let (hi_raw, after_hi) = read_class_char(chars, next_i + 1);
             if ch <= hi_raw {
-                push_case_folded_range(&mut ranges, ch, hi_raw);
+                if negated {
+                    push_negated_case_folded_range(&mut ranges, ch, hi_raw);
+                } else {
+                    push_case_folded_range(&mut ranges, ch, hi_raw);
+                }
             }
             i = after_hi;
             continue;
         }
-        let low = ch.to_ascii_lowercase();
-        ranges.push((low, low));
+        if !negated || !ch.is_ascii_alphabetic() {
+            let low = ch.to_ascii_lowercase();
+            ranges.push((low, low));
+        }
         i = next_i;
     }
     None
@@ -1108,6 +1126,29 @@ fn push_case_folded_range(ranges: &mut Vec<(char, char)>, start: char, end: char
     }
     if end > 'Z' {
         ranges.push((start.max('['), end));
+    }
+}
+
+/// For negated classes `[^start-end]`, only exclude non-ASCII-letter characters and ASCII letters
+/// whose upper and lower case forms are BOTH covered by `[start..=end]`.
+fn push_negated_case_folded_range(ranges: &mut Vec<(char, char)>, start: char, end: char) {
+    if start < 'A' {
+        ranges.push((start, end.min('@')));
+    }
+    if start <= '`' && end >= '[' {
+        ranges.push((start.max('['), end.min('`')));
+    }
+    if end > 'z' {
+        ranges.push((start.max('{'), end));
+    }
+    if start <= 'Z' && end >= 'A' && start <= 'z' && end >= 'a' {
+        let upper_lo = start.max('A').to_ascii_lowercase();
+        let upper_hi = end.min('Z').to_ascii_lowercase();
+        let both_lo = upper_lo.max(start.max('a'));
+        let both_hi = upper_hi.min(end.min('z'));
+        if both_lo <= both_hi {
+            ranges.push((both_lo, both_hi));
+        }
     }
 }
 
