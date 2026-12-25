@@ -18,6 +18,7 @@ use crate::{Decision, DecisionKind};
 use comments::scan_comment_directives;
 use justification::has_substantive_justification;
 use lexer::lexer_mode_for_path;
+pub(crate) use rust_attrs::extract_added_multiline_rust_attrs;
 use rust_attrs::scan_rust_attributes;
 
 /// A single classified suppression directive found on an added line.
@@ -69,7 +70,8 @@ pub fn check_suppressions(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    let added_lines = extract_added_lines(before.unwrap_or(""), after);
+    let before_text = before.unwrap_or("");
+    let added_lines = extract_added_lines(before_text, after);
     if added_lines.is_empty() {
         return Decision::allow();
     }
@@ -82,34 +84,65 @@ pub fn check_suppressions(
     for line in added_lines {
         let mut directives = scan_comment_directives(line, lexer_mode, rules);
         directives.extend(scan_rust_attributes(line, rules));
+        if let Some(deny) = apply_directives(
+            directives,
+            rules,
+            engine,
+            &mut security_verdict,
+            &mut scoped_directives,
+        ) {
+            return deny;
+        }
+    }
 
-        for directive in directives {
-            match directive {
-                Directive::Level1Bare(label) => {
-                    return Decision::deny(format!(
-                        "Level 1 bare/file suppression '{label}' is unconditionally denied"
-                    ));
-                }
-                Directive::Level1Security {
-                    marker,
-                    justification_candidates,
-                } => {
-                    let decision =
-                        eval_security_directive(&marker, &justification_candidates, rules, engine);
-                    if decision.kind() == DecisionKind::Deny {
-                        return decision;
-                    }
-                    security_verdict = strictest(security_verdict, decision);
-                }
-                Directive::Scoped(codes) => {
-                    scoped_directives.push(codes);
-                }
-            }
+    for multiline_attr in extract_added_multiline_rust_attrs(before_text, after) {
+        let directives = scan_rust_attributes(&multiline_attr, rules);
+        if let Some(deny) = apply_directives(
+            directives,
+            rules,
+            engine,
+            &mut security_verdict,
+            &mut scoped_directives,
+        ) {
+            return deny;
         }
     }
 
     let level2_verdict = evaluate_level2_scoped(path, &scoped_directives, ctx, engine);
     strictest(security_verdict, level2_verdict)
+}
+
+fn apply_directives(
+    directives: Vec<Directive>,
+    rules: &SuppressionRules,
+    engine: &PolicyEngine,
+    security_verdict: &mut Decision,
+    scoped_directives: &mut Vec<Vec<(String, String)>>,
+) -> Option<Decision> {
+    for directive in directives {
+        match directive {
+            Directive::Level1Bare(label) => {
+                return Some(Decision::deny(format!(
+                    "Level 1 bare/file suppression '{label}' is unconditionally denied"
+                )));
+            }
+            Directive::Level1Security {
+                marker,
+                justification_candidates,
+            } => {
+                let decision =
+                    eval_security_directive(&marker, &justification_candidates, rules, engine);
+                if decision.kind() == DecisionKind::Deny {
+                    return Some(decision);
+                }
+                *security_verdict = strictest(security_verdict.clone(), decision);
+            }
+            Directive::Scoped(codes) => {
+                scoped_directives.push(codes);
+            }
+        }
+    }
+    None
 }
 
 fn eval_security_directive(

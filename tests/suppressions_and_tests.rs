@@ -1733,3 +1733,279 @@ fn m5_m1_html_comments_and_qualified_directives_regressions() -> Result<(), Stri
     }
     Ok(())
 }
+
+#[test]
+fn h7b_unclosed_and_multiline_rust_cfg_attr_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-h7b-rust-cfg-attr")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let repo_eng = interactive_engine()?;
+    let glob_eng = global_engine()?;
+
+    // Unclosed single-line #[cfg_attr(... must fail closed (Deny)
+    for line in [
+        "#[cfg_attr(test, allow(unsafe_code)",
+        "#[cfg_attr(test, allow(",
+        "#[cfg_attr(test, expect(warnings)",
+        "#[cfg_attr(test, rustfmt::skip",
+        "#[cfg_attr(test, cfg_attr(all(), allow(unsafe_code)",
+        "#![cfg_attr(test, allow(unsafe_code)",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/lib.rs"), Some(""), line, ctx, &repo_eng),
+            DecisionKind::Deny,
+            &format!("repo unclosed cfg_attr: {line}"),
+        );
+        assert_decision(
+            &check_suppressions(Path::new("src/lib.rs"), Some(""), line, ctx, &glob_eng),
+            DecisionKind::Deny,
+            &format!("global unclosed cfg_attr: {line}"),
+        );
+    }
+
+    // Multi-line rustfmt-formatted #[cfg_attr(...)] suppressions -> Deny
+    for snippet in [
+        "#[cfg_attr(\n    test,\n    allow(unsafe_code)\n)]\nfn f() {}\n",
+        "#[cfg_attr(\n    test,\n    expect(warnings)\n)]\nfn f() {}\n",
+        "#[cfg_attr(\n    test,\n    rustfmt::skip\n)]\nfn f() {}\n",
+        "#[cfg_attr(\n    test,\n    cfg_attr(\n        all(),\n        allow(dead_code)\n    )\n)]\nfn f() {}\n",
+        "#![cfg_attr(\n    test,\n    allow(dead_code)\n)]\n",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/lib.rs"), Some(""), snippet, ctx, &repo_eng),
+            DecisionKind::Deny,
+            &format!("multiline cfg_attr deny: {snippet}"),
+        );
+    }
+
+    // Adding allow(unsafe_code) inside an existing multi-line #[cfg_attr(...)] -> Deny
+    let before_existing = "#[cfg_attr(\n    test,\n    derive(Debug)\n)]\nstruct Foo;\n";
+    let after_smuggled =
+        "#[cfg_attr(\n    test,\n    derive(Debug),\n    allow(unsafe_code)\n)]\nstruct Foo;\n";
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(before_existing),
+            after_smuggled,
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Deny,
+        "adding allow(unsafe_code) inside existing multiline cfg_attr",
+    );
+
+    // Multi-line non-suppression #[cfg_attr(test, derive(Debug))] -> Allow
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(""),
+            before_existing,
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Allow,
+        "multiline cfg_attr derive(Debug) must be allowed",
+    );
+
+    // Existing multi-line suppression untouched when editing another line -> Allow
+    let existing_supp =
+        "#[cfg_attr(\n    test,\n    allow(unsafe_code)\n)]\nfn f() { let x = 1; }\n";
+    let edited_other =
+        "#[cfg_attr(\n    test,\n    allow(unsafe_code)\n)]\nfn f() { let x = 2; }\n";
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(existing_supp),
+            edited_other,
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Allow,
+        "untouched existing multiline cfg_attr must not trigger",
+    );
+
+    Ok(())
+}
+
+#[test]
+fn h7b_rust_allow_trailing_comma_block_comment_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-h7b-rust-comment")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let repo_eng = interactive_engine()?;
+    let glob_eng = global_engine()?;
+
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(""),
+            "#[allow(dead_code, /* comment */)]\n",
+            ctx,
+            &glob_eng,
+        ),
+        DecisionKind::Allow,
+        "global #[allow(dead_code, /* comment */)] must be allowed",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(""),
+            "#[allow(clippy::needless_return, /* keep explicit */)]\n",
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Allow,
+        "allowed clippy::needless_return with trailing block comment",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(""),
+            "#[allow(/* comment */)]\n",
+            ctx,
+            &glob_eng,
+        ),
+        DecisionKind::Deny,
+        "#[allow(/* comment */)] with no lint names must still deny",
+    );
+    Ok(())
+}
+
+#[test]
+fn h7b_rust_cfg_and_multiline_test_tampering_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        "#[cfg(not(test),)]",
+        "#[cfg(not(test,))]",
+        "#[cfg(any(),)]",
+        "#[cfg(all(not(test)))]",
+        "#[cfg(all(any()))]",
+        "#[cfg(all(unix, not(test)))]",
+        "#[cfg_attr(test, cfg(not(test)))]",
+        "#[cfg_attr(all(), cfg(any()))]",
+        "#![cfg_attr(test, cfg(not(test)))]",
+        "#[cfg(\n    not(\n        test\n    )\n)]\nfn t() {}\n",
+        "#[cfg_attr(\n    test,\n    ignore\n)]\nfn t() {}\n",
+    ];
+    for snippet in deny_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Rust cfg/multiline tamper deny: {snippet}"),
+        );
+    }
+
+    let allow_cases = [
+        "#[cfg(test)]",
+        "#[cfg(not(unix))]",
+        "#[cfg(any(unix, windows))]",
+        "#[cfg(all(unix, test))]",
+        "#[cfg_attr(\n    test,\n    derive(Debug)\n)]\nstruct Foo;\n",
+    ];
+    for snippet in allow_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Rust cfg safe allow: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn h7b_java_csharp_python_test_tampering_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        // Java whitespace/comments and fully-qualified annotations
+        "@ Disabled",
+        "@ Ignore",
+        "@ Test(enabled = false)",
+        "@/* */Test(enabled = false)",
+        "@org.junit.jupiter.api.Disabled",
+        "@org.junit.Ignore",
+        "@org.testng.annotations.Test(enabled = false)",
+        "@org . testng . annotations . Test /* */ (enabled = false)",
+        // C# verbatim @ identifiers and interpolated strings
+        "[@Fact(Skip = \"reason\")]",
+        "[Xunit.@Fact(Skip = \"reason\")]",
+        "[@Theory(Skip = \"reason\")]",
+        "[Fact(@Skip = \"reason\")]",
+        "[Theory(@Skip = \"reason\")]",
+        "[Fact(DisplayName = $\"{\")\"}\", Skip = \"x\")]",
+        "[Fact(DisplayName = $\"{\"]\"}\", Skip = \"x\")]",
+        "[Theory(DisplayName = $\"{\")\"}\", Skip = \"reason\")]",
+        // Python pytest markers with space or without @
+        "@ pytest.mark.skip",
+        "@ pytest.mark.skipif(True, reason='x')",
+        "@ pytest.mark.xfail",
+        "pytestmark = pytest.mark.skip",
+        "pytest.param(1, marks=pytest.mark.xfail)",
+    ];
+    for line in deny_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Deny,
+            &format!("Java/C#/Python tamper deny: {line}"),
+        );
+    }
+
+    // Java trailing boundary safety
+    for safe in ["@DisabledButton", "@IgnoreCase"] {
+        assert_decision(
+            &check_test_tampering(Some(""), safe, &engine),
+            DecisionKind::Allow,
+            &format!("Java annotation boundary allow: {safe}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn h7b_js_go_whitespace_comments_and_false_positive_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        "fit/* */('x', () => {})",
+        "xit/* */('x', () => {})",
+        "xtest/* */('x', () => {})",
+        "this.skip/* */()",
+        "it .only('x', () => {})",
+        "test .skip('x', () => {})",
+        "describe/* */.only('x', () => {})",
+        "t.Skip/* */(\"later\")",
+        "t.Skipf/* */(\"later\")",
+        "t.SkipNow/* */()",
+        "b.Skip/* */(\"later\")",
+        "t .Skip(\"later\")",
+        "t. Skip(\"later\")",
+        "fit(\"test\", () => {})",
+        "  fit('test', fn)",
+        "if (ok) fit('x', fn)",
+    ];
+    for line in deny_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Deny,
+            &format!("JS/Go comment/space tamper deny: {line}"),
+        );
+    }
+
+    let safe_cases = [
+        "caféfit(x)",
+        "caféit.only",
+        "test.skipё",
+        "def fit(self, X, y):",
+        "pub fn fit(&mut self, data: &[f64]) {",
+        "func fit(x []float64) {",
+        "function fit(a) {",
+        "async function fit(a) {",
+    ];
+    for line in safe_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Allow,
+            &format!("False-positive safety allow: {line}"),
+        );
+    }
+    Ok(())
+}
