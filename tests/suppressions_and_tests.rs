@@ -2544,3 +2544,194 @@ fn fg3_review7_f1_f2_bang_after_brace_and_dollar_jsx_tags() -> Result<(), String
     }
     Ok(())
 }
+
+#[test]
+fn fg3b_f1_f3_jsx_apostrophe_contextual_keywords() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3b-f1-f3")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        r#"import'"'; // @ts-ignore "note""#,
+        r#"const x = y as'"'; // @ts-ignore "note""#,
+        r#"type T = X extends'"' ? 1 : 0; // @ts-ignore "note""#,
+        r#"const x = y satisfies'"'; // @ts-ignore "note""#,
+        r#"declare module'"'; // @ts-ignore "note""#,
+        r#"function f(x: any): x is'"' { return true; } // @ts-ignore "note""#,
+        r#"type T = keyof'"'; // @ts-ignore "note""#,
+        r#"const o = { get'"'() { return 1; } }; // @ts-ignore "note""#,
+        // Requires contextual keyword exclusion in primary allow_jsx pass (plain fallback swallows JSX text)
+        r#"import'"'; const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        // Outside contextual keyword list: exercises fail-closed need_plain fallback on JsxApostrophe
+        r#"obj.from'"'; // @ts-ignore "note""#,
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3b F1/F3 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3b_f2_python_fstring_format_spec_eq_quote() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3b-f2")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let py = Path::new("src/app.py");
+
+    let cases = [
+        r#"eval(x) if True else f"{5:='}"  # noqa '"#,
+        r#"eval(x) if True else f'{5:="}'  # noqa ""#,
+        r#"eval(x) if True else f"{5:='}"  # nosec '"#,
+        r#"x = f"{(a := 1):'<5}"  # noqa '"#,
+    ];
+    for line in cases {
+        assert_decision(
+            &check_suppressions(py, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3b F2 Python f-string deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3b_f4_f5_jsx_open_after_comment_and_attr_backslash() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3b-f4-f5")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let tsx = Path::new("src/app.tsx");
+
+    let f4_cases = [
+        "const el = /* ok */ <p>'90s {/* eslint-disable */} '00s</p>;",
+        "return /* ok */ <p>'90s {/* eslint-disable */} '00s</p>;",
+        "const el = /* ok */ <p>Rate: /sec {/* eslint-disable */} /min</p>;",
+    ];
+    for line in f4_cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3b F4 JSX open after comment deny: {line}"),
+        );
+    }
+
+    let f5_cases = [
+        r#"const el = <Comp a="\" /* eslint-disable */ b="x" />;"#,
+        r"const el = <Comp a='\' /* eslint-disable */ b='x' />;",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in f5_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!(
+                    "Gate3b F5 JSX attr backslash deny ({}): {line}",
+                    path.display()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3b_f6_f7_multi_ambiguous_brace_and_unicode_ident() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3b-f6-f7")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        // F6: opposite-role ambiguous braces on one line (with trailing `/` so regex would swallow comment)
+        r#"class C {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"switch (x) {} /"/.test(s); const C = class {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"with (x) {} /"/.test(s); const C = class {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"try {} catch (e) {} /"/.test(s); const C = class {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"label: {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        // F6 inside template-literal `${ ... }` interpolation
+        r#"const s = `${class C {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2}`;"#,
+        // F7: Unicode identifiers ending with JS keywords
+        "const x = caféreturn / 2; /* eslint-disable */",
+        r#"const x = caféif(a) / 2 + "a/b"; /* eslint-disable */ const s = "x";"#,
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.js")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3b F6/F7 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    // F6 inside JSX attribute expression `{ ... }`
+    let jsx_brace_case = r#"const el = <Comp x={() => { class C {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2; }} />;"#;
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        assert_decision(
+            &check_suppressions(path, Some(""), jsx_brace_case, ctx, &engine),
+            DecisionKind::Deny,
+            &format!(
+                "Gate3b F6 JSX brace expr deny ({}): {jsx_brace_case}",
+                path.display()
+            ),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3b_f8_non_rust_hash_block_comment_no_false_positive() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3b-f8")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let sh = Path::new("script.sh");
+    let py = Path::new("app.py");
+    let rs = Path::new("src/lib.rs");
+
+    for (path, snippet) in [
+        (sh, "# /*/tmp cleanup\n"),
+        (py, "# /*/tmp cleanup\n"),
+        (sh, "# /* glob pattern\n"),
+    ] {
+        assert_decision(
+            &check_suppressions(path, Some(""), snippet, ctx, &engine),
+            DecisionKind::Allow,
+            &format!(
+                "Gate3b F8 suppression allow ({}): {snippet}",
+                path.display()
+            ),
+        );
+        assert_decision(
+            &check_test_tampering(Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Gate3b F8 tamper allow ({}): {snippet}", path.display()),
+        );
+    }
+
+    let blank35 = format!("#\n{}", "\n".repeat(35));
+    assert_decision(
+        &check_suppressions(sh, Some(""), &blank35, ctx, &engine),
+        DecisionKind::Allow,
+        "Gate3b F8 # + 35 blank lines without [ allow",
+    );
+
+    let pad32 = "\n".repeat(32);
+    let deny_cases = [
+        "#\n/* block comment */\n[allow(unsafe_code)]\n".to_owned(),
+        format!("#\n{pad32}[allow(unsafe_code)]\n"),
+        "#\n/* unclosed comment\n[allow(unsafe_code)]\n".to_owned(),
+    ];
+    for snippet in &deny_cases {
+        assert_decision(
+            &check_suppressions(rs, Some(""), snippet, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3b F8 Rust multiline attr still deny: {snippet}"),
+        );
+    }
+    Ok(())
+}

@@ -262,6 +262,7 @@ pub(crate) fn extract_added_multiline_rust_attrs(
 
 fn collect_multiline_rust_attrs(text: &str) -> Vec<MultilineRustAttr> {
     let lines: Vec<&str> = text.lines().collect();
+    let last_open_bracket_line = lines.iter().rposition(|l| l.contains('['));
     let mut out = Vec::new();
 
     for (start_line, line) in lines.iter().enumerate() {
@@ -280,7 +281,7 @@ fn collect_multiline_rust_attrs(text: &str) -> Vec<MultilineRustAttr> {
                 continue;
             }
             if bytes[i] == b'#' {
-                match find_multiline_attr_open(&lines, start_line, i) {
+                match find_multiline_attr_open(&lines, start_line, i, last_open_bracket_line) {
                     AttrOpen::Found {
                         line: open_line,
                         col: open_col,
@@ -331,7 +332,12 @@ enum AttrOpen {
     },
 }
 
-fn find_multiline_attr_open(lines: &[&str], start_line: usize, hash_col: usize) -> AttrOpen {
+fn find_multiline_attr_open(
+    lines: &[&str],
+    start_line: usize,
+    hash_col: usize,
+    last_open_bracket_line: Option<usize>,
+) -> AttrOpen {
     let max_end = (start_line + MAX_MULTILINE_RUST_ATTR_LINES).min(lines.len());
     let mut block_comment_depth: usize = 0;
     let mut is_inner = false;
@@ -371,7 +377,11 @@ fn find_multiline_attr_open(lines: &[&str], start_line: usize, hash_col: usize) 
             return AttrOpen::None;
         }
     }
-    if start_line + MAX_MULTILINE_RUST_ATTR_LINES < lines.len() || block_comment_depth > 0 {
+    let has_later_bracket = lines[start_line][hash_col + 1..].contains('[')
+        || last_open_bracket_line.is_some_and(|l| l > start_line);
+    if (start_line + MAX_MULTILINE_RUST_ATTR_LINES < lines.len() || block_comment_depth > 0)
+        && has_later_bracket
+    {
         AttrOpen::Truncated { is_inner }
     } else {
         AttrOpen::None

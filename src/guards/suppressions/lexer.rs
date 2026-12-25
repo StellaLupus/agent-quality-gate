@@ -34,7 +34,7 @@ enum BangKind {
 
 /// Tracks JS/TS control parentheses, brace kinds, `++`/`--`, dot-qualified identifiers,
 /// and last significant token end for forward-accurate regex-start disambiguation.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct JsParenTracker {
     paren_stack: Vec<bool>,
     brace_stack: Vec<BraceKind>,
@@ -55,8 +55,9 @@ impl JsParenTracker {
             return;
         }
         let prev_end = self.last_sig_end.unwrap_or(0);
-        if is_js_ident_byte(b) {
-            let continuing_ident = prev_end == idx && idx > 0 && is_js_ident_byte(bytes[idx - 1]);
+        if is_js_ident_or_non_ascii(b) {
+            let continuing_ident =
+                prev_end == idx && idx > 0 && is_js_ident_or_non_ascii(bytes[idx - 1]);
             if !continuing_ident {
                 self.current_word_after_dot = prev_end > 0 && bytes[prev_end - 1] == b'.';
             }
@@ -131,6 +132,14 @@ impl JsParenTracker {
         self.last_close_brace
             .and_then(|(b_idx, kind)| (b_idx == idx).then_some(kind))
     }
+}
+
+/// Result of attempting to skip a non-template JS/TS/JSX literal at an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum JsLiteralSkip {
+    Skipped { next: usize, after_brace: bool },
+    JsxApostrophe,
+    None,
 }
 
 /// Options controlling JS/TS/JSX literal scanning behavior.
@@ -522,11 +531,7 @@ fn skip_python_fstring_expr(bytes: &[u8], start: usize, depth: usize) -> Option<
                     return Some(i + 1);
                 }
             }
-            b':' if brace_depth == 1
-                && paren_depth == 0
-                && bracket_depth == 0
-                && bytes.get(i + 1) != Some(&b'=') =>
-            {
+            b':' if brace_depth == 1 && paren_depth == 0 && bracket_depth == 0 => {
                 in_format_spec = true;
             }
             _ => {}
@@ -544,34 +549,49 @@ fn skip_js_literal(bytes: &[u8], idx: usize, b: u8, allow_jsx: bool) -> Option<u
         allow_jsx,
         regex_after_brace: true,
     };
-    skip_js_non_template_literal_with_state(bytes, idx, b, None, opts).map(|(next, _)| next)
+    match skip_js_non_template_literal_with_state(bytes, idx, b, None, opts) {
+        JsLiteralSkip::Skipped { next, .. } => Some(next),
+        JsLiteralSkip::JsxApostrophe | JsLiteralSkip::None => None,
+    }
 }
 
-/// Skips a JS string or regex literal at `idx`. Returns `(next_idx, regex_after_brace_hit)`.
+/// Skips a JS string or regex literal at `idx`.
 pub(super) fn skip_js_non_template_literal_with_state(
     bytes: &[u8],
     idx: usize,
     b: u8,
     state: Option<&JsParenTracker>,
     opts: JsLiteralOpts,
-) -> Option<(usize, bool)> {
+) -> JsLiteralSkip {
     if b == b'"' {
-        return skip_quoted_escaped(bytes, idx, b'"').map(|next| (next, false));
+        return skip_quoted_escaped(bytes, idx, b'"').map_or(JsLiteralSkip::None, |next| {
+            JsLiteralSkip::Skipped {
+                next,
+                after_brace: false,
+            }
+        });
     }
     if b == b'\'' {
         if opts.allow_jsx && is_jsx_apostrophe(bytes, idx) {
-            return None;
+            return JsLiteralSkip::JsxApostrophe;
         }
-        return skip_quoted_escaped(bytes, idx, b'\'').map(|next| (next, false));
+        return skip_quoted_escaped(bytes, idx, b'\'').map_or(JsLiteralSkip::None, |next| {
+            JsLiteralSkip::Skipped {
+                next,
+                after_brace: false,
+            }
+        });
     }
     if b == b'/' && !matches!(bytes.get(idx + 1), Some(b'/' | b'*')) {
         let (is_regex, after_brace) =
             classify_js_regex_start(bytes, idx, state, opts.regex_after_brace);
         if is_regex {
-            return skip_js_regex_literal(bytes, idx).map(|next| (next, after_brace));
+            return skip_js_regex_literal(bytes, idx).map_or(JsLiteralSkip::None, |next| {
+                JsLiteralSkip::Skipped { next, after_brace }
+            });
         }
     }
-    None
+    JsLiteralSkip::None
 }
 
 fn is_jsx_apostrophe(bytes: &[u8], idx: usize) -> bool {
@@ -583,7 +603,24 @@ fn is_jsx_apostrophe(bytes: &[u8], idx: usize) -> bool {
     }
     if prev_ch.is_ascii()
         && (is_preceding_js_expr_keyword(bytes, idx)
-            || matches!(preceding_js_word(bytes, idx), Some(b"from" | b"of")))
+            || matches!(
+                preceding_js_word(bytes, idx),
+                Some(
+                    b"from"
+                        | b"of"
+                        | b"import"
+                        | b"as"
+                        | b"extends"
+                        | b"satisfies"
+                        | b"module"
+                        | b"is"
+                        | b"keyof"
+                        | b"get"
+                        | b"set"
+                        | b"async"
+                        | b"static"
+                )
+            ))
     {
         return false;
     }
@@ -837,11 +874,18 @@ fn is_preceding_js_control_keyword(bytes: &[u8], prev_end: usize) -> bool {
     let Some(word) = preceding_js_word(bytes, prev_end) else {
         return false;
     };
-    matches!(word, b"if" | b"while" | b"for")
+    matches!(
+        word,
+        b"if" | b"while" | b"for" | b"switch" | b"with" | b"catch"
+    )
 }
 
 const fn is_js_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
+}
+
+const fn is_js_ident_or_non_ascii(b: u8) -> bool {
+    is_js_ident_byte(b) || b >= 0x80
 }
 
 fn preceding_js_word(bytes: &[u8], end: usize) -> Option<&[u8]> {
@@ -852,6 +896,9 @@ fn preceding_js_word(bytes: &[u8], end: usize) -> Option<&[u8]> {
     let mut word_start = end - 1;
     while word_start > 0 && is_js_ident_byte(bytes[word_start - 1]) {
         word_start -= 1;
+    }
+    if prev_utf8_char(bytes, word_start).is_some_and(char::is_alphanumeric) {
+        return None;
     }
     let before_word = skip_ws_back(bytes, word_start);
     if before_word > 0 && bytes[before_word - 1] == b'.' {
@@ -1147,7 +1194,7 @@ fn skip_quoted_escaped(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
     None
 }
 
-fn skip_until_byte(bytes: &[u8], mut i: usize, target: u8) -> Option<usize> {
+pub(super) fn skip_until_byte(bytes: &[u8], mut i: usize, target: u8) -> Option<usize> {
     while i < bytes.len() {
         if bytes[i] == target {
             return Some(i + 1);
