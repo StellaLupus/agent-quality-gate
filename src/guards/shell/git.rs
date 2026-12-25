@@ -11,6 +11,13 @@ use super::interpreters::{PipedPayload, extract_piped_payload};
 use super::words::EvaluatedWord;
 use super::{EvalState, HeredocInput, PipeInput};
 
+struct GitCtx<'a> {
+    cwd: &'a Path,
+    cwd_unknown: bool,
+    state: &'a EvalState<'a>,
+    engine: &'a PolicyEngine,
+}
+
 /// Evaluates a `git` invocation with all global flags and subcommands.
 pub(super) fn check_git_command(
     args: &[EvaluatedWord],
@@ -45,18 +52,56 @@ pub(super) fn check_git_command(
         return Decision::allow();
     };
     let sub_args = &args[idx + 1..];
+    let gctx = GitCtx {
+        cwd: &git_cwd,
+        cwd_unknown: git_cwd_unknown,
+        state,
+        engine,
+    };
 
     match subcmd.literal.as_str() {
         "commit" => check_git_commit(sub_args, heredocs, pipe, engine),
-        "config" => check_git_config(sub_args),
+        "config" => check_git_config(sub_args, &gctx),
         "update-index" => check_git_update_index(sub_args),
-        "apply" => check_git_apply(sub_args, heredocs, &git_cwd, git_cwd_unknown, state, engine),
+        "apply" => check_git_apply(sub_args, heredocs, pipe, &gctx),
         "reset" => check_git_reset(sub_args, engine),
         "clean" => check_git_clean(sub_args, engine),
-        "restore" => check_git_restore(sub_args, &git_cwd, git_cwd_unknown, state, engine),
-        "checkout" => check_git_checkout(sub_args, &git_cwd, git_cwd_unknown, state, engine),
+        "restore" => check_git_restore(sub_args, heredocs, pipe, &gctx),
+        "checkout" => check_git_checkout(sub_args, heredocs, pipe, &gctx),
+        "rm" => check_git_rm(sub_args, heredocs, pipe, &gctx),
+        "mv" => check_git_mv(sub_args, &gctx),
+        "push" => check_git_hook_subcmd("push", sub_args, true, false, engine),
+        "merge" => check_git_hook_subcmd("merge", sub_args, true, true, engine),
+        "rebase" => check_git_hook_subcmd("rebase", sub_args, false, false, engine),
+        "cherry-pick" => check_git_hook_subcmd("cherry-pick", sub_args, false, false, engine),
+        "am" => check_git_hook_subcmd("am", sub_args, false, false, engine),
         _ => Decision::allow(),
     }
+}
+
+fn level2_if_active(engine: &PolicyEngine, reason: impl Into<String>) -> Decision {
+    if engine.is_level2_active() {
+        engine.level2_decision(reason)
+    } else {
+        Decision::allow()
+    }
+}
+
+fn is_git_long_flag(s: &str, full: &str, min_len: usize) -> bool {
+    s.len() >= min_len && full.starts_with(s)
+}
+
+fn split_git_long_flag_eq<'a>(s: &'a str, full: &str, min_len: usize) -> Option<&'a str> {
+    let (flag, val) = s.split_once('=')?;
+    if is_git_long_flag(flag, full, min_len) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn is_stdin_path(path: &str) -> bool {
+    matches!(path, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
 }
 
 fn parse_git_global_flag(
@@ -79,25 +124,18 @@ fn parse_git_global_flag(
         apply_dir_change(dir, arg.has_dynamic, git_cwd, git_cwd_unknown);
         return Decision::allow();
     }
-    if s == "-c" {
+    if s == "-c" || s == "--config-env" {
         *idx += 1;
         if let Some(kv) = args.get(*idx) {
-            return check_git_config_kv(&kv.literal);
+            return check_git_config_kv(&kv.literal, kv.has_dynamic);
         }
         return Decision::allow();
     }
-    if let Some(kv) = s.strip_prefix("-c") {
-        return check_git_config_kv(kv);
-    }
-    if s == "--config-env" {
-        *idx += 1;
-        if let Some(kv) = args.get(*idx) {
-            return check_git_config_kv(&kv.literal);
-        }
-        return Decision::allow();
-    }
-    if let Some(kv) = s.strip_prefix("--config-env=") {
-        return check_git_config_kv(kv);
+    if let Some(kv) = s
+        .strip_prefix("-c")
+        .or_else(|| s.strip_prefix("--config-env="))
+    {
+        return check_git_config_kv(kv, arg.has_dynamic);
     }
     if is_forbidden_git_global_flag(s) {
         return Decision::deny(format!(
@@ -131,10 +169,34 @@ fn is_forbidden_git_global_flag(s: &str) -> bool {
         || s.starts_with("--exec-path=")
 }
 
-fn check_git_config_kv(kv: &str) -> Decision {
+fn is_forbidden_git_config_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "core.hookspath"
+            | "core.worktree"
+            | "core.fsmonitor"
+            | "core.sshcommand"
+            | "core.pager"
+            | "core.editor"
+            | "core.attributesfile"
+            | "diff.external"
+            | "clean.requireforce"
+            | "include.path"
+    ) || (lower.starts_with("includeif.")
+        && lower
+            .rsplit_once('.')
+            .is_some_and(|(_, suffix)| suffix == "path"))
+        || lower.starts_with("alias.")
+}
+
+fn check_git_config_kv(kv: &str, has_dynamic: bool) -> Decision {
+    if has_dynamic {
+        return Decision::deny("dynamic git config override is denied (Level 1)");
+    }
     let key = kv.split_once('=').map_or(kv, |(k, _)| k).trim();
-    if key.eq_ignore_ascii_case("core.hookspath") {
-        Decision::deny("overriding git core.hooksPath is denied (Level 1)")
+    if is_forbidden_git_config_key(key) {
+        Decision::deny(format!("overriding git config '{key}' is denied (Level 1)"))
     } else {
         Decision::allow()
     }
@@ -159,41 +221,16 @@ fn check_git_commit(
         if is_no_verify_flag(s) {
             return Decision::deny("git commit --no-verify is denied (Level 1)");
         }
-        if s == "--amend" {
-            has_amend = true;
-        } else if s == "--no-edit" {
-            has_no_edit = true;
-        } else if let Some(msg) = s.strip_prefix("--message=") {
-            verdict = strictest(
-                verdict,
-                check_commit_message(msg, args[idx].has_dynamic, engine),
-            );
-        } else if s == "--message" {
-            idx += 1;
-            if let Some(msg) = args.get(idx) {
-                verdict = strictest(
-                    verdict,
-                    check_commit_message(&msg.literal, msg.has_dynamic, engine),
-                );
-            }
-        } else if let Some(file) = s.strip_prefix("--file=") {
-            verdict = strictest(verdict, check_commit_file_arg(file, heredocs, pipe, engine));
-        } else if s == "--file" {
-            idx += 1;
-            let file = args.get(idx).map_or("", |w| w.literal.as_str());
-            verdict = strictest(verdict, check_commit_file_arg(file, heredocs, pipe, engine));
-        } else if is_non_static_commit_long_flag(s) {
-            verdict = strictest(
-                verdict,
-                engine.level2_decision(format!(
-                    "non-static git commit message source '{s}' requires approval"
-                )),
-            );
-        } else if s.starts_with('-') && !s.starts_with("--") {
-            let short_verdict = check_commit_short_flags(args, &mut idx, heredocs, pipe, engine);
-            verdict = strictest(verdict, short_verdict);
-        }
-
+        let step = check_commit_arg(
+            args,
+            &mut idx,
+            heredocs,
+            pipe,
+            engine,
+            &mut has_amend,
+            &mut has_no_edit,
+        );
+        verdict = strictest(verdict, step);
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
         }
@@ -203,21 +240,87 @@ fn check_git_commit(
     if has_amend && has_no_edit {
         verdict = strictest(
             verdict,
-            engine.level2_decision("git commit --amend --no-edit requires approval"),
+            level2_if_active(engine, "git commit --amend --no-edit requires approval"),
         );
     }
     verdict
 }
 
-fn is_no_verify_flag(s: &str) -> bool {
-    s.len() >= 6 && "--no-verify".starts_with(s)
+fn check_commit_arg(
+    args: &[EvaluatedWord],
+    idx: &mut usize,
+    heredocs: &[HeredocInput],
+    pipe: &PipeInput,
+    engine: &PolicyEngine,
+    has_amend: &mut bool,
+    has_no_edit: &mut bool,
+) -> Decision {
+    let s = args[*idx].literal.as_str();
+    if is_git_long_flag(s, "--amend", 4) {
+        *has_amend = true;
+        return Decision::allow();
+    }
+    if is_git_long_flag(s, "--no-edit", 6) {
+        *has_no_edit = true;
+        return Decision::allow();
+    }
+    if let Some(msg) = split_git_long_flag_eq(s, "--message", 6)
+        .or_else(|| split_git_long_flag_eq(s, "--trailer", 4))
+    {
+        return check_commit_message(msg, args[*idx].has_dynamic, engine);
+    }
+    if is_git_long_flag(s, "--message", 6) || is_git_long_flag(s, "--trailer", 4) {
+        *idx += 1;
+        if let Some(msg) = args.get(*idx) {
+            return check_commit_message(&msg.literal, msg.has_dynamic, engine);
+        }
+        return Decision::allow();
+    }
+    if let Some(file) = split_git_long_flag_eq(s, "--file", 5) {
+        return check_commit_file_arg(file, heredocs, pipe, engine);
+    }
+    if is_git_long_flag(s, "--file", 5) {
+        *idx += 1;
+        let file = args.get(*idx).map_or("", |w| w.literal.as_str());
+        return check_commit_file_arg(file, heredocs, pipe, engine);
+    }
+    if let Some(takes_next) = match_non_static_commit_long_flag(s) {
+        if takes_next {
+            *idx += 1;
+        }
+        return level2_if_active(
+            engine,
+            format!("non-static git commit message source '{s}' requires approval"),
+        );
+    }
+    if s.starts_with('-') && !s.starts_with("--") {
+        return check_commit_short_flags(args, idx, heredocs, pipe, engine);
+    }
+    Decision::allow()
 }
 
-fn is_non_static_commit_long_flag(s: &str) -> bool {
-    matches!(s, "--template" | "--reuse-message" | "--reedit-message")
-        || s.starts_with("--template=")
-        || s.starts_with("--reuse-message=")
-        || s.starts_with("--reedit-message=")
+fn is_no_verify_flag(s: &str) -> bool {
+    is_git_long_flag(s, "--no-verify", 6)
+}
+
+/// Returns `Some(true)` if the flag expects the next argv token, `Some(false)` if `flag=value`.
+fn match_non_static_commit_long_flag(s: &str) -> Option<bool> {
+    const FLAGS: &[(&str, usize)] = &[
+        ("--template", 4),
+        ("--reuse-message", 6),
+        ("--reedit-message", 6),
+        ("--fixup", 5),
+        ("--squash", 4),
+    ];
+    for &(full, min_len) in FLAGS {
+        if is_git_long_flag(s, full, min_len) {
+            return Some(true);
+        }
+        if split_git_long_flag_eq(s, full, min_len).is_some() {
+            return Some(false);
+        }
+    }
+    None
 }
 
 fn check_commit_short_flags(
@@ -256,9 +359,10 @@ fn check_commit_short_flags(
                 if rest.is_empty() {
                     *idx += 1;
                 }
-                return engine.level2_decision(format!(
-                    "non-static git commit message flag '-{ch}' requires approval"
-                ));
+                return level2_if_active(
+                    engine,
+                    format!("non-static git commit message flag '-{ch}' requires approval"),
+                );
             }
             _ => {}
         }
@@ -272,7 +376,7 @@ fn check_commit_message(msg: &str, has_dynamic: bool, engine: &PolicyEngine) -> 
         return ci_check;
     }
     if has_dynamic {
-        return engine.level2_decision("dynamic git commit message requires approval");
+        return level2_if_active(engine, "dynamic git commit message requires approval");
     }
     Decision::allow()
 }
@@ -283,7 +387,7 @@ fn check_commit_file_arg(
     pipe: &PipeInput,
     engine: &PolicyEngine,
 ) -> Decision {
-    if file == "-" || file == "/dev/stdin" {
+    if is_stdin_path(file) {
         for doc in heredocs {
             let d = check_ci_skip_message(&doc.literal, engine);
             if d.kind() == DecisionKind::Deny {
@@ -291,34 +395,33 @@ fn check_commit_file_arg(
             }
         }
         if heredocs.iter().any(|doc| doc.has_dynamic) {
-            return engine.level2_decision(
+            return level2_if_active(
+                engine,
                 "git commit -F - with dynamic heredoc/here-string requires approval",
             );
         }
-        match extract_piped_payload(pipe) {
-            PipedPayload::Static(msg) => {
-                let d = check_ci_skip_message(&msg, engine);
-                if d.kind() == DecisionKind::Deny {
-                    return d;
-                }
-                return Decision::allow();
-            }
-            PipedPayload::Opaque => {
-                return engine
-                    .level2_decision("git commit -F - with dynamic stdin requires approval");
-            }
+        return match extract_piped_payload(pipe) {
+            PipedPayload::Static(msg) => check_ci_skip_message(&msg, engine),
+            PipedPayload::Opaque => level2_if_active(
+                engine,
+                "git commit -F - with dynamic stdin requires approval",
+            ),
             PipedPayload::None => {
                 if heredocs.is_empty() {
-                    return engine
-                        .level2_decision("git commit -F - with dynamic stdin requires approval");
+                    level2_if_active(
+                        engine,
+                        "git commit -F - with dynamic stdin requires approval",
+                    )
+                } else {
+                    Decision::allow()
                 }
-                return Decision::allow();
             }
-        }
+        };
     }
-    engine.level2_decision(format!(
-        "non-static git commit message file '{file}' requires approval"
-    ))
+    level2_if_active(
+        engine,
+        format!("non-static git commit message file '{file}' requires approval"),
+    )
 }
 
 fn check_ci_skip_message(msg: &str, engine: &PolicyEngine) -> Decision {
@@ -333,27 +436,206 @@ fn check_ci_skip_message(msg: &str, engine: &PolicyEngine) -> Decision {
     Decision::allow()
 }
 
-fn check_git_config(args: &[EvaluatedWord]) -> Decision {
-    for arg in args {
-        if arg.literal.eq_ignore_ascii_case("core.hookspath") {
-            return Decision::deny(
-                "modifying git core.hooksPath via git config is denied (Level 1)",
+fn check_git_config(args: &[EvaluatedWord], gctx: &GitCtx<'_>) -> Decision {
+    let mut verdict = Decision::allow();
+    let mut after_dash = false;
+    let mut pos_idx = 0usize;
+    let mut first_is_subcmd = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        let arg = &args[idx];
+        let s = arg.literal.as_str();
+        if !after_dash && s == "--" {
+            after_dash = true;
+            idx += 1;
+            continue;
+        }
+        if !after_dash && s.starts_with('-') {
+            let flag_d = check_git_config_flag(args, &mut idx, gctx);
+            verdict = strictest(verdict, flag_d);
+            if verdict.kind() == DecisionKind::Deny {
+                return verdict;
+            }
+            idx += 1;
+            continue;
+        }
+        let pos_d = check_git_config_positional(arg, pos_idx, &mut first_is_subcmd);
+        verdict = strictest(verdict, pos_d);
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+        pos_idx += 1;
+        idx += 1;
+    }
+    verdict
+}
+
+fn check_git_config_flag(args: &[EvaluatedWord], idx: &mut usize, gctx: &GitCtx<'_>) -> Decision {
+    let s = args[*idx].literal.as_str();
+    if is_git_long_flag(s, "--rename-section", 10) {
+        return Decision::deny("git config --rename-section is denied (Level 1)");
+    }
+    if s == "-f" || is_git_long_flag(s, "--file", 5) {
+        *idx += 1;
+        if let Some(target) = args.get(*idx) {
+            return check_shell_path_target(
+                &target.literal,
+                PathOp::Write,
+                false,
+                gctx.cwd,
+                gctx.cwd_unknown,
+                gctx.state.ctx,
+                gctx.engine,
             );
         }
+        return Decision::allow();
+    }
+    if let Some(path) = s
+        .strip_prefix("-f")
+        .filter(|p| !p.is_empty())
+        .or_else(|| split_git_long_flag_eq(s, "--file", 5))
+    {
+        return check_shell_path_target(
+            path,
+            PathOp::Write,
+            false,
+            gctx.cwd,
+            gctx.cwd_unknown,
+            gctx.state.ctx,
+            gctx.engine,
+        );
+    }
+    if matches!(
+        s,
+        "--blob" | "--type" | "--default" | "--value" | "--comment"
+    ) {
+        *idx += 1;
+    }
+    Decision::allow()
+}
+
+fn check_git_config_positional(
+    arg: &EvaluatedWord,
+    pos_idx: usize,
+    first_is_subcmd: &mut bool,
+) -> Decision {
+    let s = arg.literal.as_str();
+    if pos_idx == 0 && s == "rename-section" {
+        return Decision::deny("git config rename-section is denied (Level 1)");
+    }
+    if pos_idx == 0
+        && matches!(
+            s,
+            "set" | "unset" | "get" | "list" | "edit" | "remove-section"
+        )
+    {
+        *first_is_subcmd = true;
+        return Decision::allow();
+    }
+    if is_forbidden_git_config_key(s) {
+        return Decision::deny(format!(
+            "modifying git config '{s}' via git config is denied (Level 1)"
+        ));
+    }
+    let is_key_pos = (pos_idx == 0 && !*first_is_subcmd) || (pos_idx == 1 && *first_is_subcmd);
+    if is_key_pos && arg.has_dynamic {
+        return Decision::deny("modifying dynamic git config key is denied (Level 1)");
     }
     Decision::allow()
 }
 
 fn check_git_update_index(args: &[EvaluatedWord]) -> Decision {
     for arg in args {
-        if matches!(
-            arg.literal.as_str(),
-            "--skip-worktree" | "--assume-unchanged"
-        ) {
-            return Decision::deny(format!(
-                "git update-index '{}' is denied (Level 1)",
-                arg.literal
-            ));
+        let s = arg.literal.as_str();
+        if s == "--" {
+            break;
+        }
+        if is_git_long_flag(s, "--skip-worktree", 8)
+            || is_git_long_flag(s, "--assume-unchanged", 10)
+        {
+            return Decision::deny(format!("git update-index '{s}' is denied (Level 1)"));
+        }
+    }
+    Decision::allow()
+}
+
+fn check_git_hook_subcmd(
+    subcmd: &str,
+    args: &[EvaluatedWord],
+    allow_short_n: bool,
+    check_merge_msg: bool,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut verdict = Decision::allow();
+    let mut idx = 0;
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if s == "--" {
+            break;
+        }
+        if is_no_verify_flag(s) {
+            return Decision::deny(format!("git {subcmd} --no-verify is denied (Level 1)"));
+        }
+        if check_merge_msg {
+            if let Some(msg) = split_git_long_flag_eq(s, "--message", 6) {
+                verdict = strictest(
+                    verdict,
+                    check_commit_message(msg, args[idx].has_dynamic, engine),
+                );
+            } else if is_git_long_flag(s, "--message", 6) {
+                idx += 1;
+                if let Some(msg) = args.get(idx) {
+                    verdict = strictest(
+                        verdict,
+                        check_commit_message(&msg.literal, msg.has_dynamic, engine),
+                    );
+                }
+            }
+        }
+        if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
+            let short_d = check_hook_subcmd_short(
+                subcmd,
+                args,
+                &mut idx,
+                allow_short_n,
+                check_merge_msg,
+                engine,
+            );
+            verdict = strictest(verdict, short_d);
+        }
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+        idx += 1;
+    }
+    verdict
+}
+
+fn check_hook_subcmd_short(
+    subcmd: &str,
+    args: &[EvaluatedWord],
+    idx: &mut usize,
+    allow_short_n: bool,
+    check_merge_msg: bool,
+    engine: &PolicyEngine,
+) -> Decision {
+    let cluster = &args[*idx].literal[1..];
+    let cluster_dynamic = args[*idx].has_dynamic;
+    for (pos, ch) in cluster.char_indices() {
+        let rest = &cluster[pos + ch.len_utf8()..];
+        if ch == 'n' && allow_short_n {
+            return Decision::deny(format!("git {subcmd} -n is denied (Level 1)"));
+        }
+        if ch == 'm' && check_merge_msg {
+            let (msg, is_dynamic) = if rest.is_empty() {
+                *idx += 1;
+                args.get(*idx)
+                    .map_or(("", false), |w| (w.literal.as_str(), w.has_dynamic))
+            } else {
+                (rest, cluster_dynamic)
+            };
+            return check_commit_message(msg, is_dynamic, engine);
         }
     }
     Decision::allow()
@@ -362,16 +644,19 @@ fn check_git_update_index(args: &[EvaluatedWord]) -> Decision {
 fn check_git_apply(
     sub_args: &[EvaluatedWord],
     heredocs: &[HeredocInput],
-    git_cwd: &Path,
-    git_cwd_unknown: bool,
-    state: &EvalState<'_>,
-    engine: &PolicyEngine,
+    pipe: &PipeInput,
+    gctx: &GitCtx<'_>,
 ) -> Decision {
-    let mut eff_cwd = git_cwd.to_path_buf();
-    let mut eff_unknown = git_cwd_unknown;
+    let mut eff_cwd = gctx.cwd.to_path_buf();
+    let mut eff_unknown = gctx.cwd_unknown;
+    let mut strip_p: usize = 1;
     let mut idx = 0;
+
     while idx < sub_args.len() {
         let s = sub_args[idx].literal.as_str();
+        if s == "--" {
+            break;
+        }
         if s == "--directory" {
             idx += 1;
             if let Some(dir) = sub_args.get(idx) {
@@ -389,17 +674,55 @@ fn check_git_apply(
                 &mut eff_cwd,
                 &mut eff_unknown,
             );
+        } else if s == "-p" {
+            idx += 1;
+            let Some(n_str) = sub_args.get(idx).map(|w| w.literal.as_str()) else {
+                return Decision::deny("git apply -p missing strip count (fail-closed)");
+            };
+            let Ok(n) = n_str.parse::<usize>() else {
+                return Decision::deny(format!(
+                    "invalid git apply -p value '{n_str}' (fail-closed)"
+                ));
+            };
+            strip_p = n;
+        } else if let Some(n_str) = s.strip_prefix("-p") {
+            let n_str = n_str.strip_prefix('=').unwrap_or(n_str);
+            let Ok(n) = n_str.parse::<usize>() else {
+                return Decision::deny(format!(
+                    "invalid git apply -p value '{n_str}' (fail-closed)"
+                ));
+            };
+            strip_p = n;
         }
         idx += 1;
     }
 
-    let mut verdict = check_patch_heredocs(heredocs, &eff_cwd, eff_unknown, state, engine);
+    let piped_static = match extract_piped_payload(pipe) {
+        PipedPayload::Static(text) => Some(text),
+        PipedPayload::None | PipedPayload::Opaque => None,
+    };
+    let mut texts: Vec<&str> = heredocs.iter().map(|d| d.literal.as_str()).collect();
+    if let Some(ref text) = piped_static {
+        texts.push(text.as_str());
+    }
+
+    let mut verdict = check_patch_texts(
+        &texts,
+        Some(strip_p),
+        &eff_cwd,
+        eff_unknown,
+        gctx.state,
+        gctx.engine,
+    );
     if verdict.kind() == DecisionKind::Deny {
         return verdict;
     }
     verdict = strictest(
         verdict,
-        engine.level2_decision("indirect mutator 'git apply' requires approval"),
+        level2_if_active(
+            gctx.engine,
+            "indirect mutator 'git apply' requires approval",
+        ),
     );
     verdict
 }
@@ -412,12 +735,29 @@ pub(super) fn check_patch_heredocs(
     state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    let texts: Vec<&str> = heredocs.iter().map(|d| d.literal.as_str()).collect();
+    check_patch_texts(&texts, None, cwd, cwd_unknown, state, engine)
+}
+
+/// Inspects patch texts (from heredocs or static pipes) for protected path targets.
+pub(super) fn check_patch_texts(
+    texts: &[&str],
+    strip_p: Option<usize>,
+    cwd: &Path,
+    cwd_unknown: bool,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
     let mut verdict = Decision::allow();
-    for doc in heredocs {
-        for line in doc.literal.lines() {
-            for candidate in extract_patch_paths(line) {
+    for text in texts {
+        for line in text.lines() {
+            let candidates = match extract_patch_paths(line, strip_p) {
+                Ok(c) => c,
+                Err(deny) => return deny,
+            };
+            for candidate in candidates {
                 let d = check_shell_path_target(
-                    candidate,
+                    &candidate,
                     PathOp::Write,
                     false,
                     cwd,
@@ -435,43 +775,183 @@ pub(super) fn check_patch_heredocs(
     verdict
 }
 
-fn extract_patch_paths(line: &str) -> Vec<&str> {
-    let mut paths = Vec::new();
+fn extract_patch_paths(line: &str, strip_p: Option<usize>) -> Result<Vec<String>, Decision> {
     if let Some(rest) = line
-        .strip_prefix("--- ")
-        .or_else(|| line.strip_prefix("+++ "))
-        .or_else(|| line.strip_prefix("rename from "))
+        .strip_prefix("rename from ")
         .or_else(|| line.strip_prefix("rename to "))
         .or_else(|| line.strip_prefix("copy from "))
         .or_else(|| line.strip_prefix("copy to "))
     {
-        let raw = rest.split('\t').next().unwrap_or(rest).trim();
-        let trimmed = raw.trim_matches('"');
-        if trimmed != "/dev/null" {
-            let cleaned = trimmed
-                .strip_prefix("a/")
-                .or_else(|| trimmed.strip_prefix("b/"))
-                .unwrap_or(trimmed);
-            if !cleaned.is_empty() {
-                paths.push(cleaned);
+        return extract_single_header_paths(rest, strip_p, true);
+    }
+    if let Some(rest) = line.strip_prefix("Index: ") {
+        return extract_single_header_paths(rest, None, false);
+    }
+    if let Some(rest) = line
+        .strip_prefix("--- ")
+        .or_else(|| line.strip_prefix("+++ "))
+        .or_else(|| line.strip_prefix("*** "))
+    {
+        return extract_single_header_paths(rest, strip_p, false);
+    }
+    if let Some(rest) = line.strip_prefix("diff --git ") {
+        let mut out = Vec::new();
+        for tok in split_diff_git_tokens(rest)? {
+            if tok != "/dev/null" {
+                out.extend(strip_patch_components(&tok, strip_p, false));
             }
         }
-    } else if let Some(rest) = line.strip_prefix("diff --git ") {
-        for tok in split_diff_git_tokens(rest) {
-            let cleaned = tok
-                .strip_prefix("a/")
-                .or_else(|| tok.strip_prefix("b/"))
-                .unwrap_or(tok);
-            if !cleaned.is_empty() {
-                paths.push(cleaned);
+        return Ok(out);
+    }
+    Ok(Vec::new())
+}
+
+fn extract_single_header_paths(
+    rest: &str,
+    strip_p: Option<usize>,
+    is_git_meta_rel: bool,
+) -> Result<Vec<String>, Decision> {
+    let trimmed_start = rest.trim_start();
+    if trimmed_start.starts_with('"') {
+        let (decoded, _) = parse_c_quoted_token(trimmed_start)?;
+        if decoded == "/dev/null" {
+            return Ok(Vec::new());
+        }
+        return Ok(strip_patch_components(&decoded, strip_p, is_git_meta_rel));
+    }
+
+    let pre_tab = rest.split('\t').next().unwrap_or(rest).trim();
+    let first_ws = pre_tab.split_whitespace().next().unwrap_or("");
+    let mut out = Vec::new();
+    for raw in [pre_tab, first_ws] {
+        if raw.is_empty() || raw == "/dev/null" {
+            continue;
+        }
+        for candidate in strip_patch_components(raw, strip_p, is_git_meta_rel) {
+            if !out.contains(&candidate) {
+                out.push(candidate);
             }
         }
     }
-    paths
+    Ok(out)
 }
 
-/// Splits `diff --git` path tokens while preserving double-quoted paths containing spaces.
-fn split_diff_git_tokens(rest: &str) -> Vec<&str> {
+fn strip_patch_components(
+    path: &str,
+    strip_p: Option<usize>,
+    is_git_meta_rel: bool,
+) -> Vec<String> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    if is_git_meta_rel {
+        return vec![path.to_owned()];
+    }
+    let is_abs = path.starts_with('/');
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let (sliced, keep_abs) = match strip_p {
+        None => {
+            if !is_abs && matches!(parts.first().copied(), Some("a" | "b")) && parts.len() > 1 {
+                (&parts[1..], false)
+            } else {
+                (&parts[..], is_abs)
+            }
+        }
+        Some(0) => (&parts[..], is_abs),
+        Some(n) => {
+            let skip = n.saturating_sub(usize::from(is_abs));
+            if parts.len() > skip {
+                (&parts[skip..], false)
+            } else {
+                (&parts[..], is_abs)
+            }
+        }
+    };
+    let joined = sliced.join("/");
+    if keep_abs {
+        vec![format!("/{joined}")]
+    } else {
+        vec![joined]
+    }
+}
+
+/// Decodes a C-quoted string starting with `"` (supporting `\\`, `\"`, standard escapes, and
+/// 3-digit octal `\NNN`). Fails closed on malformed or unsupported escape sequences.
+fn parse_c_quoted_token(s: &str) -> Result<(String, usize), Decision> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return Err(Decision::deny("expected C-quoted patch path (fail-closed)"));
+    }
+    let mut out = Vec::new();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let text = String::from_utf8(out).map_err(|_| {
+                    Decision::deny("non-UTF-8 C-quoted path in patch (fail-closed)")
+                })?;
+                return Ok((text, i + 1));
+            }
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i).ok_or_else(|| {
+                    Decision::deny("truncated escape in C-quoted patch path (fail-closed)")
+                })?;
+                let decoded = decode_c_escape(bytes, &mut i, esc)?;
+                out.push(decoded);
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    Err(Decision::deny(
+        "unterminated C-quoted path in patch (fail-closed)",
+    ))
+}
+
+fn decode_c_escape(bytes: &[u8], i: &mut usize, esc: u8) -> Result<u8, Decision> {
+    let simple = match esc {
+        b'\\' => Some(b'\\'),
+        b'"' => Some(b'"'),
+        b'n' => Some(b'\n'),
+        b't' => Some(b'\t'),
+        b'r' => Some(b'\r'),
+        b'a' => Some(0x07),
+        b'b' => Some(0x08),
+        b'f' => Some(0x0C),
+        b'v' => Some(0x0B),
+        _ => None,
+    };
+    if let Some(b) = simple {
+        *i += 1;
+        return Ok(b);
+    }
+    if (b'0'..=b'3').contains(&esc) {
+        let d1 = bytes.get(*i + 1).copied();
+        let d2 = bytes.get(*i + 2).copied();
+        if let (Some(b1 @ b'0'..=b'7'), Some(b2 @ b'0'..=b'7')) = (d1, d2) {
+            let val = (esc - b'0') * 64 + (b1 - b'0') * 8 + (b2 - b'0');
+            if val == 0 {
+                return Err(Decision::deny(
+                    "NUL byte escape in C-quoted patch path (fail-closed)",
+                ));
+            }
+            *i += 3;
+            return Ok(val);
+        }
+    }
+    Err(Decision::deny(
+        "unsupported or malformed escape in C-quoted patch path (fail-closed)",
+    ))
+}
+
+/// Splits `diff --git` path tokens while decoding C-quoted paths.
+fn split_diff_git_tokens(rest: &str) -> Result<Vec<String>, Decision> {
     let mut tokens = Vec::new();
     let bytes = rest.as_bytes();
     let mut i = 0;
@@ -484,88 +964,346 @@ fn split_diff_git_tokens(rest: &str) -> Vec<&str> {
             break;
         }
         if bytes[i] == b'"' {
-            i += 1;
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'"' {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            tokens.push(&rest[start..i]);
-            if i < bytes.len() {
-                i += 1;
-            }
+            let (decoded, consumed) = parse_c_quoted_token(&rest[i..])?;
+            tokens.push(decoded);
+            i += consumed;
         } else {
             let start = i;
             while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            tokens.push(&rest[start..i]);
+            tokens.push(rest[start..i].to_owned());
         }
     }
-    tokens
+    Ok(tokens)
 }
 
 fn check_git_reset(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
-    if args.iter().any(|a| a.literal == "--hard") {
-        engine.level2_decision("global mutator 'git reset --hard' requires approval")
-    } else {
-        Decision::allow()
-    }
-}
-
-fn check_git_clean(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
     for arg in args {
         let s = arg.literal.as_str();
-        if s == "--force"
-            || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains(['f', 'x']))
+        if s == "--" {
+            break;
+        }
+        if is_git_long_flag(s, "--hard", 4)
+            || is_git_long_flag(s, "--merge", 5)
+            || is_git_long_flag(s, "--keep", 4)
         {
-            return engine.level2_decision("global mutator 'git clean' requires approval");
+            return level2_if_active(
+                engine,
+                format!("global mutator 'git reset {s}' requires approval"),
+            );
         }
     }
     Decision::allow()
 }
 
-fn check_git_restore(
+fn check_git_clean(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
+    for arg in args {
+        let s = arg.literal.as_str();
+        if s == "--" {
+            break;
+        }
+        if is_git_long_flag(s, "--force", 4)
+            || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains(['f', 'x']))
+        {
+            return level2_if_active(engine, "global mutator 'git clean' requires approval");
+        }
+    }
+    Decision::allow()
+}
+
+fn check_git_rm(
     args: &[EvaluatedWord],
-    git_cwd: &Path,
-    git_cwd_unknown: bool,
-    state: &EvalState<'_>,
-    engine: &PolicyEngine,
+    heredocs: &[HeredocInput],
+    pipe: &PipeInput,
+    gctx: &GitCtx<'_>,
 ) -> Decision {
     let mut after_dash = false;
-    let mut skip_next = false;
     let mut verdict = Decision::allow();
-    for arg in args {
-        if skip_next {
-            skip_next = false;
-            continue;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if !after_dash {
+            if s == "--" {
+                after_dash = true;
+                idx += 1;
+                continue;
+            }
+            if let Some(d) = try_check_pathspec_from_file_flag(args, &mut idx, heredocs, pipe, gctx)
+            {
+                verdict = strictest(verdict, d);
+                if verdict.kind() == DecisionKind::Deny {
+                    return verdict;
+                }
+                idx += 1;
+                continue;
+            }
+            if s.starts_with('-') {
+                idx += 1;
+                continue;
+            }
         }
+        let d = check_pathspec_target(s, gctx);
+        verdict = strictest(verdict, d);
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+        idx += 1;
+    }
+    verdict
+}
+
+fn check_git_mv(args: &[EvaluatedWord], gctx: &GitCtx<'_>) -> Decision {
+    let mut after_dash = false;
+    let mut paths = Vec::new();
+    for arg in args {
         let s = arg.literal.as_str();
         if !after_dash {
             if s == "--" {
                 after_dash = true;
                 continue;
             }
-            if matches!(s, "-s" | "--source" | "--conflict") {
-                skip_next = true;
-                continue;
-            }
             if s.starts_with('-') {
                 continue;
             }
         }
+        paths.push(s);
+    }
+
+    let mut verdict = Decision::allow();
+    for &p in &paths {
         let d = check_shell_path_target(
-            s,
+            p,
             PathOp::DestructiveOrMove,
             false,
-            git_cwd,
-            git_cwd_unknown,
-            state.ctx,
-            engine,
+            gctx.cwd,
+            gctx.cwd_unknown,
+            gctx.state.ctx,
+            gctx.engine,
         );
+        verdict = strictest(verdict, d);
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+
+    if let Some((&dest, sources)) = paths.split_last() {
+        let dest_trimmed = dest.trim_end_matches('/');
+        for &src in sources {
+            if let Some(base) = Path::new(src).file_name().and_then(|n| n.to_str()) {
+                let moved_target = if dest_trimmed.is_empty() {
+                    format!("/{base}")
+                } else {
+                    format!("{dest_trimmed}/{base}")
+                };
+                let d = check_shell_path_target(
+                    &moved_target,
+                    PathOp::DestructiveOrMove,
+                    false,
+                    gctx.cwd,
+                    gctx.cwd_unknown,
+                    gctx.state.ctx,
+                    gctx.engine,
+                );
+                verdict = strictest(verdict, d);
+                if verdict.kind() == DecisionKind::Deny {
+                    return verdict;
+                }
+            }
+        }
+    }
+    verdict
+}
+
+fn check_git_restore(
+    args: &[EvaluatedWord],
+    heredocs: &[HeredocInput],
+    pipe: &PipeInput,
+    gctx: &GitCtx<'_>,
+) -> Decision {
+    let mut after_dash = false;
+    let mut verdict = Decision::allow();
+    let mut idx = 0;
+
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if !after_dash {
+            if s == "--" {
+                after_dash = true;
+                idx += 1;
+                continue;
+            }
+            if let Some(d) = try_check_pathspec_from_file_flag(args, &mut idx, heredocs, pipe, gctx)
+            {
+                verdict = strictest(verdict, d);
+                if verdict.kind() == DecisionKind::Deny {
+                    return verdict;
+                }
+                idx += 1;
+                continue;
+            }
+            if matches!(s, "-s" | "--source" | "--conflict") {
+                idx += 2;
+                continue;
+            }
+            if s.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+        }
+        let d = check_pathspec_target(s, gctx);
+        verdict = strictest(verdict, d);
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+        idx += 1;
+    }
+    verdict
+}
+
+fn check_git_checkout(
+    args: &[EvaluatedWord],
+    heredocs: &[HeredocInput],
+    pipe: &PipeInput,
+    gctx: &GitCtx<'_>,
+) -> Decision {
+    let mut after_dash = false;
+    let mut verdict = Decision::allow();
+    let mut idx = 0;
+
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if !after_dash {
+            if s == "--" {
+                after_dash = true;
+                idx += 1;
+                continue;
+            }
+            if let Some(d) = try_check_pathspec_from_file_flag(args, &mut idx, heredocs, pipe, gctx)
+            {
+                verdict = strictest(verdict, d);
+                if verdict.kind() == DecisionKind::Deny {
+                    return verdict;
+                }
+                idx += 1;
+                continue;
+            }
+            if matches!(s, "-b" | "-B" | "--orphan" | "--conflict") {
+                idx += 2;
+                continue;
+            }
+            if is_git_long_flag(s, "--force", 4)
+                || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains('f'))
+            {
+                verdict = strictest(
+                    verdict,
+                    level2_if_active(gctx.engine, "git checkout --force requires approval"),
+                );
+                if verdict.kind() == DecisionKind::Deny {
+                    return verdict;
+                }
+                idx += 1;
+                continue;
+            }
+            if s.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+        }
+        let d = check_pathspec_target(s, gctx);
+        verdict = strictest(verdict, d);
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+        idx += 1;
+    }
+    verdict
+}
+
+fn try_check_pathspec_from_file_flag(
+    args: &[EvaluatedWord],
+    idx: &mut usize,
+    heredocs: &[HeredocInput],
+    pipe: &PipeInput,
+    gctx: &GitCtx<'_>,
+) -> Option<Decision> {
+    let s = args[*idx].literal.as_str();
+    if let Some(file) = split_git_long_flag_eq(s, "--pathspec-from-file", 13) {
+        return Some(check_pathspec_from_file(file, heredocs, pipe, gctx));
+    }
+    if is_git_long_flag(s, "--pathspec-from-file", 13) {
+        *idx += 1;
+        let file = args.get(*idx).map_or("", |w| w.literal.as_str());
+        return Some(check_pathspec_from_file(file, heredocs, pipe, gctx));
+    }
+    None
+}
+
+fn check_pathspec_from_file(
+    file: &str,
+    heredocs: &[HeredocInput],
+    pipe: &PipeInput,
+    gctx: &GitCtx<'_>,
+) -> Decision {
+    if !is_stdin_path(file) {
+        return level2_if_active(
+            gctx.engine,
+            format!("git --pathspec-from-file '{file}' requires approval"),
+        );
+    }
+
+    let mut verdict = Decision::allow();
+    for doc in heredocs {
+        verdict = strictest(verdict, check_pathspec_lines(&doc.literal, gctx));
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+    if heredocs.iter().any(|d| d.has_dynamic) {
+        verdict = strictest(
+            verdict,
+            level2_if_active(
+                gctx.engine,
+                "git --pathspec-from-file with dynamic heredoc requires approval",
+            ),
+        );
+    }
+    match extract_piped_payload(pipe) {
+        PipedPayload::Static(text) => {
+            verdict = strictest(verdict, check_pathspec_lines(&text, gctx));
+        }
+        PipedPayload::Opaque => {
+            verdict = strictest(
+                verdict,
+                level2_if_active(
+                    gctx.engine,
+                    "git --pathspec-from-file with opaque stdin requires approval",
+                ),
+            );
+        }
+        PipedPayload::None => {
+            if heredocs.is_empty() {
+                verdict = strictest(
+                    verdict,
+                    level2_if_active(
+                        gctx.engine,
+                        "git --pathspec-from-file with opaque stdin requires approval",
+                    ),
+                );
+            }
+        }
+    }
+    verdict
+}
+
+fn check_pathspec_lines(text: &str, gctx: &GitCtx<'_>) -> Decision {
+    let mut verdict = Decision::allow();
+    for entry in text.split(['\n', '\r', '\0']) {
+        if entry.is_empty() {
+            continue;
+        }
+        let d = check_pathspec_target(entry, gctx);
         verdict = strictest(verdict, d);
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
@@ -574,31 +1312,69 @@ fn check_git_restore(
     verdict
 }
 
-fn check_git_checkout(
-    args: &[EvaluatedWord],
-    git_cwd: &Path,
-    git_cwd_unknown: bool,
-    state: &EvalState<'_>,
-    engine: &PolicyEngine,
-) -> Decision {
-    let Some(dash_pos) = args.iter().position(|a| a.literal == "--") else {
-        return Decision::allow();
-    };
-    let mut verdict = Decision::allow();
-    for arg in args.get(dash_pos + 1..).unwrap_or(&[]) {
-        let d = check_shell_path_target(
-            &arg.literal,
+fn check_pathspec_target(raw: &str, gctx: &GitCtx<'_>) -> Decision {
+    if !raw.starts_with(':') {
+        return check_shell_path_target(
+            raw,
             PathOp::DestructiveOrMove,
             false,
-            git_cwd,
-            git_cwd_unknown,
-            state.ctx,
-            engine,
+            gctx.cwd,
+            gctx.cwd_unknown,
+            gctx.state.ctx,
+            gctx.engine,
         );
-        verdict = strictest(verdict, d);
-        if verdict.kind() == DecisionKind::Deny {
-            return verdict;
+    }
+    if let Some(rest) = raw.strip_prefix(":/") {
+        let target = if rest.is_empty() { "." } else { rest };
+        return check_shell_path_target(
+            target,
+            PathOp::DestructiveOrMove,
+            false,
+            gctx.state.ctx.repo_root,
+            gctx.cwd_unknown,
+            gctx.state.ctx,
+            gctx.engine,
+        );
+    }
+    let Some(after_open) = raw.strip_prefix(":(") else {
+        return Decision::deny(format!(
+            "unsupported git pathspec magic '{raw}' is denied (fail-closed)"
+        ));
+    };
+    let Some((magic_str, path_part)) = after_open.split_once(')') else {
+        return Decision::deny(format!(
+            "malformed git pathspec magic '{raw}' is denied (fail-closed)"
+        ));
+    };
+
+    let mut is_top = false;
+    if !magic_str.is_empty() {
+        for kw in magic_str.split(',') {
+            match kw {
+                "top" => is_top = true,
+                "literal" | "icase" | "glob" => {}
+                _ => {
+                    return Decision::deny(format!(
+                        "unsupported git pathspec magic '{raw}' is denied (fail-closed)"
+                    ));
+                }
+            }
         }
     }
-    verdict
+
+    let target = if path_part.is_empty() { "." } else { path_part };
+    let eff_cwd = if is_top {
+        gctx.state.ctx.repo_root
+    } else {
+        gctx.cwd
+    };
+    check_shell_path_target(
+        target,
+        PathOp::DestructiveOrMove,
+        false,
+        eff_cwd,
+        gctx.cwd_unknown,
+        gctx.state.ctx,
+        gctx.engine,
+    )
 }

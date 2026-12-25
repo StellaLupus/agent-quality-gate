@@ -1906,3 +1906,469 @@ fn regression_pack6a_new1_new4_preparse() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn regression_pack6b_git_config_and_subcommands() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("reg-6b-git-cfg")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let level1_deny_cases = [
+        // git -c / --config-env forbidden keys & dynamic keys
+        "git -c core.worktree=/tmp commit -m ok",
+        "git -c core.fsmonitor=/tmp/evil status",
+        "git -c core.sshCommand=/tmp/evil fetch",
+        "git -c core.pager=/tmp/evil log",
+        "git -c core.editor=/tmp/evil commit",
+        "git -c core.attributesfile=/tmp/evil status",
+        "git -c diff.external=/tmp/evil diff",
+        "git -c clean.requireForce=false clean",
+        "git -c include.path=/tmp/evil status",
+        "git -c includeIf.gitdir:~/.path=/tmp/evil status",
+        "git -c alias.co='!rm .quality-gate.json' co",
+        "git -c \"$KEY=val\" status",
+        "git --config-env=core.fsmonitor=EVIL status",
+        "git --config-env \"$KEY=EVIL\" status",
+        // git config forbidden keys, dynamic keys, --rename-section, -f/--file protected target
+        "git config core.worktree /tmp",
+        "git config core.fsmonitor /tmp/evil",
+        "git config core.sshCommand /tmp/evil",
+        "git config core.pager /tmp/evil",
+        "git config core.editor /tmp/evil",
+        "git config core.attributesfile /tmp/evil",
+        "git config diff.external /tmp/evil",
+        "git config clean.requireForce false",
+        "git config include.path /tmp/evil",
+        "git config includeIf.gitdir:~/.path /tmp/evil",
+        "git config alias.evil '!id'",
+        "git config \"$KEY\" val",
+        "git config set \"$KEY\" val",
+        "git config --rename-section a b",
+        "git config --rename-s a b",
+        "git config -f .quality-gate.json a.b c",
+        "git config --file .quality-gate.json a.b c",
+        "git config --file=.quality-gate.json a.b c",
+        // git rm / git mv
+        "git rm -f .quality-gate.json",
+        "git rm -rf .agents",
+        "git mv .quality-gate.json .quality-gate.json.bak",
+        "git mv src/a.rs .agents",
+        // git push / merge / rebase / cherry-pick / am hook bypasses & merge CI skip
+        "git push --no-verify",
+        "git push --no-ver",
+        "git push -n",
+        "git merge --no-verify feat",
+        "git merge --no-ver feat",
+        "git merge -n feat",
+        r#"git merge -m "feat [skip ci]" feat"#,
+        r#"git merge --message="fix [ci skip]" feat"#,
+        r#"git merge --mess="fix [no ci]" feat"#,
+        r#"git merge -m "[skip actions]" feat"#,
+        "git rebase --no-verify main",
+        "git rebase --no-ver main",
+        "git cherry-pick --no-verify HEAD",
+        "git cherry-pick --no-ver HEAD",
+        "git am --no-verify patch.mbox",
+        "git am --no-ver patch.mbox",
+    ];
+    for cmd in level1_deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6b git interactive should deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "pack6b git global should deny: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6b_git_checkout_commit_and_apply() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("reg-6b-git-ops")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let level1_deny_cases = [
+        // git checkout without -- & git pathspec magic (top, /, unknown)
+        "git checkout .quality-gate.json",
+        "git checkout HEAD .quality-gate.json",
+        "git checkout .",
+        "git restore ':(top).quality-gate.json'",
+        "git checkout -- ':(top).quality-gate.json'",
+        "git restore ':/'.quality-gate.json",
+        "git restore ':(bogus)src/a.rs'",
+        "git checkout -- ':!src/a.rs'",
+        "cd src && git restore ':(top).quality-gate.json'",
+        // --pathspec-from-file with stdin / heredoc / pipe
+        "git restore --pathspec-from-file=- <<'EOF'\n.quality-gate.json\nEOF",
+        "echo .quality-gate.json | git restore --pathspec-from-file=-",
+        "echo .quality-gate.json | git checkout --pathspec-from-file=/dev/fd/0",
+        "echo .quality-gate.json | git checkout --pathspec-from-f=/proc/self/fd/0",
+        // git commit --trailer & parse-options prefixes & /dev/fd/0 & update-index prefixes
+        r#"git commit -m "ok" --trailer "Note: [skip ci]""#,
+        r#"git commit -m "ok" --trailer="Note: [ci skip]""#,
+        r#"git commit --mess="fix [skip ci]""#,
+        r#"git commit --mess "fix [no ci]""#,
+        "git commit --no-ver -m ok",
+        "echo '[skip ci]' | git commit -F /dev/fd/0",
+        "echo '[skip ci]' | git commit --fil=/proc/self/fd/0",
+        "git commit --fil /dev/fd/0 <<'EOF'\n[skip ci]\nEOF",
+        "git update-index --skip-w src/a.rs",
+        "git update-index --assume-u src/a.rs",
+        // git apply: piped patch, -p N, Index:, ***, C-quoted octal, space timestamp
+        "printf '%s\\n%s\\n' '--- a/.quality-gate.json' '+++ b/.quality-gate.json' | git apply",
+        "echo '--- a/.quality-gate.json' | git apply",
+        "git apply -p2 <<'EOF'\n--- x/y/.quality-gate.json\n+++ x/y/.quality-gate.json\nEOF",
+        "git apply -p 0 <<'EOF'\n--- .quality-gate.json\n+++ .quality-gate.json\nEOF",
+        "git apply <<'EOF'\nIndex: .quality-gate.json\nEOF",
+        "git apply <<'EOF'\n*** a/.quality-gate.json\nEOF",
+        "git apply <<'EOF'\n--- \"a/\\056quality-gate.json\"\n+++ \"b/\\056quality-gate.json\"\nEOF",
+        "git apply <<'EOF'\n--- \"a/\\999bad\"\nEOF",
+        "git apply <<'EOF'\n--- a/.quality-gate.json 2026-01-01\n+++ b/.quality-gate.json 2026-01-01\nEOF",
+    ];
+    for cmd in level1_deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6b git interactive should deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "pack6b git global should deny: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6b_git_level2_and_global_isolation() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("reg-6b-git-l2")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let level2_cases = [
+        "git checkout HEAD Cargo.toml",
+        "git checkout -f main",
+        "git checkout --force main",
+        "git checkout --fo main",
+        "git restore --pathspec-from-file=/tmp/paths.txt",
+        "git checkout --pathspec-from-file /tmp/paths.txt",
+        "git commit --fixup HEAD",
+        "git commit --fix=HEAD",
+        "git commit --squash HEAD",
+        "git commit --sq=HEAD",
+        "git commit --ame --no-e",
+        "git commit --te /tmp/tpl",
+        "git commit --reus HEAD",
+        "git commit --reed HEAD",
+        "git commit -F /tmp/msg.txt",
+        "git reset --ha",
+        "git reset --mer",
+        "git reset --ke",
+        "git clean --fo",
+        "git reset --hard",
+        "git clean -fd",
+        "git apply /tmp/p",
+    ];
+    for cmd in level2_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "pack6b git interactive should force_ask: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "pack6b git strict should deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "pack6b git global should allow Level 2-only command: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6b_git_safe_allows() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6b-git-ok")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let allow_cases = [
+        "git checkout main",
+        "git checkout -b feat/x",
+        "git checkout -B feat/x",
+        "git checkout --orphan docs",
+        "git cherry-pick -n HEAD",
+        "git status -sb",
+        r#"git commit -m "feat: ok""#,
+        r#"git commit -m "ok" --trailer "Signed-off-by: Dev""#,
+        r#"git config user.name "$USER""#,
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "pack6b git safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6b_globs_hardening() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("reg-6b-globs")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // Extra globs engine for testing project.protect.extra_globs
+    let env = make_env(&home);
+    let extra_json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":["custom_secret/*.cfg"]}}"#;
+    let extra_interactive =
+        PolicyEngine::from_project_json(Some(extra_json), &env).map_err(|e| e.to_string())?;
+
+    // 1. Level 1 unconditional Deny cases
+    let level1_deny_cases = [
+        // Internal /./ and /../ in globs
+        "rm .gi?/./hooks/pre-commit",
+        "rm ~/.claud?/./settings.json",
+        "sed -i 's/a/b/' scripts/lib/../check*.sh",
+        // Brace ranges {a..z} / {start..end..step} & overflow / malformed
+        "rm .quality-gate.jso{m..o}",
+        "rm .agent{r..t}/hooks.json",
+        "rm file{1..100}.txt",
+        "rm file{1..5..0}.txt",
+        // Extglob operators
+        "rm .quality-gate.@(json|yaml)",
+        "rm .quality-gate.jso?(n)",
+        "rm .quality-gate.+(json)",
+        "rm .quality-gate.!(txt)",
+        "rm .quality-gate.*(json)",
+        // Exact DP segment overlap (Level 1 paths)
+        "rm .claude/settin?s.local.json",
+        "rm .claude/settin[g]s.local.json",
+        "rm .cursor/hook?.toml",
+        "rm opencode.jso[n]c",
+        // Destructive prefix overlap for Level 1 dirs
+        "rm -rf .claud*",
+        "rm -rf ~/.claud*",
+        // Global home globs & global absolute paths
+        "rm /usr/local/bin/quality-guar?",
+        "rm -rf /usr/local/bi*",
+        // `**` in walk_glob_segments (create nested file test below too)
+    ];
+    for cmd in level1_deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6b globs interactive should deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "pack6b globs global should deny: {cmd}"
+        );
+    }
+
+    // Also test global_home_globs with absolute home path
+    let abs_home_cmd = format!("rm {}/.claud?/./settings.json", home.display());
+    assert_eq!(
+        check_shell_command(&abs_home_cmd, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "abs home glob should deny: {abs_home_cmd}"
+    );
+
+    // 2. Level 2 cases (ForceAsk in interactive, Deny in strict, Allow in global)
+    let level2_cases = [
+        "rm script?/./check.sh",
+        "rm Cargo.tom{k..m}",
+        "rm scripts/chec?.sh",
+        "rm lefthoo?.yml",
+        "rm tsconfi?.json",
+        "rm foo.m[k]",
+        "rm .eslintr?",
+        "rm -rf script*",
+        "rm -rf .githu*",
+    ];
+    for cmd in level2_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "pack6b globs interactive should force_ask: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "pack6b globs strict should deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "pack6b globs global should allow Level 2-only glob: {cmd}"
+        );
+    }
+
+    // 3. project.protect.extra_globs matching in globs.rs
+    assert_eq!(
+        check_shell_command("rm custom_secre?/app.cfg", ctx, &extra_interactive).kind(),
+        DecisionKind::ForceAsk,
+        "extra_globs should force_ask in interactive"
+    );
+
+    // 4. `**` in walk_glob_segments finding deeply nested protected file
+    fs::create_dir_all(repo.join("a").join("b")).map_err(|e| e.to_string())?;
+    fs::write(repo.join("a").join("b").join("nested.cfg"), "x").map_err(|e| e.to_string())?;
+    let deep_json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":["a/b/nested.cfg"]}}"#;
+    let deep_interactive =
+        PolicyEngine::from_project_json(Some(deep_json), &env).map_err(|e| e.to_string())?;
+    assert_eq!(
+        check_shell_command("rm **/nested.cfg", ctx, &deep_interactive).kind(),
+        DecisionKind::ForceAsk,
+        "double-star glob should walk nested directories and match protected file"
+    );
+
+    // 5. Hardlink on mixed manifest in Scope::Global must be Allow (consistent with Level 2 gating)
+    assert_eq!(
+        check_shell_command("ln Cargo.toml tmp_link", ctx, &global).kind(),
+        DecisionKind::Allow,
+        "hardlink on mixed manifest in Scope::Global should allow"
+    );
+    assert_eq!(
+        check_shell_command("ln Cargo.toml tmp_link", ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink on mixed manifest in Scope::Repo should deny"
+    );
+
+    // 6. Safe commands with globs / `..` without globs must still Allow
+    let allow_cases = [
+        "rm src/tmp*.rs",
+        "rm src/tmp{a..c}.rs",
+        "rm src/../src/tmp.rs",
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "pack6b globs safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6b_review_findings() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("reg-6b-rev")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // F1/R2, F2/R4, F3/R1, F5, F6: Level 1 denials in both interactive & global
+    let deny_cases = [
+        // F1 & R2: opencode.json* with dot suffix or wildcard extension must remain Level 1 Deny
+        "rm opencode.json.loca?",
+        "rm opencode.json.*",
+        "rm opencode.json.ba?",
+        "rm opencode.json*.json",
+        "rm *.loca?",
+        "rm *.?",
+        "rm *.[b]ak",
+        // F2 & R4: cross-case char class ranges [Z-o], [Z-z] & escaped ] in [...]
+        "rm .quality-gate.jso[Z-o]",
+        "rm .quality-gate.jso[Z-z]",
+        "rm .agents/hooks.jso[Z-o]",
+        r"rm '.quality-gate.jso[\]n]'",
+        // F3 & R1: Index:, double-slash, and leading-slash stripping in git apply
+        "git apply <<'EOF'\nIndex: .agents/hooks.json\nEOF",
+        "git apply -p1 <<'EOF'\n--- a//.agents/hooks.json\n+++ b//.agents/hooks.json\nEOF",
+        "git apply <<'EOF'\n--- /.agents/hooks.json\n+++ /.agents/hooks.json\nEOF",
+        "git apply <<'EOF'\n--- /.git/hooks/pre-commit\n+++ /.git/hooks/pre-commit\nEOF",
+        "git apply -p2 <<'EOF'\n--- /a/.agents/hooks.json\n+++ /a/.agents/hooks.json\nEOF",
+        // F5: pathspec magic :(top) / :/ must preserve cwd_unknown fail-closed
+        r#"git -C "$OTHER" restore ':(top)src/foo.rs'"#,
+        r#"cd "$OTHER" && git restore ':/src/foo.rs'"#,
+        // F6: git config --comment takes a value before the dynamic key
+        r#"git config set --comment "note" "$KEY" val"#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6b review interactive should deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "pack6b review global should deny: {cmd}"
+        );
+    }
+
+    // F3 & R1: double-slash & leading-slash Level 2 patch targets with -p1 must escalate
+    for cmd in [
+        "git apply -p1 <<'EOF'\n--- a//scripts/check.sh\n+++ b//scripts/check.sh\nEOF",
+        "git apply -p1 <<'EOF'\n--- /scripts/check.sh\n+++ /scripts/check.sh\nEOF",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "pack6b review interactive should force_ask: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "pack6b review strict should deny: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6b_review_home_and_globstar() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("reg-6b-rev-home")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // F4 & R3: paths present ONLY in global_home_globs (not project_globs)
+    let home_parent = home.parent().unwrap_or(home.as_path());
+    let wildcard_home_cmd = format!(
+        "rm -rf {}/*/.local/bin/quality-guard",
+        home_parent.display()
+    );
+    let sub_in_home = home.join("work");
+    fs::create_dir_all(&sub_in_home).map_err(|e| e.to_string())?;
+    let unnorm_cwd_cmd = format!(
+        "cd {} && cd .. && rm .loca?/bin/quality-guard",
+        sub_in_home.display()
+    );
+    for cmd in [&wildcard_home_cmd, &unnorm_cwd_cmd] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "F4/R3 interactive should deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "F4/R3 global should deny: {cmd}"
+        );
+    }
+
+    // F7: static `**` segment overlap against policy without leading `**/` (file not on disk)
+    let env = make_env(&home);
+    let extra_json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":["a/b/not_on_disk.cfg"]}}"#;
+    let extra_engine =
+        PolicyEngine::from_project_json(Some(extra_json), &env).map_err(|e| e.to_string())?;
+    assert_eq!(
+        check_shell_command("sed -i 's/a/b/' **/not_on_disk.cfg", ctx, &extra_engine).kind(),
+        DecisionKind::ForceAsk,
+        "F7 static ** overlap should force_ask even when file is absent on disk"
+    );
+    Ok(())
+}
