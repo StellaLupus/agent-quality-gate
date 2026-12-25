@@ -379,9 +379,7 @@ fn find_multiline_attr_open(
     }
     let has_later_bracket = lines[start_line][hash_col + 1..].contains('[')
         || last_open_bracket_line.is_some_and(|l| l > start_line);
-    if (start_line + MAX_MULTILINE_RUST_ATTR_LINES < lines.len() || block_comment_depth > 0)
-        && has_later_bracket
-    {
+    if max_end < lines.len() && has_later_bracket {
         AttrOpen::Truncated { is_inner }
     } else {
         AttrOpen::None

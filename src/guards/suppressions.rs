@@ -17,7 +17,7 @@ use crate::{Decision, DecisionKind};
 
 use comments::scan_comment_directives;
 use justification::has_substantive_justification;
-use lexer::lexer_mode_for_path;
+use lexer::{LexerMode, lexer_mode_for_path};
 pub(crate) use rust_attrs::{extract_added_multiline_rust_attrs, rust_attr_head_name};
 use rust_attrs::{scan_multiline_rust_attribute, scan_rust_attributes};
 
@@ -92,16 +92,18 @@ pub fn check_suppressions(
         }
     }
 
-    for multiline_attr in extract_added_multiline_rust_attrs(before_text, after) {
-        let directives = scan_multiline_rust_attribute(&multiline_attr, rules);
-        if let Some(deny) = apply_directives(
-            directives,
-            rules,
-            engine,
-            &mut security_verdict,
-            &mut scoped_directives,
-        ) {
-            return deny;
+    if matches!(lexer_mode, LexerMode::Rust | LexerMode::Generic) {
+        for multiline_attr in extract_added_multiline_rust_attrs(before_text, after) {
+            let directives = scan_multiline_rust_attribute(&multiline_attr, rules);
+            if let Some(deny) = apply_directives(
+                directives,
+                rules,
+                engine,
+                &mut security_verdict,
+                &mut scoped_directives,
+            ) {
+                return deny;
+            }
         }
     }
 

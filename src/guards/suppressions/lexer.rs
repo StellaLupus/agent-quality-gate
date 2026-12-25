@@ -55,13 +55,23 @@ impl JsParenTracker {
             return;
         }
         let prev_end = self.last_sig_end.unwrap_or(0);
-        if is_js_ident_or_non_ascii(b) {
-            let continuing_ident =
-                prev_end == idx && idx > 0 && is_js_ident_or_non_ascii(bytes[idx - 1]);
-            if !continuing_ident {
-                self.current_word_after_dot = prev_end > 0 && bytes[prev_end - 1] == b'.';
+        if b >= 0x80 {
+            if b >= 0xC0 {
+                let end = (idx + utf8_char_width(b)).min(bytes.len());
+                let is_ws = std::str::from_utf8(&bytes[idx..end])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                    .is_some_and(|ch| ch.is_whitespace() || ch == '\u{FEFF}');
+                if !is_ws {
+                    self.observe_ident_byte(bytes, idx, prev_end);
+                }
+            } else if self.last_sig_end == Some(idx) {
+                self.last_sig_end = Some(idx + 1);
             }
-            self.last_sig_end = Some(idx + 1);
+            return;
+        }
+        if is_js_ident_byte(b) {
+            self.observe_ident_byte(bytes, idx, prev_end);
             return;
         }
         let prev_after_dot = self.current_word_after_dot;
@@ -87,6 +97,16 @@ impl JsParenTracker {
             _ => {}
         }
         self.current_word_after_dot = false;
+        self.last_sig_end = Some(idx + 1);
+    }
+
+    fn observe_ident_byte(&mut self, bytes: &[u8], idx: usize, prev_end: usize) {
+        let continuing_ident = prev_end == idx
+            && idx > 0
+            && (is_js_ident_byte(bytes[idx - 1]) || bytes[idx - 1] >= 0x80);
+        if !continuing_ident {
+            self.current_word_after_dot = prev_end > 0 && bytes[prev_end - 1] == b'.';
+        }
         self.last_sig_end = Some(idx + 1);
     }
 
@@ -619,6 +639,14 @@ fn is_jsx_apostrophe(bytes: &[u8], idx: usize) -> bool {
                         | b"set"
                         | b"async"
                         | b"static"
+                        | b"public"
+                        | b"private"
+                        | b"protected"
+                        | b"readonly"
+                        | b"override"
+                        | b"abstract"
+                        | b"declare"
+                        | b"accessor"
                 )
             ))
     {
@@ -642,8 +670,17 @@ fn prev_utf8_char(bytes: &[u8], idx: usize) -> Option<char> {
 }
 
 fn skip_ws_back(bytes: &[u8], mut j: usize) -> usize {
-    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
-        j -= 1;
+    while j > 0 {
+        if bytes[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        } else if bytes[j - 1] >= 0x80
+            && let Some(ch) = prev_utf8_char(bytes, j)
+            && (ch.is_whitespace() || ch == '\u{FEFF}')
+        {
+            j -= ch.len_utf8();
+        } else {
+            break;
+        }
     }
     j
 }
@@ -884,10 +921,6 @@ const fn is_js_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
 }
 
-const fn is_js_ident_or_non_ascii(b: u8) -> bool {
-    is_js_ident_byte(b) || b >= 0x80
-}
-
 fn preceding_js_word(bytes: &[u8], end: usize) -> Option<&[u8]> {
     let prev = *bytes.get(end.checked_sub(1)?)?;
     if !prev.is_ascii_alphabetic() && !matches!(prev, b'_' | b'$') {
@@ -897,7 +930,9 @@ fn preceding_js_word(bytes: &[u8], end: usize) -> Option<&[u8]> {
     while word_start > 0 && is_js_ident_byte(bytes[word_start - 1]) {
         word_start -= 1;
     }
-    if prev_utf8_char(bytes, word_start).is_some_and(char::is_alphanumeric) {
+    if prev_utf8_char(bytes, word_start)
+        .is_some_and(|ch| !ch.is_ascii() && !ch.is_whitespace() && ch != '\u{FEFF}')
+    {
         return None;
     }
     let before_word = skip_ws_back(bytes, word_start);
@@ -1179,7 +1214,7 @@ fn skip_triple_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
     start + 3
 }
 
-fn skip_quoted_escaped(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+pub(super) fn skip_quoted_escaped(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
     let mut i = start + 1;
     while i < bytes.len() {
         if bytes[i] == b'\\' {

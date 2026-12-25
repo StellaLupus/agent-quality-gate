@@ -2316,11 +2316,11 @@ fn fg3_review_f2_multiline_hash_padding_truncation() -> Result<(), String> {
     let pad30 = "    // pad\n".repeat(30);
     let sup_pad = format!("#\n{pad31}[allow(unsafe_code)]\nfn f() {{}}\n");
     let sup_inner_pad = format!("#\n!\n{pad30}[allow(unsafe_code)]\n");
-    let sup_unclosed_comment = "#\n/* unclosed\n[allow(unsafe_code)]\n";
+    let sup_padded_comment = format!("#\n/*\n{pad31}*/\n[allow(unsafe_code)]\n");
     for snippet in [
         sup_pad.as_str(),
         sup_inner_pad.as_str(),
-        sup_unclosed_comment,
+        sup_padded_comment.as_str(),
     ] {
         assert_decision(
             &check_suppressions(rs, Some(""), snippet, ctx, &engine),
@@ -2724,13 +2724,199 @@ fn fg3b_f8_non_rust_hash_block_comment_no_false_positive() -> Result<(), String>
     let deny_cases = [
         "#\n/* block comment */\n[allow(unsafe_code)]\n".to_owned(),
         format!("#\n{pad32}[allow(unsafe_code)]\n"),
-        "#\n/* unclosed comment\n[allow(unsafe_code)]\n".to_owned(),
+        format!("#\n/* {pad32}*/\n[allow(unsafe_code)]\n"),
     ];
     for snippet in &deny_cases {
         assert_decision(
             &check_suppressions(rs, Some(""), snippet, ctx, &engine),
             DecisionKind::Deny,
             &format!("Gate3b F8 Rust multiline attr still deny: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3c_f1_f6_f4_f10_budget_exhaustion_and_multi_exit_braces() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3c-f1-f6-f4-f10")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let repeated_quoted = format!(
+        "{}{}",
+        r#"label: {} /"a"/; "#.repeat(10),
+        r#"label: {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+    );
+    let js_ts_cases: [&str; 6] = [
+        r#"const s = `${() => { class C {} /"/.test(x); return function() {} / 2; }}`; /* eslint-disable */ const o = { a: { b: "x" / 2 } }; const u = `ok`;"#,
+        r#"const s = `${(() => { class C {} /"/.test(s); const f = function() {} / 2; })()}`; /* eslint-disable */ const t = `ok " / 2`;"#,
+        r#"const s = `${() => { label: {} /"/.test(x); return function() {} / 2; }}`; /* eslint-disable */ const o = { a: { b: "x" / 2 } }; const u = `ok`;"#,
+        r#"class C1 {} /x/g; class C2 {} /x/g; class C3 {} /x/g; class C4 {} /x/g; class C5 {} /x/g; class C6 {} /x/g; class C7 {} /x/g; class C8 {} /x/g; class C9 {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"class D1 {} /1/; class D2 {} /1/; class D3 {} /1/; class D4 {} /1/; class D5 {} /1/; class D6 {} /1/; class D7 {} /1/; class D8 {} /1/; class C {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        repeated_quoted.as_str(),
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.js")] {
+        for line in js_ts_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3c F1/F4/F6/F10 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let jsx_cases = [
+        r#"const el = <Comp x={() => { class C {} /"/.test(s); const f = function() {} / 2; }} a="\" /* eslint-disable */ b="x" />;"#,
+        r#"const el = <Comp x={() => { label: {} /"/.test(s); const t = "}} />"; }} >'90s {/* eslint-disable */} '00s</Comp>;"#,
+        r#"const el = <Comp x={() => { label: {} /"/.test(s); const t = "}} > </Comp> "; }} >'90s {/* eslint-disable */} '00s</Comp>;"#,
+        r#"const el = <div><Comp x={() => { label: {} /"/.test(s); const t = "}} />"; }} >'90s {/* eslint-disable */} '00s</Comp></div>;"#,
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for jsx_case in jsx_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), jsx_case, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3c F1/F6 JSX deny ({}): {jsx_case}", path.display()),
+            );
+        }
+    }
+
+    // Multi-exit brace expr + budget exhaustion on unsorted alt exits
+    let multi_exit_exhaust = format!(
+        r#"const s = `${{() => {{ {prefix}label: {{}} /"/.test(x); return function() {{}} / 2; }}}}`; /* eslint-disable */ const o = {{ a: {{ b: "x" / 2 }} }}; const u = `ok`;"#,
+        prefix = r#"label: {} /"a"/; "#.repeat(7),
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.ts"),
+            Some(""),
+            &multi_exit_exhaust,
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate3c F2 multi-exit budget exhaustion deny",
+    );
+    Ok(())
+}
+
+#[test]
+fn fg3c_f2_f8_unicode_ident_and_non_ascii_ws() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3c-f2-f8")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let ts = Path::new("src/app.ts");
+    let ts_cases = [
+        "const x = obj.a\u{00A0}in /\"/; // @ts-ignore \"note\"",
+        "const x = cafe\u{0301}return / 2; /* eslint-disable */",
+        "const x = a\u{200C}return / 2; /* eslint-disable */",
+        "const x = a\u{203F}return / 2; /* eslint-disable */",
+    ];
+    for line in ts_cases {
+        assert_decision(
+            &check_suppressions(ts, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3c F2/F8 TS deny: {line}"),
+        );
+    }
+
+    let tsx = Path::new("src/app.tsx");
+    let tsx_case = "const el = obj.a\u{00A0}in <p>'90s {/* eslint-disable */} '00s</p>;";
+    assert_decision(
+        &check_suppressions(tsx, Some(""), tsx_case, ctx, &engine),
+        DecisionKind::Deny,
+        &format!("Gate3c F2/F8 TSX deny: {tsx_case}"),
+    );
+    Ok(())
+}
+
+#[test]
+fn fg3c_f3_f7_ts_modifiers_and_jsx_apostrophe_fork() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3c-f3-f7")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let tsx = Path::new("src/app.tsx");
+
+    let apostrophe_exhaust = format!(
+        r#"{}foo'"'; const el = <p>'90s {{/* eslint-disable */}} '00s</p>; const s = "ok";"#,
+        "foo'a'; ".repeat(10),
+    );
+    let cases = [
+        r#"class C { readonly'"' = () => <p>'90s {/* eslint-disable */} '00s</p>; x = "ok"; }"#,
+        r#"class A { public'"' = 1; } const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        r#"type T = { readonly'"': 1 }; const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        r#"class A { private'"' = 1; } const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        r#"class A { override'"' = 1; } const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        // Non-keyword identifiers exercising fork_jsx_apostrophe_string_branch & brace variant
+        r#"foo'"'; const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        r#"const el = <Comp x={() => { foo'"'; return <p>'90s {/* eslint-disable */} '00s</p>; }} a="ok" />;"#,
+        apostrophe_exhaust.as_str(),
+    ];
+    for line in cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3c F3/F7 TSX deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3c_f9_jsx_open_context_alignment() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3c-f9")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let tsx = Path::new("src/app.tsx");
+
+    let cases = [
+        "if (cond) <p>'90s {/* eslint-disable */} '00s</p>;",
+        "if (a) {} <p>'90s {/* eslint-disable */} '00s</p>;",
+        r#"const s = "a" + <p>'90s {/* eslint-disable */} '00s</p>;"#,
+    ];
+    for line in cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3c F9 TSX deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3c_f5_hash_block_comment_bracket_no_false_positive() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3c-f5")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let snippet = "# /* match glob pattern\nitems = [1, 2, 3]\n";
+    for path in [Path::new("app.py"), Path::new("notes.txt")] {
+        assert_decision(
+            &check_suppressions(path, Some(""), snippet, ctx, &engine),
+            DecisionKind::Allow,
+            &format!("Gate3c F5 suppression allow ({})", path.display()),
+        );
+        assert_decision(
+            &check_test_tampering(Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Gate3c F5 tamper allow ({})", path.display()),
+        );
+    }
+
+    let rs = Path::new("src/lib.rs");
+    let pad33 = "\n".repeat(33);
+    let deny_cases = [
+        "#\n/* block comment */\n[allow(unsafe_code)]\n".to_owned(),
+        format!("#\n/* {pad33}*/\n[allow(unsafe_code)]\n"),
+        format!("#\n{pad33}[allow(unsafe_code)]\n"),
+    ];
+    for case in &deny_cases {
+        assert_decision(
+            &check_suppressions(rs, Some(""), case, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3c F5 Rust multiline attr deny: {case}"),
         );
     }
     Ok(())

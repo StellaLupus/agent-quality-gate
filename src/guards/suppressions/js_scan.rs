@@ -2,9 +2,9 @@
 
 use super::comments::{CommentKind, CommentRegion, push_unique_region};
 use super::lexer::{
-    JsLiteralOpts, JsLiteralSkip, JsParenTracker, LexerMode, MAX_TEMPLATE_DEPTH,
-    is_preceding_js_expr_keyword, skip_js_non_template_literal_with_state, skip_until_byte,
-    skip_ws_and_block_comments, try_skip_block_comment_for_mode,
+    BraceKind, JsLiteralOpts, JsLiteralSkip, JsParenTracker, LexerMode, MAX_TEMPLATE_DEPTH,
+    is_preceding_js_expr_keyword, skip_js_non_template_literal_with_state, skip_quoted_escaped,
+    skip_until_byte, skip_ws_and_block_comments, try_skip_block_comment_for_mode,
 };
 
 const MAX_AMBIGUOUS_SLASH_BRANCHES: usize = 8;
@@ -15,6 +15,7 @@ enum JsxFrame<'a> {
     Expr { brace_depth: usize },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct JsxOpenTag<'a> {
     next_idx: usize,
     enters_text: bool,
@@ -102,30 +103,44 @@ fn scan_js_comment_regions_from<'a>(
                 branch_budget,
                 regions: Some(regions),
             };
-            i = scan_js_template_literal(line, i, 0, opts, &mut st.flags, sink).unwrap_or(i + 1);
+            let closes = scan_js_template_literal(line, i, 0, opts, &mut st.flags, sink);
+            if let Some(&first) = closes.first() {
+                fork_alt_comment_continuations(
+                    line,
+                    &closes[1..],
+                    opts,
+                    st,
+                    branch_budget,
+                    regions,
+                );
+                i = first;
+            } else {
+                i += 1;
+            }
             st.paren_tracker.observe_token_end(i);
             continue;
         }
-        if opts.allow_jsx && b == b'<' {
-            let sink = JsScanSink {
-                branch_budget,
-                regions: Some(regions),
-            };
-            if let Some(next) = try_enter_jsx_open(line, i, 0, opts, st, sink) {
-                i = next;
-                continue;
-            }
+        if opts.allow_jsx
+            && b == b'<'
+            && let Some(next) =
+                try_enter_jsx_open_comments(line, i, opts, st, branch_budget, regions)
+        {
+            i = next;
+            continue;
         }
         match skip_js_non_template_literal_with_state(bytes, i, b, Some(&st.paren_tracker), opts) {
             JsLiteralSkip::Skipped { next, after_brace } => {
                 if after_brace {
-                    fork_ambiguous_div_branch(line, i, opts, st, branch_budget, regions);
+                    fork_ambiguous_div_branch(line, i, next, opts, st, branch_budget, regions);
                 }
                 i = next;
                 st.paren_tracker.observe_token_end(i);
                 continue;
             }
-            JsLiteralSkip::JsxApostrophe => st.flags.need_plain = true,
+            JsLiteralSkip::JsxApostrophe => {
+                st.flags.need_plain = true;
+                fork_jsx_apostrophe_string_branch(line, i, opts, st, branch_budget, regions);
+            }
             JsLiteralSkip::None => {}
         }
         if let Some(next) = try_observe_inc_dec(bytes, i, &mut st.paren_tracker) {
@@ -141,13 +156,18 @@ fn scan_js_comment_regions_from<'a>(
 fn fork_ambiguous_div_branch<'a>(
     line: &'a str,
     slash_idx: usize,
+    next_after_regex: usize,
     opts: JsLiteralOpts,
     st: &mut JsScanState<'a>,
     branch_budget: &mut usize,
     regions: &mut Vec<CommentRegion<'a>>,
 ) {
+    if !regex_body_may_diverge(line.as_bytes(), slash_idx, next_after_regex) {
+        return;
+    }
     if *branch_budget == 0 {
         st.flags.need_div = true;
+        extract_raw_js_comments_from(line, slash_idx, regions);
         return;
     }
     *branch_budget -= 1;
@@ -165,6 +185,158 @@ fn fork_ambiguous_div_branch<'a>(
     );
     st.flags.need_plain |= div_st.flags.need_plain || has_open_jsx_text(&div_st.jsx_stack);
     st.flags.need_div |= div_st.flags.need_div;
+}
+
+fn fork_jsx_apostrophe_string_branch<'a>(
+    line: &'a str,
+    quote_idx: usize,
+    opts: JsLiteralOpts,
+    st: &mut JsScanState<'a>,
+    branch_budget: &mut usize,
+    regions: &mut Vec<CommentRegion<'a>>,
+) {
+    let Some(str_end) = skip_quoted_escaped(line.as_bytes(), quote_idx, b'\'') else {
+        return;
+    };
+    if *branch_budget == 0 {
+        extract_raw_js_comments_from(line, quote_idx, regions);
+        return;
+    }
+    *branch_budget -= 1;
+    let mut str_st = st.clone();
+    str_st.paren_tracker.observe_token_end(str_end);
+    scan_js_comment_regions_from(line, str_end, opts, &mut str_st, branch_budget, regions);
+    st.flags.need_plain |= str_st.flags.need_plain || has_open_jsx_text(&str_st.jsx_stack);
+    st.flags.need_div |= str_st.flags.need_div;
+}
+
+fn fork_alt_comment_continuations<'a>(
+    line: &'a str,
+    alt_starts: &[usize],
+    opts: JsLiteralOpts,
+    st: &mut JsScanState<'a>,
+    branch_budget: &mut usize,
+    regions: &mut Vec<CommentRegion<'a>>,
+) {
+    let mut sink = JsScanSink {
+        branch_budget,
+        regions: Some(regions),
+    };
+    for_each_alt_item(
+        line,
+        alt_starts,
+        |idx| idx,
+        &mut sink,
+        |alt, s| {
+            if let Some(out) = s.regions.as_deref_mut() {
+                let mut alt_st = st.clone();
+                alt_st.paren_tracker.observe_token_end(alt);
+                scan_js_comment_regions_from(line, alt, opts, &mut alt_st, s.branch_budget, out);
+                merge_scan_flags(st, &alt_st);
+            }
+        },
+    );
+}
+
+fn for_each_alt_item<'a, T: Copy>(
+    line: &'a str,
+    items: &[T],
+    start_of: impl Fn(T) -> usize,
+    sink: &mut JsScanSink<'a, '_>,
+    mut run: impl FnMut(T, &mut JsScanSink<'a, '_>),
+) {
+    if sink.regions.is_none() {
+        return;
+    }
+    for (idx, &item) in items.iter().enumerate() {
+        if *sink.branch_budget == 0 {
+            let min_start = items[idx..]
+                .iter()
+                .map(|&it| start_of(it))
+                .min()
+                .unwrap_or_else(|| start_of(item));
+            if let Some(out) = sink.regions.as_deref_mut() {
+                extract_raw_js_comments_from(line, min_start, out);
+            }
+            return;
+        }
+        *sink.branch_budget -= 1;
+        run(item, sink);
+    }
+}
+
+fn merge_scan_flags(dst: &mut JsScanState<'_>, src: &JsScanState<'_>) {
+    dst.flags.need_plain |= src.flags.need_plain || has_open_jsx_text(&src.jsx_stack);
+    dst.flags.need_div |= src.flags.need_div;
+}
+
+fn extract_raw_js_comments_from<'a>(
+    line: &'a str,
+    start_idx: usize,
+    regions: &mut Vec<CommentRegion<'a>>,
+) {
+    let bytes = line.as_bytes();
+    let mut i = start_idx;
+    let mut cached_close: Option<usize> = None;
+    let mut no_more_close = false;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            push_slash_slash(regions, line, i);
+            i += 2;
+        } else if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            if !no_more_close && cached_close.is_none_or(|c| c < i + 4) {
+                cached_close = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs);
+                if cached_close.is_none() {
+                    no_more_close = true;
+                }
+            }
+            let end = cached_close.unwrap_or(line.len());
+            push_unique_region(
+                regions,
+                CommentRegion {
+                    kind: CommentKind::Block,
+                    raw: &line[i..end],
+                    start: i,
+                    end,
+                },
+            );
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn regex_body_may_diverge(bytes: &[u8], slash_idx: usize, next_after_regex: usize) -> bool {
+    let mut close_slash = next_after_regex;
+    while close_slash > slash_idx + 1 && bytes[close_slash - 1].is_ascii_alphabetic() {
+        close_slash -= 1;
+    }
+    if close_slash <= slash_idx + 1 || bytes[close_slash - 1] != b'/' {
+        return true;
+    }
+    if matches!(bytes.get(close_slash), Some(b'/' | b'*')) {
+        return true;
+    }
+    let body_end = close_slash - 1;
+    bytes[slash_idx + 1..body_end].iter().any(|b| {
+        matches!(
+            b,
+            b'"' | b'\'' | b'`' | b'/' | b'{' | b'}' | b'<' | b'(' | b')'
+        )
+    })
+}
+
+fn push_unique_index(out: &mut Vec<usize>, idx: usize) {
+    if !out.contains(&idx) {
+        out.push(idx);
+    }
+}
+
+fn merge_unique_indices(out: &mut Vec<usize>, extra: Vec<usize>) {
+    for idx in extra {
+        push_unique_index(out, idx);
+    }
 }
 
 fn merge_js_fallback_regions<'a>(
@@ -213,6 +385,8 @@ pub(super) fn skip_js_template_literal(bytes: &[u8], start: usize) -> Option<usi
         regions: None,
     };
     scan_js_template_literal(text, start, 0, opts, &mut flags, sink)
+        .into_iter()
+        .next()
 }
 
 fn push_slash_slash<'a>(regions: &mut Vec<CommentRegion<'a>>, line: &'a str, start: usize) {
@@ -255,46 +429,100 @@ fn step_jsx_text<'a>(
     branch_budget: &mut usize,
     regions: &mut Vec<CommentRegion<'a>>,
 ) -> usize {
+    if let Some(next) = try_step_jsx_text_common(line, idx, depth, st) {
+        return next;
+    }
+    let mut sink = JsScanSink {
+        branch_budget,
+        regions: Some(regions),
+    };
+    let tags = try_scan_jsx_open_tag(
+        line,
+        idx,
+        depth + 1,
+        None,
+        opts,
+        &mut st.flags,
+        sink.reborrow(),
+    );
+    if let Some(&first) = tags.first() {
+        fork_alt_jsx_tag_comments(line, &tags[1..], opts, st, &mut sink);
+        return apply_jsx_open_tag(first, st);
+    }
+    if parse_jsx_tag_name(line, idx).is_some() {
+        st.flags.need_plain = true;
+    }
+    idx + 1
+}
+
+fn try_step_jsx_text_common<'a>(
+    line: &'a str,
+    idx: usize,
+    depth: usize,
+    st: &mut JsScanState<'a>,
+) -> Option<usize> {
     let bytes = line.as_bytes();
     if bytes[idx] == b'{' {
         st.jsx_stack.push(JsxFrame::Expr { brace_depth: 1 });
         st.paren_tracker.push_jsx_expr_brace(idx);
-        return idx + 1;
+        return Some(idx + 1);
     }
-    if bytes[idx] == b'<' {
-        if bytes.get(idx + 1) == Some(&b'/')
-            && let Some((next, close_name)) = try_skip_jsx_close_tag(line, idx)
-        {
-            if matches!(st.jsx_stack.last(), Some(JsxFrame::Text(open_name)) if *open_name == close_name)
-            {
-                st.jsx_stack.pop();
-            }
-            st.paren_tracker.observe_token_end(next);
-            return next;
-        }
-        if depth >= MAX_TEMPLATE_DEPTH {
-            st.flags.need_plain = true;
-            return idx + 1;
-        }
-        let sink = JsScanSink {
-            branch_budget,
-            regions: Some(regions),
-        };
-        if let Some(tag) =
-            try_scan_jsx_open_tag(line, idx, depth + 1, None, opts, &mut st.flags, sink)
-        {
-            if tag.enters_text {
-                st.jsx_stack.push(JsxFrame::Text(tag.tag_name));
-            }
-            st.flags.need_plain |= tag.ambiguous_generic;
-            st.paren_tracker.observe_token_end(tag.next_idx);
-            return tag.next_idx;
-        }
-        if parse_jsx_tag_name(line, idx).is_some() {
-            st.flags.need_plain = true;
-        }
+    if bytes[idx] != b'<' {
+        return Some(idx + 1);
     }
-    idx + 1
+    if bytes.get(idx + 1) == Some(&b'/')
+        && let Some((next, close_name)) = try_skip_jsx_close_tag(line, idx)
+    {
+        if matches!(st.jsx_stack.last(), Some(JsxFrame::Text(open_name)) if *open_name == close_name)
+        {
+            st.jsx_stack.pop();
+        }
+        st.paren_tracker.observe_token_end(next);
+        return Some(next);
+    }
+    if depth >= MAX_TEMPLATE_DEPTH {
+        st.flags.need_plain = true;
+        return Some(idx + 1);
+    }
+    None
+}
+
+fn apply_jsx_open_tag<'a>(tag: JsxOpenTag<'a>, st: &mut JsScanState<'a>) -> usize {
+    if tag.enters_text {
+        st.jsx_stack.push(JsxFrame::Text(tag.tag_name));
+    }
+    st.flags.need_plain |= tag.ambiguous_generic;
+    st.paren_tracker.observe_token_end(tag.next_idx);
+    tag.next_idx
+}
+
+fn push_unique_jsx_tag<'a>(out: &mut Vec<JsxOpenTag<'a>>, tag: JsxOpenTag<'a>) {
+    if !out.contains(&tag) {
+        out.push(tag);
+    }
+}
+
+fn fork_alt_jsx_tag_comments<'a>(
+    line: &'a str,
+    alt_tags: &[JsxOpenTag<'a>],
+    opts: JsLiteralOpts,
+    st: &mut JsScanState<'a>,
+    sink: &mut JsScanSink<'a, '_>,
+) {
+    for_each_alt_item(
+        line,
+        alt_tags,
+        |t| t.next_idx,
+        sink,
+        |tag, s| {
+            if let Some(out) = s.regions.as_deref_mut() {
+                let mut alt_st = st.clone();
+                let next = apply_jsx_open_tag(tag, &mut alt_st);
+                scan_js_comment_regions_from(line, next, opts, &mut alt_st, s.branch_budget, out);
+                merge_scan_flags(st, &alt_st);
+            }
+        },
+    );
 }
 
 fn update_jsx_expr_braces(b: u8, jsx_stack: &mut Vec<JsxFrame<'_>>) {
@@ -336,28 +564,55 @@ fn try_scan_jsx_open_tag<'a>(
     opts: JsLiteralOpts,
     flags: &mut JsFallbackFlags,
     mut sink: JsScanSink<'a, '_>,
-) -> Option<JsxOpenTag<'a>> {
+) -> Vec<JsxOpenTag<'a>> {
     if depth > MAX_TEMPLATE_DEPTH {
-        return None;
+        return Vec::new();
     }
     let bytes = line.as_bytes();
     if bytes.get(idx) != Some(&b'<')
         || open_tracker.is_some_and(|tracker| !is_jsx_open_context(bytes, tracker))
     {
-        return None;
+        return Vec::new();
     }
     if bytes.get(idx + 1) == Some(&b'>') {
-        return Some(JsxOpenTag {
-            next_idx: idx + 2,
-            enters_text: true,
-            tag_name: "",
-            ambiguous_generic: false,
-        });
+        return vec![jsx_tag(idx + 2, true, "", false)];
     }
-    let (tag_name, mut i) = parse_jsx_tag_name(line, idx)?;
+    let Some((tag_name, mut i)) = parse_jsx_tag_name(line, idx) else {
+        return Vec::new();
+    };
     if bytes.get(i) == Some(&b'<') {
-        i = skip_tsx_type_args(line, i, depth, flags, sink.reborrow())?;
+        let Some(after_args) = skip_tsx_type_args(line, i, depth, flags, sink.reborrow()) else {
+            return Vec::new();
+        };
+        i = after_args;
     }
+    let mut tags = Vec::new();
+    let tag_ctx = JsxTagCtx {
+        tag_name,
+        depth,
+        opts,
+    };
+    scan_jsx_open_tag_from(line, i, tag_ctx, flags, sink, &mut tags);
+    tags
+}
+
+#[derive(Clone, Copy)]
+struct JsxTagCtx<'a> {
+    tag_name: &'a str,
+    depth: usize,
+    opts: JsLiteralOpts,
+}
+
+fn scan_jsx_open_tag_from<'a>(
+    line: &'a str,
+    start_i: usize,
+    ctx: JsxTagCtx<'a>,
+    flags: &mut JsFallbackFlags,
+    mut sink: JsScanSink<'a, '_>,
+    tags: &mut Vec<JsxOpenTag<'a>>,
+) {
+    let bytes = line.as_bytes();
+    let mut i = start_i;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -365,41 +620,67 @@ fn try_scan_jsx_open_tag<'a>(
             if let Some(out) = sink.regions.as_deref_mut() {
                 push_slash_slash(out, line, i);
             }
-            return Some(jsx_tag(line.len(), false, tag_name, false));
+            push_unique_jsx_tag(tags, jsx_tag(line.len(), false, ctx.tag_name, false));
+            return;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i = skip_or_push_block_comment(line, i, sink.regions.as_deref_mut());
             continue;
         }
         if b == b'>' {
-            return Some(jsx_tag(
+            let tag = jsx_tag(
                 i + 1,
                 true,
-                tag_name,
+                ctx.tag_name,
                 next_non_ws_is_lparen(bytes, i + 1),
-            ));
+            );
+            push_unique_jsx_tag(tags, tag);
+            return;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'>') {
-            return Some(jsx_tag(i + 2, false, tag_name, false));
+            push_unique_jsx_tag(tags, jsx_tag(i + 2, false, ctx.tag_name, false));
+            return;
         }
         if b == b'{' {
             let expr_opts = JsLiteralOpts {
                 allow_jsx: true,
-                ..opts
+                ..ctx.opts
             };
-            i = scan_js_brace_expr(line, i + 1, depth + 1, expr_opts, flags, sink.reborrow())?;
+            let closes = scan_js_brace_expr(
+                line,
+                i + 1,
+                ctx.depth + 1,
+                expr_opts,
+                flags,
+                sink.reborrow(),
+            );
+            let Some(&first) = closes.first() else {
+                return;
+            };
+            for_each_alt_item(
+                line,
+                &closes[1..],
+                |c| c,
+                &mut sink,
+                |alt, s| {
+                    scan_jsx_open_tag_from(line, alt, ctx, flags, s.reborrow(), tags);
+                },
+            );
+            i = first;
             continue;
         }
         if b == b'"' || b == b'\'' {
-            i = skip_until_byte(bytes, i + 1, b)?;
+            let Some(next) = skip_until_byte(bytes, i + 1, b) else {
+                return;
+            };
+            i = next;
             continue;
         }
         if matches!(b, b';' | b'<' | b',') {
-            return None;
+            return;
         }
         i += 1;
     }
-    None
 }
 
 const fn jsx_tag(
@@ -446,7 +727,9 @@ fn skip_tsx_type_args<'a>(
             continue;
         }
         if b == b'`' {
-            i = scan_js_template_literal(line, i, depth + 1, str_opts, flags, sink.reborrow())?;
+            i = scan_js_template_literal(line, i, depth + 1, str_opts, flags, sink.reborrow())
+                .into_iter()
+                .next()?;
             continue;
         }
         if b == b'"' || b == b'\'' {
@@ -485,8 +768,32 @@ fn is_jsx_open_context(bytes: &[u8], tracker: &JsParenTracker) -> bool {
     let prev = bytes[j - 1];
     if matches!(
         prev,
-        b'=' | b'(' | b'[' | b'{' | b',' | b';' | b':' | b'?' | b'!' | b'&' | b'|' | b'>'
+        b'=' | b'('
+            | b'['
+            | b'{'
+            | b','
+            | b';'
+            | b':'
+            | b'?'
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'>'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'^'
+            | b'~'
     ) {
+        return true;
+    }
+    if prev == b')' && tracker.is_control_paren_close(j - 1) {
+        return true;
+    }
+    if prev == b'}' && !matches!(tracker.close_brace_kind(j - 1), Some(BraceKind::Object)) {
+        return true;
+    }
+    if matches!(prev, b'+' | b'-') && !tracker.is_inc_dec_end(j) {
         return true;
     }
     !tracker.word_after_dot() && is_preceding_js_expr_keyword(bytes, j)
@@ -520,28 +827,71 @@ fn scan_js_template_literal<'a>(
     depth: usize,
     opts: JsLiteralOpts,
     flags: &mut JsFallbackFlags,
-    mut sink: JsScanSink<'a, '_>,
-) -> Option<usize> {
+    sink: JsScanSink<'a, '_>,
+) -> Vec<usize> {
     if depth > MAX_TEMPLATE_DEPTH {
-        return None;
+        return Vec::new();
     }
+    let mut closes = Vec::new();
+    scan_js_template_literal_from(line, start + 1, depth, opts, flags, sink, &mut closes);
+    closes
+}
+
+fn scan_js_template_literal_from<'a>(
+    line: &'a str,
+    start: usize,
+    depth: usize,
+    opts: JsLiteralOpts,
+    flags: &mut JsFallbackFlags,
+    mut sink: JsScanSink<'a, '_>,
+    closes: &mut Vec<usize>,
+) {
     let bytes = line.as_bytes();
-    let mut i = start + 1;
+    let mut i = start;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
             i += 2;
             continue;
         }
         if bytes[i] == b'`' {
-            return Some(i + 1);
+            push_unique_index(closes, i + 1);
+            return;
         }
         if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
-            i = scan_js_brace_expr(line, i + 2, depth + 1, opts, flags, sink.reborrow())?;
+            let expr_closes =
+                scan_js_brace_expr(line, i + 2, depth + 1, opts, flags, sink.reborrow());
+            let Some(&first) = expr_closes.first() else {
+                return;
+            };
+            for_each_alt_item(
+                line,
+                &expr_closes[1..],
+                |c| c,
+                &mut sink,
+                |alt, s| {
+                    scan_js_template_literal_from(
+                        line,
+                        alt,
+                        depth,
+                        opts,
+                        flags,
+                        s.reborrow(),
+                        closes,
+                    );
+                },
+            );
+            i = first;
             continue;
         }
         i += 1;
     }
-    None
+}
+
+#[derive(Clone, Copy)]
+struct BraceScanCtx {
+    depth: usize,
+    opts: JsLiteralOpts,
+    brace_depth: usize,
 }
 
 fn scan_js_brace_expr<'a>(
@@ -551,12 +901,17 @@ fn scan_js_brace_expr<'a>(
     opts: JsLiteralOpts,
     outer_flags: &mut JsFallbackFlags,
     mut sink: JsScanSink<'a, '_>,
-) -> Option<usize> {
+) -> Vec<usize> {
     if depth > MAX_TEMPLATE_DEPTH {
-        return None;
+        return Vec::new();
     }
     let mut st = JsScanState::default();
-    let result = scan_js_brace_expr_from(line, start, depth, opts, &mut st, 1, &mut sink);
+    let ctx = BraceScanCtx {
+        depth,
+        opts,
+        brace_depth: 1,
+    };
+    let result = scan_js_brace_expr_from(line, start, ctx, &mut st, &mut sink);
     outer_flags.need_plain |= st.flags.need_plain || has_open_jsx_text(&st.jsx_stack);
     outer_flags.need_div |= st.flags.need_div;
     result
@@ -565,18 +920,17 @@ fn scan_js_brace_expr<'a>(
 fn scan_js_brace_expr_from<'a>(
     line: &'a str,
     start: usize,
-    depth: usize,
-    opts: JsLiteralOpts,
+    mut ctx: BraceScanCtx,
     st: &mut JsScanState<'a>,
-    mut brace_depth: usize,
     sink: &mut JsScanSink<'a, '_>,
-) -> Option<usize> {
+) -> Vec<usize> {
     let bytes = line.as_bytes();
     let mut i = start;
+    let mut closes = Vec::new();
 
     while i < bytes.len() {
         if matches!(st.jsx_stack.last(), Some(JsxFrame::Text(_))) {
-            i = step_jsx_text_opt(line, i, depth, opts, st, sink);
+            i = step_jsx_text_brace(line, i, ctx, st, sink, &mut closes);
             continue;
         }
         let b = bytes[i];
@@ -584,37 +938,32 @@ fn scan_js_brace_expr_from<'a>(
             if let Some(out) = sink.regions.as_deref_mut() {
                 push_slash_slash(out, line, i);
             }
-            return Some(line.len());
+            push_unique_index(&mut closes, line.len());
+            return closes;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i = skip_or_push_block_comment(line, i, sink.regions.as_deref_mut());
             continue;
         }
         if b == b'`' {
-            let next =
-                scan_js_template_literal(line, i, depth, opts, &mut st.flags, sink.reborrow())?;
+            let Some(next) = step_brace_template_literal(line, i, ctx, st, sink, &mut closes)
+            else {
+                return closes;
+            };
             i = next;
-            st.paren_tracker.observe_token_end(i);
             continue;
         }
-        if opts.allow_jsx
+        if ctx.opts.allow_jsx
             && b == b'<'
-            && let Some(next) = try_enter_jsx_open(line, i, depth + 1, opts, st, sink.reborrow())
+            && let Some(next) = try_enter_jsx_open_brace(line, i, ctx, st, sink, &mut closes)
         {
             i = next;
             continue;
         }
-        match skip_js_non_template_literal_with_state(bytes, i, b, Some(&st.paren_tracker), opts) {
-            JsLiteralSkip::Skipped { next, after_brace } => {
-                if after_brace {
-                    fork_brace_ambiguous_div_branch(line, i, depth, opts, st, brace_depth, sink);
-                }
-                i = next;
-                st.paren_tracker.observe_token_end(i);
-                continue;
-            }
-            JsLiteralSkip::JsxApostrophe => st.flags.need_plain = true,
-            JsLiteralSkip::None => {}
+        if let Some(next) = step_brace_non_template_literal(line, i, b, ctx, st, sink, &mut closes)
+        {
+            i = next;
+            continue;
         }
         if let Some(next) = try_observe_inc_dec(bytes, i, &mut st.paren_tracker) {
             i = next;
@@ -624,29 +973,88 @@ fn scan_js_brace_expr_from<'a>(
         if matches!(st.jsx_stack.last(), Some(JsxFrame::Expr { .. })) {
             update_jsx_expr_braces(b, &mut st.jsx_stack);
         } else if b == b'{' {
-            brace_depth += 1;
+            ctx.brace_depth += 1;
         } else if b == b'}' {
-            brace_depth -= 1;
-            if brace_depth == 0 {
-                return Some(i + 1);
+            ctx.brace_depth -= 1;
+            if ctx.brace_depth == 0 {
+                push_unique_index(&mut closes, i + 1);
+                return closes;
             }
         }
         i += 1;
     }
-    None
+    closes
+}
+
+fn step_brace_template_literal<'a>(
+    line: &'a str,
+    idx: usize,
+    ctx: BraceScanCtx,
+    st: &mut JsScanState<'a>,
+    sink: &mut JsScanSink<'a, '_>,
+    closes: &mut Vec<usize>,
+) -> Option<usize> {
+    let tpl_closes = scan_js_template_literal(
+        line,
+        idx,
+        ctx.depth,
+        ctx.opts,
+        &mut st.flags,
+        sink.reborrow(),
+    );
+    let &first = tpl_closes.first()?;
+    fork_alt_brace_continuations(line, &tpl_closes[1..], ctx, st, sink, closes);
+    st.paren_tracker.observe_token_end(first);
+    Some(first)
+}
+
+fn step_brace_non_template_literal<'a>(
+    line: &'a str,
+    idx: usize,
+    b: u8,
+    ctx: BraceScanCtx,
+    st: &mut JsScanState<'a>,
+    sink: &mut JsScanSink<'a, '_>,
+    closes: &mut Vec<usize>,
+) -> Option<usize> {
+    let bytes = line.as_bytes();
+    match skip_js_non_template_literal_with_state(bytes, idx, b, Some(&st.paren_tracker), ctx.opts)
+    {
+        JsLiteralSkip::Skipped { next, after_brace } => {
+            if after_brace {
+                fork_brace_ambiguous_div_branch(line, idx, next, ctx, st, sink, closes);
+            }
+            st.paren_tracker.observe_token_end(next);
+            Some(next)
+        }
+        JsLiteralSkip::JsxApostrophe => {
+            st.flags.need_plain = true;
+            fork_brace_jsx_apostrophe_string_branch(line, idx, ctx, st, sink, closes);
+            None
+        }
+        JsLiteralSkip::None => None,
+    }
 }
 
 fn fork_brace_ambiguous_div_branch<'a>(
     line: &'a str,
     slash_idx: usize,
-    depth: usize,
-    opts: JsLiteralOpts,
+    next_after_regex: usize,
+    ctx: BraceScanCtx,
     st: &mut JsScanState<'a>,
-    brace_depth: usize,
     sink: &mut JsScanSink<'a, '_>,
+    closes: &mut Vec<usize>,
 ) {
-    st.flags.need_div = true;
-    if sink.regions.is_none() || *sink.branch_budget == 0 {
+    if sink.regions.is_none()
+        || !regex_body_may_diverge(line.as_bytes(), slash_idx, next_after_regex)
+    {
+        return;
+    }
+    if *sink.branch_budget == 0 {
+        st.flags.need_div = true;
+        if let Some(out) = sink.regions.as_deref_mut() {
+            extract_raw_js_comments_from(line, slash_idx, out);
+        }
         return;
     }
     *sink.branch_budget -= 1;
@@ -654,42 +1062,163 @@ fn fork_brace_ambiguous_div_branch<'a>(
     div_st
         .paren_tracker
         .observe_byte(line.as_bytes(), slash_idx);
-    let _ = scan_js_brace_expr_from(
-        line,
-        slash_idx + 1,
-        depth,
-        opts,
-        &mut div_st,
-        brace_depth,
-        sink,
-    );
+    let sub = scan_js_brace_expr_from(line, slash_idx + 1, ctx, &mut div_st, sink);
+    merge_unique_indices(closes, sub);
     st.flags.need_plain |= div_st.flags.need_plain || has_open_jsx_text(&div_st.jsx_stack);
     st.flags.need_div |= div_st.flags.need_div;
 }
 
-fn try_enter_jsx_open<'a>(
+fn fork_brace_jsx_apostrophe_string_branch<'a>(
+    line: &'a str,
+    quote_idx: usize,
+    ctx: BraceScanCtx,
+    st: &mut JsScanState<'a>,
+    sink: &mut JsScanSink<'a, '_>,
+    closes: &mut Vec<usize>,
+) {
+    if sink.regions.is_none() {
+        return;
+    }
+    let Some(str_end) = skip_quoted_escaped(line.as_bytes(), quote_idx, b'\'') else {
+        return;
+    };
+    if *sink.branch_budget == 0 {
+        if let Some(out) = sink.regions.as_deref_mut() {
+            extract_raw_js_comments_from(line, quote_idx, out);
+        }
+        return;
+    }
+    *sink.branch_budget -= 1;
+    let mut str_st = st.clone();
+    str_st.paren_tracker.observe_token_end(str_end);
+    let sub = scan_js_brace_expr_from(line, str_end, ctx, &mut str_st, sink);
+    merge_unique_indices(closes, sub);
+    st.flags.need_plain |= str_st.flags.need_plain || has_open_jsx_text(&str_st.jsx_stack);
+    st.flags.need_div |= str_st.flags.need_div;
+}
+
+fn fork_alt_brace_continuations<'a>(
+    line: &'a str,
+    alt_starts: &[usize],
+    ctx: BraceScanCtx,
+    st: &mut JsScanState<'a>,
+    sink: &mut JsScanSink<'a, '_>,
+    closes: &mut Vec<usize>,
+) {
+    for_each_alt_item(
+        line,
+        alt_starts,
+        |idx| idx,
+        sink,
+        |alt, s| {
+            let mut alt_st = st.clone();
+            alt_st.paren_tracker.observe_token_end(alt);
+            let sub = scan_js_brace_expr_from(line, alt, ctx, &mut alt_st, s);
+            merge_unique_indices(closes, sub);
+            merge_scan_flags(st, &alt_st);
+        },
+    );
+}
+
+fn try_enter_jsx_open_comments<'a>(
     line: &'a str,
     idx: usize,
-    depth: usize,
     opts: JsLiteralOpts,
     st: &mut JsScanState<'a>,
-    sink: JsScanSink<'a, '_>,
+    branch_budget: &mut usize,
+    regions: &mut Vec<CommentRegion<'a>>,
 ) -> Option<usize> {
-    let tag = try_scan_jsx_open_tag(
+    let mut sink = JsScanSink {
+        branch_budget,
+        regions: Some(regions),
+    };
+    let tags = try_scan_jsx_open_tag(
         line,
         idx,
-        depth,
+        0,
         Some(&st.paren_tracker),
         opts,
         &mut st.flags,
+        sink.reborrow(),
+    );
+    let &first = tags.first()?;
+    fork_alt_jsx_tag_comments(line, &tags[1..], opts, st, &mut sink);
+    Some(apply_jsx_open_tag(first, st))
+}
+
+fn try_enter_jsx_open_brace<'a>(
+    line: &'a str,
+    idx: usize,
+    ctx: BraceScanCtx,
+    st: &mut JsScanState<'a>,
+    sink: &mut JsScanSink<'a, '_>,
+    closes: &mut Vec<usize>,
+) -> Option<usize> {
+    let tags = try_scan_jsx_open_tag(
+        line,
+        idx,
+        ctx.depth + 1,
+        Some(&st.paren_tracker),
+        ctx.opts,
+        &mut st.flags,
+        sink.reborrow(),
+    );
+    let &first = tags.first()?;
+    fork_alt_jsx_tag_braces(line, &tags[1..], ctx, st, sink, closes);
+    Some(apply_jsx_open_tag(first, st))
+}
+
+fn fork_alt_jsx_tag_braces<'a>(
+    line: &'a str,
+    alt_tags: &[JsxOpenTag<'a>],
+    ctx: BraceScanCtx,
+    st: &mut JsScanState<'a>,
+    sink: &mut JsScanSink<'a, '_>,
+    closes: &mut Vec<usize>,
+) {
+    for_each_alt_item(
+        line,
+        alt_tags,
+        |t| t.next_idx,
         sink,
-    )?;
-    if tag.enters_text {
-        st.jsx_stack.push(JsxFrame::Text(tag.tag_name));
+        |tag, s| {
+            let mut alt_st = st.clone();
+            let next = apply_jsx_open_tag(tag, &mut alt_st);
+            let sub = scan_js_brace_expr_from(line, next, ctx, &mut alt_st, s);
+            merge_unique_indices(closes, sub);
+            merge_scan_flags(st, &alt_st);
+        },
+    );
+}
+
+fn step_jsx_text_brace<'a>(
+    line: &'a str,
+    idx: usize,
+    ctx: BraceScanCtx,
+    st: &mut JsScanState<'a>,
+    sink: &mut JsScanSink<'a, '_>,
+    closes: &mut Vec<usize>,
+) -> usize {
+    if let Some(next) = try_step_jsx_text_common(line, idx, ctx.depth, st) {
+        return next;
     }
-    st.flags.need_plain |= tag.ambiguous_generic;
-    st.paren_tracker.observe_token_end(tag.next_idx);
-    Some(tag.next_idx)
+    let tags = try_scan_jsx_open_tag(
+        line,
+        idx,
+        ctx.depth + 1,
+        None,
+        ctx.opts,
+        &mut st.flags,
+        sink.reborrow(),
+    );
+    if let Some(&first) = tags.first() {
+        fork_alt_jsx_tag_braces(line, &tags[1..], ctx, st, sink, closes);
+        return apply_jsx_open_tag(first, st);
+    }
+    if parse_jsx_tag_name(line, idx).is_some() {
+        st.flags.need_plain = true;
+    }
+    idx + 1
 }
 
 fn try_observe_inc_dec(bytes: &[u8], i: usize, tracker: &mut JsParenTracker) -> Option<usize> {
@@ -700,24 +1229,6 @@ fn try_observe_inc_dec(bytes: &[u8], i: usize, tracker: &mut JsParenTracker) -> 
     } else {
         None
     }
-}
-
-fn step_jsx_text_opt<'a>(
-    line: &'a str,
-    idx: usize,
-    depth: usize,
-    opts: JsLiteralOpts,
-    st: &mut JsScanState<'a>,
-    sink: &mut JsScanSink<'a, '_>,
-) -> usize {
-    let mut local = Vec::new();
-    let next = step_jsx_text(line, idx, depth, opts, st, sink.branch_budget, &mut local);
-    if let Some(out) = sink.regions.as_deref_mut() {
-        for r in local {
-            push_unique_region(out, r);
-        }
-    }
-    next
 }
 
 fn skip_or_push_block_comment<'a>(
