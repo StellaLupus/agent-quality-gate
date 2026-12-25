@@ -69,7 +69,14 @@ enum BraceExpect {
     None,
     FuncName,
     FuncParens,
+    OptFuncParens,
     Body,
+}
+
+impl BraceExpect {
+    const fn is_body_ready(self) -> bool {
+        matches!(self, Self::Body | Self::OptFuncParens)
+    }
 }
 
 #[derive(Default)]
@@ -464,7 +471,7 @@ fn step_delimiters(
             let next_is_ws = bytes
                 .get(skip_line_cont(bytes, i + 1))
                 .is_none_or(|&c| matches!(c, b' ' | b'\t' | b'\n' | b'\r'));
-            let body_ready = st.brace_expect == BraceExpect::Body;
+            let body_ready = st.brace_expect.is_body_ready();
             let can_open_brace = (st.at_cmd_pos && st.at_word_start)
                 || (body_ready && st.word_buf.is_empty() && st.word_kind == WordKind::Plain);
             st.brace_expect = BraceExpect::None;
@@ -558,7 +565,7 @@ fn step_open_paren(bytes: &[u8], i: usize, st: &mut ScanState) -> Result<usize, 
         return Ok(i + 1);
     }
     let prev_brace_expect = st.brace_expect;
-    let body_ready = prev_brace_expect == BraceExpect::Body;
+    let body_ready = prev_brace_expect.is_body_ready();
     st.brace_expect = BraceExpect::None;
     let in_ext_test = in_extended_test(&st.stack);
     let j = skip_line_cont(bytes, i + 1);
@@ -573,7 +580,7 @@ fn step_open_paren(bytes: &[u8], i: usize, st: &mut ScanState) -> Result<usize, 
     }
     let can_be_func_parens = matches!(
         prev_brace_expect,
-        BraceExpect::FuncParens | BraceExpect::Body
+        BraceExpect::FuncParens | BraceExpect::OptFuncParens
     ) && !in_ext_test
         && !in_arith_context(&st.stack)
         && !matches!(st.stack.last(), Some(Frame::Bracket));
@@ -641,7 +648,7 @@ fn step_close_paren(bytes: &[u8], i: usize, st: &mut ScanState, top: Option<Fram
 }
 
 fn step_open_bracket(bytes: &[u8], i: usize, st: &mut ScanState) -> Result<usize, Decision> {
-    let body_ready = st.brace_expect == BraceExpect::Body;
+    let body_ready = st.brace_expect.is_body_ready();
     st.brace_expect = BraceExpect::None;
     let can_open_test = (st.at_cmd_pos && st.at_word_start)
         || (body_ready && st.word_buf.is_empty() && st.word_kind == WordKind::Plain);
@@ -757,7 +764,7 @@ fn finish_word(st: &mut ScanState) -> Result<(), Decision> {
         if st.word_kind == WordKind::NonKeyword {
             st.word_kind = WordKind::Plain;
             st.brace_expect = if st.brace_expect == BraceExpect::FuncName {
-                BraceExpect::Body
+                BraceExpect::OptFuncParens
             } else {
                 BraceExpect::None
             };
@@ -777,11 +784,11 @@ fn finish_word(st: &mut ScanState) -> Result<(), Decision> {
         word.as_slice(),
         b"if" | b"while" | b"until" | b"for" | b"case" | b"coproc" | b"time"
     );
-    let cmd_pos = is_plain
-        && (st.at_cmd_pos || (prev_brace_expect == BraceExpect::Body && is_compound_opener));
+    let cmd_pos =
+        is_plain && (st.at_cmd_pos || (prev_brace_expect.is_body_ready() && is_compound_opener));
 
     if prev_brace_expect == BraceExpect::FuncName {
-        st.brace_expect = BraceExpect::Body;
+        st.brace_expect = BraceExpect::OptFuncParens;
         st.at_cmd_pos = false;
         return Ok(());
     }
@@ -885,7 +892,9 @@ fn finish_cmd_keyword(word: &[u8], word_has_eq: bool, st: &mut ScanState) -> Res
                 && !*saw_name
             {
                 *saw_name = true;
-                st.brace_expect = BraceExpect::Body;
+                if !word_has_eq {
+                    st.brace_expect = BraceExpect::Body;
+                }
             } else if !word_has_eq {
                 st.brace_expect = BraceExpect::FuncParens;
             }

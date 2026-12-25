@@ -1285,14 +1285,12 @@ fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AwkScanMode {
     case_allows_regex: bool,
-    paren_allows_regex: bool,
     char_class_backslash_escape: bool,
 }
 
 #[derive(Default)]
 struct AwkScanAmbiguity {
     saw_case_slash: bool,
-    saw_paren_slash: bool,
     saw_char_class_backslash: bool,
 }
 
@@ -1301,15 +1299,14 @@ fn check_awk_script(script: &str, state: &EvalState<'_>, engine: &PolicyEngine) 
     if verdict.kind() == DecisionKind::Deny {
         return verdict;
     }
-    let mut visited = [false; 8];
+    let mut visited = [false; 4];
     let mut amb = AwkScanAmbiguity::default();
     let mut next_idx: Option<usize> = Some(0);
     while let Some(idx) = next_idx {
         visited[idx] = true;
         let mode = AwkScanMode {
             case_allows_regex: (idx & 1) != 0,
-            paren_allows_regex: (idx & 2) != 0,
-            char_class_backslash_escape: (idx & 4) == 0,
+            char_class_backslash_escape: (idx & 2) == 0,
         };
         let (d, pass_amb) = scan_awk_exec_constructs(script, mode, state, engine);
         verdict = strictest(verdict, d);
@@ -1317,16 +1314,81 @@ fn check_awk_script(script: &str, state: &EvalState<'_>, engine: &PolicyEngine) 
             return verdict;
         }
         amb.saw_case_slash |= pass_amb.saw_case_slash;
-        amb.saw_paren_slash |= pass_amb.saw_paren_slash;
         amb.saw_char_class_backslash |= pass_amb.saw_char_class_backslash;
-        next_idx = (0..8).find(|&m| {
+        next_idx = (0..4).find(|&m| {
             !visited[m]
                 && ((m & 1) == 0 || amb.saw_case_slash)
-                && ((m & 2) == 0 || amb.saw_paren_slash)
-                && ((m & 4) == 0 || amb.saw_char_class_backslash)
+                && ((m & 2) == 0 || amb.saw_char_class_backslash)
         });
     }
     verdict
+}
+
+fn awk_line_cont_len(bytes: &[u8], i: usize) -> usize {
+    if bytes.get(i) != Some(&b'\\') {
+        return 0;
+    }
+    if bytes.get(i + 1) == Some(&b'\n') {
+        2
+    } else if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+        3
+    } else {
+        0
+    }
+}
+
+fn skip_awk_ws_and_line_cont(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else {
+            let cont = awk_line_cont_len(bytes, i);
+            if cont > 0 {
+                i += cont;
+            } else {
+                break;
+            }
+        }
+    }
+    i
+}
+
+#[derive(Default)]
+struct AwkCursor<'a> {
+    prev_non_ws: Option<u8>,
+    prev_ident: Option<&'a str>,
+    prev_was_control_paren: bool,
+    paren_stack: Vec<bool>,
+}
+
+impl AwkCursor<'_> {
+    fn set_token(&mut self, b: u8) {
+        self.prev_non_ws = Some(b);
+        self.prev_ident = None;
+        self.prev_was_control_paren = false;
+    }
+}
+
+fn step_awk_slash(
+    bytes: &[u8],
+    i: usize,
+    cur: &AwkCursor<'_>,
+    mode: AwkScanMode,
+    amb: &mut AwkScanAmbiguity,
+) -> (usize, u8) {
+    amb.saw_case_slash |= cur.prev_ident == Some("case");
+    if awk_slash_starts_regex(
+        cur.prev_non_ws,
+        cur.prev_ident,
+        cur.prev_was_control_paren,
+        mode,
+    ) {
+        let (next_i, saw_bs) = skip_awk_regex(bytes, i, mode.char_class_backslash_escape);
+        amb.saw_char_class_backslash |= saw_bs;
+        let ended_nl = next_i > i && bytes.get(next_i - 1) == Some(&b'\n');
+        return (next_i, if ended_nl { b'\n' } else { b'0' });
+    }
+    (i + 1, b'/')
 }
 
 fn scan_awk_exec_constructs(
@@ -1337,73 +1399,76 @@ fn scan_awk_exec_constructs(
 ) -> (Decision, AwkScanAmbiguity) {
     let bytes = script.as_bytes();
     let mut i = 0;
-    let mut prev_non_ws: Option<u8> = None;
-    let mut prev_ident: Option<&str> = None;
+    let mut cur = AwkCursor::default();
     let mut amb = AwkScanAmbiguity::default();
     let mut verdict = Decision::allow();
 
     while i < bytes.len() {
+        let cont = awk_line_cont_len(bytes, i);
+        if cont > 0 {
+            i += cont;
+            continue;
+        }
         let b = bytes[i];
-        if b == b'"' {
-            i = skip_awk_string(bytes, i);
-            prev_non_ws = Some(b'"');
-            prev_ident = None;
-            continue;
-        }
-        if b == b'\n' {
-            prev_non_ws = Some(b'\n');
-            prev_ident = None;
-            i += 1;
-            continue;
-        }
-        if b == b'#' {
-            skip_to_newline(bytes, &mut i);
-            if bytes.get(i) == Some(&b'\n') {
-                prev_non_ws = Some(b'\n');
-                prev_ident = None;
+        match b {
+            b'"' => {
+                i = skip_awk_string(bytes, i);
+                cur.set_token(b'"');
+            }
+            b'\n' | b'#' => {
+                if b == b'#' {
+                    skip_to_newline(bytes, &mut i);
+                }
+                if bytes.get(i) == Some(&b'\n') {
+                    cur.set_token(b'\n');
+                    i += 1;
+                }
+            }
+            b'(' => {
+                cur.paren_stack
+                    .push(matches!(cur.prev_ident, Some("if" | "while" | "for")));
+                cur.set_token(b'(');
                 i += 1;
             }
-            continue;
-        }
-        if b == b'/' {
-            amb.saw_case_slash |= prev_ident == Some("case");
-            amb.saw_paren_slash |= prev_non_ws == Some(b')');
-            if awk_slash_starts_regex(prev_non_ws, prev_ident, mode) {
-                let (next_i, saw_bs) = skip_awk_regex(bytes, i, mode.char_class_backslash_escape);
-                amb.saw_char_class_backslash |= saw_bs;
+            b')' => {
+                cur.prev_was_control_paren = cur.paren_stack.pop().unwrap_or(false);
+                cur.prev_non_ws = Some(b')');
+                cur.prev_ident = None;
+                i += 1;
+            }
+            b'/' => {
+                let (next_i, new_prev) = step_awk_slash(bytes, i, &cur, mode, &mut amb);
+                cur.set_token(new_prev);
                 i = next_i;
-                prev_non_ws = Some(b'/');
-                prev_ident = None;
-                continue;
+            }
+            b'|' => {
+                let (d, next_i) = step_awk_pipe(script, bytes, i, state, engine);
+                verdict = strictest(verdict, d);
+                if verdict.kind() == DecisionKind::Deny {
+                    return (verdict, amb);
+                }
+                cur.set_token(b'|');
+                i = next_i;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let (d, next_i, new_prev, new_ident) =
+                    step_awk_ident(script, bytes, i, state, engine);
+                verdict = strictest(verdict, d);
+                if verdict.kind() == DecisionKind::Deny {
+                    return (verdict, amb);
+                }
+                cur.prev_non_ws = Some(new_prev);
+                cur.prev_ident = new_ident;
+                cur.prev_was_control_paren = false;
+                i = next_i;
+            }
+            _ => {
+                if !b.is_ascii_whitespace() {
+                    cur.set_token(b);
+                }
+                i += 1;
             }
         }
-        if b == b'|' {
-            let (d, next_i) = step_awk_pipe(script, bytes, i, state, engine);
-            verdict = strictest(verdict, d);
-            if verdict.kind() == DecisionKind::Deny {
-                return (verdict, amb);
-            }
-            prev_non_ws = Some(b'|');
-            prev_ident = None;
-            i = next_i;
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let (d, next_i, new_prev, new_ident) = step_awk_ident(script, bytes, i, state, engine);
-            verdict = strictest(verdict, d);
-            if verdict.kind() == DecisionKind::Deny {
-                return (verdict, amb);
-            }
-            prev_non_ws = Some(new_prev);
-            prev_ident = new_ident;
-            i = next_i;
-            continue;
-        }
-        if !b.is_ascii_whitespace() {
-            prev_non_ws = Some(b);
-            prev_ident = None;
-        }
-        i += 1;
     }
     (verdict, amb)
 }
@@ -1444,14 +1509,19 @@ fn step_awk_ident<'a>(
     if ident == "system"
         && let Some((d, next_i)) = try_check_awk_system(script, i, state, engine)
     {
-        return (d, next_i, b')', None);
+        return (d, next_i, b'0', None);
     }
     (Decision::allow(), i, bytes[i - 1], Some(ident))
 }
 
-fn awk_slash_starts_regex(prev: Option<u8>, prev_ident: Option<&str>, mode: AwkScanMode) -> bool {
+fn awk_slash_starts_regex(
+    prev: Option<u8>,
+    prev_ident: Option<&str>,
+    prev_was_control_paren: bool,
+    mode: AwkScanMode,
+) -> bool {
     if (mode.case_allows_regex && prev_ident == Some("case"))
-        || (mode.paren_allows_regex && prev == Some(b')'))
+        || (prev == Some(b')') && prev_was_control_paren)
     {
         return true;
     }
@@ -1480,7 +1550,10 @@ fn awk_slash_starts_regex(prev: Option<u8>, prev_ident: Option<&str>, mode: AwkS
                 | b'+'
                 | b'-'
                 | b'*'
+                | b'/'
                 | b'%'
+                | b'^'
+                | b'@'
                 | b'<'
                 | b'>'
         )
@@ -1606,10 +1679,7 @@ fn try_check_awk_system(
     engine: &PolicyEngine,
 ) -> Option<(Decision, usize)> {
     let bytes = script.as_bytes();
-    let mut i = after_name;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
+    let mut i = skip_awk_ws_and_line_cont(bytes, after_name);
     if bytes.get(i) != Some(&b'(') {
         return None;
     }

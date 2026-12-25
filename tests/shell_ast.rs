@@ -3479,6 +3479,9 @@ fn regression_gate2b_preparse_f20() -> Result<(), String> {
         format!("a123456789012345=() [[ a; {deep_if}"),
         format!("a123456789012345=() case in; {deep_if}"),
         format!("cat <<EOF () [[ a; {deep_if}\nEOF"),
+        format!("coproc a=() [[ a; {deep_if}"),
+        format!("coproc foo () [[ a; {deep_if}"),
+        format!("foo() () [[ a; {deep_if}"),
         format!(r#"echo "${{a:-$'}}"; {deep_subst}"#),
         format!("cat <<EOF\n${{a:-$'}}\n{deep_subst}\nEOF"),
     ];
@@ -3527,27 +3530,41 @@ fn regression_gate2b_awk_and_globs() -> Result<(), String> {
         r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "\x73\x68" }'"#,
         r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "\163\150" }'"#,
         // F2: regex after `)`
-        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (1) /"/; system(c); print "/" }'"#,
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (1) /x"x/; system(c); print "x" }'"#,
         // F3: escaped `]` inside awk regex char class (both gawk and --posix)
-        r#"awk 'BEGIN { c="rm .qual""ity-gate.json" } /[\]/"]/ { system(c) } /"/'"#,
-        r#"awk --posix 'BEGIN { c="rm .qual""ity-gate.json" } /[\]/ { system(c) } /"/'"#,
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json" } /a[a\]/x"x]a/ { system(c) } /x"x/'"#,
+        r#"awk --posix 'BEGIN { c="rm .qual""ity-gate.json" } /a[a\]a/ { system(c) } /x"x/'"#,
         // F1 (review): chained ambiguity --posix char class + paren regex
-        r#"awk --posix 'BEGIN { c="rm .qual""ity-gate.json"; x=/[\]/; if (1) /"/; system(c); print "/" }'"#,
+        r#"awk --posix 'BEGIN { c="rm .qual""ity-gate.json"; x=/a[a\]a/; if (1) /x"x/; system(c); print "x" }'"#,
         // F21: newline and `# comment\n` before regex
-        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\" }\n1\n/\"/ { system(c) }\n/\"/'",
-        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\" }\n1 # c\n/\"/ { system(c) }\n/\"/'",
+        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\" }\n1\n/x\"x/ { system(c) }\n/x\"x/'",
+        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\" }\n1 # c\n/x\"x/ { system(c) }\n/x\"x/'",
+        // Gate 2c F1/F23: mixed control-paren regex and arithmetic-paren division
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (1) /x"x/; x = (1)/2; y = "x/x"; system(c); print "x/x" }'"#,
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = (1)/2; if (1) /x"x/; system(c); print "x" }'"#,
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (0) x = (1)//x"x/; system(c); print "x" }'"#,
+        // Gate 2c F2/F24: regex after `^`, `/`, `@`
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = 1^/x"x/; system(c); print "x" }'"#,
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (0) x=1//x"x/; system(c); print "x" }'"#,
+        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x=@/x"x/; system(c); print "x" }'"#,
+        // Gate 2c F25: line continuation `\<newline>` in awk
+        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\"; system\\\n(c) }'",
+        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\"; if\\\n(1) /x\"x/; system(c); print \"x\" }'",
     ];
     for cmd in awk_deny_cases {
-        assert_eq!(
-            check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::Deny,
-            "gate2b awk finding should deny (interactive): {cmd}"
-        );
-        assert_eq!(
-            check_shell_command(cmd, ctx, &global).kind(),
-            DecisionKind::Deny,
-            "gate2b awk finding should deny (global): {cmd}"
-        );
+        for (label, engine) in [("interactive", &interactive), ("global", &global)] {
+            let dec = check_shell_command(cmd, ctx, engine);
+            assert_eq!(
+                dec.kind(),
+                DecisionKind::Deny,
+                "gate2b/2c awk finding should deny ({label}): {cmd}"
+            );
+            assert!(
+                dec.reason().unwrap_or("").contains("awk"),
+                "gate2b/2c awk finding should deny via awk scanner ({label}), got {:?}: {cmd}",
+                dec.reason()
+            );
+        }
     }
 
     // F4: negated single-case ASCII char class on absent file (both upper and lower)
