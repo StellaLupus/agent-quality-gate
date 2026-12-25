@@ -3516,52 +3516,64 @@ fn regression_gate2b_preparse_f20() -> Result<(), String> {
     Ok(())
 }
 
+const GATE2B_AWK_DENY_CASES: &[&str] = &[
+    // F1: hex/octal escapes in system() and pipe RHS
+    r#"awk 'BEGIN { system("\x72\x6d \x2equality-gate.json") }'"#,
+    r#"awk 'BEGIN { system("\162\155 \056quality-gate.json") }'"#,
+    r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "\x73\x68" }'"#,
+    r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "\163\150" }'"#,
+    // F2: regex after `)`
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (1) /x"x/; system(c); print "x" }'"#,
+    // F3: escaped `]` inside awk regex char class (both gawk and --posix)
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json" } /a[a\]/x"x]a/ { system(c) } /x"x/'"#,
+    r#"awk --posix 'BEGIN { c="rm .qual""ity-gate.json" } /a[a\]a/ { system(c) } /x"x/'"#,
+    // F1 (review): chained ambiguity --posix char class + paren regex
+    r#"awk --posix 'BEGIN { c="rm .qual""ity-gate.json"; x=/a[a\]a/; if (1) /x"x/; system(c); print "x" }'"#,
+    // F21: newline and `# comment\n` before regex
+    "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\" }\n1\n/x\"x/ { system(c) }\n/x\"x/'",
+    "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\" }\n1 # c\n/x\"x/ { system(c) }\n/x\"x/'",
+    // Gate 2c F1/F23: mixed control-paren regex and arithmetic-paren division
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (1) /x"x/; x = (1)/2; y = "x/x"; system(c); print "x/x" }'"#,
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = (1)/2; if (1) /x"x/; system(c); print "x" }'"#,
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (0) x = (1)//x"x/; system(c); print "x" }'"#,
+    // Gate 2c F2/F24: regex after `^`, `/`, `@`
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = 1^/x"x/; system(c); print "x" }'"#,
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (0) x=1//x"x/; system(c); print "x" }'"#,
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x=@/x"x/; system(c); print "x" }'"#,
+    // Gate 2c F25: line continuation `\<newline>` in awk
+    "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\"; system\\\n(c) }'",
+    "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\"; if\\\n(1) /x\"x/; system(c); print \"x\" }'",
+    // Gate 2d F27: `$` unary field operator before regex
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = $/x"x/; system(c); print "x" }'"#,
+    // Gate 2d F28: postfix `++`/`--` before division and `+++` before regex
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = a++/2; y = "x/x"; system(c); print "x/x" }'"#,
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = a--/2; y = "x/x"; system(c); print "x/x" }'"#,
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = a+++/x"x/; system(c); print "x" }'"#,
+    // Gate 2d additional edge cases: division after regex, `while` control-paren, CRLF line continuation
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (0) x = /a//2; y = "x/x"; system(c); print "x/x" }'"#,
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; while (1) { /x"x/; system(c); print "x"; break } }'"#,
+    r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; while (0) /x"x/; system(c); print "x" }'"#,
+    "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\"; system\\\r\n(c) }'",
+];
+
 #[test]
 fn regression_gate2b_awk_and_globs() -> Result<(), String> {
     let (tmp, interactive, strict, global) = setup_workspace("reg-gate2b-awk-globs")?;
     let repo = tmp.path().join("repo");
     let ctx = PathContext::new(&repo, None);
 
-    // F1 + F2 + F3 + F21: awk scanner bypasses
-    let awk_deny_cases = [
-        // F1: hex/octal escapes in system() and pipe RHS
-        r#"awk 'BEGIN { system("\x72\x6d \x2equality-gate.json") }'"#,
-        r#"awk 'BEGIN { system("\162\155 \056quality-gate.json") }'"#,
-        r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "\x73\x68" }'"#,
-        r#"awk 'BEGIN { print "rm .qual""ity-gate.json" | "\163\150" }'"#,
-        // F2: regex after `)`
-        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (1) /x"x/; system(c); print "x" }'"#,
-        // F3: escaped `]` inside awk regex char class (both gawk and --posix)
-        r#"awk 'BEGIN { c="rm .qual""ity-gate.json" } /a[a\]/x"x]a/ { system(c) } /x"x/'"#,
-        r#"awk --posix 'BEGIN { c="rm .qual""ity-gate.json" } /a[a\]a/ { system(c) } /x"x/'"#,
-        // F1 (review): chained ambiguity --posix char class + paren regex
-        r#"awk --posix 'BEGIN { c="rm .qual""ity-gate.json"; x=/a[a\]a/; if (1) /x"x/; system(c); print "x" }'"#,
-        // F21: newline and `# comment\n` before regex
-        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\" }\n1\n/x\"x/ { system(c) }\n/x\"x/'",
-        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\" }\n1 # c\n/x\"x/ { system(c) }\n/x\"x/'",
-        // Gate 2c F1/F23: mixed control-paren regex and arithmetic-paren division
-        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (1) /x"x/; x = (1)/2; y = "x/x"; system(c); print "x/x" }'"#,
-        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = (1)/2; if (1) /x"x/; system(c); print "x" }'"#,
-        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (0) x = (1)//x"x/; system(c); print "x" }'"#,
-        // Gate 2c F2/F24: regex after `^`, `/`, `@`
-        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = 1^/x"x/; system(c); print "x" }'"#,
-        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (0) x=1//x"x/; system(c); print "x" }'"#,
-        r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x=@/x"x/; system(c); print "x" }'"#,
-        // Gate 2c F25: line continuation `\<newline>` in awk
-        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\"; system\\\n(c) }'",
-        "awk 'BEGIN { c=\"rm .qual\"\"ity-gate.json\"; if\\\n(1) /x\"x/; system(c); print \"x\" }'",
-    ];
-    for cmd in awk_deny_cases {
+    // F1 + F2 + F3 + F21 + Gate 2c/2d: awk scanner bypasses
+    for cmd in GATE2B_AWK_DENY_CASES {
         for (label, engine) in [("interactive", &interactive), ("global", &global)] {
             let dec = check_shell_command(cmd, ctx, engine);
             assert_eq!(
                 dec.kind(),
                 DecisionKind::Deny,
-                "gate2b/2c awk finding should deny ({label}): {cmd}"
+                "gate2b/2c/2d awk finding should deny ({label}): {cmd}"
             );
             assert!(
-                dec.reason().unwrap_or("").contains("awk"),
-                "gate2b/2c awk finding should deny via awk scanner ({label}), got {:?}: {cmd}",
+                dec.reason().unwrap_or("").contains("awk "),
+                "gate2b/2c/2d awk finding should deny via awk scanner ({label}), got {:?}: {cmd}",
                 dec.reason()
             );
         }

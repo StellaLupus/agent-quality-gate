@@ -1462,6 +1462,10 @@ fn scan_awk_exec_constructs(
                 cur.prev_was_control_paren = false;
                 i = next_i;
             }
+            b'+' | b'-' if bytes.get(i + 1) == Some(&b) => {
+                cur.set_token(b'0');
+                i += 2;
+            }
             _ => {
                 if !b.is_ascii_whitespace() {
                     cur.set_token(b);
@@ -1554,6 +1558,7 @@ fn awk_slash_starts_regex(
                 | b'%'
                 | b'^'
                 | b'@'
+                | b'$'
                 | b'<'
                 | b'>'
         )
