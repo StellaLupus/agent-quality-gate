@@ -1,5 +1,7 @@
 //! Direct and indirect filesystem mutators (`rm`, `mv`, `cp`, `ln`, `sed`, `awk`, `xargs`, `find`, `patch`, etc.).
 
+use std::path::Path;
+
 use crate::guards::paths::{PathOp, strictest};
 use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
@@ -13,7 +15,150 @@ use super::interpreters::{
 };
 use super::words::EvaluatedWord;
 use super::wrappers::unwrap_wrappers;
-use super::{EvalState, HeredocInput, PipeInput, update_directory_state};
+use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell, update_directory_state};
+
+const CHMOD_CHOWN_KNOWN_LONG_FLAGS: &[&str] = &[
+    "--changes",
+    "--silent",
+    "--quiet",
+    "--verbose",
+    "--no-preserve-root",
+    "--preserve-root",
+    "--recursive",
+    "--dereference",
+    "--no-dereference",
+    "--help",
+    "--version",
+];
+
+const MV_LN_KNOWN_LONG_FLAGS: &[&str] = &[
+    "--backup",
+    "--debug",
+    "--directory",
+    "--force",
+    "--interactive",
+    "--logical",
+    "--no-clobber",
+    "--no-dereference",
+    "--no-target-directory",
+    "--physical",
+    "--relative",
+    "--strip-trailing-slashes",
+    "--symbolic",
+    "--update",
+    "--verbose",
+    "--context",
+    "--help",
+    "--version",
+];
+
+const CP_KNOWN_LONG_FLAGS: &[&str] = &[
+    "--attributes-only",
+    "--backup",
+    "--copy-contents",
+    "--debug",
+    "--dereference",
+    "--force",
+    "--interactive",
+    "--no-clobber",
+    "--no-dereference",
+    "--no-target-directory",
+    "--one-file-system",
+    "--parents",
+    "--preserve",
+    "--reflink",
+    "--remove-destination",
+    "--strip-trailing-slashes",
+    "--symbolic-link",
+    "--update",
+    "--verbose",
+    "--context",
+    "--help",
+    "--version",
+];
+
+const INSTALL_KNOWN_LONG_FLAGS: &[&str] = &[
+    "--backup",
+    "--compare",
+    "--context",
+    "--debug",
+    "--no-target-directory",
+    "--preserve-context",
+    "--preserve-timestamps",
+    "--strip",
+    "--verbose",
+    "--help",
+    "--version",
+];
+
+const SED_KNOWN_LONG_FLAGS: &[&str] = &[
+    "--debug",
+    "--follow-symlinks",
+    "--help",
+    "--null-data",
+    "--posix",
+    "--quiet",
+    "--regexp-extended",
+    "--sandbox",
+    "--separate",
+    "--silent",
+    "--unbuffered",
+    "--version",
+];
+
+const AWK_KNOWN_LONG_FLAGS: &[&str] = &[
+    "--bignum",
+    "--characters-as-bytes",
+    "--copyright",
+    "--csv",
+    "--debug",
+    "--gen-pot",
+    "--help",
+    "--lint",
+    "--lint-old",
+    "--no-optimize",
+    "--non-decimal-data",
+    "--optimize",
+    "--posix",
+    "--re-interval",
+    "--sandbox",
+    "--traditional",
+    "--use-lc-numeric",
+    "--version",
+];
+
+/// Fails closed if a flag token itself contains dynamic shell expansion.
+pub(super) fn reject_dynamic_flag(word: &EvaluatedWord, context: &str) -> Result<(), Decision> {
+    if word.has_dynamic {
+        Err(Decision::deny(format!(
+            "dynamic {context} flag '{}' is denied (fail-closed)",
+            word.literal
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// Matches a GNU `getopt_long` flag or its `=...` form against `full` down to `min_prefix`.
+pub(super) fn matches_long_flag(s: &str, full: &str, min_prefix: &str) -> bool {
+    let flag = s.split_once('=').map_or(s, |(f, _)| f);
+    flag.starts_with(min_prefix) && full.starts_with(flag)
+}
+
+/// Splits a GNU `getopt_long` `--flag=value` argument if the flag matches `full` down to `min_prefix`.
+pub(super) fn split_long_flag_eq<'a>(s: &'a str, full: &str, min_prefix: &str) -> Option<&'a str> {
+    let (flag, val) = s.split_once('=')?;
+    if flag.starts_with(min_prefix) && full.starts_with(flag) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn is_known_long_flag(s: &str, known: &[&str]) -> bool {
+    let flag = s.split_once('=').map_or(s, |(f, _)| f);
+    known.contains(&flag)
+}
 
 /// Dispatches an evaluated simple command (after unwrapping wrappers) to the appropriate checker.
 pub(super) fn check_command_invocation(
@@ -71,8 +216,8 @@ fn dispatch_command(
         "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh" | "fish" => {
             check_nested_shell(cmd, args, heredocs, pipe, state, engine)
         }
-        "xargs" => check_xargs(args, pipe, state, engine),
-        "find" => check_find(args, state, engine),
+        "xargs" => check_xargs(args, heredocs, pipe, state, engine),
+        "find" => check_find(args, heredocs, pipe, state, engine),
         "rm" | "unlink" | "shred" => {
             check_all_non_flag_paths(args, PathOp::DestructiveOrMove, false, state, engine)
         }
@@ -80,7 +225,7 @@ fn dispatch_command(
             check_target_dir_and_positionals(args, PathOp::DestructiveOrMove, false, state, engine)
         }
         "ln" => check_target_dir_and_positionals(args, PathOp::Write, true, state, engine),
-        "chmod" | "chown" => check_chmod_chown(args, state, engine),
+        "chmod" | "chown" => check_chmod_chown(cmd == "chown", args, state, engine),
         "cp" => check_cp(args, state, engine),
         "sed" => check_sed(args, state, engine),
         "awk" | "gawk" => check_awk(args, state, engine),
@@ -88,7 +233,7 @@ fn dispatch_command(
         "dd" => check_dd(args, state, engine),
         "install" => check_install(args, state, engine),
         "truncate" => check_truncate(args, state, engine),
-        "patch" => check_patch(args, heredocs, state, engine),
+        "patch" => check_patch(args, heredocs, pipe, state, engine),
         "perl" | "ruby" => check_perl_or_ruby(cmd, args, heredocs, pipe, state, engine),
         "node" | "bun" | "deno" => check_js_interpreter(cmd, args, heredocs, pipe, state, engine),
         _ if is_python_cmd(cmd) => check_python(args, heredocs, pipe, state, engine),
@@ -102,11 +247,84 @@ pub(super) fn cp_has_hardlink_flag(args: &[EvaluatedWord]) -> bool {
         if s == "--" {
             break;
         }
-        if s == "--link" || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains('l')) {
+        if matches_long_flag(s, "--link", "--l")
+            || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains('l'))
+        {
             return true;
         }
     }
     false
+}
+
+fn split_sources_and_dest<'a>(
+    positionals: &'a [&'a str],
+    target_dir: Option<&'a str>,
+) -> (&'a [&'a str], Option<&'a str>) {
+    if let Some(dir) = target_dir {
+        (positionals, Some(dir))
+    } else if let Some((&last, rest)) = positionals.split_last() {
+        (rest, Some(last))
+    } else {
+        (&[], None)
+    }
+}
+
+fn check_implied_dest_name(
+    src: &str,
+    dest: &str,
+    op: PathOp,
+    hardlink: bool,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    if let Some(name) = Path::new(src).file_name().and_then(|n| n.to_str())
+        && !name.is_empty()
+        && name != "."
+        && name != ".."
+    {
+        let implied = Path::new(dest).join(name);
+        let implied_str = implied.to_string_lossy();
+        return check_shell_path_target(
+            &implied_str,
+            op,
+            hardlink,
+            &state.cwd,
+            state.cwd_unknown,
+            state.ctx,
+            engine,
+        );
+    }
+    Decision::allow()
+}
+
+fn check_copy_like_dest(
+    sources: &[&str],
+    dest: &str,
+    op: PathOp,
+    hardlink: bool,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut verdict = check_shell_path_target(
+        dest,
+        op,
+        hardlink,
+        &state.cwd,
+        state.cwd_unknown,
+        state.ctx,
+        engine,
+    );
+    if verdict.kind() == DecisionKind::Deny {
+        return verdict;
+    }
+    for src in sources {
+        let d = check_implied_dest_name(src, dest, op, hardlink, state, engine);
+        verdict = strictest(verdict, d);
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+    verdict
 }
 
 /// Shared flag parser for `mv` and `ln` (`-t`/`-t<dir>`/`--target-directory` + `-S`/`--suffix`).
@@ -117,126 +335,6 @@ fn check_target_dir_and_positionals(
     state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    let mut paths = Vec::new();
-    let mut after_dash = false;
-    let mut idx = 0;
-
-    while idx < args.len() {
-        let s = args[idx].literal.as_str();
-        if !after_dash {
-            if s == "--" {
-                after_dash = true;
-                idx += 1;
-                continue;
-            }
-            if s == "--target-directory" {
-                idx += 1;
-                if let Some(dir) = args.get(idx) {
-                    paths.push(dir.literal.as_str());
-                }
-                idx += 1;
-                continue;
-            }
-            if let Some(dir) = s.strip_prefix("--target-directory=") {
-                paths.push(dir);
-                idx += 1;
-                continue;
-            }
-            if s == "--suffix" {
-                idx += 2;
-                continue;
-            }
-            if s.starts_with("--") {
-                idx += 1;
-                continue;
-            }
-            if s.starts_with('-') && s.len() > 1 {
-                if let Some(dir) = extract_short_target_or_suffix(args, &mut idx) {
-                    paths.push(dir);
-                }
-                idx += 1;
-                continue;
-            }
-        }
-        paths.push(s);
-        idx += 1;
-    }
-    check_path_slice(&paths, op, hardlink, state, engine)
-}
-
-fn extract_short_target_or_suffix<'a>(
-    args: &'a [EvaluatedWord],
-    idx: &mut usize,
-) -> Option<&'a str> {
-    let cluster = &args[*idx].literal[1..];
-    for (pos, ch) in cluster.char_indices() {
-        let rest = &cluster[pos + ch.len_utf8()..];
-        match ch {
-            't' => {
-                return if rest.is_empty() {
-                    *idx += 1;
-                    args.get(*idx).map(|w| w.literal.as_str())
-                } else {
-                    Some(rest)
-                };
-            }
-            'S' => {
-                if rest.is_empty() {
-                    *idx += 1;
-                }
-                return None;
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn check_chmod_chown(
-    args: &[EvaluatedWord],
-    state: &EvalState<'_>,
-    engine: &PolicyEngine,
-) -> Decision {
-    let mut has_reference = false;
-    let mut positionals = Vec::new();
-    let mut after_dash = false;
-    let mut idx = 0;
-    while idx < args.len() {
-        let s = args[idx].literal.as_str();
-        if !after_dash {
-            if s == "--" {
-                after_dash = true;
-                idx += 1;
-                continue;
-            }
-            if s == "--reference" {
-                has_reference = true;
-                idx += 2;
-                continue;
-            }
-            if s.starts_with("--reference=") {
-                has_reference = true;
-                idx += 1;
-                continue;
-            }
-            if s.starts_with('-') {
-                idx += 1;
-                continue;
-            }
-        }
-        positionals.push(s);
-        idx += 1;
-    }
-    let targets = if has_reference {
-        &positionals[..]
-    } else {
-        positionals.get(1..).unwrap_or(&[])
-    };
-    check_path_slice(targets, PathOp::DestructiveOrMove, false, state, engine)
-}
-
-fn check_cp(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
-    let mut is_hardlink = false;
     let mut target_dir: Option<&str> = None;
     let mut positionals = Vec::new();
     let mut after_dash = false;
@@ -245,38 +343,28 @@ fn check_cp(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine
     while idx < args.len() {
         let s = args[idx].literal.as_str();
         if !after_dash {
+            if matches!(s, "-" | "--")
+                && let Err(deny) = reject_dynamic_flag(&args[idx], "mv/ln")
+            {
+                return deny;
+            }
             if s == "--" {
                 after_dash = true;
                 idx += 1;
                 continue;
             }
-            if s == "--link" {
-                is_hardlink = true;
-                idx += 1;
-                continue;
-            }
-            if s == "--target-directory" {
-                idx += 1;
-                target_dir = args.get(idx).map(|w| w.literal.as_str());
-                idx += 1;
-                continue;
-            }
-            if let Some(dir) = s.strip_prefix("--target-directory=") {
-                target_dir = Some(dir);
-                idx += 1;
-                continue;
-            }
-            if s == "--suffix" {
-                idx += 2;
-                continue;
-            }
             if s.starts_with("--") {
+                if let Err(deny) = parse_mv_ln_long_flag(args, &mut idx, &mut target_dir) {
+                    return deny;
+                }
                 idx += 1;
                 continue;
             }
             if s.starts_with('-') && s.len() > 1 {
-                if let Some(dir) = parse_cp_short_flags(args, &mut idx, &mut is_hardlink) {
-                    target_dir = Some(dir);
+                match extract_short_target_or_suffix(args, &mut idx) {
+                    Ok(Some(dir)) => target_dir = Some(dir),
+                    Ok(None) => {}
+                    Err(deny) => return deny,
                 }
                 idx += 1;
                 continue;
@@ -286,60 +374,126 @@ fn check_cp(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine
         idx += 1;
     }
 
-    if is_hardlink {
-        let mut all = positionals;
-        if let Some(dir) = target_dir {
-            all.push(dir);
-        }
-        return check_path_slice(&all, PathOp::Write, true, state, engine);
+    let (sources, dest) = split_sources_and_dest(&positionals, target_dir);
+    let mut verdict = check_path_slice(sources, op, hardlink, state, engine);
+    if verdict.kind() == DecisionKind::Deny {
+        return verdict;
     }
-    if let Some(dest) = target_dir.or_else(|| positionals.last().copied()) {
-        return check_shell_path_target(
-            dest,
-            PathOp::Write,
-            false,
-            &state.cwd,
-            state.cwd_unknown,
-            state.ctx,
-            engine,
+    if let Some(d_path) = dest {
+        verdict = strictest(
+            verdict,
+            check_copy_like_dest(sources, d_path, op, hardlink, state, engine),
         );
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+        if hardlink && sources.is_empty() {
+            verdict = strictest(
+                verdict,
+                check_implied_dest_name(d_path, ".", op, hardlink, state, engine),
+            );
+        }
     }
-    Decision::allow()
+    verdict
 }
 
-fn parse_cp_short_flags<'a>(
+fn parse_mv_ln_long_flag<'a>(
     args: &'a [EvaluatedWord],
     idx: &mut usize,
-    is_hardlink: &mut bool,
-) -> Option<&'a str> {
+    target_dir: &mut Option<&'a str>,
+) -> Result<(), Decision> {
+    let s = args[*idx].literal.as_str();
+    if let Some(dir) = split_long_flag_eq(s, "--target-directory", "--t") {
+        reject_dynamic_flag(&args[*idx], "mv/ln")?;
+        *target_dir = Some(dir);
+        return Ok(());
+    }
+    if !s.contains('=') && matches_long_flag(s, "--target-directory", "--t") {
+        reject_dynamic_flag(&args[*idx], "mv/ln")?;
+        *idx += 1;
+        if let Some(dir_w) = args.get(*idx) {
+            reject_dynamic_flag(dir_w, "mv/ln")?;
+            *target_dir = Some(dir_w.literal.as_str());
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--suffix", "--su") {
+        if !s.contains('=') {
+            reject_dynamic_flag(&args[*idx], "mv/ln")?;
+            *idx += 1;
+        }
+        return Ok(());
+    }
+    if !is_known_long_flag(s, MV_LN_KNOWN_LONG_FLAGS) {
+        return Err(Decision::deny(format!(
+            "unknown option '{s}' is denied (fail-closed)"
+        )));
+    }
+    Ok(())
+}
+
+fn extract_short_target_or_suffix<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+) -> Result<Option<&'a str>, Decision> {
+    reject_dynamic_flag(&args[*idx], "mv/ln")?;
     let cluster = &args[*idx].literal[1..];
     for (pos, ch) in cluster.char_indices() {
         let rest = &cluster[pos + ch.len_utf8()..];
         match ch {
-            'l' => *is_hardlink = true,
             't' => {
                 return if rest.is_empty() {
                     *idx += 1;
-                    args.get(*idx).map(|w| w.literal.as_str())
+                    if let Some(dir_w) = args.get(*idx) {
+                        reject_dynamic_flag(dir_w, "mv/ln")?;
+                        Ok(Some(dir_w.literal.as_str()))
+                    } else {
+                        Ok(None)
+                    }
                 } else {
-                    Some(rest)
+                    Ok(Some(rest))
                 };
             }
             'S' => {
                 if rest.is_empty() {
                     *idx += 1;
                 }
-                return None;
+                return Ok(None);
             }
             _ => {}
         }
     }
-    None
+    Ok(None)
 }
 
-fn check_sed(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
-    let mut in_place = false;
-    let mut has_explicit_script = false;
+fn is_chmod_chown_short_flag(s: &str) -> bool {
+    s.starts_with('-')
+        && !s.starts_with("--")
+        && s.len() > 1
+        && s[1..]
+            .chars()
+            .all(|c| matches!(c, 'R' | 'f' | 'v' | 'c' | 'h' | 'H' | 'L' | 'P'))
+}
+
+fn is_chmod_symbolic_mode(s: &str) -> bool {
+    s.starts_with('-')
+        && !s.starts_with("--")
+        && s.len() > 1
+        && s[1..].chars().any(|c| {
+            matches!(
+                c,
+                'r' | 'w' | 'x' | 'X' | 's' | 't' | 'u' | 'g' | 'o' | '=' | '+' | ','
+            )
+        })
+}
+
+fn check_chmod_chown(
+    is_chown: bool,
+    args: &[EvaluatedWord],
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut has_mode_or_ref = false;
     let mut positionals = Vec::new();
     let mut after_dash = false;
     let mut idx = 0;
@@ -348,31 +502,52 @@ fn check_sed(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
         let s = args[idx].literal.as_str();
         if !after_dash {
             if s == "--" {
+                if let Err(deny) = reject_dynamic_flag(&args[idx], "chmod/chown") {
+                    return deny;
+                }
                 after_dash = true;
                 idx += 1;
                 continue;
             }
-            if matches!(s, "--expression" | "--file") {
-                has_explicit_script = true;
-                idx += 2;
+            if matches_long_flag(s, "--reference", "--ref") {
+                if let Err(deny) = reject_dynamic_flag(&args[idx], "chmod/chown") {
+                    return deny;
+                }
+                has_mode_or_ref = true;
+                idx += if s.contains('=') { 1 } else { 2 };
                 continue;
             }
-            if s.starts_with("--expression=") || s.starts_with("--file=") {
-                has_explicit_script = true;
-                idx += 1;
-                continue;
-            }
-            if s == "--in-place" || s.starts_with("--in-place=") {
-                in_place = true;
-                idx += 1;
+            if is_chown && matches_long_flag(s, "--from", "--fr") {
+                if !s.contains('=')
+                    && let Err(deny) = reject_dynamic_flag(&args[idx], "chown")
+                {
+                    return deny;
+                }
+                idx += if s.contains('=') { 1 } else { 2 };
                 continue;
             }
             if s.starts_with("--") {
+                if !is_known_long_flag(s, CHMOD_CHOWN_KNOWN_LONG_FLAGS) {
+                    return Decision::deny(format!(
+                        "unknown chmod/chown option '{s}' is denied (fail-closed)"
+                    ));
+                }
                 idx += 1;
                 continue;
             }
-            if s.starts_with('-') && s.len() > 1 {
-                parse_sed_short_flags(args, &mut idx, &mut in_place, &mut has_explicit_script);
+            if s.starts_with('-') && !s.starts_with("--") {
+                if let Err(deny) = reject_dynamic_flag(&args[idx], "chmod/chown") {
+                    return deny;
+                }
+                if is_chmod_chown_short_flag(s) {
+                    idx += 1;
+                    continue;
+                }
+                if is_chmod_symbolic_mode(s) {
+                    has_mode_or_ref = true;
+                    idx += 1;
+                    continue;
+                }
                 idx += 1;
                 continue;
             }
@@ -381,41 +556,622 @@ fn check_sed(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
         idx += 1;
     }
 
-    if !in_place {
-        return Decision::allow();
-    }
-    let files = if has_explicit_script {
+    let targets = if has_mode_or_ref {
         &positionals[..]
     } else {
         positionals.get(1..).unwrap_or(&[])
     };
-    check_path_slice(files, PathOp::Write, false, state, engine)
+    check_path_slice(targets, PathOp::DestructiveOrMove, false, state, engine)
 }
 
-fn parse_sed_short_flags(
-    args: &[EvaluatedWord],
+#[derive(Default)]
+struct CpFlags<'a> {
+    is_hardlink: bool,
+    is_recursive: bool,
+    target_dir: Option<&'a str>,
+}
+
+fn parse_cp_long_flag<'a>(
+    args: &'a [EvaluatedWord],
     idx: &mut usize,
-    in_place: &mut bool,
-    has_explicit_script: &mut bool,
-) {
+    flags: &mut CpFlags<'a>,
+) -> Result<(), Decision> {
+    let s = args[*idx].literal.as_str();
+    if matches_long_flag(s, "--link", "--l") {
+        reject_dynamic_flag(&args[*idx], "cp")?;
+        flags.is_hardlink = true;
+        return Ok(());
+    }
+    if matches_long_flag(s, "--recursive", "--rec") || matches_long_flag(s, "--archive", "--ar") {
+        reject_dynamic_flag(&args[*idx], "cp")?;
+        flags.is_recursive = true;
+        return Ok(());
+    }
+    if let Some(dir) = split_long_flag_eq(s, "--target-directory", "--t") {
+        reject_dynamic_flag(&args[*idx], "cp")?;
+        flags.target_dir = Some(dir);
+        return Ok(());
+    }
+    if !s.contains('=') && matches_long_flag(s, "--target-directory", "--t") {
+        reject_dynamic_flag(&args[*idx], "cp")?;
+        *idx += 1;
+        if let Some(dir_w) = args.get(*idx) {
+            reject_dynamic_flag(dir_w, "cp")?;
+            flags.target_dir = Some(dir_w.literal.as_str());
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--suffix", "--su")
+        || matches_long_flag(s, "--sparse", "--sp")
+        || matches_long_flag(s, "--no-preserve", "--no-p")
+    {
+        if !s.contains('=') {
+            reject_dynamic_flag(&args[*idx], "cp")?;
+            *idx += 1;
+        }
+        return Ok(());
+    }
+    if !is_known_long_flag(s, CP_KNOWN_LONG_FLAGS) {
+        return Err(Decision::deny(format!(
+            "unknown cp option '{s}' is denied (fail-closed)"
+        )));
+    }
+    Ok(())
+}
+
+fn check_cp(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
+    let mut flags = CpFlags::default();
+    let mut positionals = Vec::new();
+    let mut after_dash = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if !after_dash {
+            if matches!(s, "-" | "--")
+                && let Err(deny) = reject_dynamic_flag(&args[idx], "cp")
+            {
+                return deny;
+            }
+            if s == "--" {
+                after_dash = true;
+                idx += 1;
+                continue;
+            }
+            if s.starts_with("--") {
+                if let Err(deny) = parse_cp_long_flag(args, &mut idx, &mut flags) {
+                    return deny;
+                }
+                idx += 1;
+                continue;
+            }
+            if s.starts_with('-') && s.len() > 1 {
+                match parse_cp_short_flags(args, &mut idx, &mut flags) {
+                    Ok(Some(dir)) => flags.target_dir = Some(dir),
+                    Ok(None) => {}
+                    Err(deny) => return deny,
+                }
+                idx += 1;
+                continue;
+            }
+        }
+        positionals.push(s);
+        idx += 1;
+    }
+
+    eval_cp_targets(&positionals, &flags, state, engine)
+}
+
+fn eval_cp_targets(
+    positionals: &[&str],
+    flags: &CpFlags<'_>,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let (sources, dest) = split_sources_and_dest(positionals, flags.target_dir);
+    let mut verdict = Decision::allow();
+
+    if flags.is_hardlink {
+        let src_op = if flags.is_recursive {
+            PathOp::DestructiveOrMove
+        } else {
+            PathOp::Write
+        };
+        verdict = strictest(
+            verdict,
+            check_path_slice(sources, src_op, true, state, engine),
+        );
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+
+    if let Some(d_path) = dest {
+        verdict = strictest(
+            verdict,
+            check_copy_like_dest(
+                sources,
+                d_path,
+                PathOp::Write,
+                flags.is_hardlink,
+                state,
+                engine,
+            ),
+        );
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+        if flags.is_recursive {
+            verdict = strictest(
+                verdict,
+                check_shell_path_target(
+                    d_path,
+                    PathOp::DestructiveOrMove,
+                    flags.is_hardlink,
+                    &state.cwd,
+                    state.cwd_unknown,
+                    state.ctx,
+                    engine,
+                ),
+            );
+        }
+    }
+    verdict
+}
+
+fn parse_cp_short_flags<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+    flags: &mut CpFlags<'a>,
+) -> Result<Option<&'a str>, Decision> {
+    reject_dynamic_flag(&args[*idx], "cp")?;
     let cluster = &args[*idx].literal[1..];
     for (pos, ch) in cluster.char_indices() {
         let rest = &cluster[pos + ch.len_utf8()..];
         match ch {
-            'e' | 'f' => {
-                *has_explicit_script = true;
+            'l' => flags.is_hardlink = true,
+            'r' | 'R' | 'a' => flags.is_recursive = true,
+            't' => {
+                return if rest.is_empty() {
+                    *idx += 1;
+                    if let Some(dir_w) = args.get(*idx) {
+                        reject_dynamic_flag(dir_w, "cp")?;
+                        Ok(Some(dir_w.literal.as_str()))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Ok(Some(rest))
+                };
+            }
+            'S' => {
                 if rest.is_empty() {
                     *idx += 1;
                 }
-                return;
-            }
-            'i' => {
-                *in_place = true;
-                return;
+                return Ok(None);
             }
             _ => {}
         }
     }
+    Ok(None)
+}
+
+#[derive(Default)]
+struct SedState<'a> {
+    in_place: bool,
+    has_explicit_script: bool,
+    scripts: Vec<&'a str>,
+}
+
+fn check_sed(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
+    let mut sed = SedState::default();
+    let mut positionals = Vec::new();
+    let mut after_dash = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if !after_dash {
+            if matches!(s, "-" | "--")
+                && let Err(deny) = reject_dynamic_flag(&args[idx], "sed")
+            {
+                return deny;
+            }
+            if s == "--" {
+                after_dash = true;
+                idx += 1;
+                continue;
+            }
+            if s.starts_with("--") {
+                if let Err(deny) = parse_sed_long_flag(args, &mut idx, &mut sed) {
+                    return deny;
+                }
+                idx += 1;
+                continue;
+            }
+            if s.starts_with('-') && s.len() > 1 {
+                if let Err(deny) = parse_sed_short_flags(args, &mut idx, &mut sed) {
+                    return deny;
+                }
+                idx += 1;
+                continue;
+            }
+        }
+        positionals.push(s);
+        idx += 1;
+    }
+
+    if !sed.has_explicit_script
+        && let Some(&first_script) = positionals.first()
+    {
+        sed.scripts.push(first_script);
+    }
+
+    let mut verdict = Decision::allow();
+    for script in &sed.scripts {
+        verdict = strictest(verdict, check_sed_script(script, state, engine));
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+
+    if sed.in_place {
+        let files = if sed.has_explicit_script {
+            &positionals[..]
+        } else {
+            positionals.get(1..).unwrap_or(&[])
+        };
+        verdict = strictest(
+            verdict,
+            check_path_slice(files, PathOp::Write, false, state, engine),
+        );
+    }
+    verdict
+}
+
+fn parse_sed_long_flag<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+    sed: &mut SedState<'a>,
+) -> Result<(), Decision> {
+    let s = args[*idx].literal.as_str();
+    if matches_long_flag(s, "--in-place", "--i") {
+        reject_dynamic_flag(&args[*idx], "sed")?;
+        sed.in_place = true;
+        return Ok(());
+    }
+    if let Some(expr) = split_long_flag_eq(s, "--expression", "--e") {
+        sed.has_explicit_script = true;
+        sed.scripts.push(expr);
+        return Ok(());
+    }
+    if !s.contains('=') && matches_long_flag(s, "--expression", "--e") {
+        reject_dynamic_flag(&args[*idx], "sed")?;
+        sed.has_explicit_script = true;
+        *idx += 1;
+        if let Some(expr) = args.get(*idx) {
+            sed.scripts.push(expr.literal.as_str());
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--file", "--fi") {
+        sed.has_explicit_script = true;
+        let flag_dyn = args[*idx].has_dynamic;
+        if let Some((_, val)) = s.split_once('=') {
+            if flag_dyn || val.is_empty() {
+                return Err(Decision::deny(
+                    "dynamic or empty sed '--file' script path is denied (fail-closed)",
+                ));
+            }
+        } else {
+            *idx += 1;
+            if flag_dyn || args.get(*idx).is_none_or(|w| w.has_dynamic) {
+                return Err(Decision::deny(
+                    "dynamic or missing sed '--file' script path is denied (fail-closed)",
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--line-length", "--l") {
+        if !s.contains('=') {
+            reject_dynamic_flag(&args[*idx], "sed")?;
+            *idx += 1;
+        }
+        return Ok(());
+    }
+    if !is_known_long_flag(s, SED_KNOWN_LONG_FLAGS) {
+        return Err(Decision::deny(format!(
+            "unknown sed option '{s}' is denied (fail-closed)"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_sed_short_flags<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+    sed: &mut SedState<'a>,
+) -> Result<(), Decision> {
+    reject_dynamic_flag(&args[*idx], "sed")?;
+    let cluster = &args[*idx].literal[1..];
+    for (pos, ch) in cluster.char_indices() {
+        let rest = &cluster[pos + ch.len_utf8()..];
+        match ch {
+            'e' => {
+                sed.has_explicit_script = true;
+                if rest.is_empty() {
+                    *idx += 1;
+                    if let Some(expr) = args.get(*idx) {
+                        sed.scripts.push(expr.literal.as_str());
+                    }
+                } else {
+                    sed.scripts.push(rest);
+                }
+                return Ok(());
+            }
+            'f' => {
+                sed.has_explicit_script = true;
+                if rest.is_empty() {
+                    *idx += 1;
+                    if args.get(*idx).is_none_or(|w| w.has_dynamic) {
+                        return Err(Decision::deny(
+                            "dynamic or missing sed '-f' script path is denied (fail-closed)",
+                        ));
+                    }
+                }
+                return Ok(());
+            }
+            'i' => {
+                sed.in_place = true;
+                return Ok(());
+            }
+            'l' => {
+                if rest.is_empty() {
+                    *idx += 1;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Scans a `sed` script for file-writing (`w`/`W`/`s///w`) and shell-execution (`e`/`s///e`) commands.
+fn check_sed_script(script: &str, state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
+    let bytes = script.as_bytes();
+    let mut i = 0;
+    let mut verdict = Decision::allow();
+
+    while i < bytes.len() {
+        skip_sed_separators(bytes, &mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'#' {
+            skip_to_newline(bytes, &mut i);
+            continue;
+        }
+        skip_sed_addresses(bytes, &mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        let step = eval_sed_command(script, bytes, &mut i, state, engine);
+        verdict = strictest(verdict, step);
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+    verdict
+}
+
+fn eval_sed_command(
+    script: &str,
+    bytes: &[u8],
+    i: &mut usize,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let cmd = bytes[*i];
+    *i += 1;
+    match cmd {
+        b'w' | b'W' => {
+            let path = take_rest_of_line(script, bytes, i).trim();
+            if path.is_empty() {
+                Decision::allow()
+            } else {
+                check_shell_path_target(
+                    path,
+                    PathOp::Write,
+                    false,
+                    &state.cwd,
+                    state.cwd_unknown,
+                    state.ctx,
+                    engine,
+                )
+            }
+        }
+        b'e' => {
+            let cmd_text = take_rest_of_line(script, bytes, i).trim();
+            if cmd_text.is_empty() {
+                Decision::deny("bare 'sed e' executes pattern space in shell (fail-closed)")
+            } else {
+                eval_nested_shell(cmd_text, state, engine)
+            }
+        }
+        b's' => check_sed_substitute(script, bytes, i, state, engine),
+        b'y' => {
+            if let Some(&delim) = bytes.get(*i)
+                && delim != b'\n'
+            {
+                *i += 1;
+                skip_sed_delimited(bytes, i, delim, false);
+                skip_sed_delimited(bytes, i, delim, false);
+            }
+            Decision::allow()
+        }
+        b'a' | b'i' | b'c' => {
+            skip_to_newline(bytes, i);
+            Decision::allow()
+        }
+        b':' | b'b' | b't' | b'T' | b'r' | b'R' => {
+            while *i < bytes.len() && bytes[*i] != b'\n' && bytes[*i] != b';' {
+                *i += 1;
+            }
+            Decision::allow()
+        }
+        _ => Decision::allow(),
+    }
+}
+
+fn check_sed_substitute(
+    script: &str,
+    bytes: &[u8],
+    i: &mut usize,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let Some(&delim) = bytes.get(*i) else {
+        return Decision::allow();
+    };
+    if delim == b'\n' {
+        return Decision::allow();
+    }
+    *i += 1;
+    skip_sed_delimited(bytes, i, delim, true);
+    skip_sed_delimited(bytes, i, delim, false);
+
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\n' | b';' | b'}' => break,
+            b'e' => {
+                *i += 1;
+                return Decision::deny(
+                    "sed 's///e' executes replacement output in shell (fail-closed)",
+                );
+            }
+            b'w' | b'W' => {
+                *i += 1;
+                let path = take_rest_of_line(script, bytes, i).trim();
+                if !path.is_empty() {
+                    return check_shell_path_target(
+                        path,
+                        PathOp::Write,
+                        false,
+                        &state.cwd,
+                        state.cwd_unknown,
+                        state.ctx,
+                        engine,
+                    );
+                }
+                break;
+            }
+            _ => *i += 1,
+        }
+    }
+    Decision::allow()
+}
+
+fn skip_sed_separators(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{' | b'}')
+    {
+        *i += 1;
+    }
+}
+
+fn skip_sed_addresses(bytes: &[u8], i: &mut usize) {
+    loop {
+        while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t') {
+            *i += 1;
+        }
+        let Some(&b) = bytes.get(*i) else {
+            return;
+        };
+        if b.is_ascii_digit() || matches!(b, b'$' | b',' | b'+' | b'~' | b'!') {
+            *i += 1;
+        } else if b == b'/' {
+            *i += 1;
+            skip_sed_delimited(bytes, i, b'/', true);
+        } else if b == b'\\' {
+            *i += 1;
+            if let Some(&delim) = bytes.get(*i) {
+                *i += 1;
+                skip_sed_delimited(bytes, i, delim, true);
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+fn skip_sed_delimited(bytes: &[u8], i: &mut usize, delim: u8, allow_char_class: bool) {
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b'\\' {
+            *i = (*i + 2).min(bytes.len());
+            continue;
+        }
+        if b == delim || b == b'\n' {
+            *i += 1;
+            break;
+        }
+        if allow_char_class && b == b'[' {
+            skip_sed_char_class(bytes, i);
+            continue;
+        }
+        *i += 1;
+    }
+}
+
+fn skip_sed_char_class(bytes: &[u8], i: &mut usize) {
+    *i += 1;
+    if bytes.get(*i) == Some(&b'^') {
+        *i += 1;
+    }
+    if bytes.get(*i) == Some(&b']') {
+        *i += 1;
+    }
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b'\n' {
+            break;
+        }
+        if b == b'['
+            && let Some(&kind @ (b':' | b'.' | b'=')) = bytes.get(*i + 1)
+        {
+            *i += 2;
+            while *i + 1 < bytes.len() && bytes[*i] != b'\n' {
+                if bytes[*i] == kind && bytes[*i + 1] == b']' {
+                    *i += 2;
+                    break;
+                }
+                *i += 1;
+            }
+            continue;
+        }
+        *i += 1;
+        if b == b']' {
+            break;
+        }
+    }
+}
+
+fn skip_to_newline(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && bytes[*i] != b'\n' {
+        *i += 1;
+    }
+}
+
+fn take_rest_of_line<'a>(script: &'a str, bytes: &[u8], i: &mut usize) -> &'a str {
+    let start = *i;
+    skip_to_newline(bytes, i);
+    script.get(start..*i).unwrap_or("")
+}
+
+fn is_awk_inplace_value(val: &str) -> bool {
+    let base = cmd_basename(val);
+    base.eq_ignore_ascii_case("inplace") || base.eq_ignore_ascii_case("inplace.awk")
 }
 
 fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
@@ -426,6 +1182,11 @@ fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
 
     while idx < args.len() {
         let s = args[idx].literal.as_str();
+        if matches!(s, "-" | "--")
+            && let Err(deny) = reject_dynamic_flag(&args[idx], "awk")
+        {
+            return deny;
+        }
         if s == "--" {
             positionals.extend(
                 args.get(idx + 1..)
@@ -435,38 +1196,21 @@ fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
             );
             break;
         }
-        if s == "-i" || s == "--include" {
-            idx += 1;
-            if args.get(idx).is_some_and(|w| w.literal == "inplace") {
-                in_place = true;
+        if s.starts_with("--") {
+            if let Err(deny) =
+                parse_awk_long_flag(args, &mut idx, &mut in_place, &mut has_explicit_script)
+            {
+                return deny;
             }
             idx += 1;
             continue;
         }
-        if s == "-iinplace" || s == "--include=inplace" {
-            in_place = true;
-            idx += 1;
-            continue;
-        }
-        if matches!(s, "-f" | "--file" | "-e" | "--source") {
-            has_explicit_script = true;
-            idx += 2;
-            continue;
-        }
-        if s.starts_with("-f")
-            || s.starts_with("--file=")
-            || s.starts_with("-e")
-            || s.starts_with("--source=")
-        {
-            has_explicit_script = true;
-            idx += 1;
-            continue;
-        }
-        if matches!(s, "-F" | "-v" | "--assign") {
-            idx += 2;
-            continue;
-        }
-        if s.starts_with('-') {
+        if s.starts_with('-') && s.len() > 1 {
+            if let Err(deny) =
+                parse_awk_short_flags(args, &mut idx, &mut in_place, &mut has_explicit_script)
+            {
+                return deny;
+            }
             idx += 1;
             continue;
         }
@@ -483,6 +1227,162 @@ fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
         positionals.get(1..).unwrap_or(&[])
     };
     check_path_slice(files, PathOp::Write, false, state, engine)
+}
+
+fn parse_awk_long_flag(
+    args: &[EvaluatedWord],
+    idx: &mut usize,
+    in_place: &mut bool,
+    has_explicit_script: &mut bool,
+) -> Result<(), Decision> {
+    let s = args[*idx].literal.as_str();
+    if let Some(val) = split_long_flag_eq(s, "--include", "--i") {
+        reject_dynamic_flag(&args[*idx], "awk")?;
+        if is_awk_inplace_value(val) {
+            *in_place = true;
+        }
+        return Ok(());
+    }
+    if !s.contains('=') && matches_long_flag(s, "--include", "--i") {
+        reject_dynamic_flag(&args[*idx], "awk")?;
+        *idx += 1;
+        if let Some(next) = args.get(*idx) {
+            reject_dynamic_flag(next, "awk")?;
+            if is_awk_inplace_value(&next.literal) {
+                *in_place = true;
+            }
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--file", "--fil")
+        || matches_long_flag(s, "--source", "--so")
+        || matches_long_flag(s, "--exec", "--e")
+    {
+        *has_explicit_script = true;
+        if !s.contains('=') {
+            reject_dynamic_flag(&args[*idx], "awk")?;
+            *idx += 1;
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--assign", "--a")
+        || matches_long_flag(s, "--field-separator", "--fie")
+        || matches_long_flag(s, "--load", "--lo")
+    {
+        if !s.contains('=') {
+            reject_dynamic_flag(&args[*idx], "awk")?;
+            *idx += 1;
+        }
+        return Ok(());
+    }
+    if !is_known_long_flag(s, AWK_KNOWN_LONG_FLAGS) {
+        return Err(Decision::deny(format!(
+            "unknown awk option '{s}' is denied (fail-closed)"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_awk_w_option(
+    val: &str,
+    has_dynamic: bool,
+    in_place: &mut bool,
+    has_explicit_script: &mut bool,
+) -> Result<(), Decision> {
+    if has_dynamic || val.is_empty() {
+        return Err(Decision::deny(
+            "dynamic or empty awk '-W' option is denied (fail-closed)",
+        ));
+    }
+    let long_form = format!("--{val}");
+    let s = long_form.as_str();
+    if let Some(inc) = split_long_flag_eq(s, "--include", "--i") {
+        if is_awk_inplace_value(inc) {
+            *in_place = true;
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--file", "--fil")
+        || matches_long_flag(s, "--source", "--so")
+        || matches_long_flag(s, "--exec", "--e")
+    {
+        *has_explicit_script = true;
+        return Ok(());
+    }
+    if matches_long_flag(s, "--assign", "--a")
+        || matches_long_flag(s, "--field-separator", "--fie")
+        || matches_long_flag(s, "--load", "--lo")
+        || is_known_long_flag(s, AWK_KNOWN_LONG_FLAGS)
+    {
+        return Ok(());
+    }
+    Err(Decision::deny(format!(
+        "unknown awk '-W {val}' option is denied (fail-closed)"
+    )))
+}
+
+fn parse_awk_short_flags(
+    args: &[EvaluatedWord],
+    idx: &mut usize,
+    in_place: &mut bool,
+    has_explicit_script: &mut bool,
+) -> Result<(), Decision> {
+    reject_dynamic_flag(&args[*idx], "awk")?;
+    let cluster = &args[*idx].literal[1..];
+    for (pos, ch) in cluster.char_indices() {
+        let rest = &cluster[pos + ch.len_utf8()..];
+        match ch {
+            'i' => {
+                let val = if rest.is_empty() {
+                    *idx += 1;
+                    if let Some(next) = args.get(*idx) {
+                        reject_dynamic_flag(next, "awk")?;
+                        next.literal.as_str()
+                    } else {
+                        ""
+                    }
+                } else {
+                    rest
+                };
+                if is_awk_inplace_value(val) {
+                    *in_place = true;
+                }
+                return Ok(());
+            }
+            'e' | 'f' | 'E' => {
+                *has_explicit_script = true;
+                if rest.is_empty() {
+                    *idx += 1;
+                }
+                return Ok(());
+            }
+            'W' => {
+                let (val, is_dyn) = if rest.is_empty() {
+                    *idx += 1;
+                    match args.get(*idx) {
+                        Some(w) => (w.literal.as_str(), w.has_dynamic),
+                        None => ("", false),
+                    }
+                } else {
+                    (rest, false)
+                };
+                return parse_awk_w_option(val, is_dyn, in_place, has_explicit_script);
+            }
+            'F' | 'v' | 'l' => {
+                if rest.is_empty() {
+                    *idx += 1;
+                }
+                return Ok(());
+            }
+            'p' | 'd' | 'o' => {
+                return Err(Decision::deny(format!(
+                    "awk file-writing option '-{ch}' is denied (fail-closed)"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn check_dd(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
@@ -507,8 +1407,59 @@ fn check_dd(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine
     verdict
 }
 
+#[derive(Default)]
+struct InstallFlags<'a> {
+    is_directory: bool,
+    target_dir: Option<&'a str>,
+}
+
+fn parse_install_long_flag<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+    flags: &mut InstallFlags<'a>,
+) -> Result<(), Decision> {
+    let s = args[*idx].literal.as_str();
+    if matches_long_flag(s, "--directory", "--di") {
+        reject_dynamic_flag(&args[*idx], "install")?;
+        flags.is_directory = true;
+        return Ok(());
+    }
+    if let Some(dir) = split_long_flag_eq(s, "--target-directory", "--t") {
+        reject_dynamic_flag(&args[*idx], "install")?;
+        flags.target_dir = Some(dir);
+        return Ok(());
+    }
+    if !s.contains('=') && matches_long_flag(s, "--target-directory", "--t") {
+        reject_dynamic_flag(&args[*idx], "install")?;
+        *idx += 1;
+        if let Some(dir_w) = args.get(*idx) {
+            reject_dynamic_flag(dir_w, "install")?;
+            flags.target_dir = Some(dir_w.literal.as_str());
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--mode", "--m")
+        || matches_long_flag(s, "--owner", "--o")
+        || matches_long_flag(s, "--group", "--g")
+        || matches_long_flag(s, "--suffix", "--su")
+        || matches_long_flag(s, "--strip-program", "--strip-p")
+    {
+        if !s.contains('=') {
+            reject_dynamic_flag(&args[*idx], "install")?;
+            *idx += 1;
+        }
+        return Ok(());
+    }
+    if !is_known_long_flag(s, INSTALL_KNOWN_LONG_FLAGS) {
+        return Err(Decision::deny(format!(
+            "unknown install option '{s}' is denied (fail-closed)"
+        )));
+    }
+    Ok(())
+}
+
 fn check_install(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
-    let mut target_dir: Option<&str> = None;
+    let mut flags = InstallFlags::default();
     let mut positionals = Vec::new();
     let mut after_dash = false;
     let mut idx = 0;
@@ -516,33 +1467,28 @@ fn check_install(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyE
     while idx < args.len() {
         let s = args[idx].literal.as_str();
         if !after_dash {
+            if matches!(s, "-" | "--")
+                && let Err(deny) = reject_dynamic_flag(&args[idx], "install")
+            {
+                return deny;
+            }
             if s == "--" {
                 after_dash = true;
                 idx += 1;
                 continue;
             }
-            if s == "--target-directory" {
-                idx += 1;
-                target_dir = args.get(idx).map(|w| w.literal.as_str());
-                idx += 1;
-                continue;
-            }
-            if let Some(dir) = s.strip_prefix("--target-directory=") {
-                target_dir = Some(dir);
-                idx += 1;
-                continue;
-            }
-            if matches!(s, "--mode" | "--owner" | "--group" | "--suffix") {
-                idx += 2;
-                continue;
-            }
             if s.starts_with("--") {
+                if let Err(deny) = parse_install_long_flag(args, &mut idx, &mut flags) {
+                    return deny;
+                }
                 idx += 1;
                 continue;
             }
             if s.starts_with('-') && s.len() > 1 {
-                if let Some(dir) = parse_install_short_flags(args, &mut idx) {
-                    target_dir = Some(dir);
+                match parse_install_short_flags(args, &mut idx, &mut flags) {
+                    Ok(Some(dir)) => flags.target_dir = Some(dir),
+                    Ok(None) => {}
+                    Err(deny) => return deny,
                 }
                 idx += 1;
                 continue;
@@ -552,44 +1498,58 @@ fn check_install(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyE
         idx += 1;
     }
 
-    if let Some(dest) = target_dir.or_else(|| positionals.last().copied()) {
-        check_shell_path_target(
-            dest,
-            PathOp::Write,
+    if flags.is_directory {
+        return check_path_slice(
+            &positionals,
+            PathOp::DestructiveOrMove,
             false,
-            &state.cwd,
-            state.cwd_unknown,
-            state.ctx,
+            state,
             engine,
-        )
+        );
+    }
+
+    let (sources, dest) = split_sources_and_dest(&positionals, flags.target_dir);
+    if let Some(d_path) = dest {
+        check_copy_like_dest(sources, d_path, PathOp::Write, false, state, engine)
     } else {
         Decision::allow()
     }
 }
 
-fn parse_install_short_flags<'a>(args: &'a [EvaluatedWord], idx: &mut usize) -> Option<&'a str> {
+fn parse_install_short_flags<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+    flags: &mut InstallFlags<'a>,
+) -> Result<Option<&'a str>, Decision> {
+    reject_dynamic_flag(&args[*idx], "install")?;
     let cluster = &args[*idx].literal[1..];
     for (pos, ch) in cluster.char_indices() {
         let rest = &cluster[pos + ch.len_utf8()..];
         match ch {
+            'd' => flags.is_directory = true,
             't' => {
                 return if rest.is_empty() {
                     *idx += 1;
-                    args.get(*idx).map(|w| w.literal.as_str())
+                    if let Some(dir_w) = args.get(*idx) {
+                        reject_dynamic_flag(dir_w, "install")?;
+                        Ok(Some(dir_w.literal.as_str()))
+                    } else {
+                        Ok(None)
+                    }
                 } else {
-                    Some(rest)
+                    Ok(Some(rest))
                 };
             }
             'm' | 'o' | 'g' | 'S' => {
                 if rest.is_empty() {
                     *idx += 1;
                 }
-                return None;
+                return Ok(None);
             }
             _ => {}
         }
     }
-    None
+    Ok(None)
 }
 
 fn check_truncate(

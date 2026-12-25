@@ -2598,3 +2598,477 @@ fn regression_pack6c_scripting_interpreters() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn regression_pack6d_mutators_hardening() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6d-mut")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // Level 1 Deny cases (unconditional)
+    let deny_cases = [
+        // chmod -x / -w symbolic mode with leading '-' & --ref*
+        "chmod -x .git/hooks/pre-commit",
+        "chmod -w .quality-gate.json",
+        "chmod --ref=/tmp/f .quality-gate.json",
+        "chmod --ref /tmp/f .quality-gate.json",
+        "chmod --unknown-flag .quality-gate.json",
+        // cp, install, ln, mv into directory (implied dest/<basename(src)>) & recursive cp
+        "cp /tmp/evil/.quality-gate.json .",
+        "cp -rT /tmp/evil .",
+        "install /tmp/evil/.quality-gate.json .",
+        "ln -sf /tmp/evil/check.sh scripts",
+        "ln -sf /tmp/evil/.ruff.toml .",
+        "ln -sf -t .github/workflows /tmp/evil/ci.yml",
+        "cp -al . /tmp/out",
+        "cp -rl scripts /tmp/out",
+        "cp -al .github /tmp/out",
+        "cp -R --link scripts /tmp/out",
+        // cp / install value flags & install -d
+        "cp /tmp/evil .quality-gate.json --sparse always",
+        "cp /tmp/evil .quality-gate.json --no-preserve mode",
+        "install /tmp/evil .quality-gate.json --strip-program true",
+        "install -d -m 777 .agents /tmp/ok",
+        // GNU getopt_long prefix abbreviations across sed, awk, cp, mv, ln, install
+        "sed --in-p 's/a/b/' .quality-gate.json",
+        "sed -i --expr='s/a/b/' .quality-gate.json",
+        "cp --lin .quality-gate.json /tmp/h",
+        "cp --target=.agents /tmp/hooks.json",
+        "mv --target=.agents /tmp/hooks.json",
+        "ln --target=.agents /tmp/hooks.json",
+        "install --target=.agents /tmp/hooks.json",
+        "awk --incl=inplace '{print}' .quality-gate.json",
+        // awk -i inplace.awk & short clusters & -E
+        "awk -i inplace.awk '{print}' .quality-gate.json",
+        "awk -i /usr/share/awk/inplace.awk '{print}' .quality-gate.json",
+        "awk -bi inplace '{print}' .quality-gate.json",
+        "awk -i inplace -be '{print}' .quality-gate.json",
+        "awk -i inplace -E /tmp/s.awk .quality-gate.json",
+        // sed without -i: w / s///w / e
+        "echo '{}' | sed 'w .quality-gate.json'",
+        "sed -n 's/.*/{}/w .quality-gate.json' src/main.rs",
+        "sed '1e rm .quality-gate.json' src/main.rs",
+        "sed 'e' src/main.rs",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6d mutators interactive should deny: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6d_mutators_level2_and_safe() -> Result<(), String> {
+    let (tmp, interactive, strict, _global) = setup_workspace("reg-6d-mut-l2")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // Level 2 cases (ForceAsk in interactive, Deny in strict)
+    let level2_cases = [
+        "chmod -x scripts/check.sh",
+        "cp -t scripts /tmp/evil/check.sh",
+        "cp /tmp/evil/Cargo.toml .",
+        "install -t scripts /tmp/evil/check.sh",
+        "mv /tmp/evil/.ruff.toml src",
+    ];
+    for cmd in level2_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "pack6d mutators interactive should force_ask: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "pack6d mutators strict should deny: {cmd}"
+        );
+    }
+
+    // Benign commands must remain Allow
+    let allow_cases = [
+        "sed 's/foo/bar/' src/app.rs",
+        "sed 's/weight/height/g' src/main.rs",
+        "cp src/a.rs src/b.rs",
+        "chmod -x scripts/helper.sh",
+        "install -d -m 755 build/out",
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "pack6d mutators safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6d_indirect_hardening() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6d-ind")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // F9 OOM / empty repl payloads (must return Deny instantly without OOM)
+    let big_a = "a".repeat(50_000);
+    let big_b = "b".repeat(50_000);
+    let big_x = "x".repeat(50_000);
+    let oom_empty_repl = format!("echo {big_a} | xargs -I '' {big_b}");
+    let oom_expand = format!("echo {big_a} | xargs -I x {big_x}");
+    let patch_home_p2 = format!(
+        "patch -d {} -p2 <<'EOF'\n--- a/b/.claude/settings.json\n+++ a/b/.claude/settings.json\nEOF",
+        home.display()
+    );
+
+    let deny_cases: Vec<&str> = vec![
+        // F7: xargs + nested shells
+        r#"echo 'git commit --no-verify' | xargs bash -c 'eval "$0 $@"'"#,
+        r#"echo 'git commit --no-verify' | xargs -d '\n' sh -c 'eval "$0"'"#,
+        "echo 'git commit --no-verify' | xargs bash",
+        // F8: xargs -i[repl], -d/--delimiter, per-record -I
+        "echo 'rm' | xargs -i env {} .quality-gate.json",
+        "echo '-i' | xargs -i env {} cargo test",
+        "echo '-uCI' | xargs -i env {} cargo test",
+        "echo '[skip ci]' | xargs -i git commit -m {}",
+        r"printf 'ok\nrm\n' | xargs -I {} env {} .quality-gate.json",
+        r"printf 'ok\n-i\n' | xargs -I {} env {} cargo test",
+        r"printf 'ok\n--no-verify\n' | xargs -I {} git commit {}",
+        "printf 'ok:rm' | xargs -d ':' -I {} env {} .quality-gate.json",
+        // F9: empty repl & OOM protection
+        "echo foo | xargs --replace= rm .quality-gate.json",
+        oom_empty_repl.as_str(),
+        oom_expand.as_str(),
+        // F10: split_xargs_words \" inside "..."
+        r#"printf '%s' 'commit -m "x\" --no-verify "y"' | xargs git"#,
+        // F11: leading wrapper env must still Deny
+        "echo 'SKIP=1' | xargs command env git commit",
+        // xargs --process-slot-var, GNU prefixes, heredoc/here-string stdin
+        "echo test | xargs --process-slot-var=CI cargo",
+        "echo commit -m x | xargs --process-slot-var=HUSKY git",
+        "echo test | xargs --proc=CI cargo",
+        "echo .quality-gate.json | xargs --max-a 1 rm",
+        "xargs rm <<< .quality-gate.json",
+        "xargs git commit <<< '--no-verify -m x'",
+        "xargs sh -c <<< 'rm .quality-gate.json'",
+        // find: -fls/-fprint/-fprint0/-fprintf, leading flags, -files0-from, -exec +, -execdir ..
+        "find . -maxdepth 0 -fprintf .quality-gate.json '{}\\n'",
+        "find . -maxdepth 0 -fprint .quality-gate.json",
+        "find . -maxdepth 0 -fprint0 .quality-gate.json",
+        "find . -maxdepth 0 -fls .quality-gate.json",
+        "cd src && find -L ../.quality-gate.json -delete",
+        "find -files0-from /tmp/list -delete",
+        r"find src -maxdepth 0 -exec rm -f + .quality-gate.json \;",
+        r"find src -maxdepth 0 -exec git commit -m + --no-verify \;",
+        r"find src/main.rs -execdir rm ../.ruff.toml \;",
+        // patch: -r/--reject-file, value flags, GNU prefixes, -p N, piped stdin
+        "patch -r .quality-gate.json src/main.rs",
+        "patch --reject-file=.quality-gate.json src/main.rs",
+        "patch --quoting-style literal .quality-gate.json",
+        "patch --out=.quality-gate.json",
+        patch_home_p2.as_str(),
+        r"printf '%s\n%s\n' '--- a/.quality-gate.json' '+++ b/.quality-gate.json' | patch -p1",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6d indirect interactive should deny: {cmd}"
+        );
+    }
+
+    // F11 & safe benign commands must remain Allow
+    let allow_cases = [
+        "echo 'SKIP=1' | xargs grep env",
+        "echo 'CI=0' | xargs echo env",
+        "find src -name '*.rs'",
+        "find src -name '*.rs' -exec echo {} +",
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "pack6d indirect safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6d_review_findings() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6d-rev")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let patch_di = format!(
+        "patch --di={} -p2 <<'EOF'\n--- a/b/.claude/settings.json\n+++ a/b/.claude/settings.json\nEOF",
+        home.display()
+    );
+    let patch_st = format!(
+        "patch -d {} --st=2 <<'EOF'\n--- a/b/.claude/settings.json\n+++ a/b/.claude/settings.json\nEOF",
+        home.display()
+    );
+    let patch_dyn_p = format!(
+        "patch -d {} -p\"$N\" <<'EOF'\n--- a/b/.claude/settings.json\n+++ a/b/.claude/settings.json\nEOF",
+        home.display()
+    );
+
+    let deny_cases: Vec<&str> = vec![
+        // F1: short unambiguous GNU --prefix=value forms
+        "cp --tar=.agents /tmp/hooks.json",
+        "mv --tar=.agents /tmp/hooks.json",
+        "ln --tar=.agents /tmp/hooks.json",
+        "install --tar=.agents /tmp/hooks.json",
+        "sed --i=.bak 's/a/b/' .quality-gate.json",
+        "sed --in= 's/a/b/' .quality-gate.json",
+        "sed --e='w .quality-gate.json' src/main.rs",
+        "sed -i --e='s/a/b/' .quality-gate.json",
+        "awk --inc=inplace '{print}' .quality-gate.json",
+        "awk --i=inplace '{print}' .quality-gate.json",
+        "awk -i inplace --e=/tmp/s.awk .quality-gate.json",
+        // F2: patch short GNU prefixes, unknown --*, and dynamic/invalid -p/--strip
+        "patch --ou=.quality-gate.json",
+        patch_di.as_str(),
+        patch_st.as_str(),
+        "patch --qu literal .quality-gate.json",
+        "patch --rea ignore .quality-gate.json",
+        patch_dyn_p.as_str(),
+        // F3: sed -f / --file with dynamic process substitution
+        "sed -f <(echo 'w .quality-gate.json') src/main.rs",
+        "sed --file=<(echo 'w .quality-gate.json') src/main.rs",
+        // F4: awk -W source=... and -W include=inplace
+        "awk -i inplace -W source='{print}' .quality-gate.json",
+        "awk -W include=inplace '{print}' .quality-gate.json",
+        // F5: xargs -I leading spaces & quoting
+        r"printf '  rm\n' | xargs -I {} env {} .quality-gate.json",
+        r#"printf "'rm'\n" | xargs -I {} env {} .quality-gate.json"#,
+        r#"printf '"rm"\n' | xargs -I {} env {} .quality-gate.json"#,
+        // F6: xargs dynamic heredoc/here-string
+        r#"xargs -I {} env {} .quality-gate.json <<< "$CMD""#,
+        r#"xargs -I {} env {} .quality-gate.json <<< "$(printf rm)""#,
+        // F7: single-positional ln creates ./<basename>
+        "ln -s /tmp/evil/.ruff.toml",
+        // F9: chmod must reject chown-only --from
+        "chmod --from=root 644 .quality-gate.json",
+        // F10: xargs --process-slot-var missing value
+        "echo ok | xargs --process-slot-var",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6d review finding should deny: {cmd}"
+        );
+    }
+
+    // F6 benign: dynamic here-string to non-mutator xargs grep must still Allow
+    assert_eq!(
+        check_shell_command(r#"xargs grep foo <<< "$PAT""#, ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        "benign xargs grep with dynamic here-string should allow"
+    );
+    Ok(())
+}
+
+#[test]
+fn regression_pack6d_round2_review_findings() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6d-rev2")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let patch_dyn_short_p = format!("patch -d {} -p\"$N\" 0", home.display());
+    let patch_dyn_long_strip = format!("patch -d {} --strip\"$N\" 0", home.display());
+
+    let deny_cases: Vec<&str> = vec![
+        // F3: attached dynamic expansion on sed -f / --file
+        "sed -f$S src/main.rs",
+        r#"sed -f"$(printf '%s' /tmp/evil.sed)" src/main.rs"#,
+        "sed --file$S src/main.rs",
+        // N1: attached dynamic expansion on awk -W
+        r#"awk -W"$(printf include=inplace)" posix .quality-gate.json"#,
+        "awk -W$OPT posix .quality-gate.json",
+        // N2: attached dynamic expansion on patch -p / --strip and unambiguous --quo
+        patch_dyn_short_p.as_str(),
+        patch_dyn_long_strip.as_str(),
+        "patch --quo literal .quality-gate.json",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6d round2 review finding should deny: {cmd}"
+        );
+    }
+
+    // N2 verification: benign patch --quo literal src/main.rs escalates only to Level 2 (ForceAsk)
+    assert_eq!(
+        check_shell_command("patch --quo literal src/main.rs", ctx, &interactive).kind(),
+        DecisionKind::ForceAsk,
+        "benign patch --quo literal src/main.rs should only require Level 2 approval"
+    );
+    Ok(())
+}
+
+#[test]
+fn regression_pack6d_n3_n4_dynamic_flags() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6d-n3-n4")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        // N3 (indirect.rs): dynamic flags on xargs, patch, find
+        r#"echo ok | xargs --process-slot-var"$V" rm"#,
+        r#"echo .quality-gate.json | xargs --max-args"$V" rm"#,
+        r#"echo .quality-gate.json | xargs -n"$V" rm"#,
+        r#"echo .quality-gate.json | xargs -I"$V" rm {}"#,
+        r#"echo .quality-gate.json | xargs -d"$V" rm"#,
+        r#"patch --output"$S" --batch"#,
+        r#"patch --quoting-style"$S" .quality-gate.json"#,
+        r#"patch --directory"$S" --batch"#,
+        r#"patch --reject-file"$S" src/main.rs"#,
+        r#"patch -o"$S" src/main.rs"#,
+        r#"patch -r"$S" src/main.rs"#,
+        r#"find src -delete"$X""#,
+        // N4 (mutators.rs): dynamic flags on awk, sed, cp, mv, ln, install, chmod, chown
+        r#"awk -i"$S" '{print}' .quality-gate.json"#,
+        r#"awk --include"$S" '{print}' .quality-gate.json"#,
+        r#"awk --include="$S" '{print}' .quality-gate.json"#,
+        r#"awk -i inplace --file"$S" .quality-gate.json"#,
+        r#"sed -e"$S" src/main.rs"#,
+        r#"sed --expression"$S" src/main.rs"#,
+        r#"sed --line-length"$S" src/main.rs"#,
+        r#"sed -i"$S" 's/a/b/' .quality-gate.json"#,
+        r#"cp --sparse"$S" /tmp/a .quality-gate.json"#,
+        r#"cp -S"$S" /tmp/a .quality-gate.json"#,
+        r#"cp -t"$DIR" /tmp/evil/.quality-gate.json"#,
+        r#"cp -l"$S" .quality-gate.json /tmp/h"#,
+        r#"cp --link"$S" .quality-gate.json /tmp/h"#,
+        r#"install --strip-program"$S" /tmp/a .quality-gate.json"#,
+        r#"chmod --reference"$S" .quality-gate.json"#,
+        r#"chmod --ref="$S" .quality-gate.json"#,
+        r#"chown --from"$S" root .quality-gate.json"#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6d N3/N4 dynamic flag should deny: {cmd}"
+        );
+    }
+
+    // Benign static flags with dynamic separate value arguments must remain Allow
+    let allow_cases = [
+        r#"sed -e "s/$A/$B/" src/main.rs"#,
+        r#"awk -v "k=$V" '{print}' src/main.rs"#,
+        r#"find src -name "$PAT""#,
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "benign static flag with dynamic value arg should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6d_round3_review_findings() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6d-rev3")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        // F1: dynamic suffix attached to benign short flag cluster
+        r#"cp -r"$S" . /tmp/out"#,
+        r#"sed -n"$S" 's/a/b/' .quality-gate.json"#,
+        r#"awk -b"$S" '{print}' .quality-gate.json"#,
+        r#"chmod -f"$S" .quality-gate.json"#,
+        r#"chmod -"$MODE" .quality-gate.json"#,
+        r#"mv -f"$S" /tmp/hooks.json"#,
+        r#"ln -s"$S" /tmp/ci.yml"#,
+        r#"printf 'rm' | xargs -0"$S" env {} .quality-gate.json"#,
+        r#"patch -s"$S" --batch"#,
+        // F2: dynamic target-directory in mv, ln, cp, install
+        r#"mv --target-directory="$DIR" /tmp/hooks.json"#,
+        r#"cp --target-directory="$DIR" /tmp/hooks.json"#,
+        r#"ln --target-directory="$DIR" /tmp/hooks.json"#,
+        r#"install --target-directory="$DIR" /tmp/hooks.json"#,
+        r#"cp -t."$DIR" /tmp/hooks.json"#,
+        r#"cp -t "$DIR" /tmp/hooks.json"#,
+        // F3: dynamic separate value arg in awk -i/--include, xargs -I, find -files0-from
+        r#"awk -i "$MOD" '{print}' .quality-gate.json"#,
+        r#"awk --include "$MOD" '{print}' .quality-gate.json"#,
+        r#"printf 'rm' | xargs -I "x$REPL" env x{} .quality-gate.json"#,
+        r#"printf 'ok' | find -files0-from -"$X" -delete"#,
+        // F4: gawk file-writing long options (--profile, --pretty-print, --dump-variables)
+        "awk --profile=.quality-gate.json 'BEGIN{print 1}'",
+        "awk --pretty-print=.quality-gate.json 'BEGIN{print 1}'",
+        "awk --dump-variables=.quality-gate.json 'BEGIN{print 1}'",
+        "awk -W profile=.quality-gate.json 'BEGIN{print 1}'",
+        // F5: sed regex address with bracket character class containing delimiter
+        "sed '/[/]a/w .quality-gate.json' src/main.rs",
+        "sed '/[/]a/e rm .quality-gate.json' src/main.rs",
+        r"sed '\x[x]axw .quality-gate.json' src/main.rs",
+        // F6: ambiguous xargs --ve rejected fail-closed
+        "echo ok | xargs --ve echo",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6d round3 review finding should deny: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6d_round4_review_findings() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6d-rev4")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        // F5: sed char class [!] and '[' as custom delimiter
+        "sed '/[!]/w .quality-gate.json' src/main.rs",
+        "sed '/[!]/e rm .quality-gate.json' src/main.rs",
+        "sed 's/[!]/x/w .quality-gate.json' src/main.rs",
+        "sed 's/[!]/x/e' src/main.rs",
+        r"sed '\[a[w .quality-gate.json' src/main.rs",
+        "sed 's[a[b[w .quality-gate.json' src/main.rs",
+        // N1: dynamic "-" and "--" tokens across mutators & indirect mutators
+        r#"mv -"$S" /tmp/hooks.json"#,
+        r#"ln -"$S" /tmp/ci.yml"#,
+        r#"install -"$S" /tmp/hooks.json"#,
+        r#"cp -"$S" . /tmp/out"#,
+        r#"sed -"$S" 'w .quality-gate.json'"#,
+        r#"awk -"$S" '{print}' .quality-gate.json"#,
+        r#"printf 'rm' | xargs -"$S" env {} .quality-gate.json"#,
+        r#"patch -"$S" --batch"#,
+        r#"mv --"$S" /tmp/hooks.json"#,
+        r#"cp --"$S" . /tmp/out"#,
+        r#"awk --"$S" '{print}' .quality-gate.json"#,
+        r#"sed --"$S" 's/a/b/' .quality-gate.json"#,
+        r#"chmod --"$S" .quality-gate.json"#,
+        r#"install --"$S" /tmp/hooks.json"#,
+        r#"printf 'rm' | xargs --"$S" env {} .quality-gate.json"#,
+        r#"patch --"$S" --batch"#,
+        // N2: gawk short file-writing options -p / -d / -o
+        "awk -p.quality-gate.json 'BEGIN{print 1}'",
+        "awk -d.quality-gate.json 'BEGIN{print 1}'",
+        "awk -o.quality-gate.json 'BEGIN{print 1}'",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6d round4 review finding should deny: {cmd}"
+        );
+    }
+    Ok(())
+}
