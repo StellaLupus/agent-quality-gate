@@ -10,7 +10,7 @@
 
 ## 2. Миграция CLI на `clap` с сохранением fail-closed контракта
 
-- [ ] 2.1 Перевести разбор CLI в `src/main.rs` на `clap` (`args_os().skip(1)` → `detect_client_hint` → `collect_utf8_args` → `Cli::try_parse_from` с `no_binary_name = true`, `disable_help_subcommand = true`, без `global = true`; `DisplayHelp`/`DisplayVersion` с `exit 0` только при `args.len() == 1`; отклонение `--`) и дополнить `tests/fail_closed.rs` тестами на `hook --client agy --help`, `hook --client agy --version`, `quality-guard help`, `--version --extra` и `hook --client agy --`. Проверка: `cargo test --locked --test fail_closed && ./scripts/check.sh`.
+- [x] 2.1 Перевести разбор CLI в `src/main.rs` на `clap` builder API (`args_os().skip(1)` → `detect_client_hint` → `collect_utf8_args` → `clap::Command::try_get_matches_from` с `no_binary_name(true)`, `disable_help_subcommand(true)`, без `global(true)`; убрать неиспользуемую фичу `"derive"` у `clap` в `Cargo.toml` и обновить `Cargo.lock`; `DisplayHelp`/`DisplayVersion` с `exit 0` только при точном совпадении одиночных `--version`/`-V`/`--help`/`-h`, отклоняя `-Vh`/`-hV`/`-VV`/`-hh` и любые неодиночные комбинации; отклонение `--`) и дополнить `tests/fail_closed.rs` тестами на `hook --client agy --help`, `hook --client agy --version`, `quality-guard help`, `--version --extra`, `-Vh`/`-hV`/`-VV`/`-hh` и `hook --client agy --`. Проверка: `cargo test --locked --test fail_closed && ./scripts/check.sh`.
 
 ## 3. Ядро политик (`src/policy/`), встроенные реестры и `GuardEnv`
 

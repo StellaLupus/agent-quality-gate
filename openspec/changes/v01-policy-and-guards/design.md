@@ -45,7 +45,7 @@
 
 | Крейт | Фичи в `Cargo.toml` | Назначение | Совместимость (`MSRV 1.98` / pure Rust / `musl`) |
 |---|---|---|---|
-| `clap` | `default-features = false, features = ["std", "derive", "help", "usage"]` | CLI-парсер `src/main.rs` (без лишних `color`/`anstream`/`windows-sys`/`suggestions`) | Pure Rust, MSRV ≤ 1.85, `musl` OK |
+| `clap` | `default-features = false, features = ["std", "help", "usage"]` | CLI-парсер `src/main.rs` через builder API (без `"derive"`, т.к. `clap_derive` генерирует `#[allow(clippy::restriction)]`, несовместимый с `forbid`-линтами `[lints.clippy]`, и без лишних `color`/`anstream`/`windows-sys`/`suggestions`) | Pure Rust, MSRV ≤ 1.85, `musl` OK |
 | `serde` | `features = ["derive"]` | Десериализация политик и `.quality-gate.json` | Pure Rust, MSRV ≤ 1.85, `musl` OK |
 | `serde_json` | default | Разбор `policies/*.json`, `.quality-gate.json`, `package.json` | Pure Rust, MSRV ≤ 1.85, `musl` OK |
 | `globset` (`0.4.20+`) | `default-features = false` | Матчинг глобов (`literal_separator(true)`, `case_insensitive(true)`) | Pure Rust, MSRV `1.88`, `musl` OK |
@@ -62,8 +62,8 @@
   2. `let fallback_client = detect_client_hint(&raw_args);` (по сырым `&[OsString]` до UTF-8 и `clap`).
   3. `let args = collect_utf8_args(&raw_args)` — сохраняет точное сообщение `"non-UTF-8 CLI argument (fail-closed)"` для `tests/fail_closed.rs`.
   4. Отклонение хвостового/разделительного `--` до или после разбора `clap`.
-  5. `Cli::try_parse_from(&args)` с `#[command(name = "quality-guard", version, no_binary_name = true, disable_help_subcommand = true)]` и **без** `global = true` на флагах `hook`.
-  6. `DisplayVersion` и `DisplayHelp` завершаются с `stdout` + `flush()` + `exit 0` **исключительно если `args.len() == 1`** (`--version`/`-V`/`--help`/`-h`); любые комбинации вроде `hook --client agy --help`, `hook --client agy --version`, `quality-guard help`, `--version --extra` конвертируются в `Decision::deny(...)` через `emit_decision(fallback_client, ...)`.
+  5. Разбор через builder API `clap::Command::try_get_matches_from(&args)` с `.no_binary_name(true)`, `.disable_help_subcommand(true)`, `.subcommand_required(true)` и **без** `.global(true)` на флагах `hook`.
+  6. `DisplayVersion` и `DisplayHelp` завершаются с `stdout` + `flush()` + `exit 0` **исключительно при точном совпадении одиночного аргумента** (`matches!(args, ["--version" | "-V"])` / `matches!(args, ["--help" | "-h"])`); сгруппированные короткие флаги (`-Vh`, `-hV`, `-VV`, `-hh`) и любые неодиночные комбинации (`hook --client agy --help`, `hook --client agy --version`, `quality-guard help`, `--version --extra`, `--help --extra`) конвертируются в `Decision::deny(...)` через `emit_decision(fallback_client, ...)`.
 - Деградация `Decision::degrade_for(client.capabilities())`: `agy` (`Full`), `claude` (`AskOnly`: `ForceAsk → Ask`), `opencode` (`DenyOnly`: `Ask`/`ForceAsk → Deny`); не-`Allow` никогда не деградирует в `Allow`.
 
 ### 4. Защита путей, предков, symlink/hardlink и самозащита (`src/guards/paths.rs`)

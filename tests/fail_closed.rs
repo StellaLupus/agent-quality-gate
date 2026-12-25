@@ -234,6 +234,103 @@ fn version_flag_prints_package_version() -> TestResult {
 }
 
 #[test]
+fn standalone_version_and_help_flags_succeed() -> TestResult {
+    let expected_version = format!("quality-guard {}", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let output = run_bin(&[flag], b"")?;
+        assert!(
+            output.status.success(),
+            "{flag} must exit 0, got {:?}",
+            output.status
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{flag} must keep stderr empty, got {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = std::str::from_utf8(&output.stdout)?;
+        assert_eq!(
+            stdout,
+            format!("{expected_version}\n"),
+            "unexpected output for {flag}"
+        );
+    }
+
+    for flag in ["--help", "-h"] {
+        let output = run_bin(&[flag], b"")?;
+        assert!(
+            output.status.success(),
+            "{flag} must exit 0, got {:?}",
+            output.status
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{flag} must keep stderr empty, got {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = std::str::from_utf8(&output.stdout)?;
+        assert!(
+            !stdout.trim().is_empty(),
+            "{flag} must print non-empty usage to stdout"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn hook_help_version_and_double_dash_fail_closed() -> TestResult {
+    let agy_flag_cases: [&[&str]; 4] = [
+        &["hook", "--client", "agy", "--help"],
+        &["hook", "--client", "agy", "-h"],
+        &["hook", "--client", "agy", "--version"],
+        &["hook", "--client", "agy", "-V"],
+    ];
+    for args in agy_flag_cases {
+        let output = run_bin(args, b"{}")?;
+        let reason = extract_agy_deny_reason(&output)?;
+        assert!(
+            !reason.contains("not yet implemented"),
+            "expected CLI rejection for {args:?}, got: {reason}"
+        );
+    }
+
+    let agy_double_dash = run_bin(&["hook", "--client", "agy", "--"], b"{}")?;
+    let agy_dd_reason = extract_agy_deny_reason(&agy_double_dash)?;
+    assert!(
+        agy_dd_reason.contains("'--'"),
+        "expected '--' rejection reason, got: {agy_dd_reason}"
+    );
+
+    let claude_double_dash = run_bin(&["hook", "--client", "claude", "--"], b"{}")?;
+    assert_stderr_deny(&claude_double_dash, 2, "claude --")?;
+    let claude_dd_stderr = std::str::from_utf8(&claude_double_dash.stderr)?;
+    assert!(
+        claude_dd_stderr.contains("'--'"),
+        "expected '--' rejection in stderr, got: {claude_dd_stderr}"
+    );
+
+    let stderr_cases: [&[&str]; 7] = [
+        &["help"],
+        &["--version", "--extra"],
+        &["--help", "--extra"],
+        &["-Vh"],
+        &["-hV"],
+        &["-VV"],
+        &["-hh"],
+    ];
+    for args in stderr_cases {
+        let output = run_bin(args, b"{}")?;
+        assert_stderr_deny(&output, 2, &format!("{args:?}"))?;
+        let stderr = std::str::from_utf8(&output.stderr)?;
+        assert!(
+            !stderr.contains("not yet implemented"),
+            "expected CLI rejection for {args:?}, got: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn agy_fails_closed_on_invalid_inputs_and_preserves_protocol() -> TestResult {
     let cases: [(&[&str], &[u8]); 14] = [
         (&["hook", "--client", "agy"], b""),
