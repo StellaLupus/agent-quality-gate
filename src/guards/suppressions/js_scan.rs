@@ -2,10 +2,10 @@
 
 use super::comments::{CommentKind, CommentRegion, push_unique_region};
 use super::lexer::{
-    BraceKind, JsLiteralOpts, JsLiteralSkip, JsParenTracker, LexerMode, MAX_TEMPLATE_DEPTH,
-    is_preceding_js_expr_keyword, skip_js_non_template_literal_with_state,
-    skip_js_ws_and_block_comments, skip_quoted_escaped, skip_until_byte,
-    skip_ws_and_block_comments, try_skip_block_comment_for_mode,
+    BangKind, BraceKind, JsLiteralOpts, JsLiteralSkip, JsParenTracker, LexerMode,
+    MAX_TEMPLATE_DEPTH, is_js_ascii_whitespace, is_preceding_js_expr_keyword,
+    skip_js_non_template_literal_with_state, skip_js_ws_and_block_comments, skip_quoted_escaped,
+    skip_until_byte, try_skip_block_comment_for_mode,
 };
 
 const MAX_AMBIGUOUS_SLASH_BRANCHES: usize = 8;
@@ -307,6 +307,9 @@ fn extract_raw_js_comments_from<'a>(
 }
 
 fn regex_body_may_diverge(bytes: &[u8], slash_idx: usize, next_after_regex: usize) -> bool {
+    if slash_idx > 0 && bytes[slash_idx - 1] == b'<' {
+        return true;
+    }
     let mut close_slash = next_after_regex;
     while close_slash > slash_idx + 1 && bytes[close_slash - 1].is_ascii_alphabetic() {
         close_slash -= 1;
@@ -319,7 +322,7 @@ fn regex_body_may_diverge(bytes: &[u8], slash_idx: usize, next_after_regex: usiz
     }
     if close_slash == next_after_regex {
         let after_ws = skip_js_ws_and_block_comments(bytes, next_after_regex);
-        if matches!(bytes.get(after_ws), Some(b'/' | b'!')) {
+        if matches!(bytes.get(after_ws), Some(b'/' | b'!' | b'<' | b'{')) {
             return true;
         }
     }
@@ -576,10 +579,15 @@ fn try_scan_jsx_open_tag<'a>(
         return Vec::new();
     }
     let bytes = line.as_bytes();
-    if bytes.get(idx) != Some(&b'<')
-        || open_tracker.is_some_and(|tracker| !is_jsx_open_context(bytes, idx, tracker))
-    {
+    if bytes.get(idx) != Some(&b'<') {
         return Vec::new();
+    }
+    if let Some(tracker) = open_tracker {
+        match is_jsx_open_context(bytes, idx, tracker) {
+            JsxOpenCtx::No => return Vec::new(),
+            JsxOpenCtx::Ambiguous => flags.need_plain = true,
+            JsxOpenCtx::Yes => {}
+        }
     }
     if bytes.get(idx + 1) == Some(&b'>') {
         return vec![jsx_tag(idx + 2, true, "", false)];
@@ -764,19 +772,47 @@ fn skip_tsx_type_args<'a>(
 }
 
 fn next_non_ws_is_lparen(bytes: &[u8], i: usize) -> bool {
-    let after = skip_ws_and_block_comments(bytes, i, LexerMode::JsTs);
+    let after = skip_js_ws_and_block_comments(bytes, i);
     bytes.get(after) == Some(&b'(')
         || (bytes.get(after) == Some(&b'/') && bytes.get(after + 1) == Some(&b'*'))
 }
 
-fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsxOpenCtx {
+    No,
+    Yes,
+    Ambiguous,
+}
+
+fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> JsxOpenCtx {
     let j = tracker.last_sig_end();
     if j == 0 {
-        return true;
+        return JsxOpenCtx::Yes;
     }
     let prev = bytes[j - 1];
     if prev == b'<' && j == idx && (j < 2 || bytes[j - 2] != b'<') {
-        return false;
+        return JsxOpenCtx::No;
+    }
+    if prev == b'/' {
+        return if tracker.is_div_slash(j - 1) {
+            JsxOpenCtx::Yes
+        } else {
+            JsxOpenCtx::No
+        };
+    }
+    if prev == b'!' {
+        return match tracker.bang_kind(j - 1) {
+            Some(BangKind::Prefix) => JsxOpenCtx::Yes,
+            Some(BangKind::Postfix) => JsxOpenCtx::No,
+            Some(BangKind::Ambiguous) | None => JsxOpenCtx::Ambiguous,
+        };
+    }
+    if prev == b'}' {
+        return match tracker.close_brace_kind(j - 1) {
+            Some(BraceKind::Block) => JsxOpenCtx::Yes,
+            Some(BraceKind::Object) => JsxOpenCtx::No,
+            Some(BraceKind::Ambiguous) | None => JsxOpenCtx::Ambiguous,
+        };
     }
     if matches!(
         prev,
@@ -787,29 +823,28 @@ fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> bo
             | b';'
             | b':'
             | b'?'
-            | b'!'
             | b'&'
             | b'|'
             | b'>'
             | b'*'
-            | b'/'
             | b'%'
             | b'^'
             | b'~'
             | b'<'
     ) {
-        return true;
+        return JsxOpenCtx::Yes;
     }
     if prev == b')' && tracker.is_control_paren_close(j - 1) {
-        return true;
-    }
-    if prev == b'}' && !matches!(tracker.close_brace_kind(j - 1), Some(BraceKind::Object)) {
-        return true;
+        return JsxOpenCtx::Yes;
     }
     if matches!(prev, b'+' | b'-') && !tracker.is_inc_dec_end(j) {
-        return true;
+        return JsxOpenCtx::Yes;
     }
-    !tracker.word_after_dot() && is_preceding_js_expr_keyword(bytes, j)
+    if !tracker.word_after_dot() && is_preceding_js_expr_keyword(bytes, j) {
+        JsxOpenCtx::Yes
+    } else {
+        JsxOpenCtx::No
+    }
 }
 
 fn try_skip_jsx_close_tag(line: &str, idx: usize) -> Option<(usize, &str)> {
@@ -824,7 +859,7 @@ fn try_skip_jsx_close_tag(line: &str, idx: usize) -> Option<(usize, &str)> {
             return Some((i + 1, name));
         }
         if !bytes[i].is_ascii_alphanumeric()
-            && !bytes[i].is_ascii_whitespace()
+            && !is_js_ascii_whitespace(bytes[i])
             && !matches!(bytes[i], b'_' | b'$' | b'-' | b'.' | b':')
         {
             return None;

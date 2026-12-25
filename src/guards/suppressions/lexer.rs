@@ -26,7 +26,7 @@ pub(super) enum BraceKind {
 
 /// Classification of `!` in JS/TS (logical NOT prefix vs TS non-null assertion postfix).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BangKind {
+pub(super) enum BangKind {
     Prefix,
     Postfix,
     Ambiguous,
@@ -52,7 +52,7 @@ impl JsParenTracker {
         let Some(&b) = bytes.get(idx) else {
             return;
         };
-        if b.is_ascii_whitespace() {
+        if is_js_ascii_whitespace(b) {
             return;
         }
         let prev_end = self.last_sig_end.unwrap_or(0);
@@ -149,7 +149,7 @@ impl JsParenTracker {
         self.last_inc_dec_end == Some(idx)
     }
 
-    fn bang_kind(&self, idx: usize) -> Option<BangKind> {
+    pub(super) fn bang_kind(&self, idx: usize) -> Option<BangKind> {
         self.last_bang_kind
             .and_then(|(bang_idx, kind)| (bang_idx == idx).then_some(kind))
     }
@@ -266,12 +266,17 @@ pub(crate) fn skip_ws_and_block_comments(bytes: &[u8], mut idx: usize, mode: Lex
     idx
 }
 
-/// Advances `idx` past JS/TS whitespace (ASCII, Unicode whitespace, `\u{FEFF}`)
+/// Returns `true` for ASCII whitespace bytes including ECMAScript `<VT>` (`0x0B`).
+pub(super) const fn is_js_ascii_whitespace(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == 0x0B
+}
+
+/// Advances `idx` past JS/TS whitespace (ASCII, `<VT>`, Unicode whitespace, `\u{FEFF}`)
 /// and closed `/* ... */` block comments.
 pub(super) fn skip_js_ws_and_block_comments(bytes: &[u8], mut idx: usize) -> usize {
     while idx < bytes.len() {
         let b = bytes[idx];
-        if b.is_ascii_whitespace() {
+        if is_js_ascii_whitespace(b) {
             idx += 1;
         } else if b >= 0xC0 {
             let end = (idx + utf8_char_width(b)).min(bytes.len());
@@ -640,8 +645,7 @@ pub(super) fn skip_js_non_template_literal_with_state(
         });
     }
     if b == b'/' && !matches!(bytes.get(idx + 1), Some(b'/' | b'*')) {
-        let (is_regex, after_brace) =
-            classify_js_regex_start(bytes, idx, state, opts.regex_after_brace);
+        let (is_regex, after_brace) = classify_js_regex_start(bytes, idx, state, opts);
         if is_regex {
             return skip_js_regex_literal(bytes, idx).map_or(JsLiteralSkip::None, |next| {
                 JsLiteralSkip::Skipped { next, after_brace }
@@ -708,7 +712,7 @@ fn prev_utf8_char(bytes: &[u8], idx: usize) -> Option<char> {
 
 fn skip_ws_back(bytes: &[u8], mut j: usize) -> usize {
     while j > 0 {
-        if bytes[j - 1].is_ascii_whitespace() {
+        if is_js_ascii_whitespace(bytes[j - 1]) {
             j -= 1;
         } else if bytes[j - 1] >= 0x80
             && let Some(ch) = prev_utf8_char(bytes, j)
@@ -731,54 +735,21 @@ fn classify_js_brace_open(
     if prev_end == 0 {
         return BraceKind::Ambiguous;
     }
-    let prev = bytes[prev_end - 1];
-    if prev == b'{' {
-        return if matches!(tracker.brace_stack.last(), Some(BraceKind::Block)) {
-            BraceKind::Block
-        } else {
-            BraceKind::Ambiguous
-        };
+    match bytes[prev_end - 1] {
+        b'{' if matches!(tracker.brace_stack.last(), Some(BraceKind::Block)) => BraceKind::Block,
+        b';' if tracker.paren_stack.is_empty() => BraceKind::Block,
+        b'}' => BraceKind::Block,
+        b')' if tracker.is_control_paren_close(prev_end - 1) => BraceKind::Block,
+        b'/' if tracker.is_div_slash(prev_end - 1) => BraceKind::Object,
+        b'!' if tracker.bang_kind(prev_end - 1) == Some(BangKind::Prefix) => BraceKind::Object,
+        b'{' | b';' | b')' | b'>' | b':' | b'/' | b'!' => BraceKind::Ambiguous,
+        b'=' | b'(' | b'[' | b',' | b'?' | b'+' | b'-' | b'*' | b'%' | b'&' | b'|' | b'^'
+        | b'~' | b'<' => BraceKind::Object,
+        _ => classify_js_brace_after_word(bytes, prev_end, prev_after_dot),
     }
-    if prev == b';' {
-        return if tracker.paren_stack.is_empty() {
-            BraceKind::Block
-        } else {
-            BraceKind::Ambiguous
-        };
-    }
-    if prev == b'}' {
-        return BraceKind::Block;
-    }
-    if prev == b')' {
-        return if tracker.is_control_paren_close(prev_end - 1) {
-            BraceKind::Block
-        } else {
-            BraceKind::Ambiguous
-        };
-    }
-    if matches!(prev, b'>' | b':') {
-        return BraceKind::Ambiguous;
-    }
-    if matches!(
-        prev,
-        b'=' | b'('
-            | b'['
-            | b','
-            | b'?'
-            | b'+'
-            | b'-'
-            | b'*'
-            | b'/'
-            | b'%'
-            | b'&'
-            | b'|'
-            | b'^'
-            | b'~'
-            | b'!'
-            | b'<'
-    ) {
-        return BraceKind::Object;
-    }
+}
+
+fn classify_js_brace_after_word(bytes: &[u8], prev_end: usize, prev_after_dot: bool) -> BraceKind {
     if !prev_after_dot && let Some(word) = preceding_js_word(bytes, prev_end) {
         if matches!(word, b"else" | b"do" | b"try" | b"finally") {
             return BraceKind::Block;
@@ -807,15 +778,15 @@ fn classify_js_regex_start(
     bytes: &[u8],
     idx: usize,
     state: Option<&JsParenTracker>,
-    regex_after_brace: bool,
+    opts: JsLiteralOpts,
 ) -> (bool, bool) {
     let j = state.map_or_else(|| skip_ws_back(bytes, idx), JsParenTracker::last_sig_end);
     if j == 0 {
         return (true, false);
     }
     let prev = bytes[j - 1];
-    if prev == b'<' && j == idx {
-        return (false, false);
+    if opts.allow_jsx && prev == b'<' && j == idx && (j < 2 || bytes[j - 2] != b'<') {
+        return (opts.regex_after_brace, opts.regex_after_brace);
     }
     if matches!(prev, b'+' | b'-') {
         let is_postfix_inc_dec =
@@ -829,7 +800,7 @@ fn classify_js_regex_start(
         return match state.and_then(|s| s.bang_kind(j - 1)) {
             Some(BangKind::Prefix) => (true, false),
             Some(BangKind::Postfix) => (false, false),
-            Some(BangKind::Ambiguous) => (regex_after_brace, regex_after_brace),
+            Some(BangKind::Ambiguous) => (opts.regex_after_brace, opts.regex_after_brace),
             None => (
                 is_prefix_bang_at(bytes, skip_ws_back(bytes, j - 1), false),
                 false,
@@ -846,7 +817,7 @@ fn classify_js_regex_start(
         return match state.and_then(|s| s.close_brace_kind(j - 1)) {
             Some(BraceKind::Block) => (true, false),
             Some(BraceKind::Object) => (false, false),
-            Some(BraceKind::Ambiguous) | None => (regex_after_brace, regex_after_brace),
+            Some(BraceKind::Ambiguous) | None => (opts.regex_after_brace, opts.regex_after_brace),
         };
     }
     if prev == b'/' {

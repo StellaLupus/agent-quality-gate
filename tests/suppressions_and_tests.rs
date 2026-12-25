@@ -3040,3 +3040,146 @@ fn fg3d_f1_f7_multiline_rust_attr_long_non_rust_files() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn fg3e_f1_vt_whitespace_js_ts() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3e-f1")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        "const f = function() {} / 1 /\x0b/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const x = a / \x0b/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 /\x0b! /\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const x = obj.\x0breturn / 2; /* eslint-disable */ const z = \"x\" / 2;",
+    ];
+    for path in [Path::new("src/app.js"), Path::new("src/app.ts")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3e F1 VT whitespace deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let tsx_cases = [
+        "const f = <T extends Foo>\x0b(x: T) => \"</T>\"; // @ts-ignore \"note\"",
+        "const el = <p>ok</p\x0b>; /* eslint-disable */ const s = \"</p>\";",
+        "const s = obj.\x0breturn'90s; /* eslint-disable */ ';",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in tsx_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!(
+                    "Gate3e F1 VT whitespace JSX/TSX deny ({}): {line}",
+                    path.display()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3e_f2_f7_regex_start_after_shift_and_lt() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3e-f2-f7")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        r#"const x = a <</"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const x = a </"/.test(s); /* eslint-disable */ const z = "x";"#,
+    ];
+    for path in [
+        Path::new("src/app.js"),
+        Path::new("src/app.ts"),
+        Path::new("src/app.jsx"),
+        Path::new("src/app.tsx"),
+    ] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!(
+                    "Gate3e F2/F7 regex after < deny ({}): {line}",
+                    path.display()
+                ),
+            );
+        }
+    }
+
+    let close_tag_cases = [
+        "</div> /* eslint-disable */ /",
+        r#"</div>; /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"</div>; const y = /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"</div> + /"/.test(s); /* eslint-disable */ const z = "x";"#,
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in close_tag_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!(
+                    "Gate3e F2/F7 multiline close tag deny ({}): {line}",
+                    path.display()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3e_f5_jsx_open_context_slash_bang_brace() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3e-f5")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        r#"const x = /a/ <b && c > d /* eslint-disable */; const s = "</b>";"#,
+        r#"const x = a! <b && c > d /* eslint-disable */; const s = "</b>";"#,
+        r#"const x = function() {} <b && c > d /* eslint-disable */; const s = "</b>";"#,
+        "const f = function() {} / 1 / <p>'90s {/* eslint-disable */} '00s</p>;",
+        "const x = !<p>'90s {/* eslint-disable */} '00s</p>;",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!(
+                    "Gate3e F5 JSX open context deny ({}): {line}",
+                    path.display()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3e_f6_brace_open_after_slash_and_bang() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3e-f6")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        "const x = /a/\u{2028}{}\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const x = a!\u{2028}{}\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 /\u{2028}{}\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 / { a: 1 } / 2; /* eslint-disable */ const z = \"x\" / 2;",
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.js")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3e F6 brace open deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
