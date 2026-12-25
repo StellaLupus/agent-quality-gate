@@ -1,0 +1,32 @@
+# Декларативные AST-запреты Python (0 строк кастомного Python-кода).
+---
+id: py-no-file-parents-hardcode
+language: python
+severity: error
+message: "Запрещён хардкод Path(__file__).parents — бери путь из YAML-конфига."
+rule:
+  pattern: Path(__file__).parents
+---
+id: py-no-generic-class
+language: python
+severity: error
+message: "Избегай наследования Generic[...] в доменных/DI-классах (используй явный порт или PEP 695)."
+rule:
+  pattern: |
+    class $NAME($$$, Generic[$T], $$$):
+      $$$
+---
+id: py-no-triple-except-cascade
+language: python
+severity: error
+message: "Каскад из 3+ веток except — вынеси границу ошибок в отдельный декоратор/errors.py."
+rule:
+  pattern: |
+    try:
+      $$$
+    except $E1:
+      $$$
+    except $E2:
+      $$$
+    except $E3:
+      $$$

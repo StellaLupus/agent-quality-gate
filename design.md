@@ -235,7 +235,7 @@ agent-quality-gate/
 
 1. **Самозащита (Уровень 1):** всегда `deny`, включая `ConfigChange` в Claude Code (блокирует правку настроек в середине сессии).
 2. **Защищённые конфиги проверок и CI (`policies/protected-globs.json`):**
-   - **Общие и CI:** `scripts/check*.sh`, `.github/workflows/**`, `.forgejo/**`, `.gitverse/**`, `.gitlab-ci.yml`, `.gitlab/**`, `**/CODEOWNERS`, `REVIEW.md`, `.llm-loop.toml`, `.pre-commit-config.yaml`, `prek.toml`, `lefthook*.yml`, `hk.pkl`, `.githooks/**`, `.gitleaks.toml`, `.semgrep/**`, `sgconfig.yml`, `.ast-grep/**`, `.qlty/**`, `ward.toml`, `mise.toml`.
+   - **Общие и CI:** `scripts/check*.sh`, `scripts/check*.py`, `tests/test_architecture*.py`, `openspec/specs/**`, `openspec/config.yaml`, `openspec/config.yml`, `openspec/schemas/**`, `.github/workflows/**`, `.forgejo/**`, `.gitverse/**`, `.gitlab-ci.yml`, `.gitlab/**`, `**/CODEOWNERS`, `REVIEW.md`, `.llm-loop.toml`, `.pre-commit-config.yaml`, `prek.toml`, `lefthook*.yml`, `hk.pkl`, `.githooks/**`, `.gitleaks.toml`, `.semgrep/**`, `sgconfig.yml`, `.ast-grep/**`, `.qlty/**`, `ward.toml`, `mise.toml`.
    - **Python:** `setup.cfg`, `ruff.toml`, `.ruff.toml`, `mypy.ini`, `.mypy.ini`, `.flake8`, `.importlinter`, `tach.toml`, `pyrightconfig.json`, `ty.toml`.
    - **Go:** `.golangci.yml`, `.golangci.yaml`.
    - **JS/TS:** `biome.json`, `biome.jsonc`, `eslint.config.*`, `.eslintrc*`, `tsconfig*.json`, `.prettierrc*`, `knip.json`.
@@ -245,11 +245,12 @@ agent-quality-gate/
    - **Локальные расширения:** `protect.extra_globs` из `.quality-gate.json`.
    - **Вердикт:** `force_ask` (AGY) / `ask` (Claude) в режиме `interactive`; жёсткий **`deny`** в `strict` (`QUALITY_GUARD_MODE=strict`, `CI=true`, `LLM_LOOP_RUN=1`, `AGY_AUTONOMOUS=1`).
 3. **Смешанные манифесты (in-memory AST-diff):**
-   - Для `pyproject.toml`, `Cargo.toml`, `package.json`, `Makefile` движок применяет предполагаемый edit к текущему файлу в памяти и сравнивает распарсенные защищённые секции *до* и *после* (`toml_edit` / `serde_json` / парсер целей `Makefile`):
-     - `pyproject.toml`: `[tool.ruff*]`, `[tool.mypy*]`, `[tool.pyright*]`, `[tool.basedpyright*]`, `[tool.ty*]`, `[tool.tach*]`, `[tool.flake8*]`, `[tool.pytest*]`, `[tool.importlinter*]`, `[tool.deptry*]`, `[tool.coverage*]`, `[tool.complexipy*]`.
+   - Для `pyproject.toml`, `Cargo.toml`, `package.json`, `Makefile`, `justfile` / `Justfile` (и удаления секрет-паттернов в `.gitignore`) движок применяет предполагаемый edit к текущему файлу в памяти и сравнивает распарсенные защищённые секции *до* и *после* (`toml_edit` / `serde_json` / парсер целей `Makefile` и рецептов `justfile`):
+     - `pyproject.toml`: `[tool.ruff*]`, `[tool.mypy*]`, `[tool.pyright*]`, `[tool.basedpyright*]`, `[tool.ty*]`, `[tool.tach*]`, `[tool.flake8*]`, `[tool.pytest*]`, `[tool.importlinter*]`, `[tool.deptry*]`, `[tool.coverage*]`, `[tool.complexipy*]`, `[tool.vulture*]`.
      - `Cargo.toml`: `[lints*]`, `[workspace.lints*]`, `[package.metadata.cargo-machete*]`, `[workspace.metadata.cargo-machete*]`.
      - `package.json`: `scripts.lint*`, `scripts.check*`, `scripts.typecheck*`, `scripts.format*`, `eslintConfig`, `prettier`, `biome`.
-     - `Makefile`: цели `lint:`, `linter:`, `check:`, `ci:`, `verify:`.
+     - `Makefile` и `justfile` / `Justfile`: цели/рецепты `lint`, `linter`, `check`, `ci`, `verify`.
+     - `.gitignore`: запрет удаления или комментирования существующих паттернов секретов (`.env*`, `**/local.yaml`, `*.pem`, `*.key`) при разрешении добавления новых правил.
    - Добавление обычной зависимости вне защищённых секций → `allow`. Правка параметра внутри `[tool.ruff]` даже без заголовка секции в `Target` → `force_ask` / `deny`.
 4. **Bash AST-анализ (`brush-parser`):**
    - Разбирает `CommandLine` / `command` в AST (обходит конвейеры, `&&`/`||`/`;`, subshell `$(...)`, присваивания env перед командой, перенаправления `>`/`>>`, аргументы `sh -c`/`bash -c`).
@@ -363,14 +364,20 @@ Applies to every repository regardless of language or stack.
 
 | Стек | Tier 1 (`scripts/check.sh`, оффлайн, < 2 мин) | Tier 2 (CI + `brownfield-ratchet`) |
 |---|---|---|
-| **Python** | `ruff format --check`, `ruff check` (`BLE001,S,B,RET,PGH004,...` + когнитивная сложность `complexipy`), `ty` / `basedpyright` / `mypy --strict`, `tach` (границы модулей), `deptry`, `pytest -q` | `diff-cover`, `pip-audit`, `semgrep`; в `brownfield-ratchet` — `ruff` и `diff-cover` по изменённым файлам/строкам |
+| **Python** | `ruff format --check`, `ruff check` (`BLE001,S,B,RET,PGH004,...` + когнитивная сложность `complexipy`), `ty` / `basedpyright` / `mypy --strict`, `tach` / `import-linter` (границы модулей), `deptry`, `pytest -q` (+ опц. профиль [`canon-strict`](#81-опциональные-профили-качества-canon-strict-и-ui-design)) | `diff-cover`, `pip-audit`, `semgrep`; в `brownfield-ratchet` — `ruff` и `diff-cover` по изменённым файлам/строкам |
 | **Go** | `golangci-lint` v2 (`errcheck`, `errorlint`, `wrapcheck`, `gosec`, `gocognit`, `depguard`), `go test -race ./...` | `govulncheck`; в `brownfield-ratchet` — `golangci-lint run --new-from-rev=origin/$BASE` |
 | **TypeScript / JS** | `biome check` (`noExplicitAny`, сложность), `tsc --noEmit` (`strict`, `noUncheckedIndexedAccess`), `knip`, `vitest`/`jest` | `osv-scanner`; в `brownfield-ratchet` — `biome` по изменённым файлам |
+| **UI / Web (`ui-design`, v0.3)** | `stylelint` / `ast-grep` по правилам [`ui-design`](#81-опциональные-профили-качества-canon-strict-и-ui-design) | Визуальный блок в `REVIEW.md` (см. [§8.1](#81-опциональные-профили-качества-canon-strict-и-ui-design)) |
 | **Rust** | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` (+ `clippy::unwrap_used` в prod-коде), `cargo-machete`, `cargo test --locked` | `cargo-deny`, опц. `cargo-mutants --in-diff` |
 | **Java / Kotlin** | `spotless`/`ktlint`, `detekt`/`spotbugs`, `./gradlew check` / `mvn verify` | OWASP / `osv-scanner` |
 | **C# / .NET** | `dotnet format --verify-no-changes`, `dotnet build`, `dotnet test` | `dotnet list package --vulnerable` |
 | **Infra / Shell / K8s** | `shellcheck`, `shfmt -d`, `yamllint`, `hadolint`, `kubeconform -strict` | `trivy config` |
 | **Общее / CI & Polyglot** | **`qlty check`** (быстрый полиглотный diff-aware пресет для репо без настроенного тулинга), **`ast-grep`** (проектные AST-запреты) | **`gitleaks`**, **`zizmor` + `actionlint`** (безопасность и валидность CI-воркфлоу), **`ast-grep`** в CI, `policy-guard`, `ci-gate` |
+
+### 8.1. Опциональные профили качества (`canon-strict` и `ui-design`)
+
+- **Python `canon-strict`** *(опционально поверх `greenfield-strict`)*: единый `setup.cfg` + `import-linter` (гексагон `adapters > application > domain`) + AST-проверка структуры `scripts/check_structure.py` (`SLOC ≤ 200`, импортов `≤ 15`, файлов в папке `≤ 7`, глубина `≤ 3`, докстринги `≤ 3`, комменты `≤ 20%`, атрибутов не-dataclass класса `≤ 9`, веток `except` на `try` `≤ 2`, `try` на файл `≤ 3`, `cast` на файл `≤ 2`, запрет Data Clumps, дублей блоков, `Generic[TypeVar]`, одноразовых констант/`re.compile` в корне и `print()`) + дублирующий pytest-страж `tests/test_architecture_hygiene.py`.
+- **UI / Web `ui-design`** *(v0.3)*: детерминированные `stylelint`/`ast-grep` правила (CSS-токены вместо сырых `#hex`/`rgb` и произвольных `px` вне шкалы, запрет `outline: none` без замены фокуса по WCAG 2.2, обязательный `prefers-reduced-motion` при анимациях) + блок визуального ревью в `REVIEW.md` (контраст `≥ 4.5:1`, 320px без скролла, светлая и тёмная темы, схемы `≤ 12` узлов без chartjunk).
 
 ---
 
@@ -405,6 +412,9 @@ Applies to every repository regardless of language or stack.
   - Инициализация Rust-проекта (`Cargo.toml`, `scripts/check.sh`, `Makefile`), `policies/` через `include_str!`.
   - Реализация `hook` (`agy`, `claude` включая `MultiEdit`/`NotebookEdit`/`ConfigChange`/`TaskCompleted`, `opencode`), `check-diff` (`--staged`, working tree, `--base`), symlink+hardlink, in-memory AST-diff смешанных манифестов (`toml_edit`/`serde_json`/`Makefile`), `brush-parser` shell guard, suppressions + test-tampering, Proof-of-Done (`transcriptPath` + SHA-256 квитанции), оффлайн-shim `run-hook.sh`.
   - Полный набор адверсарных тестов (`cargo test`) и локальная установка (`make install-local`).
+- **v0.1.1 — Закрытие пробелов защиты, OpenCode и канон-профили (`openspec/changes/`):**
+  - [`harden-protected-targets`](openspec/changes/harden-protected-targets/proposal.md) — закрытие векторов обхода ([§5 Контур 1](#5-пять-контуров-защиты-от-обходов-defense-in-depth)).
+  - [`add-canon-and-ui-packs`](openspec/changes/add-canon-and-ui-packs/proposal.md) — контракт адаптера/плагина OpenCode и профили качества ([§8.1](#81-опциональные-профили-качества-canon-strict-и-ui-design)).
 - **v0.2 — One-Skill Onboarding + Иммутабельный CI (`GitHub` / `Forgejo` / `GitVerse`):**
   - Команды `inspect` (с 3-уровневой оценкой `strong` / `weak` / `missing`), `init` (режимы A `wrap-freeze`, B `brownfield-ratchet`, C `greenfield-strict`), `verify`, `doctor`, `upgrade`, `self-update`; кросс-агентный скилл `skills/setup-quality-gate/SKILL.md` (`agentskills.io`) и глобальный плагин `plugins/quality-gate/`.
   - Pinned reusable workflows (`workflows/`) + caller-шаблоны с агрегатором `ci-gate` для GitHub (с Rulesets), Forgejo и GitVerse; шаблоны `CODEOWNERS`, `REVIEW.md`.

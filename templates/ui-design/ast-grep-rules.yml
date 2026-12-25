@@ -1,0 +1,26 @@
+# Детерминированные ast-grep правила для стека ui-design (design-canon + WCAG 2.2).
+---
+id: ui-no-outline-none
+language: css
+severity: error
+message: "Запрещён outline: none/0 без явной замены фокуса (WCAG 2.2)."
+rule:
+  pattern: "outline: none"
+---
+id: ui-no-outline-zero
+language: css
+severity: error
+message: "Запрещён outline: 0 без явной замены фокуса (WCAG 2.2)."
+rule:
+  pattern: "outline: 0"
+---
+id: ui-no-bold-italic-combo-html
+language: html
+severity: warning
+message: "Не комбинируй <b>/<strong> и <i>/<em> одновременно — выбирай один способ выделения."
+rule:
+  any:
+    - pattern: "<b><i>$$$</i></b>"
+    - pattern: "<strong><em>$$$</em></strong>"
+    - pattern: "<i><b>$$$</b></i>"
+    - pattern: "<em><strong>$$$</strong></em>"

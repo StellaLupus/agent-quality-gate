@@ -1,0 +1,17 @@
+# Уникальные структурные метрики (0 или false отключает правило).
+# Всё базовое закрывают ruff (pyproject.toml) и ast-grep (config/ast-grep-python.yml).
+
+max_file_sloc: 200
+max_file_imports: 15
+max_files_per_dir: 7
+max_dir_depth: 3
+max_docstring_lines: 3
+max_comment_ratio: 0.20
+max_class_attrs: 9
+max_repeated_param_pair: 2
+min_duplicate_stmts: 3
+ban_single_use_constants: true
+
+ignore_constants:
+  - SCHEMA
+  - VERSION

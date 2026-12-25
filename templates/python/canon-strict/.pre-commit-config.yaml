@@ -1,0 +1,9 @@
+repos:
+  - repo: local
+    hooks:
+      - id: linter
+        name: just linter
+        entry: just linter
+        language: system
+        pass_filenames: false
+        types: [python]

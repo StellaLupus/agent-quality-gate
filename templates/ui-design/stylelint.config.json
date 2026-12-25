@@ -1,0 +1,27 @@
+{
+  "rules": {
+    "color-no-hex": [
+      true,
+      {
+        "message": "Используй CSS-токены var(--color-*) вместо сырых hex-цветов (исключение — блок объявления токенов :root)."
+      }
+    ],
+    "function-disallowed-list": [
+      ["rgb", "rgba", "hsl", "hsla"],
+      {
+        "message": "Используй CSS-токены var(--color-*) вместо сырых rgb()/hsl() значений."
+      }
+    ],
+    "declaration-property-value-disallowed-list": [
+      {
+        "outline": ["none", "0"]
+      },
+      {
+        "message": "Не снимай :focus через outline: none/0 без явной доступной замены индикатора фокуса (WCAG 2.2)."
+      }
+    ],
+    "no-duplicate-selectors": true,
+    "declaration-block-no-duplicate-properties": true,
+    "media-feature-name-no-unknown": true
+  }
+}

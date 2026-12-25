@@ -1,0 +1,49 @@
+# Единый конфиг стандартных Python-инструментов (профиль canon-strict).
+# Уникальные метрики структуры дерева/AST -> config/structure.yaml.
+# Синтаксические запреты (Path(__file__).parents, Generic[...], 3+ except) -> config/ast-grep-python.yml.
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "BLE", "SIM", "C90", "T20", "ERA", "PGH004", "PLR0911", "PLR0913", "PLR0915", "RUF100"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 7
+
+[tool.ruff.lint.pylint]
+max-args = 5
+max-returns = 4
+max-statements = 25
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["F401"]
+# PEP 723 inline metadata (`# dependencies = [...]`) triggers ERA001.
+"scripts/check_structure.py" = ["ERA001"]
+
+[tool.mypy]
+strict = true
+mypy_path = "src"
+files = ["src"]
+explicit_package_bases = true
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.importlinter]
+root_package = "app"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Hexagon: adapters > application > domain"
+type = "layers"
+containers = ["app"]
+layers = ["adapters", "application", "domain"]
+
+[[tool.importlinter.contracts]]
+name = "Domain imports only stdlib and own context"
+type = "forbidden"
+source_modules = ["app.domain"]
+forbidden_modules = ["sqlalchemy", "psycopg", "sqlite3", "requests", "httpx", "boto3", "omegaconf", "yaml"]

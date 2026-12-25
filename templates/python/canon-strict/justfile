@@ -1,0 +1,16 @@
+# Единый вход проверок для Python-проекта с профилем canon-strict.
+
+set dotenv-load := false
+
+linter:
+    uv run ruff check src tests scripts
+    uv run mypy
+    PYTHONPATH=src uv run lint-imports
+    ast-grep scan --rule config/ast-grep-python.yml src
+    uv run scripts/check_structure.py src config/structure.yaml
+    uv run scripts/check_structure.py scripts config/structure.yaml
+
+test *args:
+    uv run pytest -q {{args}}
+
+check: linter test
