@@ -4,8 +4,11 @@ mod ancestors;
 mod hardlinks;
 mod resolve;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use globset::GlobSet;
@@ -25,6 +28,27 @@ use resolve::{
 };
 
 const MAX_GITDIR_FILE_BYTES: u64 = 64 * 1024;
+const MAX_HOME_SYMLINK_DIR_VISITS: usize = 64;
+const MAX_HOME_REGULAR_DIR_VISITS: usize = 4096;
+
+#[cfg(unix)]
+type HomeDirKey = (u64, u64);
+
+#[cfg(not(unix))]
+type HomeDirKey = PathBuf;
+
+struct HomeScanCtx<'a> {
+    resolved: &'a ResolvedPath,
+    op: PathOp,
+    home_set: &'a GlobSet,
+    home_globs: &'a [String],
+}
+
+struct HomeScanState {
+    visited_dirs: HashSet<HomeDirKey>,
+    regular_dir_visits: usize,
+    symlink_dir_visits: usize,
+}
 
 /// Kind of filesystem operation being evaluated by the path guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,6 +461,30 @@ fn check_symlinked_home_dir_entries(
     if !meta.file_type().is_dir() {
         return Ok(Decision::allow());
     }
+    #[cfg(unix)]
+    let root_key = (meta.dev(), meta.ino());
+    #[cfg(not(unix))]
+    let root_key = resolve_best_effort(dir)?;
+    let scan_ctx = HomeScanCtx {
+        resolved,
+        op,
+        home_set,
+        home_globs,
+    };
+    let mut state = HomeScanState {
+        visited_dirs: HashSet::from([root_key]),
+        regular_dir_visits: 1,
+        symlink_dir_visits: 0,
+    };
+    walk_home_dir_for_symlinks(&scan_ctx, dir, prefix, &mut state)
+}
+
+fn walk_home_dir_for_symlinks(
+    scan_ctx: &HomeScanCtx<'_>,
+    dir: &Path,
+    prefix: &str,
+    state: &mut HomeScanState,
+) -> Result<Decision, PolicyError> {
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Decision::allow()),
@@ -465,27 +513,113 @@ fn check_symlinked_home_dir_entries(
                 )));
             }
         };
-        if !entry_meta.file_type().is_symlink() {
-            continue;
-        }
         let name = path_to_normalized_string(Path::new(&entry.file_name()));
         let virtual_rel = format!("{prefix}/{name}");
-        let is_protected = home_set.is_match(&virtual_rel)
-            || (op == PathOp::DestructiveOrMove
-                && is_ancestor_of_any_pattern(&virtual_rel, home_globs));
-        if !is_protected {
+        let in_scope = scan_ctx.home_set.is_match(&virtual_rel)
+            || is_ancestor_of_any_pattern(&virtual_rel, scan_ctx.home_globs);
+        if !in_scope {
             continue;
         }
-        let target = resolve_best_effort(&entry_path)?;
-        for candidate in [&resolved.lexical, &resolved.canonical] {
-            if paths_equal(candidate, &target)
-                || path_starts_with(candidate, &target)
-                || (op == PathOp::DestructiveOrMove && path_starts_with(&target, candidate))
-            {
-                return Ok(Decision::deny(format!(
-                    "modification of symlinked Level 1 global protected path '~/{virtual_rel}' is denied"
-                )));
+        if entry_meta.file_type().is_symlink() {
+            let verdict = check_home_symlink_target(scan_ctx, &entry_path, &virtual_rel)?;
+            if verdict.kind() == DecisionKind::Deny {
+                return Ok(verdict);
             }
+            let target_meta = match fs::metadata(&entry_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(PolicyError::new(format!(
+                        "failed to follow home symlink '{}' (fail-closed): {err}",
+                        entry_path.display()
+                    )));
+                }
+            };
+            if target_meta.file_type().is_dir() {
+                let sub = descend_home_dir(
+                    scan_ctx,
+                    &entry_path,
+                    &virtual_rel,
+                    &target_meta,
+                    true,
+                    state,
+                )?;
+                if sub.kind() == DecisionKind::Deny {
+                    return Ok(sub);
+                }
+            }
+        } else if entry_meta.file_type().is_dir() {
+            let sub = descend_home_dir(
+                scan_ctx,
+                &entry_path,
+                &virtual_rel,
+                &entry_meta,
+                false,
+                state,
+            )?;
+            if sub.kind() == DecisionKind::Deny {
+                return Ok(sub);
+            }
+        }
+    }
+    Ok(Decision::allow())
+}
+
+fn descend_home_dir(
+    scan_ctx: &HomeScanCtx<'_>,
+    dir: &Path,
+    virtual_rel: &str,
+    meta: &fs::Metadata,
+    is_symlink: bool,
+    state: &mut HomeScanState,
+) -> Result<Decision, PolicyError> {
+    #[cfg(unix)]
+    let key = (meta.dev(), meta.ino());
+    #[cfg(not(unix))]
+    let key = resolve_best_effort(dir)?;
+    if !state.visited_dirs.insert(key) {
+        return Ok(Decision::allow());
+    }
+    if is_symlink {
+        state.symlink_dir_visits = state.symlink_dir_visits.saturating_add(1);
+        if state.symlink_dir_visits > MAX_HOME_SYMLINK_DIR_VISITS {
+            return Err(PolicyError::new(format!(
+                "home symlink directory traversal limit exceeded at '{}' (fail-closed)",
+                dir.display()
+            )));
+        }
+    } else {
+        state.regular_dir_visits = state.regular_dir_visits.saturating_add(1);
+        if state.regular_dir_visits > MAX_HOME_REGULAR_DIR_VISITS {
+            return Err(PolicyError::new(format!(
+                "home directory traversal limit exceeded at '{}' (fail-closed)",
+                dir.display()
+            )));
+        }
+    }
+    walk_home_dir_for_symlinks(scan_ctx, dir, virtual_rel, state)
+}
+
+fn check_home_symlink_target(
+    scan_ctx: &HomeScanCtx<'_>,
+    entry_path: &Path,
+    virtual_rel: &str,
+) -> Result<Decision, PolicyError> {
+    let is_protected = scan_ctx.home_set.is_match(virtual_rel)
+        || (scan_ctx.op == PathOp::DestructiveOrMove
+            && is_ancestor_of_any_pattern(virtual_rel, scan_ctx.home_globs));
+    if !is_protected {
+        return Ok(Decision::allow());
+    }
+    let target = resolve_best_effort(entry_path)?;
+    for candidate in [&scan_ctx.resolved.lexical, &scan_ctx.resolved.canonical] {
+        if paths_equal(candidate, &target)
+            || path_starts_with(candidate, &target)
+            || (scan_ctx.op == PathOp::DestructiveOrMove && path_starts_with(&target, candidate))
+        {
+            return Ok(Decision::deny(format!(
+                "modification of symlinked Level 1 global protected path '~/{virtual_rel}' is denied"
+            )));
         }
     }
     Ok(Decision::allow())

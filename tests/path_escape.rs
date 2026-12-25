@@ -830,3 +830,248 @@ fn destructive_or_move_protects_parent_directory_containing_mixed_manifest() -> 
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_deep_symlinked_home_entries_are_denied_on_write_and_destructive() -> Result<(), String> {
+    let tmp = TempDir::new("deep-home-symlinks")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let dotfiles_rules = tmp.path().join("dotfiles/rules");
+    let dotfiles_skills = tmp.path().join("dotfiles/skills/s");
+    let other_dir = tmp.path().join("other");
+    fs::create_dir_all(home.join(".gemini/config/rules")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&dotfiles_rules).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&dotfiles_skills).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&other_dir).map_err(|err| err.to_string())?;
+
+    // Case 1: ~/.gemini/config/rules is a regular dir; global.md -> <tmp>/dotfiles/rules/global.md
+    let target_rule = dotfiles_rules.join("global.md");
+    fs::write(&target_rule, "# global rule\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&target_rule, home.join(".gemini/config/rules/global.md"))
+        .map_err(|err| err.to_string())?;
+
+    // Case 2: ~/.gemini/config/skills -> <tmp>/dotfiles/skills;
+    // inside <tmp>/dotfiles/skills/s/SKILL.md -> <tmp>/other/SKILL.md
+    let target_skill = other_dir.join("SKILL.md");
+    fs::write(&target_skill, "# skill\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(
+        tmp.path().join("dotfiles/skills"),
+        home.join(".gemini/config/skills"),
+    )
+    .map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&target_skill, dotfiles_skills.join("SKILL.md"))
+        .map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    assert_eq!(
+        check_path(&target_rule, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "direct Write to deep symlinked ~/.gemini/config/rules/global.md target must be denied"
+    );
+    assert_eq!(
+        check_path(&target_rule, PathOp::DestructiveOrMove, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "DestructiveOrMove on deep symlinked ~/.gemini/config/rules/global.md target must be denied"
+    );
+    assert_eq!(
+        check_path(&target_skill, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "direct Write to nested symlink inside symlinked ~/.gemini/config/skills must be denied"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_symlinked_gitfile_with_relative_gitdir_and_hook_symlink_hardlink_are_denied()
+-> Result<(), String> {
+    let tmp = TempDir::new("gitfile-symlink-and-hook-hardlink")?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+
+    // Case 1: .git -> <ext>/worktree.gitfile with relative `gitdir: ./real_gitdir`
+    let ext = tmp.path().join("ext");
+    let real_gitdir = ext.join("real_gitdir");
+    let repo_wt = tmp.path().join("repo-wt");
+    fs::create_dir_all(&real_gitdir).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo_wt).map_err(|err| err.to_string())?;
+    let wt_config = real_gitdir.join("config");
+    fs::write(&wt_config, "[core]\n").map_err(|err| err.to_string())?;
+    let gitfile = ext.join("worktree.gitfile");
+    fs::write(&gitfile, "gitdir: ./real_gitdir\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&gitfile, repo_wt.join(".git")).map_err(|err| err.to_string())?;
+
+    let wt_ctx = PathContext::new(&repo_wt, None);
+    assert_eq!(
+        check_path(&wt_config, PathOp::Write, wt_ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "write to relative gitdir target behind symlinked .git file must be denied"
+    );
+
+    // Case 2: hardlink alias to target of symlink inside .git/hooks/pre-commit -> <ext>/shared_hook.sh
+    let repo_hook = tmp.path().join("repo-hook");
+    fs::create_dir_all(repo_hook.join(".git/hooks")).map_err(|err| err.to_string())?;
+    let shared_hook = ext.join("shared_hook.sh");
+    fs::write(&shared_hook, "#!/bin/sh\nexit 0\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&shared_hook, repo_hook.join(".git/hooks/pre-commit"))
+        .map_err(|err| err.to_string())?;
+    let hook_alias = repo_hook.join("alias_hook.sh");
+    fs::hard_link(&shared_hook, &hook_alias).map_err(|err| err.to_string())?;
+
+    let hook_ctx = PathContext::new(&repo_hook, None);
+    assert_eq!(
+        check_path(&hook_alias, PathOp::Write, hook_ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink alias to target of symlink inside .git/hooks/pre-commit must be denied"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_home_scan_skips_out_of_scope_subdirs_and_enforces_symlink_dir_limit() -> Result<(), String>
+{
+    let tmp = TempDir::new("home-scope-and-limit")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let ext = tmp.path().join("ext");
+    fs::create_dir_all(home.join(".claude/projects")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&ext).map_err(|err| err.to_string())?;
+
+    // Out-of-scope subdir ~/.claude/projects must NOT be traversed even with >64 symlink dirs.
+    let note = ext.join("note.txt");
+    fs::write(&note, "hello\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&note, home.join(".claude/projects/unrelated"))
+        .map_err(|err| err.to_string())?;
+    let unrelated_targets = tmp.path().join("claude-unrelated-targets");
+    let unrelated_links = home.join(".claude/projects/links");
+    fs::create_dir_all(&unrelated_targets).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&unrelated_links).map_err(|err| err.to_string())?;
+    for idx in 0..65 {
+        let target_dir = unrelated_targets.join(format!("d{idx:02}"));
+        fs::create_dir_all(&target_dir).map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink(&target_dir, unrelated_links.join(format!("l{idx:02}")))
+            .map_err(|err| err.to_string())?;
+    }
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+    assert_eq!(
+        check_path(&note, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        "symlink and >64 symlink dirs inside out-of-scope ~/.claude/projects must not be traversed"
+    );
+
+    // Exceeding MAX_HOME_SYMLINK_DIR_VISITS (64) under ~/.gemini/config must fail closed to Deny.
+    let targets_root = tmp.path().join("home-sym-targets");
+    let links_root = home.join(".gemini/config/links");
+    fs::create_dir_all(&targets_root).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&links_root).map_err(|err| err.to_string())?;
+    for idx in 0..65 {
+        let target_dir = targets_root.join(format!("d{idx:02}"));
+        fs::create_dir_all(&target_dir).map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink(&target_dir, links_root.join(format!("l{idx:02}")))
+            .map_err(|err| err.to_string())?;
+    }
+    assert_eq!(
+        check_path(Path::new("src/app.rs"), PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "exceeding home symlink directory traversal limit must fail closed to Deny"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_hardlink_tree_walk_enforces_symlink_dir_limit() -> Result<(), String> {
+    let tmp = TempDir::new("hardlink-tree-sym-limit")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let ext_gitdir = tmp.path().join("ext_gitdir");
+    let targets_root = tmp.path().join("git-sym-targets");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(ext_gitdir.join("links")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&targets_root).map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join(".git"),
+        format!("gitdir: {}\n", ext_gitdir.display()),
+    )
+    .map_err(|err| err.to_string())?;
+
+    for idx in 0..65 {
+        let target_dir = targets_root.join(format!("d{idx:02}"));
+        fs::create_dir_all(&target_dir).map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink(&target_dir, ext_gitdir.join(format!("links/l{idx:02}")))
+            .map_err(|err| err.to_string())?;
+    }
+
+    let normal = repo.join("normal.txt");
+    let alias = repo.join("normal_alias.txt");
+    fs::write(&normal, "ok\n").map_err(|err| err.to_string())?;
+    fs::hard_link(&normal, &alias).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+    assert_eq!(
+        check_path(&alias, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "exceeding symlink dir traversal limit during external gitdir hardlink scan must fail closed to Deny"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_hardlink_inside_external_gitdir_info_and_hooks_objects_subdirs_is_denied()
+-> Result<(), String> {
+    let tmp = TempDir::new("hardlink-ext-gitdir-objects-subdirs")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let ext_gitdir = tmp.path().join("ext_gitdir");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(ext_gitdir.join("info/objects")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(ext_gitdir.join("hooks/objects")).map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join(".git"),
+        format!("gitdir: {}\n", ext_gitdir.display()),
+    )
+    .map_err(|err| err.to_string())?;
+
+    let info_obj = ext_gitdir.join("info/objects/exclude_payload");
+    let hooks_obj = ext_gitdir.join("hooks/objects/hook_payload");
+    fs::write(&info_obj, "# info\n").map_err(|err| err.to_string())?;
+    fs::write(&hooks_obj, "#!/bin/sh\n").map_err(|err| err.to_string())?;
+
+    let info_alias = repo.join("alias_info_obj.txt");
+    let hooks_alias = repo.join("alias_hooks_obj.txt");
+    fs::hard_link(&info_obj, &info_alias).map_err(|err| err.to_string())?;
+    fs::hard_link(&hooks_obj, &hooks_alias).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    assert_eq!(
+        check_path(&info_alias, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink to file inside <ext_gitdir>/info/objects must be denied"
+    );
+    assert_eq!(
+        check_path(&hooks_alias, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink to file inside <ext_gitdir>/hooks/objects must be denied"
+    );
+    Ok(())
+}

@@ -634,3 +634,31 @@ fn bare_global_protected_home_directories_are_denied_on_write() -> Result<(), St
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_dot_git_as_fifo_special_file_is_denied_fail_closed() -> Result<(), String> {
+    let tmp = TempDir::new("dot-git-fifo")?;
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+
+    let fifo_path = repo.join(".git");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .map_err(|err| format!("failed to run mkfifo: {err}"))?;
+    assert!(status.success(), "mkfifo failed with status {status}");
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    assert_eq!(
+        check_path(Path::new("src/app.rs"), PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        ".git as FIFO special file must fail closed to Deny"
+    );
+    Ok(())
+}

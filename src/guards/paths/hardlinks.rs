@@ -97,6 +97,20 @@ struct RepoWalkState {
 }
 
 #[cfg(unix)]
+struct TreeWalkState {
+    visited_dirs: HashSet<FileId>,
+    symlink_dir_visits: usize,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitWalkPos {
+    Outside,
+    GitDir,
+    Modules,
+}
+
+#[cfg(unix)]
 fn collect_target_file_ids(resolved: &ResolvedPath) -> Result<HashSet<FileId>, PolicyError> {
     let mut ids = HashSet::new();
     for path in [&resolved.canonical, &resolved.lexical] {
@@ -278,31 +292,13 @@ fn check_git_dirs_hardlinks(
     targets: &HashSet<FileId>,
     git_dirs: &[PathBuf],
 ) -> Result<Decision, PolicyError> {
-    let mut visited_roots = HashSet::new();
-    for git_dir in git_dirs {
-        let meta = match fs::metadata(git_dir) {
-            Ok(m) => m,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(PolicyError::new(format!(
-                    "failed to inspect git metadata directory '{}' during hardlink check (fail-closed): {err}",
-                    git_dir.display()
-                )));
-            }
-        };
-        let root_id = (meta.dev(), meta.ino());
-        if !visited_roots.insert(root_id) {
-            continue;
-        }
-        let mut visited_dirs = HashSet::from([root_id]);
-        if walk_tree_for_any_match(git_dir, targets, true, false, &mut visited_dirs)? {
-            return Ok(Decision::deny(format!(
-                "hardlink alias to Level 1 git metadata under '{}'",
-                git_dir.display()
-            )));
-        }
-    }
-    Ok(Decision::allow())
+    check_roots_hardlinks(
+        git_dirs,
+        targets,
+        true,
+        "git metadata directory",
+        "hardlink alias to Level 1 git metadata under",
+    )
 }
 
 #[cfg(unix)]
@@ -310,14 +306,31 @@ fn check_source_roots_hardlinks(
     targets: &HashSet<FileId>,
     foreign_source_roots: &[PathBuf],
 ) -> Result<Decision, PolicyError> {
+    check_roots_hardlinks(
+        foreign_source_roots,
+        targets,
+        false,
+        "source root",
+        "hardlink alias to Level 1 agent-quality-gate source root",
+    )
+}
+
+#[cfg(unix)]
+fn check_roots_hardlinks(
+    roots: &[PathBuf],
+    targets: &HashSet<FileId>,
+    is_git_root: bool,
+    label: &str,
+    deny_prefix: &str,
+) -> Result<Decision, PolicyError> {
     let mut visited_roots = HashSet::new();
-    for root in foreign_source_roots {
+    for root in roots {
         let meta = match fs::metadata(root) {
             Ok(m) => m,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
                 return Err(PolicyError::new(format!(
-                    "failed to inspect source root '{}' during hardlink check (fail-closed): {err}",
+                    "failed to inspect {label} '{}' during hardlink check (fail-closed): {err}",
                     root.display()
                 )));
             }
@@ -326,10 +339,18 @@ fn check_source_roots_hardlinks(
         if !visited_roots.insert(root_id) {
             continue;
         }
-        let mut visited_dirs = HashSet::from([root_id]);
-        if walk_tree_for_any_match(root, targets, false, false, &mut visited_dirs)? {
+        let mut state = TreeWalkState {
+            visited_dirs: HashSet::from([root_id]),
+            symlink_dir_visits: 0,
+        };
+        let initial_pos = if is_git_root {
+            GitWalkPos::GitDir
+        } else {
+            GitWalkPos::Outside
+        };
+        if walk_tree_for_any_match(root, targets, initial_pos, &mut state)? {
             return Ok(Decision::deny(format!(
-                "hardlink alias to Level 1 agent-quality-gate source root '{}'",
+                "{deny_prefix} '{}'",
                 root.display()
             )));
         }
@@ -583,12 +604,28 @@ fn classify_hardlink_repo_file(
 }
 
 #[cfg(unix)]
+fn next_git_walk_pos(
+    pos: GitWalkPos,
+    name: &std::ffi::OsStr,
+    target_is_dot_git: bool,
+) -> GitWalkPos {
+    if name == ".git" || target_is_dot_git {
+        GitWalkPos::GitDir
+    } else if pos == GitWalkPos::GitDir && name == "modules" {
+        GitWalkPos::Modules
+    } else if pos == GitWalkPos::Modules {
+        GitWalkPos::GitDir
+    } else {
+        GitWalkPos::Outside
+    }
+}
+
+#[cfg(unix)]
 fn walk_tree_for_any_match(
     dir: &Path,
     targets: &HashSet<FileId>,
-    is_git_root: bool,
-    inside_dot_git: bool,
-    visited_dirs: &mut HashSet<FileId>,
+    git_pos: GitWalkPos,
+    state: &mut TreeWalkState,
 ) -> Result<bool, PolicyError> {
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -608,7 +645,7 @@ fn walk_tree_for_any_match(
             ))
         })?;
         let name = entry.file_name();
-        if (is_git_root || inside_dot_git) && name == "objects" {
+        if git_pos == GitWalkPos::GitDir && name == "objects" {
             continue;
         }
         let path = entry.path();
@@ -623,15 +660,16 @@ fn walk_tree_for_any_match(
             }
         };
         if meta.file_type().is_symlink() {
-            if check_tree_symlink_entry(&path, &name, &meta, targets, visited_dirs)? {
+            if check_tree_symlink_entry(&path, &name, &meta, targets, git_pos, state)? {
                 return Ok(true);
             }
         } else if meta.file_type().is_dir() {
             if name == "target" && path.join("CACHEDIR.TAG").exists() {
                 continue;
             }
-            if visited_dirs.insert((meta.dev(), meta.ino()))
-                && walk_tree_for_any_match(&path, targets, false, name == ".git", visited_dirs)?
+            let child_pos = next_git_walk_pos(git_pos, &name, false);
+            if state.visited_dirs.insert((meta.dev(), meta.ino()))
+                && walk_tree_for_any_match(&path, targets, child_pos, state)?
             {
                 return Ok(true);
             }
@@ -648,7 +686,8 @@ fn check_tree_symlink_entry(
     name: &std::ffi::OsStr,
     link_meta: &fs::Metadata,
     targets: &HashSet<FileId>,
-    visited_dirs: &mut HashSet<FileId>,
+    git_pos: GitWalkPos,
+    state: &mut TreeWalkState,
 ) -> Result<bool, PolicyError> {
     if link_meta.nlink() > 1 && targets.contains(&(link_meta.dev(), link_meta.ino())) {
         return Ok(true);
@@ -667,8 +706,22 @@ fn check_tree_symlink_entry(
         if name == "target" && path.join("CACHEDIR.TAG").exists() {
             return Ok(false);
         }
-        if visited_dirs.insert((target_meta.dev(), target_meta.ino())) {
-            return walk_tree_for_any_match(path, targets, false, name == ".git", visited_dirs);
+        if state
+            .visited_dirs
+            .insert((target_meta.dev(), target_meta.ino()))
+        {
+            state.symlink_dir_visits = state.symlink_dir_visits.saturating_add(1);
+            if state.symlink_dir_visits > MAX_REPO_SYMLINK_DIR_VISITS {
+                return Err(PolicyError::new(format!(
+                    "symlink directory traversal limit exceeded at '{}' during hardlink scan (fail-closed)",
+                    path.display()
+                )));
+            }
+            let target_is_dot_git = resolve_best_effort(path)?
+                .file_name()
+                .is_some_and(|n| n == ".git");
+            let child_pos = next_git_walk_pos(git_pos, name, target_is_dot_git);
+            return walk_tree_for_any_match(path, targets, child_pos, state);
         }
         return Ok(false);
     }

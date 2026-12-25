@@ -356,3 +356,48 @@ fn component_to_step(comp: Component<'_>) -> PathStep {
         Component::Normal(s) => PathStep::Normal(s.to_os_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn canonicalize_existing_prefix_preserves_nonexistent_tail_and_denies_not_a_directory()
+    -> Result<(), String> {
+        let base = TestDir(std::env::temp_dir().join(format!(
+            "qg-resolve-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|err| err.to_string())?
+                .as_nanos()
+        )));
+        fs::create_dir_all(&base.0).map_err(|err| err.to_string())?;
+        let canon_base = fs::canonicalize(&base.0).map_err(|err| err.to_string())?;
+
+        // Existing prefix + non-existent tail succeeds and preserves tail segments.
+        let with_tail = base.0.join("missing/nested/file.txt");
+        let resolved = canonicalize_existing_prefix(&with_tail).map_err(|err| err.to_string())?;
+        assert_eq!(resolved, canon_base.join("missing/nested/file.txt"));
+
+        // Traversing through a regular file as a directory must fail closed (NotADirectory).
+        let regular_file = base.0.join("regular.txt");
+        fs::write(&regular_file, "hello\n").map_err(|err| err.to_string())?;
+        let through_file = regular_file.join("child");
+        let err = canonicalize_existing_prefix(&through_file);
+        assert!(
+            err.is_err(),
+            "expected fail-closed PolicyError when traversing through regular file, got {err:?}"
+        );
+
+        Ok(())
+    }
+}

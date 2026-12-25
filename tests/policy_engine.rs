@@ -551,7 +551,7 @@ fn allowed_suppressions_blocks_clippy_groups_and_allows_specific_clippy_rules() 
 }
 
 #[test]
-fn ignore_suppression_paths_rejects_whitespace_windows_abs_and_git_dirs() {
+fn ignore_suppression_paths_rejects_whitespace_windows_abs_and_git_dirs() -> Result<(), String> {
     let env = GuardEnv::default();
     for bad in [
         " **/*.pb.go",
@@ -565,6 +565,22 @@ fn ignore_suppression_paths_rejects_whitespace_windows_abs_and_git_dirs() {
         "sub/.claude/*",
         "sub/.cursor/*",
         "sub/.codex/*",
+        "sub/**",
+        "sub/*/*",
+        "sub/.g*/*",
+        "sub/.c*/*",
+        "sub/.*/*",
+        "sub/{.git,other}/config",
+        "packages/app/.git/*",
+        "packages/app/.claude/*",
+        "packages/app/.cursor/*",
+        "packages/app/.codex/*",
+        "packages/app/.g*/*",
+        "packages/app/.*/*",
+        "packages/app/{.git,other}/config",
+        "a/b/.agents/*",
+        "a/b/.quality-gate/*",
+        "a/b/.opencode/*",
     ] {
         let json = format!(
             r#"{{"schema_version":1,"min_engine_version":"0.1.0","protect":{{"ignore_suppression_paths":["{bad}"]}}}}"#
@@ -574,6 +590,18 @@ fn ignore_suppression_paths_rejects_whitespace_windows_abs_and_git_dirs() {
             &format!("ignore_suppression_paths={bad}"),
         );
     }
+
+    let ok_json = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"ignore_suppression_paths":["**/*.pb.go","generated/**/*.pb.go"]}}"#;
+    let engine =
+        PolicyEngine::from_project_json(Some(ok_json), &env).map_err(|err| err.to_string())?;
+    let cfg = engine
+        .project()
+        .ok_or_else(|| "missing project config".to_owned())?;
+    assert_eq!(
+        cfg.protect.ignore_suppression_paths,
+        vec!["**/*.pb.go", "generated/**/*.pb.go"]
+    );
+    Ok(())
 }
 
 #[test]

@@ -45,6 +45,16 @@ const LEVEL1_SAMPLE_PATHS: &[&str] = &[
     "sub/.codex/hooks.json",
 ];
 
+const LEVEL1_PROTECTED_DIR_SEGMENTS: &[&str] = &[
+    ".git",
+    ".claude",
+    ".cursor",
+    ".codex",
+    ".agents",
+    ".quality-gate",
+    ".opencode",
+];
+
 /// Supported Git forge identifiers in `.quality-gate.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -225,12 +235,61 @@ fn validate_ignore_suppression_path(
         || LEVEL1_SAMPLE_PATHS
             .iter()
             .any(|sample| matcher.is_match(sample))
+        || pattern_weakens_nested_level1_dir(&normalized, self_set)
     {
         return Err(PolicyError::new(format!(
             "protect.ignore_suppression_paths entry '{raw_pattern}' cannot weaken Level 1 self-protection"
         )));
     }
     Ok(())
+}
+
+fn pattern_weakens_nested_level1_dir(normalized: &str, self_set: &globset::GlobSet) -> bool {
+    let segments: Vec<&str> = normalized.split('/').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        if !segment_matches_level1_dir(seg) {
+            continue;
+        }
+        let suffix = segments[idx..].join("/");
+        if self_set.is_match(&suffix) {
+            return true;
+        }
+        let Ok(suffix_glob) = GlobBuilder::new(&suffix)
+            .literal_separator(true)
+            .case_insensitive(true)
+            .build()
+        else {
+            return true;
+        };
+        let suffix_matcher = suffix_glob.compile_matcher();
+        if LEVEL1_SAMPLE_PATHS
+            .iter()
+            .any(|sample| suffix_matcher.is_match(sample))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn segment_matches_level1_dir(seg: &str) -> bool {
+    if LEVEL1_PROTECTED_DIR_SEGMENTS
+        .iter()
+        .any(|protected| seg.eq_ignore_ascii_case(protected))
+    {
+        return true;
+    }
+    let Ok(seg_glob) = GlobBuilder::new(seg)
+        .literal_separator(true)
+        .case_insensitive(true)
+        .build()
+    else {
+        return true;
+    };
+    let seg_matcher = seg_glob.compile_matcher();
+    LEVEL1_PROTECTED_DIR_SEGMENTS
+        .iter()
+        .any(|protected| seg_matcher.is_match(protected))
 }
 
 fn is_absolute_pattern(normalized: &str) -> bool {
