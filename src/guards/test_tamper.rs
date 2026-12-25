@@ -6,7 +6,9 @@ use crate::guards::suppressions::lexer::{
     skip_ws_and_block_comments, split_top_level_args, strip_ws_and_block_comments,
     try_skip_block_comment_for_mode, try_skip_literal,
 };
-use crate::guards::suppressions::{extract_added_lines, extract_added_multiline_rust_attrs};
+use crate::guards::suppressions::{
+    extract_added_lines, extract_added_multiline_rust_attrs, rust_attr_head_name,
+};
 use crate::policy::PolicyEngine;
 
 const MAX_CFG_ATTR_DEPTH: usize = 16;
@@ -18,9 +20,6 @@ const FN_DECL_KEYWORDS: &[&str] = &["def", "fn", "func", "function", "async", "s
 pub fn check_test_tampering(before: Option<&str>, after: &str, engine: &PolicyEngine) -> Decision {
     let before_text = before.unwrap_or("");
     let added_lines = extract_added_lines(before_text, after);
-    if added_lines.is_empty() {
-        return Decision::allow();
-    }
 
     let markers = &engine.embedded().test_tampering.markers;
     for line in added_lines {
@@ -32,14 +31,28 @@ pub fn check_test_tampering(before: Option<&str>, after: &str, engine: &PolicyEn
     }
 
     for multiline_attr in extract_added_multiline_rust_attrs(before_text, after) {
-        if let Some(matched) = find_tampering_marker(&multiline_attr, markers) {
+        if let Some(matched) = find_tampering_marker(&multiline_attr.text, markers) {
             return Decision::deny(format!(
                 "test-tampering marker '{matched}' is not allowed in added lines"
             ));
         }
+        if multiline_attr.truncated && is_truncated_tamper_attr(&multiline_attr.text) {
+            return Decision::deny("truncated multiline Rust test attribute is not allowed");
+        }
     }
 
     Decision::allow()
+}
+
+fn is_truncated_tamper_attr(attr_text: &str) -> bool {
+    match rust_attr_head_name(attr_text) {
+        None => true,
+        Some(name) => {
+            name.eq_ignore_ascii_case("cfg")
+                || name.eq_ignore_ascii_case("cfg_attr")
+                || name.eq_ignore_ascii_case("ignore")
+        }
+    }
 }
 
 fn find_tampering_marker<'a>(line: &str, markers: &'a [String]) -> Option<&'a str> {
@@ -182,25 +195,52 @@ fn cfg_expr_disables_tests(expr: &str, depth: usize) -> bool {
         return true;
     }
     if let Some(inner) = extract_named_call_args(expr, "not", LexerMode::Rust) {
-        let non_empty: Vec<String> = split_top_level_args(inner, LexerMode::Rust)
+        let non_empty: Vec<&str> = split_top_level_args(inner, LexerMode::Rust)
             .into_iter()
-            .map(|arg| strip_ws_and_block_comments(arg, LexerMode::Rust))
-            .filter(|arg| !arg.is_empty())
+            .filter(|arg| !strip_ws_and_block_comments(arg, LexerMode::Rust).is_empty())
             .collect();
-        return non_empty.len() == 1 && non_empty[0] == "test";
+        return non_empty.len() == 1 && cfg_expr_true_in_test(non_empty[0], depth + 1);
     }
     if let Some(inner) = extract_named_call_args(expr, "any", LexerMode::Rust) {
         return split_top_level_args(inner, LexerMode::Rust)
             .into_iter()
-            .all(|arg| strip_ws_and_block_comments(arg, LexerMode::Rust).is_empty());
+            .filter(|arg| !strip_ws_and_block_comments(arg, LexerMode::Rust).is_empty())
+            .all(|arg| cfg_expr_disables_tests(arg, depth + 1));
     }
     if let Some(inner) = extract_named_call_args(expr, "all", LexerMode::Rust) {
         return split_top_level_args(inner, LexerMode::Rust)
             .into_iter()
-            .any(|arg| {
-                !strip_ws_and_block_comments(arg, LexerMode::Rust).is_empty()
-                    && cfg_expr_disables_tests(arg, depth + 1)
-            });
+            .filter(|arg| !strip_ws_and_block_comments(arg, LexerMode::Rust).is_empty())
+            .any(|arg| cfg_expr_disables_tests(arg, depth + 1));
+    }
+    false
+}
+
+fn cfg_expr_true_in_test(expr: &str, depth: usize) -> bool {
+    if depth >= MAX_CFG_ATTR_DEPTH {
+        return true;
+    }
+    if strip_ws_and_block_comments(expr, LexerMode::Rust) == "test" {
+        return true;
+    }
+    if let Some(inner) = extract_named_call_args(expr, "all", LexerMode::Rust) {
+        return split_top_level_args(inner, LexerMode::Rust)
+            .into_iter()
+            .filter(|arg| !strip_ws_and_block_comments(arg, LexerMode::Rust).is_empty())
+            .all(|arg| cfg_expr_true_in_test(arg, depth + 1));
+    }
+    if let Some(inner) = extract_named_call_args(expr, "any", LexerMode::Rust) {
+        return split_top_level_args(inner, LexerMode::Rust)
+            .into_iter()
+            .filter(|arg| !strip_ws_and_block_comments(arg, LexerMode::Rust).is_empty())
+            .any(|arg| cfg_expr_true_in_test(arg, depth + 1));
+    }
+    if let Some(inner) = extract_named_call_args(expr, "not", LexerMode::Rust) {
+        let non_empty: Vec<&str> = split_top_level_args(inner, LexerMode::Rust)
+            .into_iter()
+            .filter(|arg| !strip_ws_and_block_comments(arg, LexerMode::Rust).is_empty())
+            .collect();
+        return non_empty.len() == 1 && cfg_expr_disables_tests(non_empty[0], depth + 1);
     }
     false
 }

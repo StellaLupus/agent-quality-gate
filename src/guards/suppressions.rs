@@ -18,8 +18,8 @@ use crate::{Decision, DecisionKind};
 use comments::scan_comment_directives;
 use justification::has_substantive_justification;
 use lexer::lexer_mode_for_path;
-pub(crate) use rust_attrs::extract_added_multiline_rust_attrs;
-use rust_attrs::scan_rust_attributes;
+pub(crate) use rust_attrs::{extract_added_multiline_rust_attrs, rust_attr_head_name};
+use rust_attrs::{scan_multiline_rust_attribute, scan_rust_attributes};
 
 /// A single classified suppression directive found on an added line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,9 +72,6 @@ pub fn check_suppressions(
 ) -> Decision {
     let before_text = before.unwrap_or("");
     let added_lines = extract_added_lines(before_text, after);
-    if added_lines.is_empty() {
-        return Decision::allow();
-    }
 
     let rules = &engine.embedded().suppressions;
     let lexer_mode = lexer_mode_for_path(path);
@@ -96,7 +93,7 @@ pub fn check_suppressions(
     }
 
     for multiline_attr in extract_added_multiline_rust_attrs(before_text, after) {
-        let directives = scan_rust_attributes(&multiline_attr, rules);
+        let directives = scan_multiline_rust_attribute(&multiline_attr, rules);
         if let Some(deny) = apply_directives(
             directives,
             rules,

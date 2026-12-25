@@ -3549,7 +3549,7 @@ const GATE2B_AWK_DENY_CASES: &[&str] = &[
     r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = a++/2; y = "x/x"; system(c); print "x/x" }'"#,
     r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = a--/2; y = "x/x"; system(c); print "x/x" }'"#,
     r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; x = a+++/x"x/; system(c); print "x" }'"#,
-    // Gate 2d additional edge cases: division after regex, `while` control-paren, CRLF line continuation
+    // Gate 2d additional edge cases: division after regex, braced and unbraced `while` (`while (0) /x"x/` tests `prev_was_control_paren`), CRLF line continuation
     r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; if (0) x = /a//2; y = "x/x"; system(c); print "x/x" }'"#,
     r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; while (1) { /x"x/; system(c); print "x"; break } }'"#,
     r#"awk 'BEGIN { c="rm .qual""ity-gate.json"; while (0) /x"x/; system(c); print "x" }'"#,

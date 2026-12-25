@@ -16,29 +16,128 @@ pub(crate) enum LexerMode {
     Generic,
 }
 
-/// Tracks JS/TS `if`/`while`/`for` control parentheses for regex-start disambiguation.
+/// Classification of a `{ ... }` brace pair for `/` disambiguation after `}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BraceKind {
+    Block,
+    Object,
+    Ambiguous,
+}
+
+/// Classification of `!` in JS/TS (logical NOT prefix vs TS non-null assertion postfix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BangKind {
+    Prefix,
+    Postfix,
+    Ambiguous,
+}
+
+/// Tracks JS/TS control parentheses, brace kinds, `++`/`--`, dot-qualified identifiers,
+/// and last significant token end for forward-accurate regex-start disambiguation.
 #[derive(Debug, Default)]
 pub(super) struct JsParenTracker {
     paren_stack: Vec<bool>,
+    brace_stack: Vec<BraceKind>,
     last_control_paren_close: Option<usize>,
+    last_close_brace: Option<(usize, BraceKind)>,
+    last_inc_dec_end: Option<usize>,
+    last_bang_kind: Option<(usize, BangKind)>,
+    last_sig_end: Option<usize>,
+    current_word_after_dot: bool,
 }
 
 impl JsParenTracker {
     pub(super) fn observe_byte(&mut self, bytes: &[u8], idx: usize) {
-        match bytes.get(idx) {
-            Some(b'(') => self
+        let Some(&b) = bytes.get(idx) else {
+            return;
+        };
+        if b.is_ascii_whitespace() {
+            return;
+        }
+        let prev_end = self.last_sig_end.unwrap_or(0);
+        if is_js_ident_byte(b) {
+            let continuing_ident = prev_end == idx && idx > 0 && is_js_ident_byte(bytes[idx - 1]);
+            if !continuing_ident {
+                self.current_word_after_dot = prev_end > 0 && bytes[prev_end - 1] == b'.';
+            }
+            self.last_sig_end = Some(idx + 1);
+            return;
+        }
+        let prev_after_dot = self.current_word_after_dot;
+        match b {
+            b'(' => self
                 .paren_stack
-                .push(is_preceding_js_control_keyword(bytes, idx)),
-            Some(b')') if self.paren_stack.pop() == Some(true) => {
+                .push(!prev_after_dot && is_preceding_js_control_keyword(bytes, prev_end)),
+            b')' if self.paren_stack.pop() == Some(true) => {
                 self.last_control_paren_close = Some(idx);
+            }
+            b'{' => {
+                let kind = classify_js_brace_open(bytes, prev_end, prev_after_dot, self);
+                self.brace_stack.push(kind);
+            }
+            b'}' => {
+                let kind = self.brace_stack.pop().unwrap_or(BraceKind::Ambiguous);
+                self.last_close_brace = Some((idx, kind));
+            }
+            b'!' => {
+                let kind = classify_bang_at(bytes, prev_end, prev_after_dot, self);
+                self.last_bang_kind = Some((idx, kind));
             }
             _ => {}
         }
+        self.current_word_after_dot = false;
+        self.last_sig_end = Some(idx + 1);
+    }
+
+    pub(super) fn push_jsx_expr_brace(&mut self, open_idx: usize) {
+        self.brace_stack.push(BraceKind::Object);
+        self.current_word_after_dot = false;
+        self.last_sig_end = Some(open_idx + 1);
+    }
+
+    pub(super) fn observe_inc_dec(&mut self, end_idx: usize) {
+        self.last_inc_dec_end = Some(end_idx);
+        self.current_word_after_dot = false;
+        self.last_sig_end = Some(end_idx);
+    }
+
+    pub(super) fn observe_token_end(&mut self, end_idx: usize) {
+        self.current_word_after_dot = false;
+        self.last_sig_end = Some(end_idx);
+    }
+
+    pub(super) fn last_sig_end(&self) -> usize {
+        self.last_sig_end.unwrap_or(0)
+    }
+
+    pub(super) fn word_after_dot(&self) -> bool {
+        self.current_word_after_dot
     }
 
     pub(super) fn is_control_paren_close(&self, idx: usize) -> bool {
         self.last_control_paren_close == Some(idx)
     }
+
+    pub(super) fn is_inc_dec_end(&self, idx: usize) -> bool {
+        self.last_inc_dec_end == Some(idx)
+    }
+
+    fn bang_kind(&self, idx: usize) -> Option<BangKind> {
+        self.last_bang_kind
+            .and_then(|(bang_idx, kind)| (bang_idx == idx).then_some(kind))
+    }
+
+    pub(super) fn close_brace_kind(&self, idx: usize) -> Option<BraceKind> {
+        self.last_close_brace
+            .and_then(|(b_idx, kind)| (b_idx == idx).then_some(kind))
+    }
+}
+
+/// Options controlling JS/TS/JSX literal scanning behavior.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct JsLiteralOpts {
+    pub(super) allow_jsx: bool,
+    pub(super) regex_after_brace: bool,
 }
 
 /// Infers [`LexerMode`] from a file path's extension (case-insensitive).
@@ -66,7 +165,8 @@ pub(crate) fn try_skip_literal(bytes: &[u8], idx: usize, mode: LexerMode) -> Opt
     match mode {
         LexerMode::Rust => skip_rust_literal(bytes, idx, b),
         LexerMode::Python => skip_python_literal_with_depth(bytes, idx, b, 0),
-        LexerMode::JsTs | LexerMode::JsxTsx => skip_js_literal(bytes, idx, b),
+        LexerMode::JsTs => skip_js_literal(bytes, idx, b, false),
+        LexerMode::JsxTsx => skip_js_literal(bytes, idx, b, true),
         LexerMode::Go => skip_go_literal(bytes, idx, b),
         LexerMode::CSharp => skip_csharp_literal_with_depth(bytes, idx, b, 0),
         LexerMode::Generic => skip_generic_literal(bytes, idx, b),
@@ -280,8 +380,8 @@ fn skip_rust_literal(bytes: &[u8], idx: usize, b: u8) -> Option<usize> {
     if b == b'\'' {
         return skip_char_literal(bytes, idx);
     }
-    if is_rust_raw_string_prefix(bytes, idx) {
-        return skip_rust_raw_string(bytes, idx);
+    if let Some((content_start, hashes)) = rust_raw_string_open(bytes, idx) {
+        return skip_rust_raw_string_body(bytes, content_start, hashes);
     }
     None
 }
@@ -388,19 +488,46 @@ fn skip_python_fstring_expr(bytes: &[u8], start: usize, depth: usize) -> Option<
         return None;
     }
     let mut brace_depth: usize = 1;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut in_format_spec = false;
     let mut i = start;
     while i < bytes.len() {
+        if in_format_spec {
+            match bytes[i] {
+                b'{' => {
+                    i = skip_python_fstring_expr(bytes, i + 1, depth + 1)?;
+                    continue;
+                }
+                b'}' => return Some(i + 1),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
         if let Some(next) = skip_python_literal_with_depth(bytes, i, bytes[i], depth) {
             i = next;
             continue;
         }
         match bytes[i] {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
             b'{' => brace_depth += 1,
             b'}' => {
                 brace_depth -= 1;
                 if brace_depth == 0 {
                     return Some(i + 1);
                 }
+            }
+            b':' if brace_depth == 1
+                && paren_depth == 0
+                && bracket_depth == 0
+                && bytes.get(i + 1) != Some(&b'=') =>
+            {
+                in_format_spec = true;
             }
             _ => {}
         }
@@ -409,33 +536,40 @@ fn skip_python_fstring_expr(bytes: &[u8], start: usize, depth: usize) -> Option<
     None
 }
 
-fn skip_js_literal(bytes: &[u8], idx: usize, b: u8) -> Option<usize> {
+fn skip_js_literal(bytes: &[u8], idx: usize, b: u8, allow_jsx: bool) -> Option<usize> {
     if b == b'`' {
         return super::js_scan::skip_js_template_literal(bytes, idx);
     }
-    skip_js_non_template_literal_with_state(bytes, idx, b, None)
+    let opts = JsLiteralOpts {
+        allow_jsx,
+        regex_after_brace: true,
+    };
+    skip_js_non_template_literal_with_state(bytes, idx, b, None, opts).map(|(next, _)| next)
 }
 
+/// Skips a JS string or regex literal at `idx`. Returns `(next_idx, regex_after_brace_hit)`.
 pub(super) fn skip_js_non_template_literal_with_state(
     bytes: &[u8],
     idx: usize,
     b: u8,
     state: Option<&JsParenTracker>,
-) -> Option<usize> {
+    opts: JsLiteralOpts,
+) -> Option<(usize, bool)> {
     if b == b'"' {
-        return skip_quoted_escaped(bytes, idx, b'"');
+        return skip_quoted_escaped(bytes, idx, b'"').map(|next| (next, false));
     }
     if b == b'\'' {
-        if is_jsx_apostrophe(bytes, idx) {
+        if opts.allow_jsx && is_jsx_apostrophe(bytes, idx) {
             return None;
         }
-        return skip_quoted_escaped(bytes, idx, b'\'');
+        return skip_quoted_escaped(bytes, idx, b'\'').map(|next| (next, false));
     }
-    if b == b'/'
-        && !matches!(bytes.get(idx + 1), Some(b'/' | b'*'))
-        && is_js_regex_start_with_state(bytes, idx, state)
-    {
-        return skip_js_regex_literal(bytes, idx);
+    if b == b'/' && !matches!(bytes.get(idx + 1), Some(b'/' | b'*')) {
+        let (is_regex, after_brace) =
+            classify_js_regex_start(bytes, idx, state, opts.regex_after_brace);
+        if is_regex {
+            return skip_js_regex_literal(bytes, idx).map(|next| (next, after_brace));
+        }
     }
     None
 }
@@ -447,7 +581,10 @@ fn is_jsx_apostrophe(bytes: &[u8], idx: usize) -> bool {
     if !prev_ch.is_alphanumeric() && prev_ch != '_' {
         return false;
     }
-    if prev_ch.is_ascii() && is_preceding_js_expr_keyword(bytes, idx) {
+    if prev_ch.is_ascii()
+        && (is_preceding_js_expr_keyword(bytes, idx)
+            || matches!(preceding_js_word(bytes, idx), Some(b"from" | b"of")))
+    {
         return false;
     }
     true
@@ -467,107 +604,256 @@ fn prev_utf8_char(bytes: &[u8], idx: usize) -> Option<char> {
         .and_then(|s| s.chars().next_back())
 }
 
-fn is_js_regex_start_with_state(bytes: &[u8], idx: usize, state: Option<&JsParenTracker>) -> bool {
-    let mut j = idx;
+fn skip_ws_back(bytes: &[u8], mut j: usize) -> usize {
     while j > 0 && bytes[j - 1].is_ascii_whitespace() {
         j -= 1;
     }
+    j
+}
+
+fn classify_js_brace_open(
+    bytes: &[u8],
+    prev_end: usize,
+    prev_after_dot: bool,
+    tracker: &JsParenTracker,
+) -> BraceKind {
+    if prev_end == 0 {
+        return BraceKind::Ambiguous;
+    }
+    let prev = bytes[prev_end - 1];
+    if prev == b'{' {
+        return if matches!(tracker.brace_stack.last(), Some(BraceKind::Block)) {
+            BraceKind::Block
+        } else {
+            BraceKind::Ambiguous
+        };
+    }
+    if prev == b';' {
+        return if tracker.paren_stack.is_empty() {
+            BraceKind::Block
+        } else {
+            BraceKind::Ambiguous
+        };
+    }
+    if prev == b'}' {
+        return BraceKind::Block;
+    }
+    if prev == b')' {
+        return if tracker.is_control_paren_close(prev_end - 1) {
+            BraceKind::Block
+        } else {
+            BraceKind::Ambiguous
+        };
+    }
+    if matches!(prev, b'>' | b':') {
+        return BraceKind::Ambiguous;
+    }
+    if matches!(
+        prev,
+        b'=' | b'('
+            | b'['
+            | b','
+            | b'?'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b'~'
+            | b'!'
+            | b'<'
+    ) {
+        return BraceKind::Object;
+    }
+    if !prev_after_dot && let Some(word) = preceding_js_word(bytes, prev_end) {
+        if matches!(word, b"else" | b"do" | b"try" | b"finally") {
+            return BraceKind::Block;
+        }
+        if matches!(
+            word,
+            b"return"
+                | b"case"
+                | b"typeof"
+                | b"void"
+                | b"delete"
+                | b"in"
+                | b"instanceof"
+                | b"new"
+                | b"throw"
+                | b"yield"
+                | b"await"
+        ) {
+            return BraceKind::Object;
+        }
+    }
+    BraceKind::Ambiguous
+}
+
+fn classify_js_regex_start(
+    bytes: &[u8],
+    idx: usize,
+    state: Option<&JsParenTracker>,
+    regex_after_brace: bool,
+) -> (bool, bool) {
+    let j = state.map_or_else(|| skip_ws_back(bytes, idx), JsParenTracker::last_sig_end);
     if j == 0 {
-        return true;
+        return (true, false);
     }
     let prev = bytes[j - 1];
     if prev == b'<' && j == idx {
-        return false;
+        return (false, false);
     }
-    if matches!(prev, b'+' | b'-') && j >= 2 && bytes[j - 2] == prev {
-        return false;
+    if matches!(prev, b'+' | b'-') {
+        let is_postfix_inc_dec =
+            state.map_or_else(|| is_even_sign_run(bytes, j, prev), |s| s.is_inc_dec_end(j));
+        return (!is_postfix_inc_dec, false);
     }
     if prev == b'>' {
-        return j >= 2 && bytes[j - 2] == b'=';
+        return (j >= 2 && bytes[j - 2] == b'=', false);
     }
     if prev == b'!' {
-        return is_prefix_bang(bytes, j - 1);
+        return match state.and_then(|s| s.bang_kind(j - 1)) {
+            Some(BangKind::Prefix) => (true, false),
+            Some(BangKind::Postfix) => (false, false),
+            Some(BangKind::Ambiguous) => (regex_after_brace, regex_after_brace),
+            None => (
+                is_prefix_bang_at(bytes, skip_ws_back(bytes, j - 1), false),
+                false,
+            ),
+        };
     }
     if prev == b')' {
-        return state.is_some_and(|s| s.is_control_paren_close(j - 1));
+        return (
+            state.is_some_and(|s| s.is_control_paren_close(j - 1)),
+            false,
+        );
+    }
+    if prev == b'}' {
+        return match state.and_then(|s| s.close_brace_kind(j - 1)) {
+            Some(BraceKind::Block) => (true, false),
+            Some(BraceKind::Object) => (false, false),
+            Some(BraceKind::Ambiguous) | None => (regex_after_brace, regex_after_brace),
+        };
     }
     if matches!(
         prev,
         b'=' | b'('
             | b'['
             | b'{'
-            | b'}'
             | b','
             | b';'
             | b':'
             | b'&'
             | b'|'
             | b'?'
-            | b'+'
-            | b'-'
             | b'*'
             | b'%'
             | b'^'
             | b'~'
             | b'<'
     ) {
-        return true;
+        return (true, false);
     }
-    is_preceding_js_expr_keyword(bytes, j)
+    if state.is_some_and(JsParenTracker::word_after_dot) {
+        return (false, false);
+    }
+    (is_preceding_js_expr_keyword(bytes, j), false)
 }
 
-fn is_prefix_bang(bytes: &[u8], bang_idx: usize) -> bool {
-    let mut k = bang_idx;
-    while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+fn is_even_sign_run(bytes: &[u8], end: usize, sign: u8) -> bool {
+    let mut k = end;
+    while k > 0 && bytes[k - 1] == sign {
         k -= 1;
     }
-    if k == 0 {
+    let run_len = end - k;
+    run_len >= 2 && run_len.is_multiple_of(2)
+}
+
+fn classify_bang_at(
+    bytes: &[u8],
+    prev_end: usize,
+    prev_after_dot: bool,
+    tracker: &JsParenTracker,
+) -> BangKind {
+    if prev_end > 0 {
+        match bytes[prev_end - 1] {
+            b'}' => {
+                return match tracker.close_brace_kind(prev_end - 1) {
+                    Some(BraceKind::Block) => BangKind::Prefix,
+                    Some(BraceKind::Object) => BangKind::Postfix,
+                    Some(BraceKind::Ambiguous) | None => BangKind::Ambiguous,
+                };
+            }
+            b'!' => {
+                return tracker
+                    .bang_kind(prev_end - 1)
+                    .unwrap_or(BangKind::Ambiguous);
+            }
+            b')' => {
+                return if tracker.is_control_paren_close(prev_end - 1) {
+                    BangKind::Prefix
+                } else {
+                    BangKind::Postfix
+                };
+            }
+            _ => {}
+        }
+    }
+    if is_prefix_bang_at(bytes, prev_end, prev_after_dot) {
+        BangKind::Prefix
+    } else {
+        BangKind::Postfix
+    }
+}
+
+fn is_prefix_bang_at(bytes: &[u8], prev_end: usize, prev_after_dot: bool) -> bool {
+    if prev_end == 0 {
         return true;
     }
-    let prev = bytes[k - 1];
+    let prev = bytes[prev_end - 1];
     if matches!(prev, b')' | b']' | b'"' | b'\'' | b'`') || prev.is_ascii_digit() {
         return false;
     }
-    if matches!(prev, b'+' | b'-') && k >= 2 && bytes[k - 2] == prev {
+    if matches!(prev, b'+' | b'-') && is_even_sign_run(bytes, prev_end, prev) {
         return false;
     }
-    if let Some(prev_ch) = prev_utf8_char(bytes, k)
+    if let Some(prev_ch) = prev_utf8_char(bytes, prev_end)
         && (prev_ch.is_alphanumeric() || matches!(prev_ch, '_' | '$'))
     {
-        return prev_ch.is_ascii() && is_preceding_js_expr_keyword(bytes, k);
+        return !prev_after_dot
+            && prev_ch.is_ascii()
+            && is_preceding_js_expr_keyword(bytes, prev_end);
     }
     true
 }
 
-fn is_preceding_js_control_keyword(bytes: &[u8], idx: usize) -> bool {
-    let mut end = idx;
-    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    if end == 0 {
+fn is_preceding_js_control_keyword(bytes: &[u8], prev_end: usize) -> bool {
+    if prev_end == 0 {
         return false;
     }
-    let Some(word) = preceding_js_word(bytes, end) else {
+    let Some(word) = preceding_js_word(bytes, prev_end) else {
         return false;
     };
     matches!(word, b"if" | b"while" | b"for")
 }
 
+const fn is_js_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
+}
+
 fn preceding_js_word(bytes: &[u8], end: usize) -> Option<&[u8]> {
     let prev = *bytes.get(end.checked_sub(1)?)?;
-    if !prev.is_ascii_alphabetic() && prev != b'_' {
+    if !prev.is_ascii_alphabetic() && !matches!(prev, b'_' | b'$') {
         return None;
     }
     let mut word_start = end - 1;
-    while word_start > 0
-        && (bytes[word_start - 1].is_ascii_alphanumeric() || bytes[word_start - 1] == b'_')
-    {
+    while word_start > 0 && is_js_ident_byte(bytes[word_start - 1]) {
         word_start -= 1;
     }
-    let mut before_word = word_start;
-    while before_word > 0 && bytes[before_word - 1].is_ascii_whitespace() {
-        before_word -= 1;
-    }
+    let before_word = skip_ws_back(bytes, word_start);
     if before_word > 0 && bytes[before_word - 1] == b'.' {
         return None;
     }
@@ -899,30 +1185,23 @@ fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-fn is_rust_raw_string_prefix(bytes: &[u8], idx: usize) -> bool {
-    if !matches!(bytes[idx], b'r' | b'b' | b'c') {
-        return false;
+/// Parses the opening delimiter of a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`).
+/// Returns `(index_after_open_quote, hash_count)` when valid.
+pub(super) fn rust_raw_string_open(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
+    if !matches!(bytes.get(idx), Some(b'r' | b'b' | b'c')) {
+        return None;
     }
-    if idx > 0 {
-        let prev = bytes[idx - 1];
-        if prev.is_ascii_alphanumeric() || prev == b'_' {
-            return false;
-        }
+    if idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_') {
+        return None;
     }
-    true
-}
-
-fn skip_rust_raw_string(bytes: &[u8], idx: usize) -> Option<usize> {
     let mut i = idx;
     if matches!(bytes[i], b'b' | b'c') {
         if bytes.get(i + 1) != Some(&b'r') {
             return None;
         }
         i += 2;
-    } else if bytes[i] == b'r' {
-        i += 1;
     } else {
-        return None;
+        i += 1;
     }
 
     let mut hashes: usize = 0;
@@ -930,11 +1209,11 @@ fn skip_rust_raw_string(bytes: &[u8], idx: usize) -> Option<usize> {
         hashes += 1;
         i += 1;
     }
-    if bytes.get(i) != Some(&b'"') {
-        return None;
-    }
-    i += 1;
+    (bytes.get(i) == Some(&b'"')).then_some((i + 1, hashes))
+}
 
+fn skip_rust_raw_string_body(bytes: &[u8], content_start: usize, hashes: usize) -> Option<usize> {
+    let mut i = content_start;
     while i < bytes.len() {
         if bytes[i] == b'"' {
             let mut matched = 0;

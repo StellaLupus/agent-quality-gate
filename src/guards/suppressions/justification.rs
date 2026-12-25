@@ -165,42 +165,24 @@ fn strip_rust_suppression_attr_spans(text: &str) -> String {
 }
 
 fn try_skip_rust_suppression_attr(text: &str, start: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if bytes.get(start) != Some(&b'#') {
+    if text.as_bytes().get(start) != Some(&b'#') {
         return None;
     }
-    let open_idx = if bytes.get(start + 1) == Some(&b'[') {
-        start + 1
-    } else if bytes.get(start + 1) == Some(&b'!') && bytes.get(start + 2) == Some(&b'[') {
-        start + 2
-    } else {
-        return None;
-    };
-    let rel_end = text[open_idx..].find(']')?;
-    let inner = text[open_idx + 1..open_idx + rel_end].trim();
+    let (inner, next_idx) = super::lexer::extract_rust_bracket(text, start)?;
     if is_rust_suppression_attr_inner(inner) {
-        Some(open_idx + rel_end + 1)
+        Some(next_idx)
     } else {
         None
     }
 }
 
 fn is_rust_suppression_attr_inner(inner: &str) -> bool {
-    let lower = inner.to_ascii_lowercase();
-    if lower == "rustfmt::skip" {
-        return true;
-    }
-    for prefix in ["allow", "expect", "cfg_attr"] {
-        if let Some(rest) = lower.strip_prefix(prefix)
-            && rest
-                .chars()
-                .next()
-                .is_some_and(|ch| ch == '(' || ch.is_ascii_whitespace())
-        {
-            return true;
-        }
-    }
-    false
+    let compact = super::lexer::strip_ws_and_block_comments(inner, super::lexer::LexerMode::Rust)
+        .to_ascii_lowercase();
+    compact == "rustfmt::skip"
+        || compact.starts_with("allow(")
+        || compact.starts_with("expect(")
+        || compact.starts_with("cfg_attr(")
 }
 
 fn strip_known_suppression_phrases(text: &str, marker: &str, rules: &SuppressionRules) -> String {

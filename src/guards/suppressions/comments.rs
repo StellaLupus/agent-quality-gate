@@ -45,10 +45,11 @@ impl JustificationCtx<'_> {
         if !after.is_empty() {
             candidates.push(after.to_owned());
         }
-        // Only excise the marker inside its own segment (never gluing across `#` / `//` boundaries)
-        // so `reason: nosec verified safe` stays intact while `reason: ok # nosec padded` and
-        // `reason: ok // nosec padded` are denied.
-        if marker_start > 0 && !self.body[self.seg_start..abs_start].contains("//") {
+        // Only excise the marker inside its own segment (never gluing across `#` / `//` / `/*` boundaries)
+        // so `reason: nosec verified safe` stays intact while `reason: ok # nosec padded`,
+        // `reason: ok // nosec padded`, and `reason: ok /* nosec padded */` are denied.
+        let prefix = &self.body[self.seg_start..abs_start];
+        if marker_start > 0 && !prefix.contains("//") && !prefix.contains("/*") {
             let mut in_seg = String::with_capacity(self.body.len().saturating_sub(self.seg_start));
             in_seg.push_str(&self.body[self.seg_start..abs_start]);
             in_seg.push(' ');
