@@ -45,6 +45,7 @@ pub(super) struct JsParenTracker {
     last_div_slash: Option<usize>,
     last_sig_end: Option<usize>,
     current_word_after_dot: bool,
+    saw_line_term: bool,
 }
 
 impl JsParenTracker {
@@ -53,19 +54,28 @@ impl JsParenTracker {
             return;
         };
         if is_js_ascii_whitespace(b) {
+            if matches!(b, b'\n' | b'\r') {
+                self.saw_line_term = true;
+            }
             return;
         }
         let prev_end = self.last_sig_end.unwrap_or(0);
         if b >= 0x80 {
             if b >= 0xC0 {
                 let end = (idx + utf8_char_width(b)).min(bytes.len());
-                let is_ws = std::str::from_utf8(&bytes[idx..end])
+                if let Some(ch) = std::str::from_utf8(&bytes[idx..end])
                     .ok()
                     .and_then(|s| s.chars().next())
-                    .is_some_and(|ch| ch.is_whitespace() || ch == '\u{FEFF}');
-                if !is_ws {
-                    self.observe_ident_byte(bytes, idx, prev_end);
+                {
+                    if matches!(ch, '\u{2028}' | '\u{2029}') {
+                        self.saw_line_term = true;
+                        return;
+                    }
+                    if is_js_ws_char(ch) {
+                        return;
+                    }
                 }
+                self.observe_ident_byte(bytes, idx, prev_end);
             } else if self.last_sig_end == Some(idx) {
                 self.last_sig_end = Some(idx + 1);
             }
@@ -99,6 +109,7 @@ impl JsParenTracker {
         }
         self.last_div_slash = (b == b'/').then_some(idx);
         self.current_word_after_dot = false;
+        self.saw_line_term = false;
         self.last_sig_end = Some(idx + 1);
     }
 
@@ -110,6 +121,7 @@ impl JsParenTracker {
             self.current_word_after_dot = prev_end > 0 && bytes[prev_end - 1] == b'.';
         }
         self.last_div_slash = None;
+        self.saw_line_term = false;
         self.last_sig_end = Some(idx + 1);
     }
 
@@ -117,6 +129,7 @@ impl JsParenTracker {
         self.brace_stack.push(BraceKind::Object);
         self.last_div_slash = None;
         self.current_word_after_dot = false;
+        self.saw_line_term = false;
         self.last_sig_end = Some(open_idx + 1);
     }
 
@@ -124,13 +137,23 @@ impl JsParenTracker {
         self.last_inc_dec_end = Some(end_idx);
         self.last_div_slash = None;
         self.current_word_after_dot = false;
+        self.saw_line_term = false;
         self.last_sig_end = Some(end_idx);
     }
 
     pub(super) fn observe_token_end(&mut self, end_idx: usize) {
         self.last_div_slash = None;
         self.current_word_after_dot = false;
+        self.saw_line_term = false;
         self.last_sig_end = Some(end_idx);
+    }
+
+    pub(super) const fn saw_line_term(&self) -> bool {
+        self.saw_line_term
+    }
+
+    pub(super) fn mark_line_term(&mut self) {
+        self.saw_line_term = true;
     }
 
     pub(super) fn last_sig_end(&self) -> usize {
@@ -271,6 +294,11 @@ pub(super) const fn is_js_ascii_whitespace(b: u8) -> bool {
     b.is_ascii_whitespace() || b == 0x0B
 }
 
+/// Returns `true` for ECMAScript whitespace characters (Unicode whitespace or BOM `\u{FEFF}`).
+pub(super) fn is_js_ws_char(ch: char) -> bool {
+    ch.is_whitespace() || ch == '\u{FEFF}'
+}
+
 /// Advances `idx` past JS/TS whitespace (ASCII, `<VT>`, Unicode whitespace, `\u{FEFF}`)
 /// and closed `/* ... */` block comments.
 pub(super) fn skip_js_ws_and_block_comments(bytes: &[u8], mut idx: usize) -> usize {
@@ -283,7 +311,7 @@ pub(super) fn skip_js_ws_and_block_comments(bytes: &[u8], mut idx: usize) -> usi
             if std::str::from_utf8(&bytes[idx..end])
                 .ok()
                 .and_then(|s| s.chars().next())
-                .is_some_and(|ch| ch.is_whitespace() || ch == '\u{FEFF}')
+                .is_some_and(is_js_ws_char)
             {
                 idx = end;
             } else {
@@ -716,7 +744,7 @@ fn skip_ws_back(bytes: &[u8], mut j: usize) -> usize {
             j -= 1;
         } else if bytes[j - 1] >= 0x80
             && let Some(ch) = prev_utf8_char(bytes, j)
-            && (ch.is_whitespace() || ch == '\u{FEFF}')
+            && is_js_ws_char(ch)
         {
             j -= ch.len_utf8();
         } else {
@@ -732,18 +760,17 @@ fn classify_js_brace_open(
     prev_after_dot: bool,
     tracker: &JsParenTracker,
 ) -> BraceKind {
-    if prev_end == 0 {
+    if prev_end == 0 || tracker.saw_line_term() {
         return BraceKind::Ambiguous;
     }
     match bytes[prev_end - 1] {
         b'{' if matches!(tracker.brace_stack.last(), Some(BraceKind::Block)) => BraceKind::Block,
         b';' if tracker.paren_stack.is_empty() => BraceKind::Block,
-        b'}' => BraceKind::Block,
         b')' if tracker.is_control_paren_close(prev_end - 1) => BraceKind::Block,
         b'/' if tracker.is_div_slash(prev_end - 1) => BraceKind::Object,
         b'!' if tracker.bang_kind(prev_end - 1) == Some(BangKind::Prefix) => BraceKind::Object,
         b'+' | b'-' if !tracker.is_inc_dec_end(prev_end) => BraceKind::Object,
-        b'{' | b';' | b')' | b'>' | b':' | b'/' | b'!' | b'+' | b'-' => BraceKind::Ambiguous,
+        b'{' | b';' | b')' | b'}' | b'>' | b':' | b'/' | b'!' | b'+' | b'-' => BraceKind::Ambiguous,
         b'=' | b'(' | b'[' | b',' | b'?' | b'*' | b'%' | b'&' | b'|' | b'^' | b'~' | b'<' => {
             BraceKind::Object
         }
@@ -758,15 +785,7 @@ fn classify_js_brace_after_word(bytes: &[u8], prev_end: usize, prev_after_dot: b
         }
         if matches!(
             word,
-            b"case"
-                | b"typeof"
-                | b"void"
-                | b"delete"
-                | b"in"
-                | b"instanceof"
-                | b"new"
-                | b"throw"
-                | b"await"
+            b"case" | b"typeof" | b"void" | b"delete" | b"in" | b"instanceof" | b"new" | b"throw"
         ) {
             return BraceKind::Object;
         }
@@ -783,6 +802,9 @@ fn classify_js_regex_start(
     let j = state.map_or_else(|| skip_ws_back(bytes, idx), JsParenTracker::last_sig_end);
     if j == 0 {
         return (true, false);
+    }
+    if state.is_some_and(JsParenTracker::saw_line_term) {
+        return (opts.regex_after_brace, opts.regex_after_brace);
     }
     let prev = bytes[j - 1];
     if prev == b'<' && j == idx && (j < 2 || bytes[j - 2] != b'<') {
@@ -867,6 +889,9 @@ fn classify_bang_at(
     prev_after_dot: bool,
     tracker: &JsParenTracker,
 ) -> BangKind {
+    if tracker.saw_line_term() {
+        return BangKind::Ambiguous;
+    }
     if prev_end > 0 {
         match bytes[prev_end - 1] {
             b'}' => {
@@ -902,6 +927,7 @@ fn classify_bang_at(
                     BangKind::Ambiguous
                 };
             }
+            b'+' | b'-' if tracker.is_inc_dec_end(prev_end) => return BangKind::Ambiguous,
             _ => {}
         }
     }
@@ -926,7 +952,7 @@ fn is_prefix_bang_at(bytes: &[u8], prev_end: usize, prev_after_dot: bool) -> boo
     if let Some(prev_ch) = prev_utf8_char(bytes, prev_end)
         && (prev_ch.is_alphanumeric()
             || matches!(prev_ch, '_' | '$')
-            || (!prev_ch.is_ascii() && !prev_ch.is_whitespace() && prev_ch != '\u{FEFF}'))
+            || (!prev_ch.is_ascii() && !is_js_ws_char(prev_ch)))
     {
         return !prev_after_dot
             && prev_ch.is_ascii()
@@ -961,9 +987,7 @@ fn preceding_js_word(bytes: &[u8], end: usize) -> Option<&[u8]> {
     while word_start > 0 && is_js_ident_byte(bytes[word_start - 1]) {
         word_start -= 1;
     }
-    if prev_utf8_char(bytes, word_start)
-        .is_some_and(|ch| !ch.is_ascii() && !ch.is_whitespace() && ch != '\u{FEFF}')
-    {
+    if prev_utf8_char(bytes, word_start).is_some_and(|ch| !ch.is_ascii() && !is_js_ws_char(ch)) {
         return None;
     }
     let before_word = skip_ws_back(bytes, word_start);

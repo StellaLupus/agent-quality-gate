@@ -3,12 +3,12 @@
 use super::comments::{CommentKind, CommentRegion, push_unique_region};
 use super::lexer::{
     BangKind, BraceKind, JsLiteralOpts, JsLiteralSkip, JsParenTracker, LexerMode,
-    MAX_TEMPLATE_DEPTH, is_js_ascii_whitespace, is_preceding_js_expr_keyword,
+    MAX_TEMPLATE_DEPTH, is_js_ascii_whitespace, is_js_ws_char, is_preceding_js_expr_keyword,
     skip_js_non_template_literal_with_state, skip_js_ws_and_block_comments, skip_quoted_escaped,
     skip_until_byte, try_skip_block_comment_for_mode,
 };
 
-const MAX_AMBIGUOUS_SLASH_BRANCHES: usize = 8;
+const MAX_AMBIGUOUS_SLASH_BRANCHES: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
 enum JsxFrame<'a> {
@@ -96,7 +96,11 @@ fn scan_js_comment_regions_from<'a>(
             break;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = push_block_comment(regions, line, i);
+            let next = push_block_comment(regions, line, i);
+            if block_comment_has_line_term(&line[i..next]) {
+                st.paren_tracker.mark_line_term();
+            }
+            i = next;
             continue;
         }
         if b == b'`' {
@@ -132,7 +136,7 @@ fn scan_js_comment_regions_from<'a>(
         match skip_js_non_template_literal_with_state(bytes, i, b, Some(&st.paren_tracker), opts) {
             JsLiteralSkip::Skipped { next, after_brace } => {
                 if after_brace {
-                    fork_ambiguous_div_branch(line, i, next, opts, st, branch_budget, regions);
+                    fork_ambiguous_div_branch(line, i, opts, st, branch_budget, regions);
                 }
                 i = next;
                 st.paren_tracker.observe_token_end(i);
@@ -157,15 +161,11 @@ fn scan_js_comment_regions_from<'a>(
 fn fork_ambiguous_div_branch<'a>(
     line: &'a str,
     slash_idx: usize,
-    next_after_regex: usize,
     opts: JsLiteralOpts,
     st: &mut JsScanState<'a>,
     branch_budget: &mut usize,
     regions: &mut Vec<CommentRegion<'a>>,
 ) {
-    if !regex_body_may_diverge(line.as_bytes(), slash_idx, next_after_regex) {
-        return;
-    }
     if *branch_budget == 0 {
         st.flags.need_div = true;
         extract_raw_js_comments_from(line, slash_idx, regions);
@@ -304,35 +304,6 @@ fn extract_raw_js_comments_from<'a>(
             i += 1;
         }
     }
-}
-
-fn regex_body_may_diverge(bytes: &[u8], slash_idx: usize, next_after_regex: usize) -> bool {
-    if slash_idx > 0 && bytes[slash_idx - 1] == b'<' {
-        return true;
-    }
-    let mut close_slash = next_after_regex;
-    while close_slash > slash_idx + 1 && bytes[close_slash - 1].is_ascii_alphabetic() {
-        close_slash -= 1;
-    }
-    if close_slash <= slash_idx + 1 || bytes[close_slash - 1] != b'/' {
-        return true;
-    }
-    if matches!(bytes.get(close_slash), Some(b'/' | b'*')) {
-        return true;
-    }
-    if close_slash == next_after_regex {
-        let after_ws = skip_js_ws_and_block_comments(bytes, next_after_regex);
-        if matches!(bytes.get(after_ws), Some(b'/' | b'!' | b'<' | b'{')) {
-            return true;
-        }
-    }
-    let body_end = close_slash - 1;
-    bytes[slash_idx + 1..body_end].iter().any(|b| {
-        matches!(
-            b,
-            b'"' | b'\'' | b'`' | b'/' | b'{' | b'}' | b'<' | b'(' | b')'
-        )
-    })
 }
 
 fn push_unique_index(out: &mut Vec<usize>, idx: usize) {
@@ -481,15 +452,24 @@ fn try_step_jsx_text_common<'a>(
     if bytes[idx] != b'<' {
         return Some(idx + 1);
     }
-    if bytes.get(idx + 1) == Some(&b'/')
-        && let Some((close_name, next)) = try_skip_jsx_close_tag(line, idx, regions)
-    {
-        if matches!(st.jsx_stack.last(), Some(JsxFrame::Text(open_name)) if *open_name == close_name)
-        {
-            st.jsx_stack.pop();
+    if bytes.get(idx + 1) == Some(&b'/') {
+        match try_skip_jsx_close_tag(line, idx, regions) {
+            JsxCloseTag::Closed(close_name, next) => {
+                if matches!(st.jsx_stack.last(), Some(JsxFrame::Text(open_name)) if jsx_tag_names_match(open_name, close_name))
+                {
+                    st.jsx_stack.pop();
+                }
+                st.paren_tracker.observe_token_end(next);
+                return Some(next);
+            }
+            JsxCloseTag::EolComment => {
+                st.flags.need_plain = true;
+                return Some(line.len());
+            }
+            JsxCloseTag::NotClose => {
+                st.flags.need_plain = true;
+            }
         }
-        st.paren_tracker.observe_token_end(next);
-        return Some(next);
     }
     if depth >= MAX_TEMPLATE_DEPTH {
         st.flags.need_plain = true;
@@ -797,6 +777,9 @@ fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> Js
     if j == 0 {
         return JsxOpenCtx::Yes;
     }
+    if tracker.saw_line_term() {
+        return JsxOpenCtx::Ambiguous;
+    }
     let prev = bytes[j - 1];
     if prev == b'<' && j == idx && (j < 2 || bytes[j - 2] != b'<') {
         return JsxOpenCtx::No;
@@ -861,11 +844,22 @@ fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> Js
     }
 }
 
+enum JsxTrivia {
+    Continue(usize),
+    EolComment,
+}
+
+enum JsxCloseTag<'a> {
+    Closed(&'a str, usize),
+    EolComment,
+    NotClose,
+}
+
 fn skip_jsx_trivia<'a>(
     line: &'a str,
     mut i: usize,
     mut regions: Option<&mut Vec<CommentRegion<'a>>>,
-) -> Option<usize> {
+) -> JsxTrivia {
     let bytes = line.as_bytes();
     while i < bytes.len() {
         let b = bytes[i];
@@ -875,13 +869,20 @@ fn skip_jsx_trivia<'a>(
         }
         if b >= 0x80
             && let Some(ch) = line[i..].chars().next()
-            && (ch.is_whitespace() || ch == '\u{FEFF}')
+            && is_js_ws_char(ch)
         {
             i += ch.len_utf8();
             continue;
         }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            if let Some(out) = regions.as_deref_mut() {
+                push_slash_slash(out, line, i);
+            }
+            return JsxTrivia::EolComment;
+        }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let end = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs)?;
+            let maybe_end = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs);
+            let end = maybe_end.unwrap_or(line.len());
             if let Some(out) = regions.as_deref_mut() {
                 push_unique_region(
                     out,
@@ -893,42 +894,111 @@ fn skip_jsx_trivia<'a>(
                     },
                 );
             }
+            if maybe_end.is_none() {
+                return JsxTrivia::EolComment;
+            }
             i = end;
             continue;
         }
         break;
     }
-    Some(i)
+    JsxTrivia::Continue(i)
 }
 
-fn try_skip_jsx_close_tag<'a>(
-    line: &'a str,
-    idx: usize,
-    mut regions: Option<&mut Vec<CommentRegion<'a>>>,
-) -> Option<(&'a str, usize)> {
+fn scan_jsx_close_ident(line: &str, mut i: usize) -> usize {
     let bytes = line.as_bytes();
-    if bytes.get(idx) != Some(&b'<') || bytes.get(idx + 1) != Some(&b'/') {
-        return None;
-    }
-    let mut i = skip_jsx_trivia(line, idx + 2, regions.as_deref_mut())?;
-    let name_start = i;
     while i < bytes.len() {
         let b = bytes[i];
-        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b':' | b'-') {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b':' | b'-') {
             i += 1;
         } else if b >= 0x80
             && let Some(ch) = line[i..].chars().next()
-            && !ch.is_whitespace()
-            && ch != '\u{FEFF}'
+            && !is_js_ws_char(ch)
         {
             i += ch.len_utf8();
         } else {
             break;
         }
     }
-    let name_end = i;
-    let i = skip_jsx_trivia(line, name_end, regions)?;
-    (bytes.get(i) == Some(&b'>')).then_some((&line[name_start..name_end], i + 1))
+    i
+}
+
+fn jsx_tag_names_match(open_name: &str, close_raw: &str) -> bool {
+    if open_name == close_raw {
+        return true;
+    }
+    let mut rest = open_name;
+    let bytes = close_raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let JsxTrivia::Continue(next) = skip_jsx_trivia(close_raw, i, None) else {
+            return false;
+        };
+        i = next;
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        i = if bytes[i] == b'.' {
+            i + 1
+        } else {
+            scan_jsx_close_ident(close_raw, i)
+        };
+        if i == start {
+            return false;
+        }
+        let Some(tail) = rest.strip_prefix(&close_raw[start..i]) else {
+            return false;
+        };
+        rest = tail;
+    }
+    rest.is_empty()
+}
+
+fn try_skip_jsx_close_tag<'a>(
+    line: &'a str,
+    idx: usize,
+    mut regions: Option<&mut Vec<CommentRegion<'a>>>,
+) -> JsxCloseTag<'a> {
+    let bytes = line.as_bytes();
+    if bytes.get(idx) != Some(&b'<') || bytes.get(idx + 1) != Some(&b'/') {
+        return JsxCloseTag::NotClose;
+    }
+    let JsxTrivia::Continue(mut i) = skip_jsx_trivia(line, idx + 2, regions.as_deref_mut()) else {
+        return JsxCloseTag::EolComment;
+    };
+    let name_start = i;
+    let mut name_end = i;
+    i = scan_jsx_close_ident(line, i);
+    if i > name_start {
+        name_end = i;
+        loop {
+            let JsxTrivia::Continue(after_ws) = skip_jsx_trivia(line, i, regions.as_deref_mut())
+            else {
+                return JsxCloseTag::EolComment;
+            };
+            if bytes.get(after_ws) != Some(&b'.') {
+                i = after_ws;
+                break;
+            }
+            let JsxTrivia::Continue(seg_start) =
+                skip_jsx_trivia(line, after_ws + 1, regions.as_deref_mut())
+            else {
+                return JsxCloseTag::EolComment;
+            };
+            let seg_end = scan_jsx_close_ident(line, seg_start);
+            if seg_end == seg_start {
+                return JsxCloseTag::NotClose;
+            }
+            name_end = seg_end;
+            i = seg_end;
+        }
+    }
+    if bytes.get(i) == Some(&b'>') {
+        JsxCloseTag::Closed(&line[name_start..name_end], i + 1)
+    } else {
+        JsxCloseTag::NotClose
+    }
 }
 
 fn scan_js_template_literal<'a>(
@@ -1052,7 +1122,11 @@ fn scan_js_brace_expr_from<'a>(
             return closes;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = skip_or_push_block_comment(line, i, sink.regions.as_deref_mut());
+            let next = skip_or_push_block_comment(line, i, sink.regions.as_deref_mut());
+            if block_comment_has_line_term(&line[i..next]) {
+                st.paren_tracker.mark_line_term();
+            }
+            i = next;
             continue;
         }
         if b == b'`' {
@@ -1132,7 +1206,7 @@ fn step_brace_non_template_literal<'a>(
     {
         JsLiteralSkip::Skipped { next, after_brace } => {
             if after_brace {
-                fork_brace_ambiguous_div_branch(line, idx, next, ctx, st, sink, closes);
+                fork_brace_ambiguous_div_branch(line, idx, ctx, st, sink, closes);
             }
             st.paren_tracker.observe_token_end(next);
             Some(next)
@@ -1149,15 +1223,12 @@ fn step_brace_non_template_literal<'a>(
 fn fork_brace_ambiguous_div_branch<'a>(
     line: &'a str,
     slash_idx: usize,
-    next_after_regex: usize,
     ctx: BraceScanCtx,
     st: &mut JsScanState<'a>,
     sink: &mut JsScanSink<'a, '_>,
     closes: &mut Vec<usize>,
 ) {
-    if sink.regions.is_none()
-        || !regex_body_may_diverge(line.as_bytes(), slash_idx, next_after_regex)
-    {
+    if sink.regions.is_none() {
         return;
     }
     if *sink.branch_budget == 0 {
@@ -1351,6 +1422,10 @@ fn skip_or_push_block_comment<'a>(
         None => try_skip_block_comment_for_mode(line.as_bytes(), start, LexerMode::JsTs)
             .unwrap_or(line.len()),
     }
+}
+
+fn block_comment_has_line_term(comment: &str) -> bool {
+    comment.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
 }
 
 fn has_open_jsx_text(jsx_stack: &[JsxFrame<'_>]) -> bool {
