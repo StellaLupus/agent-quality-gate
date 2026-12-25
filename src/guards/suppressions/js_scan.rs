@@ -430,10 +430,17 @@ fn step_jsx_text<'a>(
         fork_alt_jsx_tag_comments(line, &tags[1..], opts, st, &mut sink);
         return apply_jsx_open_tag(first, st);
     }
-    if is_jsx_open_ident_start(line, idx + 1) {
+    if is_failed_jsx_open_after_lt(line, idx) {
         st.flags.need_plain = true;
     }
     idx + 1
+}
+
+fn is_failed_jsx_open_after_lt(line: &str, idx: usize) -> bool {
+    let JsxTrivia::Continue(i) = skip_jsx_trivia(line, idx + 1, None) else {
+        return true;
+    };
+    is_jsx_open_ident_start(line, i)
 }
 
 fn try_step_jsx_text_common<'a>(
@@ -567,17 +574,23 @@ fn try_scan_jsx_open_tag<'a>(
     if open_ctx == JsxOpenCtx::Ambiguous {
         flags.need_plain = true;
     }
-    if bytes.get(idx + 1) == Some(&b'>') {
-        return vec![jsx_tag(idx + 2, true, "", false)];
+    let JsxTrivia::Continue(name_start) =
+        skip_jsx_trivia(line, idx + 1, sink.regions.as_deref_mut())
+    else {
+        return vec![jsx_tag(line.len(), false, "", false)];
+    };
+    if bytes.get(name_start) == Some(&b'>') {
+        return vec![jsx_tag(name_start + 1, true, "", false)];
     }
-    if !is_jsx_open_ident_start(line, idx + 1) {
+    if !is_jsx_open_ident_start(line, name_start) {
         return Vec::new();
     }
-    let (tag_name, mut i) = match scan_jsx_member_name(line, idx + 1, sink.regions.as_deref_mut()) {
-        JsxMemberName::Parsed { raw, after_trivia } => (raw, after_trivia),
-        JsxMemberName::EolComment => return vec![jsx_tag(line.len(), false, "", false)],
-        JsxMemberName::Invalid => return Vec::new(),
-    };
+    let (tag_name, mut i) =
+        match scan_jsx_member_name(line, name_start, sink.regions.as_deref_mut()) {
+            JsxMemberName::Parsed { raw, after_trivia } => (raw, after_trivia),
+            JsxMemberName::EolComment => return vec![jsx_tag(line.len(), false, "", false)],
+            JsxMemberName::Invalid => return Vec::new(),
+        };
     if bytes.get(i) == Some(&b'<') {
         let Some(after_args) = skip_tsx_type_args(line, i, depth, flags, sink.reborrow()) else {
             return Vec::new();
@@ -764,7 +777,11 @@ fn skip_tsx_type_args<'a>(
 fn next_non_ws_is_lparen(bytes: &[u8], i: usize) -> bool {
     let after = skip_js_ws_and_block_comments(bytes, i);
     bytes.get(after) == Some(&b'(')
-        || (bytes.get(after) == Some(&b'/') && bytes.get(after + 1) == Some(&b'*'))
+        || (bytes.get(after) == Some(&b'/') && matches!(bytes.get(after + 1), Some(b'*' | b'/')))
+        || (after == bytes.len()
+            && bytes
+                .get(i..after)
+                .is_some_and(|s| s.windows(2).any(|w| w == b"/*")))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1341,7 +1358,10 @@ fn try_enter_jsx_open_comments<'a>(
     branch_budget: &mut usize,
     regions: &mut Vec<CommentRegion<'a>>,
 ) -> Option<usize> {
-    let open_ctx = is_jsx_open_context(line.as_bytes(), idx, &st.paren_tracker);
+    let open_ctx = match is_jsx_open_context(line.as_bytes(), idx, &st.paren_tracker) {
+        JsxOpenCtx::Yes if st.paren_tracker.last_sig_end() == 0 => JsxOpenCtx::Ambiguous,
+        other => other,
+    };
     if open_ctx == JsxOpenCtx::No {
         return None;
     }
@@ -1482,7 +1502,7 @@ fn step_jsx_text_brace<'a>(
         fork_alt_jsx_tag_braces(line, &tags[1..], ctx, st, sink, closes);
         return apply_jsx_open_tag(first, st);
     }
-    if is_jsx_open_ident_start(line, idx + 1) {
+    if is_failed_jsx_open_after_lt(line, idx) {
         st.flags.need_plain = true;
     }
     idx + 1

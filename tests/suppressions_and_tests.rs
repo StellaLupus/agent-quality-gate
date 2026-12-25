@@ -3596,6 +3596,8 @@ fn fg3h_f3_local_non_jsx_fork_on_ambiguous_open() -> Result<(), String> {
         "const el = <div>'90s { a /*\u{2028}*/ <b && c > d /* eslint-disable */ } '00s</div>;",
         "const el = <div>'90s { `${a\u{2028}<b && c > d /* eslint-disable */ }` } '00s</div>;",
         "const el = <div>'90s { () => { return {} <b && c > d; /* eslint-disable */ } } '00s</div>;",
+        "const el = <div>'90s { (<T>(x: T) => x) /* eslint-disable */ } '00s</div>;",
+        "const el = <div>'90s { `${(<T>(x: T) => x) /* eslint-disable */}` } '00s</div>;",
     ];
     for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
         for line in cases {
@@ -3603,6 +3605,58 @@ fn fg3h_f3_local_non_jsx_fork_on_ambiguous_open() -> Result<(), String> {
                 &check_suppressions(path, Some(""), line, ctx, &engine),
                 DecisionKind::Deny,
                 &format!("Gate3h F3 JSX/TSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3i_f2_f3_f4_generic_trailing_comment_sol_lt_and_jsx_open_trivia() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3i-f2-f3-f4")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    // F2: generic header followed by // or trailing /* ... */ at EOL
+    let f2_tsx_cases = [
+        r#"const f = <T extends Foo> // eslint-disable "</T>""#,
+        "const f = <T extends Foo> /* eslint-disable */ /* </T> */",
+        "const el = <div>'90s { <T extends Foo> // eslint-disable it's ok",
+        "const el = <div>'90s { <T extends Foo> /* eslint-disable */ /* it's ok */",
+    ];
+    let tsx = Path::new("src/app.tsx");
+    for line in f2_tsx_cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3i F2 TSX deny: {line}"),
+        );
+    }
+
+    // F3: `<` at start of line continuing a binary comparison from the previous line
+    let f3_case = "const x = a\n<b && c > d; /* eslint-disable */ const s = \"</b>\";";
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        assert_decision(
+            &check_suppressions(path, Some(""), f3_case, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3i F3 JSX/TSX deny ({}): {f3_case}", path.display()),
+        );
+    }
+
+    // F4: whitespace / comments right after `<` in JSX open tags and fragments
+    let f4_cases = [
+        "const el = < >'90s</>; /* eslint-disable */ const s = 'x';",
+        "const el = < /* c */ >'90s</>; /* eslint-disable */ const s = 'x';",
+        "const el = < Foo>'90s</Foo>; /* eslint-disable */ const s = 'x';",
+        "const el = < /* c */ Foo>'90s</Foo>; /* eslint-disable */ const s = 'x';",
+        "const el = < /* eslint-disable */ Foo>'90s</Foo>; const s = 'x';",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in f4_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3i F4 JSX/TSX deny ({}): {line}", path.display()),
             );
         }
     }
