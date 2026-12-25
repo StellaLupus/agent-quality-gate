@@ -1075,3 +1075,90 @@ fn unix_hardlink_inside_external_gitdir_info_and_hooks_objects_subdirs_is_denied
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_hardlink_inside_external_gitdir_hooks_objects_with_modules_symlink_is_denied()
+-> Result<(), String> {
+    let tmp = TempDir::new("hardlink-ext-gitdir-modules-symlink")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let ext_gitdir = tmp.path().join("ext_gitdir");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(ext_gitdir.join("hooks/objects")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(ext_gitdir.join("z_dir/objects")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(ext_gitdir.join("modules")).map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join(".git"),
+        format!("gitdir: {}\n", ext_gitdir.display()),
+    )
+    .map_err(|err| err.to_string())?;
+
+    std::os::unix::fs::symlink("../hooks", ext_gitdir.join("modules/sub"))
+        .map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink("../z_dir", ext_gitdir.join("modules/sub2"))
+        .map_err(|err| err.to_string())?;
+
+    let hooks_payload = ext_gitdir.join("hooks/objects/payload");
+    let z_payload = ext_gitdir.join("z_dir/objects/payload");
+    fs::write(&hooks_payload, "#!/bin/sh\n").map_err(|err| err.to_string())?;
+    fs::write(&z_payload, "#!/bin/sh\n").map_err(|err| err.to_string())?;
+
+    let hooks_alias = repo.join("alias_hooks_payload.txt");
+    let z_alias = repo.join("alias_z_payload.txt");
+    fs::hard_link(&hooks_payload, &hooks_alias).map_err(|err| err.to_string())?;
+    fs::hard_link(&z_payload, &z_alias).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    assert_eq!(
+        check_path(&hooks_alias, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink to <ext_gitdir>/hooks/objects/payload must be denied even with modules/sub -> ../hooks"
+    );
+    assert_eq!(
+        check_path(&z_alias, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink to <ext_gitdir>/z_dir/objects/payload must be denied even with modules/sub2 -> ../z_dir"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_external_gitdir_hook_symlink_hardlink_is_denied() -> Result<(), String> {
+    let tmp = TempDir::new("ext-gitdir-hook-symlink-hardlink")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let ext = tmp.path().join("ext");
+    let ext_gitdir = ext.join("gitdir");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(ext_gitdir.join("hooks")).map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join(".git"),
+        format!("gitdir: {}\n", ext_gitdir.display()),
+    )
+    .map_err(|err| err.to_string())?;
+
+    let shared_hook = ext.join("shared_hook.sh");
+    fs::write(&shared_hook, "#!/bin/sh\nexit 0\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&shared_hook, ext_gitdir.join("hooks/pre-commit"))
+        .map_err(|err| err.to_string())?;
+
+    let hook_alias = repo.join("alias_shared_hook.sh");
+    fs::hard_link(&shared_hook, &hook_alias).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+    assert_eq!(
+        check_path(&hook_alias, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink alias to target of file symlink inside <ext_gitdir>/hooks/pre-commit must be denied"
+    );
+    Ok(())
+}

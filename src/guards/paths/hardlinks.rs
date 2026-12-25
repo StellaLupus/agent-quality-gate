@@ -98,12 +98,12 @@ struct RepoWalkState {
 
 #[cfg(unix)]
 struct TreeWalkState {
-    visited_dirs: HashSet<FileId>,
+    visited_dirs: HashSet<(FileId, GitWalkPos)>,
     symlink_dir_visits: usize,
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum GitWalkPos {
     Outside,
     GitDir,
@@ -339,14 +339,14 @@ fn check_roots_hardlinks(
         if !visited_roots.insert(root_id) {
             continue;
         }
-        let mut state = TreeWalkState {
-            visited_dirs: HashSet::from([root_id]),
-            symlink_dir_visits: 0,
-        };
         let initial_pos = if is_git_root {
             GitWalkPos::GitDir
         } else {
             GitWalkPos::Outside
+        };
+        let mut state = TreeWalkState {
+            visited_dirs: HashSet::from([(root_id, initial_pos)]),
+            symlink_dir_visits: 0,
         };
         if walk_tree_for_any_match(root, targets, initial_pos, &mut state)? {
             return Ok(Decision::deny(format!(
@@ -668,7 +668,9 @@ fn walk_tree_for_any_match(
                 continue;
             }
             let child_pos = next_git_walk_pos(git_pos, &name, false);
-            if state.visited_dirs.insert((meta.dev(), meta.ino()))
+            if state
+                .visited_dirs
+                .insert(((meta.dev(), meta.ino()), child_pos))
                 && walk_tree_for_any_match(&path, targets, child_pos, state)?
             {
                 return Ok(true);
@@ -706,9 +708,13 @@ fn check_tree_symlink_entry(
         if name == "target" && path.join("CACHEDIR.TAG").exists() {
             return Ok(false);
         }
+        let target_is_dot_git = resolve_best_effort(path)?
+            .file_name()
+            .is_some_and(|n| n == ".git");
+        let child_pos = next_git_walk_pos(git_pos, name, target_is_dot_git);
         if state
             .visited_dirs
-            .insert((target_meta.dev(), target_meta.ino()))
+            .insert(((target_meta.dev(), target_meta.ino()), child_pos))
         {
             state.symlink_dir_visits = state.symlink_dir_visits.saturating_add(1);
             if state.symlink_dir_visits > MAX_REPO_SYMLINK_DIR_VISITS {
@@ -717,10 +723,6 @@ fn check_tree_symlink_entry(
                     path.display()
                 )));
             }
-            let target_is_dot_git = resolve_best_effort(path)?
-                .file_name()
-                .is_some_and(|n| n == ".git");
-            let child_pos = next_git_walk_pos(git_pos, name, target_is_dot_git);
             return walk_tree_for_any_match(path, targets, child_pos, state);
         }
         return Ok(false);
@@ -750,4 +752,56 @@ fn path_matches_file_id(path: &Path, targets: &HashSet<FileId>) -> Result<bool, 
         }
     }
     Ok(false)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn walk_tree_revisits_dir_under_distinct_git_walk_pos() -> Result<(), String> {
+        let base = TestDir(std::env::temp_dir().join(format!(
+            "qg-hardlinks-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|err| err.to_string())?
+                .as_nanos()
+        )));
+        let ext_gitdir = base.0.join("ext_gitdir");
+        let hooks_dir = ext_gitdir.join("hooks");
+        let hooks_objects = hooks_dir.join("objects");
+        fs::create_dir_all(&hooks_objects).map_err(|err| err.to_string())?;
+
+        let payload = hooks_objects.join("payload");
+        let alias = base.0.join("alias_payload");
+        fs::write(&payload, "secret\n").map_err(|err| err.to_string())?;
+        fs::hard_link(&payload, &alias).map_err(|err| err.to_string())?;
+
+        let hooks_meta = fs::metadata(&hooks_dir).map_err(|err| err.to_string())?;
+        let hooks_id = (hooks_meta.dev(), hooks_meta.ino());
+        let payload_meta = fs::metadata(&payload).map_err(|err| err.to_string())?;
+        let targets = HashSet::from([(payload_meta.dev(), payload_meta.ino())]);
+
+        // Simulate `modules/sub -> ../hooks` having already visited `hooks` as `GitWalkPos::GitDir`.
+        let mut state = TreeWalkState {
+            visited_dirs: HashSet::from([(hooks_id, GitWalkPos::GitDir)]),
+            symlink_dir_visits: 0,
+        };
+        let found = walk_tree_for_any_match(&ext_gitdir, &targets, GitWalkPos::GitDir, &mut state)
+            .map_err(|err| err.to_string())?;
+        assert!(
+            found,
+            "hooks/objects/payload must still be scanned under GitWalkPos::Outside even if hooks was previously visited under GitWalkPos::GitDir"
+        );
+        Ok(())
+    }
 }

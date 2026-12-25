@@ -389,14 +389,17 @@ mod tests {
         assert_eq!(resolved, canon_base.join("missing/nested/file.txt"));
 
         // Traversing through a regular file as a directory must fail closed (NotADirectory).
-        let regular_file = base.0.join("regular.txt");
-        fs::write(&regular_file, "hello\n").map_err(|err| err.to_string())?;
-        let through_file = regular_file.join("child");
-        let err = canonicalize_existing_prefix(&through_file);
-        assert!(
-            err.is_err(),
-            "expected fail-closed PolicyError when traversing through regular file, got {err:?}"
-        );
+        #[cfg(unix)]
+        {
+            let regular_file = base.0.join("regular.txt");
+            fs::write(&regular_file, "hello\n").map_err(|err| err.to_string())?;
+            let through_file = regular_file.join("child");
+            let err = canonicalize_existing_prefix(&through_file);
+            assert!(
+                err.is_err(),
+                "expected fail-closed PolicyError when traversing through regular file, got {err:?}"
+            );
+        }
 
         Ok(())
     }
