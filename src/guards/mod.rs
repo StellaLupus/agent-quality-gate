@@ -3,3 +3,5 @@
 pub mod manifests;
 pub mod paths;
 pub mod shell;
+pub mod suppressions;
+pub mod test_tamper;
