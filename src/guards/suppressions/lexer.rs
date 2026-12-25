@@ -42,6 +42,7 @@ pub(super) struct JsParenTracker {
     last_close_brace: Option<(usize, BraceKind)>,
     last_inc_dec_end: Option<usize>,
     last_bang_kind: Option<(usize, BangKind)>,
+    last_div_slash: Option<usize>,
     last_sig_end: Option<usize>,
     current_word_after_dot: bool,
 }
@@ -96,6 +97,7 @@ impl JsParenTracker {
             }
             _ => {}
         }
+        self.last_div_slash = (b == b'/').then_some(idx);
         self.current_word_after_dot = false;
         self.last_sig_end = Some(idx + 1);
     }
@@ -107,22 +109,26 @@ impl JsParenTracker {
         if !continuing_ident {
             self.current_word_after_dot = prev_end > 0 && bytes[prev_end - 1] == b'.';
         }
+        self.last_div_slash = None;
         self.last_sig_end = Some(idx + 1);
     }
 
     pub(super) fn push_jsx_expr_brace(&mut self, open_idx: usize) {
         self.brace_stack.push(BraceKind::Object);
+        self.last_div_slash = None;
         self.current_word_after_dot = false;
         self.last_sig_end = Some(open_idx + 1);
     }
 
     pub(super) fn observe_inc_dec(&mut self, end_idx: usize) {
         self.last_inc_dec_end = Some(end_idx);
+        self.last_div_slash = None;
         self.current_word_after_dot = false;
         self.last_sig_end = Some(end_idx);
     }
 
     pub(super) fn observe_token_end(&mut self, end_idx: usize) {
+        self.last_div_slash = None;
         self.current_word_after_dot = false;
         self.last_sig_end = Some(end_idx);
     }
@@ -151,6 +157,10 @@ impl JsParenTracker {
     pub(super) fn close_brace_kind(&self, idx: usize) -> Option<BraceKind> {
         self.last_close_brace
             .and_then(|(b_idx, kind)| (b_idx == idx).then_some(kind))
+    }
+
+    pub(super) fn is_div_slash(&self, pos: usize) -> bool {
+        self.last_div_slash == Some(pos)
     }
 }
 
@@ -248,6 +258,33 @@ pub(crate) fn skip_ws_and_block_comments(bytes: &[u8], mut idx: usize, mode: Lex
         if bytes[idx].is_ascii_whitespace() {
             idx += 1;
         } else if let Some(next) = try_skip_block_comment_for_mode(bytes, idx, mode) {
+            idx = next;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+/// Advances `idx` past JS/TS whitespace (ASCII, Unicode whitespace, `\u{FEFF}`)
+/// and closed `/* ... */` block comments.
+pub(super) fn skip_js_ws_and_block_comments(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b.is_ascii_whitespace() {
+            idx += 1;
+        } else if b >= 0xC0 {
+            let end = (idx + utf8_char_width(b)).min(bytes.len());
+            if std::str::from_utf8(&bytes[idx..end])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .is_some_and(|ch| ch.is_whitespace() || ch == '\u{FEFF}')
+            {
+                idx = end;
+            } else {
+                break;
+            }
+        } else if let Some(next) = try_skip_block_comment_for_mode(bytes, idx, LexerMode::JsTs) {
             idx = next;
         } else {
             break;
@@ -812,6 +849,9 @@ fn classify_js_regex_start(
             Some(BraceKind::Ambiguous) | None => (regex_after_brace, regex_after_brace),
         };
     }
+    if prev == b'/' {
+        return (state.is_some_and(|s| s.is_div_slash(j - 1)), false);
+    }
     if matches!(
         prev,
         b'=' | b'('
@@ -873,6 +913,13 @@ fn classify_bang_at(
                     BangKind::Postfix
                 };
             }
+            b'/' => {
+                return if tracker.is_div_slash(prev_end - 1) {
+                    BangKind::Prefix
+                } else {
+                    BangKind::Postfix
+                };
+            }
             _ => {}
         }
     }
@@ -895,7 +942,9 @@ fn is_prefix_bang_at(bytes: &[u8], prev_end: usize, prev_after_dot: bool) -> boo
         return false;
     }
     if let Some(prev_ch) = prev_utf8_char(bytes, prev_end)
-        && (prev_ch.is_alphanumeric() || matches!(prev_ch, '_' | '$'))
+        && (prev_ch.is_alphanumeric()
+            || matches!(prev_ch, '_' | '$')
+            || (!prev_ch.is_ascii() && !prev_ch.is_whitespace() && prev_ch != '\u{FEFF}'))
     {
         return !prev_after_dot
             && prev_ch.is_ascii()

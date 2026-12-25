@@ -2921,3 +2921,122 @@ fn fg3c_f5_hash_block_comment_bracket_no_false_positive() -> Result<(), String> 
     }
     Ok(())
 }
+
+#[test]
+fn fg3d_f4_div_slash_vs_regex_close_slash() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3d-f4")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        r#"const f = function() {} / 1 / /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const x = a / /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const x = /a/ / /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const x = /a/! / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"const x = a / ! /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const f = function() {} / 1 / ! /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        "const f = function() {} / 1 /\u{00A0}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 /\u{00A0}! /\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 /\u{FEFF}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 /\u{FEFF}! /\"/.test(s); /* eslint-disable */ const z = \"x\";",
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.js")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3d F4 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3d_f5_non_ascii_id_continue_postfix_bang() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3d-f5")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let ts = Path::new("src/app.ts");
+
+    let cases = [
+        "const x = cafe\u{0301}! / 2; /* eslint-disable */ const z = \"x\" / 2;",
+        "const x = a\u{200C}! / 2; /* eslint-disable */ const z = \"x\" / 2;",
+        "const x = a\u{203F}! / 2; /* eslint-disable */ const z = \"x\" / 2;",
+    ];
+    for line in cases {
+        assert_decision(
+            &check_suppressions(ts, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3d F5 TS deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3d_f6_lt_operator_jsx_open_context() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3d-f6")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        "const x = a < <p>'90s {/* eslint-disable */} '00s</p>;",
+        "const x = a << <p>'90s {/* eslint-disable */} '00s</p>;",
+        "const x = a <<<p>'90s {/* eslint-disable */} '00s</p>;",
+        r#"const x = a <<b && c > d /* eslint-disable */; const s = "</b>";"#,
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3d F6 JSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3d_f1_f7_multiline_rust_attr_long_non_rust_files() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3d-f1-f7")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let normal32 = "x = 1\n".repeat(32);
+    let allow_cases = [
+        format!("# /* match glob pattern\nitems = [1, 2, 3]\n{normal32}"),
+        format!("# /* match glob pattern\n{normal32}items = [1, 2, 3]\n"),
+        format!("#\n/* [ */\n{}", "\n".repeat(32)),
+    ];
+    for path in [Path::new("app.py"), Path::new("script.sh")] {
+        for snippet in &allow_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), snippet, ctx, &engine),
+                DecisionKind::Allow,
+                &format!("Gate3d F1/F7 suppression allow ({})", path.display()),
+            );
+            assert_decision(
+                &check_test_tampering(Some(""), snippet, &engine),
+                DecisionKind::Allow,
+                &format!("Gate3d F1/F7 tamper allow ({})", path.display()),
+            );
+        }
+    }
+
+    let rs = Path::new("src/lib.rs");
+    let blank32 = "\n".repeat(32);
+    let deny_cases = [
+        format!("#\n/* {blank32}*/\n[allow(unsafe_code)]\n"),
+        format!("#\n{blank32}[allow(unsafe_code)]\n"),
+    ];
+    for case in &deny_cases {
+        assert_decision(
+            &check_suppressions(rs, Some(""), case, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3d F1/F7 Rust multiline attr deny: {case}"),
+        );
+    }
+    Ok(())
+}

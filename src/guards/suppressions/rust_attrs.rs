@@ -263,6 +263,7 @@ pub(crate) fn extract_added_multiline_rust_attrs(
 fn collect_multiline_rust_attrs(text: &str) -> Vec<MultilineRustAttr> {
     let lines: Vec<&str> = text.lines().collect();
     let last_open_bracket_line = lines.iter().rposition(|l| l.contains('['));
+    let last_block_close_line = lines.iter().rposition(|l| l.contains("*/"));
     let mut out = Vec::new();
 
     for (start_line, line) in lines.iter().enumerate() {
@@ -281,7 +282,13 @@ fn collect_multiline_rust_attrs(text: &str) -> Vec<MultilineRustAttr> {
                 continue;
             }
             if bytes[i] == b'#' {
-                match find_multiline_attr_open(&lines, start_line, i, last_open_bracket_line) {
+                match find_multiline_attr_open(
+                    &lines,
+                    start_line,
+                    i,
+                    last_open_bracket_line,
+                    last_block_close_line,
+                ) {
                     AttrOpen::Found {
                         line: open_line,
                         col: open_col,
@@ -337,6 +344,7 @@ fn find_multiline_attr_open(
     start_line: usize,
     hash_col: usize,
     last_open_bracket_line: Option<usize>,
+    last_block_close_line: Option<usize>,
 ) -> AttrOpen {
     let max_end = (start_line + MAX_MULTILINE_RUST_ATTR_LINES).min(lines.len());
     let mut block_comment_depth: usize = 0;
@@ -377,9 +385,10 @@ fn find_multiline_attr_open(
             return AttrOpen::None;
         }
     }
-    let has_later_bracket = lines[start_line][hash_col + 1..].contains('[')
-        || last_open_bracket_line.is_some_and(|l| l > start_line);
-    if max_end < lines.len() && has_later_bracket {
+    let has_later_bracket = last_open_bracket_line.is_some_and(|l| l >= max_end);
+    let can_close_block_comment =
+        block_comment_depth == 0 || last_block_close_line.is_some_and(|l| l >= max_end);
+    if max_end < lines.len() && has_later_bracket && can_close_block_comment {
         AttrOpen::Truncated { is_inner }
     } else {
         AttrOpen::None

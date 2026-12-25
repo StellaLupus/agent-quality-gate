@@ -3,8 +3,9 @@
 use super::comments::{CommentKind, CommentRegion, push_unique_region};
 use super::lexer::{
     BraceKind, JsLiteralOpts, JsLiteralSkip, JsParenTracker, LexerMode, MAX_TEMPLATE_DEPTH,
-    is_preceding_js_expr_keyword, skip_js_non_template_literal_with_state, skip_quoted_escaped,
-    skip_until_byte, skip_ws_and_block_comments, try_skip_block_comment_for_mode,
+    is_preceding_js_expr_keyword, skip_js_non_template_literal_with_state,
+    skip_js_ws_and_block_comments, skip_quoted_escaped, skip_until_byte,
+    skip_ws_and_block_comments, try_skip_block_comment_for_mode,
 };
 
 const MAX_AMBIGUOUS_SLASH_BRANCHES: usize = 8;
@@ -183,8 +184,7 @@ fn fork_ambiguous_div_branch<'a>(
         branch_budget,
         regions,
     );
-    st.flags.need_plain |= div_st.flags.need_plain || has_open_jsx_text(&div_st.jsx_stack);
-    st.flags.need_div |= div_st.flags.need_div;
+    merge_scan_flags(st, &div_st);
 }
 
 fn fork_jsx_apostrophe_string_branch<'a>(
@@ -206,8 +206,7 @@ fn fork_jsx_apostrophe_string_branch<'a>(
     let mut str_st = st.clone();
     str_st.paren_tracker.observe_token_end(str_end);
     scan_js_comment_regions_from(line, str_end, opts, &mut str_st, branch_budget, regions);
-    st.flags.need_plain |= str_st.flags.need_plain || has_open_jsx_text(&str_st.jsx_stack);
-    st.flags.need_div |= str_st.flags.need_div;
+    merge_scan_flags(st, &str_st);
 }
 
 fn fork_alt_comment_continuations<'a>(
@@ -318,6 +317,12 @@ fn regex_body_may_diverge(bytes: &[u8], slash_idx: usize, next_after_regex: usiz
     if matches!(bytes.get(close_slash), Some(b'/' | b'*')) {
         return true;
     }
+    if close_slash == next_after_regex {
+        let after_ws = skip_js_ws_and_block_comments(bytes, next_after_regex);
+        if matches!(bytes.get(after_ws), Some(b'/' | b'!')) {
+            return true;
+        }
+    }
     let body_end = close_slash - 1;
     bytes[slash_idx + 1..body_end].iter().any(|b| {
         matches!(
@@ -384,6 +389,8 @@ pub(super) fn skip_js_template_literal(bytes: &[u8], start: usize) -> Option<usi
         branch_budget: &mut branch_budget,
         regions: None,
     };
+    // Invariant: `regions: None` disables all alt-branch forks in `for_each_alt_item`
+    // and brace-fork helpers, so `scan_js_template_literal` yields at most one close index.
     scan_js_template_literal(text, start, 0, opts, &mut flags, sink)
         .into_iter()
         .next()
@@ -570,7 +577,7 @@ fn try_scan_jsx_open_tag<'a>(
     }
     let bytes = line.as_bytes();
     if bytes.get(idx) != Some(&b'<')
-        || open_tracker.is_some_and(|tracker| !is_jsx_open_context(bytes, tracker))
+        || open_tracker.is_some_and(|tracker| !is_jsx_open_context(bytes, idx, tracker))
     {
         return Vec::new();
     }
@@ -727,6 +734,8 @@ fn skip_tsx_type_args<'a>(
             continue;
         }
         if b == b'`' {
+            // Invariant: `str_opts` (`allow_jsx: false, regex_after_brace: false`) disables
+            // both ambiguous-div and JSX-apostrophe branching, so at most one close index is produced.
             i = scan_js_template_literal(line, i, depth + 1, str_opts, flags, sink.reborrow())
                 .into_iter()
                 .next()?;
@@ -760,12 +769,15 @@ fn next_non_ws_is_lparen(bytes: &[u8], i: usize) -> bool {
         || (bytes.get(after) == Some(&b'/') && bytes.get(after + 1) == Some(&b'*'))
 }
 
-fn is_jsx_open_context(bytes: &[u8], tracker: &JsParenTracker) -> bool {
+fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> bool {
     let j = tracker.last_sig_end();
     if j == 0 {
         return true;
     }
     let prev = bytes[j - 1];
+    if prev == b'<' && j == idx && (j < 2 || bytes[j - 2] != b'<') {
+        return false;
+    }
     if matches!(
         prev,
         b'=' | b'('
@@ -784,6 +796,7 @@ fn is_jsx_open_context(bytes: &[u8], tracker: &JsParenTracker) -> bool {
             | b'%'
             | b'^'
             | b'~'
+            | b'<'
     ) {
         return true;
     }
@@ -1064,8 +1077,7 @@ fn fork_brace_ambiguous_div_branch<'a>(
         .observe_byte(line.as_bytes(), slash_idx);
     let sub = scan_js_brace_expr_from(line, slash_idx + 1, ctx, &mut div_st, sink);
     merge_unique_indices(closes, sub);
-    st.flags.need_plain |= div_st.flags.need_plain || has_open_jsx_text(&div_st.jsx_stack);
-    st.flags.need_div |= div_st.flags.need_div;
+    merge_scan_flags(st, &div_st);
 }
 
 fn fork_brace_jsx_apostrophe_string_branch<'a>(
@@ -1093,8 +1105,7 @@ fn fork_brace_jsx_apostrophe_string_branch<'a>(
     str_st.paren_tracker.observe_token_end(str_end);
     let sub = scan_js_brace_expr_from(line, str_end, ctx, &mut str_st, sink);
     merge_unique_indices(closes, sub);
-    st.flags.need_plain |= str_st.flags.need_plain || has_open_jsx_text(&str_st.jsx_stack);
-    st.flags.need_div |= str_st.flags.need_div;
+    merge_scan_flags(st, &str_st);
 }
 
 fn fork_alt_brace_continuations<'a>(
