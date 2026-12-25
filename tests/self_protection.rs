@@ -1,38 +1,15 @@
 //! Adversarial integration tests for Level 1 self-protection and Level 2 protected globs.
 
+mod common;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use common::TempDir;
 use quality_guard::DecisionKind;
 use quality_guard::guards::paths::{PathContext, PathOp, check_path};
 use quality_guard::policy::{GuardEnv, PolicyEngine, Scope};
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Result<Self, String> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("qg-selfprot-{label}-{pid}-{seq}"));
-        fs::create_dir_all(&path).map_err(|err| format!("create_dir_all failed: {err}"))?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn make_env(home_dir: &Path) -> GuardEnv {
     GuardEnv {
@@ -607,5 +584,53 @@ fn case_insensitive_and_backslash_paths_are_caught() -> Result<(), String> {
         DecisionKind::Deny,
         "backslash Level 1 path must be denied"
     );
+    Ok(())
+}
+
+#[test]
+fn repo_under_protected_parent_dir_allows_normal_project_writes() -> Result<(), String> {
+    let tmp = TempDir::new("repo-under-agents")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join(".agents/worktree/repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("src")).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    assert_eq!(
+        check_path(Path::new("src/app.rs"), PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        "writing src/app.rs inside repo located under .agents/worktree/repo must be allowed"
+    );
+    Ok(())
+}
+
+#[test]
+fn bare_global_protected_home_directories_are_denied_on_write() -> Result<(), String> {
+    let tmp = TempDir::new("bare-global-home-dirs")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for rel in [
+        ".gemini/config",
+        ".cache/agent-quality-gate",
+        ".local/share/agent-quality-gate",
+        ".local/state/agent-quality-gate",
+    ] {
+        let target = home.join(rel);
+        assert_eq!(
+            check_path(&target, PathOp::Write, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "PathOp::Write on bare global protected directory '~/{rel}' must be denied"
+        );
+    }
     Ok(())
 }

@@ -161,7 +161,37 @@ pub(super) fn resolve_symlinks_raw(raw_abs: &Path) -> Result<PathBuf, PolicyErro
         }
     }
 
-    Ok(current)
+    canonicalize_existing_prefix(&current)
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf, PolicyError> {
+    let mut prefix = path.to_path_buf();
+    let mut tail: Vec<OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(&prefix) {
+            Ok(mut canon) => {
+                for seg in tail.into_iter().rev() {
+                    canon.push(seg);
+                }
+                return Ok(canon);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let Some(name) = prefix.file_name() else {
+                    return Ok(path.to_path_buf());
+                };
+                tail.push(name.to_os_string());
+                if !prefix.pop() {
+                    return Ok(path.to_path_buf());
+                }
+            }
+            Err(err) => {
+                return Err(PolicyError::new(format!(
+                    "failed to canonicalize '{}' (fail-closed): {err}",
+                    prefix.display()
+                )));
+            }
+        }
+    }
 }
 
 /// Lexically normalizes `.` and `..` components without touching the filesystem.
@@ -191,11 +221,94 @@ pub(super) fn resolve_best_effort(path: &Path) -> Result<PathBuf, PolicyError> {
     resolve_symlinks_raw(path)
 }
 
+/// Compares two paths component-wise (case-insensitively on macOS/Windows).
+#[must_use]
+pub(super) fn paths_equal(a: &Path, b: &Path) -> bool {
+    let mut a_it = a.components();
+    let mut b_it = b.components();
+    loop {
+        match (a_it.next(), b_it.next()) {
+            (Some(ca), Some(cb)) if component_eq(ca, cb) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Checks whether `path` starts with `prefix` component-wise
+/// (case-insensitively on macOS/Windows).
+#[must_use]
+pub(super) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    strip_path_prefix(path, prefix).is_some()
+}
+
+/// Strips `prefix` from `path` component-wise (case-insensitively on macOS/Windows).
+#[must_use]
+pub(super) fn strip_path_prefix(path: &Path, prefix: &Path) -> Option<PathBuf> {
+    let mut path_it = path.components();
+    for pref_comp in prefix.components() {
+        let path_comp = path_it.next()?;
+        if !component_eq(path_comp, pref_comp) {
+            return None;
+        }
+    }
+    Some(path_it.as_path().to_path_buf())
+}
+
+fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        match (a, b) {
+            (Component::Normal(sa), Component::Normal(sb)) => os_str_eq_ci(sa, sb),
+            (Component::Prefix(pa), Component::Prefix(pb)) => prefix_eq(pa, pb),
+            _ => a == b,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match (a, b) {
+            (Component::Normal(sa), Component::Normal(sb)) => os_str_eq_ci(sa, sb),
+            _ => a == b,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        a == b
+    }
+}
+
+#[cfg(windows)]
+fn prefix_eq(a: std::path::PrefixComponent<'_>, b: std::path::PrefixComponent<'_>) -> bool {
+    use std::path::Prefix;
+
+    match (a.kind(), b.kind()) {
+        (
+            Prefix::Disk(da) | Prefix::VerbatimDisk(da),
+            Prefix::Disk(db) | Prefix::VerbatimDisk(db),
+        ) => da.eq_ignore_ascii_case(&db),
+        (
+            Prefix::UNC(sa, sha) | Prefix::VerbatimUNC(sa, sha),
+            Prefix::UNC(sb, shb) | Prefix::VerbatimUNC(sb, shb),
+        ) => os_str_eq_ci(sa, sb) && os_str_eq_ci(sha, shb),
+        _ => os_str_eq_ci(a.as_os_str(), b.as_os_str()),
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn os_str_eq_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    match (a.to_str(), b.to_str()) {
+        (Some(sa), Some(sb)) => {
+            sa.eq_ignore_ascii_case(sb) || sa.to_lowercase() == sb.to_lowercase()
+        }
+        _ => a == b,
+    }
+}
+
 /// Strips the first matching prefix from `path` and returns a `/`-normalized relative string.
 pub(super) fn strip_any_prefix(path: &Path, prefixes: &[&Path]) -> Option<String> {
     for prefix in prefixes {
-        if let Ok(rel) = path.strip_prefix(prefix) {
-            return Some(path_to_normalized_string(rel));
+        if let Some(rel) = strip_path_prefix(path, prefix) {
+            return Some(path_to_normalized_string(&rel));
         }
     }
     None

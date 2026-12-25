@@ -1,37 +1,14 @@
 //! Adversarial integration tests for path escape, symlinks, parent dirs, and Unix hardlinks.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use common::TempDir;
 use quality_guard::DecisionKind;
 use quality_guard::guards::paths::{PathContext, PathOp, check_path};
 use quality_guard::policy::{GuardEnv, PolicyEngine};
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Result<Self, String> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("qg-pathescape-{label}-{pid}-{seq}"));
-        fs::create_dir_all(&path).map_err(|err| format!("create_dir_all failed: {err}"))?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn make_env(home_dir: &Path) -> GuardEnv {
     GuardEnv {
@@ -515,5 +492,341 @@ fn unix_hardlink_aliases_level2_and_mixed_manifests_are_escalated() -> Result<()
             "Strict hardlink alias to {label} must be Deny"
         );
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_access_to_symlinked_global_home_prefix_target_is_denied() -> Result<(), String> {
+    let tmp = TempDir::new("symlinked-global-prefix")?;
+    let home = tmp.path().join("home");
+    let dotfiles = tmp.path().join("dotfiles/claude");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&dotfiles).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+
+    std::os::unix::fs::symlink(&dotfiles, home.join(".claude")).map_err(|err| err.to_string())?;
+    let real_settings = dotfiles.join("settings.json");
+    fs::write(&real_settings, "{}\n").map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    assert_eq!(
+        check_path(&real_settings, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "direct Write to symlinked ~/.claude target settings.json (nlink == 1) must be denied"
+    );
+    assert_eq!(
+        check_path(&real_settings, PathOp::DestructiveOrMove, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "direct DestructiveOrMove to symlinked ~/.claude target settings.json must be denied"
+    );
+    assert_eq!(
+        check_path(&dotfiles, PathOp::DestructiveOrMove, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "DestructiveOrMove on symlinked ~/.claude target directory must be denied"
+    );
+
+    // F2: ~/.claude is a regular dir, but ~/.claude/settings.json is a symlink file (Stow/chezmoi).
+    let home2 = tmp.path().join("home2");
+    let dotfiles2 = tmp.path().join("dotfiles2");
+    fs::create_dir_all(home2.join(".claude")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&dotfiles2).map_err(|err| err.to_string())?;
+    let real_settings2 = dotfiles2.join("settings.json");
+    fs::write(&real_settings2, "{}\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&real_settings2, home2.join(".claude/settings.json"))
+        .map_err(|err| err.to_string())?;
+
+    let env2 = make_env(&home2);
+    let interactive2 = interactive_engine(&env2)?;
+    assert_eq!(
+        check_path(&real_settings2, PathOp::Write, ctx, &interactive2).kind(),
+        DecisionKind::Deny,
+        "direct Write to symlinked ~/.claude/settings.json target (nlink == 1) must be denied"
+    );
+    assert_eq!(
+        check_path(
+            &real_settings2,
+            PathOp::DestructiveOrMove,
+            ctx,
+            &interactive2
+        )
+        .kind(),
+        DecisionKind::Deny,
+        "direct DestructiveOrMove to symlinked ~/.claude/settings.json target must be denied"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_hardlink_aliases_to_symlinked_repo_files_and_dirs_are_caught() -> Result<(), String> {
+    let tmp = TempDir::new("hardlinks-symlinked-repo")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("cfg")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("shared/agents")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("manifests")).map_err(|err| err.to_string())?;
+
+    // (a) .quality-gate.json -> cfg/policy.json + hardlink alias.txt -> cfg/policy.json => Deny
+    let policy_real = repo.join("cfg/policy.json");
+    fs::write(
+        &policy_real,
+        r#"{"schema_version":1,"min_engine_version":"0.1.0"}"#,
+    )
+    .map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink("cfg/policy.json", repo.join(".quality-gate.json"))
+        .map_err(|err| err.to_string())?;
+    let alias_policy = repo.join("alias.txt");
+    fs::hard_link(&policy_real, &alias_policy).map_err(|err| err.to_string())?;
+
+    // (b) symlink-dir .agents -> shared/agents with hooks.json + hardlink alias2.txt => Deny
+    let hooks_real = repo.join("shared/agents/hooks.json");
+    fs::write(&hooks_real, "{}\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink("shared/agents", repo.join(".agents"))
+        .map_err(|err| err.to_string())?;
+    let alias_hooks = repo.join("alias2.txt");
+    fs::hard_link(&hooks_real, &alias_hooks).map_err(|err| err.to_string())?;
+
+    // (c) symlink Cargo.toml -> manifests/pkg.toml + hardlink alias3.txt => ForceAsk / Deny
+    let cargo_real = repo.join("manifests/pkg.toml");
+    fs::write(&cargo_real, "[package]\nname = \"demo\"\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink("manifests/pkg.toml", repo.join("Cargo.toml"))
+        .map_err(|err| err.to_string())?;
+    let alias_cargo = repo.join("alias3.txt");
+    fs::hard_link(&cargo_real, &alias_cargo).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let strict = strict_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    assert_eq!(
+        check_path(&alias_policy, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink to symlinked .quality-gate.json target must be denied"
+    );
+    assert_eq!(
+        check_path(&alias_hooks, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink to file inside symlinked .agents directory must be denied"
+    );
+    assert_eq!(
+        check_path(&alias_cargo, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::ForceAsk,
+        "Interactive hardlink to symlinked Cargo.toml target must be ForceAsk"
+    );
+    assert_eq!(
+        check_path(&alias_cargo, PathOp::Write, ctx, &strict).kind(),
+        DecisionKind::Deny,
+        "Strict hardlink to symlinked Cargo.toml target must be Deny"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_hardlink_aliases_via_self_and_reordered_symlinked_dirs_are_denied() -> Result<(), String> {
+    let tmp = TempDir::new("hardlinks-symlinked-order")?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+
+    // F1: .agents -> . (repo_root itself) with hooks.json hardlinked -> must still be Deny.
+    let self_link_repo = tmp.path().join("repo-self-agents");
+    fs::create_dir_all(&self_link_repo).map_err(|err| err.to_string())?;
+    let root_hooks = self_link_repo.join("hooks.json");
+    fs::write(&root_hooks, "{}\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(".", self_link_repo.join(".agents"))
+        .map_err(|err| err.to_string())?;
+    let alias_root_hooks = self_link_repo.join("alias_root_hooks.txt");
+    fs::hard_link(&root_hooks, &alias_root_hooks).map_err(|err| err.to_string())?;
+    let self_link_ctx = PathContext::new(&self_link_repo, None);
+    assert_eq!(
+        check_path(
+            &alias_root_hooks,
+            PathOp::Write,
+            self_link_ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Deny,
+        "hardlink to file exposed via .agents -> . symlink must be denied"
+    );
+
+    // F1: target dir visited under unprotected prefix (both before and after .agents in read_dir).
+    for dir_name in ["!_shared", "zz_shared"] {
+        let ord_repo = tmp.path().join(format!("repo-ord-{dir_name}"));
+        fs::create_dir_all(ord_repo.join(dir_name).join("agents"))
+            .map_err(|err| err.to_string())?;
+        let target_hooks = ord_repo.join(dir_name).join("agents/hooks.json");
+        fs::write(&target_hooks, "{}\n").map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink(format!("{dir_name}/agents"), ord_repo.join(".agents"))
+            .map_err(|err| err.to_string())?;
+        let alias_ord = ord_repo.join("alias_ord.txt");
+        fs::hard_link(&target_hooks, &alias_ord).map_err(|err| err.to_string())?;
+        let ord_ctx = PathContext::new(&ord_repo, None);
+        assert_eq!(
+            check_path(&alias_ord, PathOp::Write, ord_ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "hardlink to file in {dir_name}/agents exposed via .agents symlink must be denied"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_hardlink_aliases_via_nested_symlink_l1_escalation_are_denied() -> Result<(), String> {
+    let tmp = TempDir::new("hardlinks-nested-l1")?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+
+    // Level 1 escalation: repo/.codex -> /outside/d1, /outside/d1/.agents -> .,
+    // /outside/d1/.claude -> .
+    let outside1 = tmp.path().join("outside-l1");
+    let repo1 = tmp.path().join("repo-l1");
+    fs::create_dir_all(&outside1).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo1).map_err(|err| err.to_string())?;
+    let secret = outside1.join("secret.txt");
+    let settings = outside1.join("settings.json");
+    fs::write(&secret, "secret\n").map_err(|err| err.to_string())?;
+    fs::write(&settings, "{}\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&outside1, repo1.join(".codex")).map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(".", outside1.join(".agents")).map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(".", outside1.join(".claude")).map_err(|err| err.to_string())?;
+    let alias_secret = repo1.join("alias_secret.txt");
+    let alias_settings = repo1.join("alias_settings.txt");
+    fs::hard_link(&secret, &alias_secret).map_err(|err| err.to_string())?;
+    fs::hard_link(&settings, &alias_settings).map_err(|err| err.to_string())?;
+    let ctx1 = PathContext::new(&repo1, None);
+    assert_eq!(
+        check_path(&alias_secret, PathOp::Write, ctx1, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink via .codex -> outside + .agents -> . must be denied"
+    );
+    assert_eq!(
+        check_path(&alias_settings, PathOp::Write, ctx1, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink via .codex -> outside + .claude -> . must be denied"
+    );
+
+    // Level 1 escalation through nested subdir only (sub/.agents -> .. without root .agents):
+    let outside_sub = tmp.path().join("outside-l1-sub");
+    let repo_sub = tmp.path().join("repo-l1-sub");
+    fs::create_dir_all(outside_sub.join("sub")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo_sub).map_err(|err| err.to_string())?;
+    let sub_secret = outside_sub.join("secret.txt");
+    fs::write(&sub_secret, "secret\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&outside_sub, repo_sub.join(".codex"))
+        .map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink("..", outside_sub.join("sub/.agents"))
+        .map_err(|err| err.to_string())?;
+    let alias_sub = repo_sub.join("alias_sub.txt");
+    fs::hard_link(&sub_secret, &alias_sub).map_err(|err| err.to_string())?;
+    let ctx_sub = PathContext::new(&repo_sub, None);
+    assert_eq!(
+        check_path(&alias_sub, PathOp::Write, ctx_sub, &interactive).kind(),
+        DecisionKind::Deny,
+        "hardlink via .codex -> outside + sub/.agents -> .. must be denied"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_hardlink_aliases_via_nested_symlink_l2_escalation_are_caught() -> Result<(), String> {
+    let tmp = TempDir::new("hardlinks-nested-l2")?;
+    let home = tmp.path().join("home");
+    let outside = tmp.path().join("outside-l2");
+    let repo = tmp.path().join("repo-l2");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&outside).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let strict = strict_engine(&env)?;
+
+    // Level 2 escalation: repo/.github -> /outside/d2, /outside/d2/workflows -> .
+    let ci_yml = outside.join("ci.yml");
+    fs::write(&ci_yml, "name: ci\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&outside, repo.join(".github")).map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(".", outside.join("workflows")).map_err(|err| err.to_string())?;
+    let alias_ci = repo.join("alias_ci.txt");
+    fs::hard_link(&ci_yml, &alias_ci).map_err(|err| err.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+    assert_eq!(
+        check_path(&alias_ci, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::ForceAsk,
+        "Interactive hardlink via .github -> outside + workflows -> . must be ForceAsk"
+    );
+    assert_eq!(
+        check_path(&alias_ci, PathOp::Write, ctx, &strict).kind(),
+        DecisionKind::Deny,
+        "Strict hardlink via .github -> outside + workflows -> . must be Deny"
+    );
+    Ok(())
+}
+
+#[test]
+fn destructive_or_move_protects_parent_directory_containing_mixed_manifest() -> Result<(), String> {
+    let tmp = TempDir::new("ancestors-mixed-manifest")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("services/api")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("services/rust_svc")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("services/plain/src")).map_err(|err| err.to_string())?;
+
+    fs::write(
+        repo.join("services/api/pyproject.toml"),
+        "[project]\nname = \"api\"\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join("services/rust_svc/Cargo.toml"),
+        "[package]\nname = \"rust_svc\"\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(repo.join("services/plain/src/app.rs"), "fn main() {}\n")
+        .map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let strict = strict_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for dir in ["services/api", "services/rust_svc"] {
+        assert_eq!(
+            check_path(Path::new(dir), PathOp::DestructiveOrMove, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "Interactive DestructiveOrMove on '{dir}' containing mixed manifest must be ForceAsk"
+        );
+        assert_eq!(
+            check_path(Path::new(dir), PathOp::DestructiveOrMove, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "Strict DestructiveOrMove on '{dir}' containing mixed manifest must be Deny"
+        );
+    }
+
+    assert_eq!(
+        check_path(
+            Path::new("services/plain"),
+            PathOp::DestructiveOrMove,
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Allow,
+        "DestructiveOrMove on directory with only src/app.rs must be allowed"
+    );
     Ok(())
 }

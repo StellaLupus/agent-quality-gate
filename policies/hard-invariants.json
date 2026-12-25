@@ -4,9 +4,13 @@
   ],
   "global_home_globs": [
     ".local/bin/quality-guard",
+    ".cache/agent-quality-gate",
     ".cache/agent-quality-gate/**",
+    ".local/share/agent-quality-gate",
     ".local/share/agent-quality-gate/**",
+    ".local/state/agent-quality-gate",
     ".local/state/agent-quality-gate/**",
+    ".gemini/config",
     ".gemini/config/**",
     ".claude/settings*",
     ".claude/CLAUDE.md"

@@ -39,6 +39,10 @@ const LEVEL1_SAMPLE_PATHS: &[&str] = &[
     ".git/modules/m/config",
     ".gitattributes",
     ".gitmodules",
+    "sub/.git/config",
+    "sub/.claude/settings.json",
+    "sub/.cursor/hooks.json",
+    "sub/.codex/hooks.json",
 ];
 
 /// Supported Git forge identifiers in `.quality-gate.json`.

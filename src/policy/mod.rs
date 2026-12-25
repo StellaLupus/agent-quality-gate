@@ -171,7 +171,7 @@ impl PolicyEngine {
             )));
         }
 
-        let raw = read_config_bounded(&config_path)?;
+        let raw = read_file_utf8_bounded(&config_path, MAX_CONFIG_BYTES, ".quality-gate.json")?;
         Self::from_project_json(Some(&raw), env)
     }
 
@@ -221,26 +221,36 @@ impl PolicyEngine {
     }
 }
 
-fn read_config_bounded(config_path: &Path) -> Result<String, PolicyError> {
-    let file = File::open(config_path).map_err(|err| {
-        PolicyError::new(format!("failed to open '{}': {err}", config_path.display()))
+pub(crate) fn read_file_utf8_bounded(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, PolicyError> {
+    let file = File::open(path).map_err(|err| {
+        PolicyError::new(format!(
+            "failed to open {label} '{}' (fail-closed): {err}",
+            path.display()
+        ))
     })?;
     let mut buf = Vec::new();
-    file.take(MAX_CONFIG_BYTES + 1)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|err| {
-            PolicyError::new(format!("failed to read '{}': {err}", config_path.display()))
+            PolicyError::new(format!(
+                "failed to read {label} '{}' (fail-closed): {err}",
+                path.display()
+            ))
         })?;
-    if buf.len() as u64 > MAX_CONFIG_BYTES {
+    if buf.len() as u64 > max_bytes {
         return Err(PolicyError::new(format!(
-            ".quality-gate.json at '{}' exceeds maximum size of {MAX_CONFIG_BYTES} bytes (fail-closed)",
-            config_path.display()
+            "{label} at '{}' exceeds maximum size of {max_bytes} bytes (fail-closed)",
+            path.display()
         )));
     }
     String::from_utf8(buf).map_err(|err| {
         PolicyError::new(format!(
-            ".quality-gate.json at '{}' is not valid UTF-8 (fail-closed): {err}",
-            config_path.display()
+            "{label} at '{}' is not valid UTF-8 (fail-closed): {err}",
+            path.display()
         ))
     })
 }

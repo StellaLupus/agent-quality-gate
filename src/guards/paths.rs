@@ -4,13 +4,13 @@ mod ancestors;
 mod hardlinks;
 mod resolve;
 
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use globset::GlobSet;
 
-use crate::policy::{PolicyEngine, PolicyError, build_glob_set};
+use crate::policy::{PolicyEngine, PolicyError, build_glob_set, read_file_utf8_bounded};
 use crate::{Decision, DecisionKind};
 
 pub use resolve::{ResolvedPath, normalize_separators, resolve_path};
@@ -19,7 +19,10 @@ use ancestors::{check_destructive_ancestors, is_ancestor_of_any_pattern};
 use hardlinks::check_hardlinks;
 #[cfg(unix)]
 use resolve::resolve_path_literal;
-use resolve::{lexical_normalize, path_to_normalized_string, resolve_best_effort};
+use resolve::{
+    lexical_normalize, path_starts_with, path_to_normalized_string, paths_equal,
+    resolve_best_effort, strip_path_prefix,
+};
 
 const MAX_GITDIR_FILE_BYTES: u64 = 64 * 1024;
 
@@ -295,42 +298,237 @@ fn check_home_globs_level1(
 ) -> Result<Decision, PolicyError> {
     let embedded = engine.embedded();
     let home_set = embedded.global_home_globs_set();
+    let home_globs = &embedded.hard_invariants.global_home_globs;
+    let prefixes = extract_home_scan_prefixes(home_globs);
 
     for home in &engine.env().home_dirs {
         let home_lex = lexical_normalize(home);
         let home_canon = resolve_best_effort(home)?;
 
-        for candidate in [&resolved.lexical, &resolved.canonical] {
-            if op == PathOp::DestructiveOrMove
-                && (home_lex.starts_with(candidate) || home_canon.starts_with(candidate))
-            {
-                return Ok(Decision::deny(
-                    "destructive/move operation on user home directory is denied (Level 1)",
-                ));
-            }
-            for base in [&home_lex, &home_canon] {
-                if let Ok(rel) = candidate.strip_prefix(base) {
-                    let rel_str = path_to_normalized_string(rel);
-                    if home_set.is_match(&rel_str) {
-                        return Ok(Decision::deny(format!(
-                            "modification of Level 1 global protected path '~/{rel_str}' is denied"
-                        )));
-                    }
-                    if op == PathOp::DestructiveOrMove
-                        && is_ancestor_of_any_pattern(
-                            &rel_str,
-                            &embedded.hard_invariants.global_home_globs,
-                        )
-                    {
-                        return Ok(Decision::deny(format!(
-                            "destructive/move operation on Level 1 home ancestor '~/{rel_str}' is denied"
-                        )));
-                    }
+        let direct =
+            check_home_direct_match(resolved, op, &home_lex, &home_canon, home_set, home_globs);
+        if direct.kind() == DecisionKind::Deny {
+            return Ok(direct);
+        }
+
+        let symlinked = check_symlinked_home_prefixes(
+            resolved,
+            op,
+            &home_lex,
+            &home_canon,
+            &prefixes,
+            home_set,
+            home_globs,
+        )?;
+        if symlinked.kind() == DecisionKind::Deny {
+            return Ok(symlinked);
+        }
+    }
+    Ok(Decision::allow())
+}
+
+fn check_home_direct_match(
+    resolved: &ResolvedPath,
+    op: PathOp,
+    home_lex: &Path,
+    home_canon: &Path,
+    home_set: &GlobSet,
+    home_globs: &[String],
+) -> Decision {
+    for candidate in [&resolved.lexical, &resolved.canonical] {
+        if op == PathOp::DestructiveOrMove
+            && (path_starts_with(home_lex, candidate) || path_starts_with(home_canon, candidate))
+        {
+            return Decision::deny(
+                "destructive/move operation on user home directory is denied (Level 1)",
+            );
+        }
+        for base in [home_lex, home_canon] {
+            if let Some(rel) = strip_path_prefix(candidate, base) {
+                let rel_str = path_to_normalized_string(&rel);
+                let verdict = check_home_rel_match(&rel_str, op, home_set, home_globs);
+                if verdict.kind() == DecisionKind::Deny {
+                    return verdict;
                 }
             }
         }
     }
+    Decision::allow()
+}
+
+fn check_symlinked_home_prefixes(
+    resolved: &ResolvedPath,
+    op: PathOp,
+    home_lex: &Path,
+    home_canon: &Path,
+    prefixes: &[String],
+    home_set: &GlobSet,
+    home_globs: &[String],
+) -> Result<Decision, PolicyError> {
+    for prefix in prefixes {
+        let canon_join = home_canon.join(prefix);
+        let lex_join = home_lex.join(prefix);
+        let mut resolved_targets: Vec<PathBuf> = Vec::new();
+        for joined in [&canon_join, &lex_join] {
+            let target = resolve_best_effort(joined)?;
+            if !paths_equal(&target, &canon_join)
+                && !paths_equal(&target, &lex_join)
+                && !resolved_targets
+                    .iter()
+                    .any(|existing| paths_equal(existing, &target))
+            {
+                resolved_targets.push(target);
+            }
+        }
+        for target_prefix in &resolved_targets {
+            for candidate in [&resolved.lexical, &resolved.canonical] {
+                if op == PathOp::DestructiveOrMove && path_starts_with(target_prefix, candidate) {
+                    return Ok(Decision::deny(format!(
+                        "destructive/move operation on symlinked Level 1 home ancestor '~/{prefix}' is denied"
+                    )));
+                }
+                if let Some(rel) = strip_path_prefix(candidate, target_prefix) {
+                    let rel_str = path_to_normalized_string(&rel);
+                    let virtual_rel = if rel_str.is_empty() {
+                        prefix.clone()
+                    } else {
+                        format!("{prefix}/{rel_str}")
+                    };
+                    let verdict = check_home_rel_match(&virtual_rel, op, home_set, home_globs);
+                    if verdict.kind() == DecisionKind::Deny {
+                        return Ok(verdict);
+                    }
+                }
+            }
+        }
+        let dir_verdict = check_symlinked_home_dir_entries(
+            resolved,
+            op,
+            &canon_join,
+            prefix,
+            home_set,
+            home_globs,
+        )?;
+        if dir_verdict.kind() == DecisionKind::Deny {
+            return Ok(dir_verdict);
+        }
+    }
     Ok(Decision::allow())
+}
+
+fn check_symlinked_home_dir_entries(
+    resolved: &ResolvedPath,
+    op: PathOp,
+    dir: &Path,
+    prefix: &str,
+    home_set: &GlobSet,
+    home_globs: &[String],
+) -> Result<Decision, PolicyError> {
+    let meta = match fs::metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Decision::allow()),
+        Err(err) => {
+            return Err(PolicyError::new(format!(
+                "failed to inspect home directory '{}' (fail-closed): {err}",
+                dir.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(Decision::allow());
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Decision::allow()),
+        Err(err) => {
+            return Err(PolicyError::new(format!(
+                "failed to read home directory '{}' (fail-closed): {err}",
+                dir.display()
+            )));
+        }
+    };
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            PolicyError::new(format!(
+                "failed to iterate home directory '{}' (fail-closed): {err}",
+                dir.display()
+            ))
+        })?;
+        let entry_path = entry.path();
+        let entry_meta = match fs::symlink_metadata(&entry_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(PolicyError::new(format!(
+                    "failed to stat home entry '{}' (fail-closed): {err}",
+                    entry_path.display()
+                )));
+            }
+        };
+        if !entry_meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = path_to_normalized_string(Path::new(&entry.file_name()));
+        let virtual_rel = format!("{prefix}/{name}");
+        let is_protected = home_set.is_match(&virtual_rel)
+            || (op == PathOp::DestructiveOrMove
+                && is_ancestor_of_any_pattern(&virtual_rel, home_globs));
+        if !is_protected {
+            continue;
+        }
+        let target = resolve_best_effort(&entry_path)?;
+        for candidate in [&resolved.lexical, &resolved.canonical] {
+            if paths_equal(candidate, &target)
+                || path_starts_with(candidate, &target)
+                || (op == PathOp::DestructiveOrMove && path_starts_with(&target, candidate))
+            {
+                return Ok(Decision::deny(format!(
+                    "modification of symlinked Level 1 global protected path '~/{virtual_rel}' is denied"
+                )));
+            }
+        }
+    }
+    Ok(Decision::allow())
+}
+
+fn check_home_rel_match(
+    rel_str: &str,
+    op: PathOp,
+    home_set: &GlobSet,
+    home_globs: &[String],
+) -> Decision {
+    if home_set.is_match(rel_str) {
+        return Decision::deny(format!(
+            "modification of Level 1 global protected path '~/{rel_str}' is denied"
+        ));
+    }
+    if op == PathOp::DestructiveOrMove && is_ancestor_of_any_pattern(rel_str, home_globs) {
+        return Decision::deny(format!(
+            "destructive/move operation on Level 1 home ancestor '~/{rel_str}' is denied"
+        ));
+    }
+    Decision::allow()
+}
+
+pub(super) fn extract_home_scan_prefixes(globs: &[String]) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    for raw in globs {
+        let norm = normalize_separators(raw);
+        let mut static_parts = Vec::new();
+        for seg in norm.split('/') {
+            if seg.is_empty() || seg.contains(['*', '?', '[', '{']) {
+                break;
+            }
+            static_parts.push(seg);
+        }
+        if !static_parts.is_empty() {
+            let joined = static_parts.join("/");
+            if !prefixes.contains(&joined) {
+                prefixes.push(joined);
+            }
+        }
+    }
+    prefixes
 }
 
 fn check_source_roots_level1(
@@ -340,13 +538,13 @@ fn check_source_roots_level1(
 ) -> Decision {
     for root in foreign_source_roots {
         for candidate in [&resolved.lexical, &resolved.canonical] {
-            if candidate.starts_with(root) {
+            if path_starts_with(candidate, root) {
                 return Decision::deny(format!(
                     "modification of agent-quality-gate source root '{}' from foreign workspace is denied (Level 1)",
                     root.display()
                 ));
             }
-            if op == PathOp::DestructiveOrMove && root.starts_with(candidate) {
+            if op == PathOp::DestructiveOrMove && path_starts_with(root, candidate) {
                 return Decision::deny(format!(
                     "destructive/move operation on ancestor of agent-quality-gate source root '{}' is denied (Level 1)",
                     root.display()
@@ -360,13 +558,13 @@ fn check_source_roots_level1(
 fn check_git_dirs_level1(resolved: &ResolvedPath, op: PathOp, git_dirs: &[PathBuf]) -> Decision {
     for git_dir in git_dirs {
         for candidate in [&resolved.lexical, &resolved.canonical] {
-            if candidate.starts_with(git_dir) {
+            if path_starts_with(candidate, git_dir) {
                 return Decision::deny(format!(
                     "modification of git metadata directory '{}' is denied (Level 1)",
                     git_dir.display()
                 ));
             }
-            if op == PathOp::DestructiveOrMove && git_dir.starts_with(candidate) {
+            if op == PathOp::DestructiveOrMove && path_starts_with(git_dir, candidate) {
                 return Decision::deny(format!(
                     "destructive/move operation on ancestor of git metadata directory '{}' is denied (Level 1)",
                     git_dir.display()
@@ -379,30 +577,27 @@ fn check_git_dirs_level1(resolved: &ResolvedPath, op: PathOp, git_dirs: &[PathBu
 
 fn check_project_level1(resolved: &ResolvedPath, engine: &PolicyEngine) -> Decision {
     let self_set = engine.embedded().project_self_protection_set();
-    for rel in [
-        resolved.repo_rel_lexical.as_deref(),
-        resolved.repo_rel_canonical.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if self_set.is_match(rel) {
-            return Decision::deny(format!(
-                "modification of Level 1 self-protected project path '{rel}' is denied"
-            ));
-        }
-    }
-
-    // Also match outside-repo absolute paths against project self-protection globs
-    // (e.g. targeting another repository's `.git/hooks/*` or `.quality-gate.json`).
-    for candidate in [&resolved.lexical, &resolved.canonical] {
-        let norm = path_to_normalized_string(candidate);
-        let trimmed = norm.trim_start_matches('/');
-        if !trimmed.is_empty() && self_set.is_match(trimmed) {
-            return Decision::deny(format!(
-                "modification of Level 1 self-protected path '{}' is denied",
-                candidate.display()
-            ));
+    for (candidate, rel_opt) in [
+        (&resolved.lexical, resolved.repo_rel_lexical.as_deref()),
+        (&resolved.canonical, resolved.repo_rel_canonical.as_deref()),
+    ] {
+        if let Some(rel) = rel_opt {
+            if self_set.is_match(rel) {
+                return Decision::deny(format!(
+                    "modification of Level 1 self-protected project path '{rel}' is denied"
+                ));
+            }
+        } else {
+            // Also match outside-repo absolute paths against project self-protection globs
+            // (e.g. targeting another repository's `.git/hooks/*` or `.quality-gate.json`).
+            let norm = path_to_normalized_string(candidate);
+            let trimmed = norm.trim_start_matches('/');
+            if !trimmed.is_empty() && self_set.is_match(trimmed) {
+                return Decision::deny(format!(
+                    "modification of Level 1 self-protected path '{}' is denied",
+                    candidate.display()
+                ));
+            }
         }
     }
     Decision::allow()
@@ -463,12 +658,12 @@ fn collect_foreign_source_roots(
         let root_lex = lexical_normalize(&root);
         let root_canon = resolve_best_effort(&root)?;
 
-        let repo_inside = repo_lex.starts_with(&root_lex)
-            || repo_canon.starts_with(&root_canon)
-            || repo_canon.starts_with(&root_lex);
-        let cwd_inside = cwd_lex.starts_with(&root_lex)
-            || cwd_canon.starts_with(&root_canon)
-            || cwd_canon.starts_with(&root_lex);
+        let repo_inside = path_starts_with(&repo_lex, &root_lex)
+            || path_starts_with(&repo_canon, &root_canon)
+            || path_starts_with(&repo_canon, &root_lex);
+        let cwd_inside = path_starts_with(&cwd_lex, &root_lex)
+            || path_starts_with(&cwd_canon, &root_canon)
+            || path_starts_with(&cwd_canon, &root_lex);
 
         if !(repo_inside && cwd_inside) {
             push_unique(&mut foreign, root_lex);
@@ -504,19 +699,7 @@ fn discover_git_dirs(repo_root: &Path) -> Result<Vec<PathBuf>, PolicyError> {
 
     let mut dirs = Vec::new();
     if meta.file_type().is_file() {
-        let content = read_small_text(&dot_git)?;
-        let Some(raw_gitdir) = parse_gitdir_pointer(&content) else {
-            return Err(PolicyError::new(format!(
-                "malformed .git file '{}': missing 'gitdir:' pointer (fail-closed)",
-                dot_git.display()
-            )));
-        };
-        let anchored = anchor_relative(repo_root, Path::new(raw_gitdir));
-        let lex = lexical_normalize(&anchored);
-        let canon = resolve_best_effort(&anchored)?;
-        push_unique(&mut dirs, lex);
-        push_unique(&mut dirs, canon.clone());
-        collect_commondir(&canon, &mut dirs)?;
+        collect_gitfile_dirs(&dot_git, repo_root, is_symlink, &mut dirs)?;
     } else if meta.file_type().is_dir() {
         let canon = resolve_best_effort(&dot_git)?;
         if is_symlink {
@@ -531,8 +714,48 @@ fn discover_git_dirs(repo_root: &Path) -> Result<Vec<PathBuf>, PolicyError> {
             push_unique(&mut dirs, canon.clone());
         }
         collect_commondir(&canon, &mut dirs)?;
+    } else {
+        return Err(PolicyError::new(format!(
+            "unexpected non-file/non-directory .git entry '{}' (fail-closed)",
+            dot_git.display()
+        )));
     }
     Ok(dirs)
+}
+
+fn collect_gitfile_dirs(
+    dot_git: &Path,
+    repo_root: &Path,
+    is_symlink: bool,
+    dirs: &mut Vec<PathBuf>,
+) -> Result<(), PolicyError> {
+    let content = read_file_utf8_bounded(dot_git, MAX_GITDIR_FILE_BYTES, "git metadata pointer")?;
+    let Some(raw_gitdir) = parse_gitdir_pointer(&content) else {
+        return Err(PolicyError::new(format!(
+            "malformed .git file '{}': missing 'gitdir:' pointer (fail-closed)",
+            dot_git.display()
+        )));
+    };
+    let raw_path = Path::new(raw_gitdir);
+    let anchored = anchor_relative(repo_root, raw_path);
+    let lex = lexical_normalize(&anchored);
+    let canon = resolve_best_effort(&anchored)?;
+    push_unique(dirs, lex);
+    push_unique(dirs, canon.clone());
+    collect_commondir(&canon, dirs)?;
+
+    if is_symlink && !raw_path.is_absolute() {
+        let resolved_link = resolve_best_effort(dot_git)?;
+        if let Some(link_parent) = resolved_link.parent() {
+            let alt_anchored = link_parent.join(raw_path);
+            let alt_lex = lexical_normalize(&alt_anchored);
+            let alt_canon = resolve_best_effort(&alt_anchored)?;
+            push_unique(dirs, alt_lex);
+            push_unique(dirs, alt_canon.clone());
+            collect_commondir(&alt_canon, dirs)?;
+        }
+    }
+    Ok(())
 }
 
 fn collect_commondir(gitdir: &Path, out: &mut Vec<PathBuf>) -> Result<(), PolicyError> {
@@ -563,7 +786,7 @@ fn collect_commondir(gitdir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Policy
             commondir_file.display()
         )));
     }
-    let content = read_small_text(&commondir_file)?;
+    let content = read_file_utf8_bounded(&commondir_file, MAX_GITDIR_FILE_BYTES, "git commondir")?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return Err(PolicyError::new(format!(
@@ -585,36 +808,6 @@ fn parse_gitdir_pointer(content: &str) -> Option<&str> {
     if rest.is_empty() { None } else { Some(rest) }
 }
 
-fn read_small_text(path: &Path) -> Result<String, PolicyError> {
-    let file = File::open(path).map_err(|err| {
-        PolicyError::new(format!(
-            "failed to open '{}' (fail-closed): {err}",
-            path.display()
-        ))
-    })?;
-    let mut buf = Vec::new();
-    file.take(MAX_GITDIR_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|err| {
-            PolicyError::new(format!(
-                "failed to read '{}' (fail-closed): {err}",
-                path.display()
-            ))
-        })?;
-    if buf.len() as u64 > MAX_GITDIR_FILE_BYTES {
-        return Err(PolicyError::new(format!(
-            "git metadata pointer '{}' exceeds size limit (fail-closed)",
-            path.display()
-        )));
-    }
-    String::from_utf8(buf).map_err(|err| {
-        PolicyError::new(format!(
-            "git metadata pointer '{}' is not valid UTF-8 (fail-closed): {err}",
-            path.display()
-        ))
-    })
-}
-
 fn anchor_relative(base: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
@@ -626,10 +819,10 @@ fn anchor_relative(base: &Path, path: &Path) -> PathBuf {
 fn matches_path_or_ancestor(resolved: &ResolvedPath, op: PathOp, targets: &[&Path]) -> bool {
     for candidate in [&resolved.lexical, &resolved.canonical] {
         for target in targets {
-            if candidate == target {
+            if paths_equal(candidate, target) {
                 return true;
             }
-            if op == PathOp::DestructiveOrMove && target.starts_with(candidate) {
+            if op == PathOp::DestructiveOrMove && path_starts_with(target, candidate) {
                 return true;
             }
         }

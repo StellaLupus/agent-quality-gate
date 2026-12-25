@@ -11,9 +11,10 @@ use crate::policy::{PolicyEngine, PolicyError};
 use crate::{Decision, DecisionKind};
 
 use super::resolve::{
-    lexical_normalize, normalize_separators, path_to_normalized_string, resolve_best_effort,
+    lexical_normalize, normalize_separators, path_starts_with, path_to_normalized_string,
+    resolve_best_effort,
 };
-use super::{ResolvedPath, strictest};
+use super::{ResolvedPath, classify_mixed_manifest, strictest};
 
 /// Evaluates whether a `DestructiveOrMove` operation on `resolved` affects any
 /// protected descendant statically (by pattern prefixes) or dynamically (on disk).
@@ -31,7 +32,7 @@ pub(super) fn check_destructive_ancestors(
     let repo_canon = resolve_best_effort(repo_root)?;
 
     for candidate in [&resolved.lexical, &resolved.canonical] {
-        if repo_lex.starts_with(candidate) || repo_canon.starts_with(candidate) {
+        if path_starts_with(&repo_lex, candidate) || path_starts_with(&repo_canon, candidate) {
             return Ok(Decision::deny(
                 "destructive/move operation on repository root or its ancestor is denied (Level 1)",
             ));
@@ -126,29 +127,78 @@ fn check_static_repo_ancestors(rel_dir: &str, engine: &PolicyEngine) -> Decision
     Decision::allow()
 }
 
+/// Computes a canonical signature of all active prefix-match states for `rel_dir`
+/// across `project_globs`, and (when Level 2 is active) `protected_globs` and `extra_globs`.
+#[cfg(unix)]
+#[must_use]
+pub(super) fn dir_protection_signature(
+    rel_dir: &str,
+    engine: &PolicyEngine,
+) -> Vec<(u8, usize, usize)> {
+    let normalized = normalize_separators(rel_dir);
+    let dir_segs: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+
+    let mut sig = Vec::new();
+    let embedded = engine.embedded();
+    append_pattern_states(
+        &dir_segs,
+        &embedded.hard_invariants.project_globs,
+        0,
+        &mut sig,
+    );
+    if engine.is_level2_active() {
+        append_pattern_states(&dir_segs, &embedded.protected_globs.globs, 1, &mut sig);
+        if let Some(project) = engine.project() {
+            append_pattern_states(&dir_segs, &project.protect.extra_globs, 2, &mut sig);
+        }
+    }
+    sig
+}
+
+#[cfg(unix)]
+fn append_pattern_states(
+    dir_segs: &[&str],
+    patterns: &[String],
+    tier: u8,
+    out: &mut Vec<(u8, usize, usize)>,
+) {
+    for (pat_idx, pat) in patterns.iter().enumerate() {
+        for state in pattern_prefix_states(dir_segs, pat) {
+            out.push((tier, pat_idx, state));
+        }
+    }
+}
+
 fn pattern_has_ancestor(dir_segs: &[&str], raw_pattern: &str) -> bool {
+    !pattern_prefix_states(dir_segs, raw_pattern).is_empty()
+}
+
+fn pattern_prefix_states(dir_segs: &[&str], raw_pattern: &str) -> Vec<usize> {
     let normalized = normalize_separators(raw_pattern);
     if let Some(tail) = normalized.strip_prefix("**/") {
         let pat_segs: Vec<&str> = tail.split('/').filter(|s| !s.is_empty()).collect();
         if pat_segs.len() < 2 {
-            return false;
+            return Vec::new();
         }
+        let mut states = Vec::new();
         for start in 0..dir_segs.len() {
-            if is_strict_prefix_match(&dir_segs[start..], &pat_segs) {
-                return true;
+            for state in strict_prefix_states(&dir_segs[start..], &pat_segs) {
+                if !states.contains(&state) {
+                    states.push(state);
+                }
             }
         }
-        false
+        states.sort_unstable();
+        states
     } else {
         let pat_segs: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-        is_strict_prefix_match(dir_segs, &pat_segs)
+        strict_prefix_states(dir_segs, &pat_segs)
     }
 }
 
-/// Returns `true` iff `dir_segs` can match a strict prefix of `pat_segs`
-/// (leaving at least one segment still matchable in `pat_segs`), supporting `**`
-/// at any position in `pat_segs`.
-fn is_strict_prefix_match(dir_segs: &[&str], pat_segs: &[&str]) -> bool {
+/// Returns all strict-prefix NFA positions `j in 0..pat_segs.len()` reachable after
+/// consuming `dir_segs`, supporting `**` at any position in `pat_segs`.
+fn strict_prefix_states(dir_segs: &[&str], pat_segs: &[&str]) -> Vec<usize> {
     let n = dir_segs.len();
     let m = pat_segs.len();
     let mut reachable = vec![vec![false; m + 1]; n + 1];
@@ -170,7 +220,7 @@ fn is_strict_prefix_match(dir_segs: &[&str], pat_segs: &[&str]) -> bool {
         }
     }
 
-    (0..m).any(|j| reachable[n][j])
+    (0..m).filter(|&j| reachable[n][j]).collect()
 }
 
 fn segment_matches(segment: &str, pattern: &str) -> bool {
@@ -207,12 +257,12 @@ fn scan_existing_directory_descendants(
         return Decision::allow();
     }
 
-    walk_dir_for_protected(dir_path, Some(base_rel), extra_globs, engine)
+    walk_dir_for_protected(dir_path, base_rel, extra_globs, engine)
 }
 
 fn walk_dir_for_protected(
     dir_path: &Path,
-    rel_prefix: Option<&str>,
+    rel_prefix: &str,
     extra_globs: Option<&GlobSet>,
     engine: &PolicyEngine,
 ) -> Decision {
@@ -239,13 +289,13 @@ fn walk_dir_for_protected(
         };
         let child_path = entry.path();
         let child_name = path_to_normalized_string(Path::new(&entry.file_name()));
-        let child_rel = match rel_prefix {
-            Some(prefix) if !prefix.is_empty() => Some(format!("{prefix}/{child_name}")),
-            Some(_) => Some(child_name),
-            None => None,
+        let child_rel = if rel_prefix.is_empty() {
+            child_name
+        } else {
+            format!("{rel_prefix}/{child_name}")
         };
 
-        let child_verdict = classify_descendant(child_rel.as_deref(), extra_globs, engine);
+        let child_verdict = classify_descendant(&child_rel, extra_globs, engine);
         verdict = strictest(verdict, child_verdict);
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
@@ -261,8 +311,7 @@ fn walk_dir_for_protected(
             }
         };
         if child_meta.file_type().is_dir() {
-            let sub =
-                walk_dir_for_protected(&child_path, child_rel.as_deref(), extra_globs, engine);
+            let sub = walk_dir_for_protected(&child_path, &child_rel, extra_globs, engine);
             verdict = strictest(verdict, sub);
             if verdict.kind() == DecisionKind::Deny {
                 return verdict;
@@ -273,13 +322,10 @@ fn walk_dir_for_protected(
 }
 
 fn classify_descendant(
-    rel: Option<&str>,
+    rel_path: &str,
     extra_globs: Option<&GlobSet>,
     engine: &PolicyEngine,
 ) -> Decision {
-    let Some(rel_path) = rel else {
-        return Decision::allow();
-    };
     let embedded = engine.embedded();
     if embedded.project_self_protection_set().is_match(rel_path) {
         return Decision::deny(format!(
@@ -294,6 +340,11 @@ fn classify_descendant(
     {
         return engine.level2_decision(format!(
             "directory contains Level 2 protected file '{rel_path}'"
+        ));
+    }
+    if classify_mixed_manifest(rel_path).is_some() {
+        return engine.level2_decision(format!(
+            "directory contains protected mixed manifest '{rel_path}'"
         ));
     }
     Decision::allow()
