@@ -158,18 +158,18 @@ fn detect_client_hint(args: &[OsString]) -> Option<Client> {
             continue;
         }
         if arg == "--client" {
-            if let Some(text) = args.get(idx + 1).and_then(|item| item.to_str()) {
-                if !record_client_hint(&mut found, text) {
-                    return None;
-                }
+            if let Some(text) = args.get(idx + 1).and_then(|item| item.to_str())
+                && !record_client_hint(&mut found, text)
+            {
+                return None;
             }
             idx += 2;
             continue;
         }
-        if let Some(text) = arg.strip_prefix("--client=") {
-            if !record_client_hint(&mut found, text) {
-                return None;
-            }
+        if let Some(text) = arg.strip_prefix("--client=")
+            && !record_client_hint(&mut found, text)
+        {
+            return None;
         }
         idx += 1;
     }

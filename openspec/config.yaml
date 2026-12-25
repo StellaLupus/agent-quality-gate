@@ -7,7 +7,7 @@ context: |
   Keep OpenSpec structural headings (## Purpose, ## ADDED/MODIFIED/REMOVED/RENAMED Requirements, ### Requirement:, #### Scenario:, WHEN/THEN), RFC 2119 keywords (SHALL/MUST), and code/CLI/config identifiers in English.
 
   Repository architecture and roadmap reference: design.md.
-  - Product: quality-guard — single static offline Rust binary (edition 2024, MSRV 1.85, pure Rust without C/FFI in v0.1) enforcing a 5-layer defense-in-depth quality and anti-tamper gate across AI agents and CI.
+  - Product: quality-guard — single static offline Rust binary (edition 2024, MSRV 1.98, pure Rust without C/FFI in v0.1) enforcing a 5-layer defense-in-depth quality and anti-tamper gate across AI agents and CI.
   - Target clients: Antigravity (agy), Claude Code (claude), OpenCode (opencode), llm-loop in v0.1; Cursor and Codex CLI in v0.3.
   - Target forges: GitHub, Forgejo, GitVerse.
   - Hard Invariants (Layer 1, embedded via include_str!) can never be disabled or relaxed by .quality-gate.json; onboarding is Strict by Default.
@@ -28,7 +28,7 @@ rules:
     - "Фиксируй внешние наблюдаемые контракты (exit-коды, stdout/stderr, JSON-протокол, оффлайн-гарантии), а не внутренние имена функций, структур или крейтов."
   design:
     - "Описывай fail-closed обработку ошибок, перехват паник и деградацию Decision (Allow/Ask/ForceAsk/Deny) по возможностям каждого затронутого клиента."
-    - "Подтверждай оффлайн-выполнение хуков и для каждой новой зависимости проверяй совместимость с Rust edition 2024, MSRV 1.85, pure Rust (v0.1) и статической musl-сборкой."
+    - "Подтверждай оффлайн-выполнение хуков и для каждой новой зависимости проверяй совместимость с Rust edition 2024, MSRV 1.98, pure Rust (v0.1) и статической musl-сборкой."
     - "В разделе Risks / Trade-offs перечисляй конкретные векторы обхода и способы их закрытия в формате [Risk] -> Mitigation."
   tasks:
     - "Строгий TDD: начинай реализацию поведения или защиты с падающего теста на конкретный вектор обхода/контракт, затем минимальная реализация."
