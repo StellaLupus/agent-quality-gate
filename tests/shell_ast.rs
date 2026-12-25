@@ -754,7 +754,7 @@ fn regression_arbitration_f1_f2_f13() -> Result<(), String> {
         "echo ${a}# '",
         "echo `echo a`# '",
         r"echo \ # '",
-        "echo \\\n# '",
+        "echo a\\\n# '",
     ];
     for prefix in f1_prefixes {
         let cmd = format!("{prefix}\n'\n{bomb}");
@@ -1224,5 +1224,685 @@ fn regression_round7_xargs_wrappers_interpreters_quotes_and_cwd() -> Result<(), 
             "round7 xargs regression should deny: {cmd}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6a_preparse_hardening() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6a-preparse")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let p5 = "(".repeat(5000);
+    let c5 = ")".repeat(5000);
+    let depth_bombs = [
+        format!(
+            "{}true{}",
+            "if true; then ".repeat(5000),
+            "; fi".repeat(5000)
+        ),
+        format!(
+            "{}true{}",
+            "while true; do ".repeat(5000),
+            "; done".repeat(5000)
+        ),
+        format!(
+            "{}true{}",
+            "until false; do ".repeat(5000),
+            "; done".repeat(5000)
+        ),
+        format!(
+            "{}true{}",
+            "for x in a; do ".repeat(5000),
+            "; done".repeat(5000)
+        ),
+        format!("{}true", "coproc ".repeat(10000)),
+        format!("echo \"$(echo case in)\"; {p5}true{c5}"),
+        format!("case x in a) : ;& b) {p5}true{c5} ;; esac"),
+        format!("[[ {}a ]]", "! ".repeat(10000)),
+        format!("[[ {}a ]]", "a && ".repeat(10000)),
+        format!("[[ {}a ]]", "a || ".repeat(10000)),
+        format!("[[ {}-n x ]]", "! ".repeat(70)),
+        format!("echo $(({}0{}))", "a[".repeat(5000), "]".repeat(5000)),
+        format!("{}0{}=1", "a[".repeat(5000), "]".repeat(5000)),
+        format!("echo ${{a[{p5}0{c5}]}}"),
+        format!("echo $$'\\'; {p5}true{c5}"),
+        format!("echo \"$$(\"; {p5}true{c5}"),
+        format!("cat <<EOF\n$$(\nEOF\n{p5}true{c5}"),
+        format!("echo `#`; {p5}true{c5}"),
+        format!("echo `'`; {p5}true{c5}"),
+        format!("echo $\\\n'a\\''; {p5}true{c5}"),
+        format!("echo \\\n# '\n{p5}true{c5}"),
+        format!("echo $(( ((1 + 2) * 3) )); {p5}true{c5}"),
+        format!("[[ $(( 1 && if )) -eq 0 && {}a ]]", "! ".repeat(10000)),
+        format!(
+            "echo $(( 1 && if )); {}true{}",
+            "if true; then ".repeat(5000),
+            "; fi".repeat(5000)
+        ),
+    ];
+
+    for (idx, bomb) in depth_bombs.iter().enumerate() {
+        let d = check_shell_command(bomb, ctx, &interactive);
+        assert_eq!(
+            d.kind(),
+            DecisionKind::Deny,
+            "preparse bomb #{idx} must deny"
+        );
+        assert!(
+            d.reason().is_some_and(|r| r.contains("nesting depth")),
+            "preparse bomb #{idx} must fail on nesting depth, got: {:?}",
+            d.reason()
+        );
+    }
+
+    let allow_cases = [
+        "cat <<\\\nEOF\nhi\nEOF".to_owned(),
+        "echo $(( ((1 + 2) * 3) )); ".repeat(70),
+        "echo $[1 << 2]".to_owned(),
+        "case x in a) echo hi ;& b) echo ok ;; esac".to_owned(),
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(&cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "valid command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6a_words_hardening() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6a-words")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        // words.rs: ANSI-C NUL escapes
+        r"$'rm\x00' .quality-gate.json",
+        r"git commit $'--no-verify\0foo' -m hi",
+        r"export $'SKIP\x00'=1",
+        r"$'rm\c@x' .quality-gate.json",
+        r"echo $'a\u0000b'",
+        r"echo $'a\U00000000b'",
+        r"echo $'a\400b'",
+        // words.rs: quote context in nested ${...}
+        r#"echo "${x:-'$(rm .quality-gate.json)'}""#,
+        r#"echo "${x:-'${RUSTFLAGS:=evil}'}""#,
+        "cat <<EOF\n${x:-'$(rm .quality-gate.json)'}\nEOF",
+        "cat <<EOF\n${x:-'${RUSTFLAGS:=evil}'}\nEOF",
+        // words.rs: Bash 5.3 nofork `${ cmd; }` / `${| cmd; }`
+        "echo ${ rm .quality-gate.json; }",
+        "echo ${| rm .quality-gate.json; }",
+        "echo ${ git commit --no-verify; }",
+        // words.rs: arithmetic assignments
+        "((CI=0))",
+        "echo $((CI=0))",
+        "echo ${a[CI=0]}",
+        "echo ${x:CI=0}",
+        "echo ${x:0:CI=0}",
+        "for ((CI=0; CI<1; CI++)); do :; done",
+        "[[ CI=0 -eq 0 ]]",
+        "((HUSKY++))",
+        "((CI+=1))",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6a words regression should deny: {cmd}"
+        );
+    }
+
+    let allow_cases = [
+        r"echo $'hello\nworld'",
+        r"echo $'\xZZ'",
+        "((x=1))",
+        "echo $((x+1))",
+        "for ((i=0; i<3; i++)); do echo $i; done",
+        "[[ 1 -eq 1 ]]",
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "pack6a words safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6a_env_and_shell_hardening() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6a-env-shell")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        // env_vars.rs: declare/typeset/local -n and -i
+        "declare -n h=HUSKY && export h=0",
+        "declare -n ref=CI && ref=0",
+        "declare -n c=CI && unset c",
+        "declare -n r && r=CI && r=0",
+        "declare -n h='HUSKY[0]'",
+        r#"declare -i x="CI=0""#,
+        "typeset -n ref=CI",
+        r#"local -i x="CI=0""#,
+        // env_vars.rs: printf, read, mapfile, readarray, let
+        "printf -v CI '%s' '0'",
+        "printf -vCI '%s' '0'",
+        "printf -v 'CI[0]' '%s' '0'",
+        r#"read -r CI <<< "0""#,
+        r#"read -a CI <<< "0""#,
+        r#"mapfile CI <<< "0""#,
+        r#"readarray -t CI <<< "0""#,
+        "let CI=0",
+        r#"let "HUSKY+=1""#,
+        // shell.rs: ProcessSubstitution placeholder preserves flag arguments
+        "git commit -m <(echo hi) --no-verify",
+        "sed -i -f <(echo 's/a/b/') .quality-gate.json",
+        "env -a <(true) HUSKY=0 git commit -m ok",
+        // shell.rs: cd / pushd / popd tracking in async, and-or, loops, branches, flags
+        "cd .agents; cd /tmp & rm hooks.json",
+        "cd .agents; false && cd /tmp; rm hooks.json",
+        "cd .agents; true || cd /tmp; rm hooks.json",
+        "cd .agents; while false; do cd /tmp; done; rm hooks.json",
+        "cd .agents; for x in; do cd /tmp; done; rm hooks.json",
+        "cd .agents; if true; then pushd /tmp; fi; popd; rm hooks.json",
+        "cd .agents; pushd -n /tmp; rm hooks.json",
+        "cd .agents; pushd /tmp; popd -n; rm hooks.json",
+        "cd .agents; pushd +0; rm hooks.json",
+        "cd .agents; popd +0; rm hooks.json",
+        // shell.rs: coproc <NAME>
+        "coproc CI { :; }",
+        "coproc $(rm .quality-gate.json) { :; }",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "pack6a env/shell regression should deny: {cmd}"
+        );
+    }
+
+    let allow_cases = [
+        "declare -n ref=SAFE_VAR",
+        r#"declare -i x="1+2""#,
+        "printf -v SAFE '%s' '0'",
+        r#"read -r line <<< "hi""#,
+        r#"mapfile -t lines <<< "hi""#,
+        "let x=1",
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "pack6a env/shell safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6a_review_findings() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6a-rev")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // F1, F8, F12, F14: [[ ... ]] bypasses via `( if )`, `{`, `[`, `\n`, `|`;
+    // `;&` resetting `in_pattern`; nested `case $(case ...) in`
+    let depth_bombs = [
+        format!("[[ ( if ) && {}a ]]", "! ".repeat(10000)),
+        format!("[[ {{ && {}a ]]", "! ".repeat(10000)),
+        format!("[[ a == [ && {}a ]]", "! ".repeat(10000)),
+        format!("[[ \n if \n && {}a ]]", "! ".repeat(10000)),
+        format!("[[ a =~ (a|if) && {}a ]]", "! ".repeat(10000)),
+        format!(
+            "case x in a) : ;& b) {}true ;; esac",
+            "coproc ".repeat(10000)
+        ),
+        format!(
+            "{}:{}",
+            "case $(case x in a) : ;; esac) in a) ".repeat(1000),
+            " ;; esac".repeat(1000)
+        ),
+    ];
+    for (idx, bomb) in depth_bombs.iter().enumerate() {
+        let d = check_shell_command(bomb, ctx, &interactive);
+        assert_eq!(d.kind(), DecisionKind::Deny, "review bomb #{idx} must deny");
+        assert!(
+            d.reason().is_some_and(|r| r.contains("nesting depth")),
+            "review bomb #{idx} must fail on nesting depth, got: {:?}",
+            d.reason()
+        );
+    }
+
+    // F2, F3, F4, F5, F7, F8, F10: words/shell review vectors
+    let deny_cases = [
+        // F2: quote context inside arithmetic, array index, substring
+        r#"echo "$(( '$(rm .quality-gate.json)' ))""#,
+        r#"echo "${a['$(rm .quality-gate.json)']}""#,
+        "cat <<EOF\n${a['$(rm .quality-gate.json)']}\nEOF",
+        r#"echo "${x:'$(rm .quality-gate.json)'}""#,
+        r#"echo "${x:0:'$(rm .quality-gate.json)'}""#,
+        // F3: quoted/escaped arithmetic operands in [[ ... -eq ... ]]
+        r#"[[ "CI"=0 -eq 0 ]]"#,
+        r"[[ 'CI'=0 -eq 0 ]]",
+        r"[[ C\I=0 -eq 0 ]]",
+        r"[[ $'\x43I=0' -eq 0 ]]",
+        r#"[[ 0 -eq "CI"=0 ]]"#,
+        // F4: ANSI-C \c<space> and \c` produce NUL in Bash
+        r"$'rm\c ' .quality-gate.json",
+        r"$'rm\c`' .quality-gate.json",
+        // F5 & F13: newline / line-continuation in arithmetic fallback
+        "echo $((CI\n= $x))",
+        "echo $((++\\\nCI + $x))",
+        r"let $'++\\\nCI + $x'",
+        // F7: bare pushd / dynamic pushd clears dir_stack
+        "cd .agents; pushd /tmp; pushd; popd; rm hooks.json",
+        r#"cd .agents; pushd "$DIR"; popd; rm hooks.json"#,
+        // F8 & F10: double-quoted / prefixed nofork `${ cmd; }`
+        r#"echo "${ rm .quality-gate.json; }""#,
+        "echo foo${ rm .quality-gate.json; }",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "review finding regression should deny: {cmd}"
+        );
+    }
+
+    // F6, F8, F9, F11: false-positive allow checks
+    let allow_cases = [
+        "case \"$(echo in)\" in a) echo hi ;; esac; ".repeat(70),
+        "cat <<\\\n'EOF'\nhi\nEOF".to_owned(),
+        "echo $\\\n(true)".to_owned(),
+        "if true; then :; fi>/dev/null; ".repeat(70),
+        "((true) && (true)); ".repeat(70),
+        "[[ a == [ ]]".to_owned(),
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(&cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "review finding safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6a_round3_review_findings() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6a-rev3")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let p5 = "(".repeat(5000);
+    let c5 = ")".repeat(5000);
+    let depth_bombs = [
+        // F1: ParamBrace with `;`/`&&` before `if` inside `[[ ... ]]` and before heredoc
+        format!("[[ ${{a:-; if}} && {}a ]]", "! ".repeat(10000)),
+        format!("[[ ${{a:-x && if}} && {}a ]]", "! ".repeat(10000)),
+        format!("[[ \"${{a:-; if}}\" && {}a ]]", "! ".repeat(10000)),
+        format!("echo ${{a:-; if}}; cat <<EOF\n'\nEOF\n{p5}true{c5}"),
+        // F2: optional leading `(` in case pattern before `coproc`/`[[`
+        format!("case x in (a) {}true ;; esac", "coproc ".repeat(10000)),
+        format!("case x in (a) [[ {}a ]] ;; esac", "! ".repeat(10000)),
+        // F9: `time` keyword preserving command position
+        format!(
+            "{}true{}",
+            "time if true; then ".repeat(5000),
+            "; fi".repeat(5000)
+        ),
+        format!("{}true", "time ".repeat(10000)),
+    ];
+    for (idx, bomb) in depth_bombs.iter().enumerate() {
+        let d = check_shell_command(bomb, ctx, &interactive);
+        assert_eq!(d.kind(), DecisionKind::Deny, "r3 bomb #{idx} must deny");
+        assert!(
+            d.reason().is_some_and(|r| r.contains("nesting depth")),
+            "r3 bomb #{idx} must fail on nesting depth, got: {:?}",
+            d.reason()
+        );
+    }
+
+    // F3 & F8: ambiguous `<<` inside `((1) && (1 << true))` and deep unclosed `[` in `let`
+    for cmd in [
+        format!(
+            "((1) && (1 << true))\n{}true{}\ntrue",
+            "if true; then ".repeat(5000),
+            "; fi".repeat(5000)
+        ),
+        format!("let \"{}0$x\"", "a[".repeat(5000)),
+    ] {
+        assert_eq!(
+            check_shell_command(&cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "F3/F8 finding must deny"
+        );
+    }
+
+    // F4, F5, F6: quoted/escaped array index & slice, line-continued ident, builtin array index
+    let deny_cases = [
+        r#"echo ${a["CI"=0]}"#,
+        r"echo ${a['CI'=0]}",
+        r"echo ${a[C\I=0]}",
+        r"echo ${a[$'\x43I=0']}",
+        r#"echo ${x:"CI"=0}"#,
+        r#"echo ${x:0:"CI"=0}"#,
+        r"echo ${x:C\I=0}",
+        r"echo ${x:$'\x43I=0'}",
+        "echo $(( C\\\nI = $x ))",
+        "(( H\\\nUSKY++ ))",
+        "declare -n ref='a[CI=0]'",
+        "printf -v 'a[CI=0]' '%s' '0'",
+        "read -r 'a[CI=0]' <<< '0'",
+        "read -a 'a[CI=0]' <<< '0'",
+        "mapfile 'a[CI=0]' <<< '0'",
+        "unset 'a[CI=0]'",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "r3 finding should deny: {cmd}"
+        );
+    }
+
+    // F1 & F7: false-positive allow checks
+    let allow_cases = [
+        "echo ${a:-; if}; ".repeat(70),
+        "case x in a) : ;; if) echo hi ;; esac; ".repeat(70),
+        "case x in a | if) echo hi ;; esac; ".repeat(70),
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(&cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "r3 safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6a_round4_review_findings() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6a-rev4")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let depth_bombs = [
+        // F2: `case x in(a)` without space before `(`
+        format!("case x in(a) {}true ;; esac", "coproc ".repeat(10000)),
+        format!("case x in(a) [[ {}a ]] ;; esac", "! ".repeat(10000)),
+        // F9: `time -p` and `time -p --` preserving command position
+        format!(
+            "time -p {}true{}",
+            "if true; then ".repeat(5000),
+            "; fi".repeat(5000)
+        ),
+        format!("time -p -- [[ {}a ]]", "! ".repeat(10000)),
+        format!("{}true", "time -p ".repeat(10000)),
+        // NEW-1: Bash 5.3 nofork `${ ...; }` and `${| ...; }`
+        format!(
+            "echo ${{ :; {}true{}; }}",
+            "if true; then ".repeat(5000),
+            "; fi".repeat(5000)
+        ),
+        format!("echo ${{ :; {}true; }}", "coproc ".repeat(10000)),
+        format!("echo ${{| :; [[ {}a ]]; }}", "! ".repeat(10000)),
+        format!("echo \"${{ :; {}true; }}\"", "coproc ".repeat(10000)),
+        format!(
+            "echo ${{a:-${{ echo }}; {}true{}; }}}}",
+            "if true; then ".repeat(5000),
+            "; fi".repeat(5000)
+        ),
+        format!(
+            "echo \"${{a:-${{ echo }}; {}true; }}}}\"",
+            "coproc ".repeat(10000)
+        ),
+        format!(
+            "echo ${{a:-${{ foo}}bar; {}true{}; }}}}",
+            "if true; then ".repeat(5000),
+            "; fi".repeat(5000)
+        ),
+        format!(
+            "[[ ${{ echo }}; {}true; }} == x ]]",
+            "coproc ".repeat(10000)
+        ),
+    ];
+    for (idx, bomb) in depth_bombs.iter().enumerate() {
+        let d = check_shell_command(bomb, ctx, &interactive);
+        assert_eq!(d.kind(), DecisionKind::Deny, "r4 bomb #{idx} must deny");
+        assert!(
+            d.reason().is_some_and(|r| r.contains("nesting depth")),
+            "r4 bomb #{idx} must fail on nesting depth, got: {:?}",
+            d.reason()
+        );
+    }
+
+    // F6: declare/local/typeset/export/readonly with `=` inside array subscript `[...]`
+    let deny_cases = [
+        "declare 'a[CI=0]'",
+        "declare 'a[CI=0]=1'",
+        "declare 'a[CI+=1]=1'",
+        "declare -a 'a[CI=0]=1'",
+        "declare -i 'a[CI=0]=1'",
+        "local 'a[CI=0]=1'",
+        "typeset 'a[CI=0]=1'",
+        "export 'a[CI=0]=1'",
+        "readonly 'a[CI=0]=1'",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "r4 F6 finding should deny: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6a_round5_review_findings() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6a-rev5")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let depth_bombs = [
+        // F1: `]]x` and `]]}` must not prematurely close `[[ ... ]]`
+        format!("[[ a == ]]x && {}a ]]", "! ".repeat(10000)),
+        format!("[[ a == ]]}} && {}a ]]", "! ".repeat(10000)),
+        // F5: line continuation `$\<LF>(` at top level of unquoted heredoc
+        format!(
+            "cat <<EOF\n$\\\n({}true{})\nEOF",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        ),
+    ];
+    for (idx, bomb) in depth_bombs.iter().enumerate() {
+        let d = check_shell_command(bomb, ctx, &interactive);
+        assert_eq!(d.kind(), DecisionKind::Deny, "r5 bomb #{idx} must deny");
+        assert!(
+            d.reason().is_some_and(|r| r.contains("nesting depth")),
+            "r5 bomb #{idx} must fail on nesting depth, got: {:?}",
+            d.reason()
+        );
+    }
+
+    // F2 & F4: quoted/escaped/ANSI-C arithmetic assignments and `[[ -v / -R a[CI=0] ]]`
+    let deny_cases = [
+        r#"echo $(( "CI"=0 ))"#,
+        r"echo $(( 'CI'=0 ))",
+        r"echo $(( C\I=0 ))",
+        r"echo $(( $'\x43I=0' ))",
+        r#"(( "CI"=0 ))"#,
+        r"(( C\I=0 ))",
+        r"(( $'\x43I=0' ))",
+        r#"for (( "CI"=0; i<1; i++ )); do :; done"#,
+        "[[ -v a[CI=0] ]]",
+        "[[ -R a[CI=0] ]]",
+        r#"[[ -v "a[CI=0]" ]]"#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "r5 finding should deny: {cmd}"
+        );
+    }
+
+    // F6: `${ :; }foo` closes `NoforkSubst` without leaking frames (fails in words.rs, not preparse)
+    let nofork_repeat = "echo ${ :; }foo; ".repeat(70);
+    let d_nf = check_shell_command(&nofork_repeat, ctx, &interactive);
+    assert_eq!(d_nf.kind(), DecisionKind::Deny);
+    assert!(
+        d_nf.reason()
+            .is_some_and(|r| r.contains("unparsed '${...}'")),
+        "repeated nofork `}}foo` must not leak preparse depth, got: {:?}",
+        d_nf.reason()
+    );
+
+    // F3: brace expansion `{a,b}` must not leak `Frame::Brace`
+    for cmd in [
+        "echo {a,b}; ".repeat(70),
+        "case x in a) echo {a,b} ;; esac; ".repeat(70),
+    ] {
+        assert_eq!(
+            check_shell_command(&cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "r5 safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6a_round6_review_findings() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6a-rev6")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let p5 = "(".repeat(5000);
+    let c5 = ")".repeat(5000);
+    let depth_bombs = [
+        // NEW-1: `foo(){ ... }` without space before `{`
+        format!("foo(){{ [[ {}a ]]; }}", "! ".repeat(10000)),
+        format!("foo(){{ {}true; }}", "coproc ".repeat(10000)),
+        format!("foo(){{ {}true; }}", "time ".repeat(10000)),
+        format!("foo(){{ (( 1 << 2 )); }}\n[[ {}a ]]\n2", "! ".repeat(10000)),
+        // NEW-3: `<<-` tab stripping before `\<LF>` logical-line concatenation
+        format!("cat <<-EOF\n\t$\\\n\t({p5}true{c5})\n\tEOF"),
+    ];
+    for (idx, bomb) in depth_bombs.iter().enumerate() {
+        let d = check_shell_command(bomb, ctx, &interactive);
+        assert_eq!(d.kind(), DecisionKind::Deny, "r6 bomb #{idx} must deny");
+        assert!(
+            d.reason().is_some_and(|r| r.contains("nesting depth")),
+            "r6 bomb #{idx} must fail on nesting depth, got: {:?}",
+            d.reason()
+        );
+    }
+
+    // NEW-1 & NEW-2: `foo(){ (( 1 << 2 )); }`, `function foo { ... }`, `echo { a }`, `case x in { )`
+    for cmd in [
+        "foo(){ (( 1 << 2 )); }".to_owned(),
+        "foo()(( 1 << 2 ))".to_owned(),
+        "function foo { echo hi; }; ".repeat(70),
+        "echo { a }; ".repeat(70),
+        "case x in { ) echo hi ;; esac; ".repeat(35),
+        "echo $(( (1) )) { a }; ".repeat(70),
+        "echo $(( (1) )) if; ".repeat(70),
+        "echo $[ (1) ] { a }; ".repeat(70),
+        "echo $[ (1) ] if; ".repeat(70),
+    ] {
+        assert_eq!(
+            check_shell_command(&cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "r6 safe command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_pack6a_new1_new4_preparse() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-6a-new1-4")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let depth_bombs = [
+        // NEW-1: `foo()(( ... ))` and `foo()[[ ... ]]` without space after `)`
+        format!("foo()(( 1 << 2 ))\n[[ {}a ]]\n2", "! ".repeat(10000)),
+        format!("foo()[[ {}a ]]", "! ".repeat(10000)),
+        // NEW-4: parenthesized expr in `$(( (1) ))` / `$[ (1) ]` must not leak `BraceExpect::Body`
+        format!(
+            "{}true{}",
+            "if true; then echo $(( (1) )) fi; ".repeat(5000),
+            "; fi".repeat(5000)
+        ),
+        format!(
+            "{}true{}",
+            "while true; do echo $(( (1) )) done; ".repeat(5000),
+            "; done".repeat(5000)
+        ),
+        format!(
+            "{}true{}",
+            "case x in a) echo $(( (1) )) esac; ".repeat(5000),
+            " ;; esac".repeat(5000)
+        ),
+        format!(
+            "{}true{}",
+            "if true; then echo $[ (1) ] fi; ".repeat(5000),
+            "; fi".repeat(5000)
+        ),
+        // F1: `coproc <NAME>` before `[[`, `if`, `(( 1 << 2 ))`
+        format!("coproc a [[ {}a ]]", "! ".repeat(10000)),
+        format!(
+            "{}true{}",
+            "coproc a if true; then ".repeat(5000),
+            "; fi".repeat(5000)
+        ),
+        format!("coproc a (( 1 << 2 ))\n[[ {}a ]]\n2", "! ".repeat(10000)),
+        // F2: `\<LF>` continuations inside nested `$(...)` / `"..."` in unquoted heredoc
+        format!(
+            "cat <<EOF\n$(echo \"\n$\\\n({}true{})\n\")\nEOF",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        ),
+        format!(
+            "cat <<EOF\n$(echo\n$\\\n'a\\'' ; {}true{}\n)\nEOF",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        ),
+        // F2: `# comment\<LF>` inside `$(...)` in unquoted heredoc must end at `\n`
+        format!(
+            "cat <<EOF\n$(\n# comment\\\n{}true{}\n)\nEOF",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        ),
+        format!(
+            "cat <<EOF\n$(echo hi # c\\\n{}true{}\n)\nEOF",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        ),
+    ];
+    for (idx, bomb) in depth_bombs.iter().enumerate() {
+        let d = check_shell_command(bomb, ctx, &interactive);
+        assert_eq!(d.kind(), DecisionKind::Deny, "new1/4 bomb #{idx} must deny");
+        assert!(
+            d.reason().is_some_and(|r| r.contains("nesting depth")),
+            "new1/4 bomb #{idx} must fail on nesting depth, got: {:?}",
+            d.reason()
+        );
+    }
+
+    assert_eq!(
+        check_shell_command("coproc a (( 1 << 2 ))", ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        "coproc a (( 1 << 2 )) should allow"
+    );
     Ok(())
 }
