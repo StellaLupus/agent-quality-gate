@@ -421,7 +421,7 @@ fn step_jsx_text<'a>(
         line,
         idx,
         depth + 1,
-        None,
+        JsxOpenCtx::Yes,
         opts,
         &mut st.flags,
         sink.reborrow(),
@@ -430,7 +430,7 @@ fn step_jsx_text<'a>(
         fork_alt_jsx_tag_comments(line, &tags[1..], opts, st, &mut sink);
         return apply_jsx_open_tag(first, st);
     }
-    if parse_jsx_tag_name(line, idx).is_some() {
+    if is_jsx_open_ident_start(line, idx + 1) {
         st.flags.need_plain = true;
     }
     idx + 1
@@ -458,6 +458,8 @@ fn try_step_jsx_text_common<'a>(
                 if matches!(st.jsx_stack.last(), Some(JsxFrame::Text(open_name)) if jsx_tag_names_match(open_name, close_name))
                 {
                     st.jsx_stack.pop();
+                } else {
+                    st.flags.need_plain = true;
                 }
                 st.paren_tracker.observe_token_end(next);
                 return Some(next);
@@ -531,50 +533,50 @@ fn update_jsx_expr_braces(b: u8, jsx_stack: &mut Vec<JsxFrame<'_>>) {
     }
 }
 
-fn parse_jsx_tag_name(line: &str, idx: usize) -> Option<(&str, usize)> {
-    let bytes = line.as_bytes();
-    let name_start = *bytes.get(idx + 1)?;
-    if !name_start.is_ascii_alphabetic() && !matches!(name_start, b'_' | b'$') {
-        return None;
+fn is_jsx_open_ident_start(line: &str, i: usize) -> bool {
+    let Some(&b) = line.as_bytes().get(i) else {
+        return false;
+    };
+    if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') {
+        return true;
     }
-    let mut i = idx + 2;
-    while bytes
-        .get(i)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'-' | b'.' | b':'))
-    {
-        i += 1;
-    }
-    Some((&line[idx + 1..i], i))
+    b >= 0x80
+        && line.is_char_boundary(i)
+        && line[i..]
+            .chars()
+            .next()
+            .is_some_and(|ch| !is_js_ws_char(ch))
 }
 
 fn try_scan_jsx_open_tag<'a>(
     line: &'a str,
     idx: usize,
     depth: usize,
-    open_tracker: Option<&JsParenTracker>,
+    open_ctx: JsxOpenCtx,
     opts: JsLiteralOpts,
     flags: &mut JsFallbackFlags,
     mut sink: JsScanSink<'a, '_>,
 ) -> Vec<JsxOpenTag<'a>> {
-    if depth > MAX_TEMPLATE_DEPTH {
+    if depth > MAX_TEMPLATE_DEPTH || open_ctx == JsxOpenCtx::No {
         return Vec::new();
     }
     let bytes = line.as_bytes();
     if bytes.get(idx) != Some(&b'<') {
         return Vec::new();
     }
-    if let Some(tracker) = open_tracker {
-        match is_jsx_open_context(bytes, idx, tracker) {
-            JsxOpenCtx::No => return Vec::new(),
-            JsxOpenCtx::Ambiguous => flags.need_plain = true,
-            JsxOpenCtx::Yes => {}
-        }
+    if open_ctx == JsxOpenCtx::Ambiguous {
+        flags.need_plain = true;
     }
     if bytes.get(idx + 1) == Some(&b'>') {
         return vec![jsx_tag(idx + 2, true, "", false)];
     }
-    let Some((tag_name, mut i)) = parse_jsx_tag_name(line, idx) else {
+    if !is_jsx_open_ident_start(line, idx + 1) {
         return Vec::new();
+    }
+    let (tag_name, mut i) = match scan_jsx_member_name(line, idx + 1, sink.regions.as_deref_mut()) {
+        JsxMemberName::Parsed { raw, after_trivia } => (raw, after_trivia),
+        JsxMemberName::EolComment => return vec![jsx_tag(line.len(), false, "", false)],
+        JsxMemberName::Invalid => return Vec::new(),
     };
     if bytes.get(i) == Some(&b'<') {
         let Some(after_args) = skip_tsx_type_args(line, i, depth, flags, sink.reborrow()) else {
@@ -923,36 +925,90 @@ fn scan_jsx_close_ident(line: &str, mut i: usize) -> usize {
     i
 }
 
-fn jsx_tag_names_match(open_name: &str, close_raw: &str) -> bool {
-    if open_name == close_raw {
+enum JsxMemberName<'a> {
+    Parsed { raw: &'a str, after_trivia: usize },
+    EolComment,
+    Invalid,
+}
+
+fn scan_jsx_member_name<'a>(
+    line: &'a str,
+    start: usize,
+    mut regions: Option<&mut Vec<CommentRegion<'a>>>,
+) -> JsxMemberName<'a> {
+    let bytes = line.as_bytes();
+    let mut i = scan_jsx_close_ident(line, start);
+    if i == start {
+        return JsxMemberName::Invalid;
+    }
+    let mut name_end = i;
+    loop {
+        let JsxTrivia::Continue(after_ws) = skip_jsx_trivia(line, i, regions.as_deref_mut()) else {
+            return JsxMemberName::EolComment;
+        };
+        if bytes.get(after_ws) != Some(&b'.') {
+            return JsxMemberName::Parsed {
+                raw: &line[start..name_end],
+                after_trivia: after_ws,
+            };
+        }
+        let JsxTrivia::Continue(seg_start) =
+            skip_jsx_trivia(line, after_ws + 1, regions.as_deref_mut())
+        else {
+            return JsxMemberName::EolComment;
+        };
+        let seg_end = scan_jsx_close_ident(line, seg_start);
+        if seg_end == seg_start {
+            return JsxMemberName::Invalid;
+        }
+        name_end = seg_end;
+        i = seg_end;
+    }
+}
+
+enum JsxNameToken<'a> {
+    Token(&'a str, usize),
+    End,
+    Invalid,
+}
+
+fn next_jsx_name_token(raw: &str, i: usize) -> JsxNameToken<'_> {
+    let JsxTrivia::Continue(start) = skip_jsx_trivia(raw, i, None) else {
+        return JsxNameToken::Invalid;
+    };
+    let bytes = raw.as_bytes();
+    if start >= bytes.len() {
+        return JsxNameToken::End;
+    }
+    let end = if bytes[start] == b'.' {
+        start + 1
+    } else {
+        scan_jsx_close_ident(raw, start)
+    };
+    if end == start {
+        return JsxNameToken::Invalid;
+    }
+    JsxNameToken::Token(&raw[start..end], end)
+}
+
+fn jsx_tag_names_match(open_raw: &str, close_raw: &str) -> bool {
+    if open_raw == close_raw {
         return true;
     }
-    let mut rest = open_name;
-    let bytes = close_raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let JsxTrivia::Continue(next) = skip_jsx_trivia(close_raw, i, None) else {
-            return false;
-        };
-        i = next;
-        if i >= bytes.len() {
-            break;
+    let (mut oi, mut ci) = (0, 0);
+    loop {
+        match (
+            next_jsx_name_token(open_raw, oi),
+            next_jsx_name_token(close_raw, ci),
+        ) {
+            (JsxNameToken::Token(ot, next_o), JsxNameToken::Token(ct, next_c)) if ot == ct => {
+                oi = next_o;
+                ci = next_c;
+            }
+            (JsxNameToken::End, JsxNameToken::End) => return true,
+            _ => return false,
         }
-        let start = i;
-        i = if bytes[i] == b'.' {
-            i + 1
-        } else {
-            scan_jsx_close_ident(close_raw, i)
-        };
-        if i == start {
-            return false;
-        }
-        let Some(tail) = rest.strip_prefix(&close_raw[start..i]) else {
-            return false;
-        };
-        rest = tail;
     }
-    rest.is_empty()
 }
 
 fn try_skip_jsx_close_tag<'a>(
@@ -964,40 +1020,18 @@ fn try_skip_jsx_close_tag<'a>(
     if bytes.get(idx) != Some(&b'<') || bytes.get(idx + 1) != Some(&b'/') {
         return JsxCloseTag::NotClose;
     }
-    let JsxTrivia::Continue(mut i) = skip_jsx_trivia(line, idx + 2, regions.as_deref_mut()) else {
+    let JsxTrivia::Continue(i) = skip_jsx_trivia(line, idx + 2, regions.as_deref_mut()) else {
         return JsxCloseTag::EolComment;
     };
-    let name_start = i;
-    let mut name_end = i;
-    i = scan_jsx_close_ident(line, i);
-    if i > name_start {
-        name_end = i;
-        loop {
-            let JsxTrivia::Continue(after_ws) = skip_jsx_trivia(line, i, regions.as_deref_mut())
-            else {
-                return JsxCloseTag::EolComment;
-            };
-            if bytes.get(after_ws) != Some(&b'.') {
-                i = after_ws;
-                break;
-            }
-            let JsxTrivia::Continue(seg_start) =
-                skip_jsx_trivia(line, after_ws + 1, regions.as_deref_mut())
-            else {
-                return JsxCloseTag::EolComment;
-            };
-            let seg_end = scan_jsx_close_ident(line, seg_start);
-            if seg_end == seg_start {
-                return JsxCloseTag::NotClose;
-            }
-            name_end = seg_end;
-            i = seg_end;
-        }
-    }
     if bytes.get(i) == Some(&b'>') {
-        JsxCloseTag::Closed(&line[name_start..name_end], i + 1)
-    } else {
-        JsxCloseTag::NotClose
+        return JsxCloseTag::Closed("", i + 1);
+    }
+    match scan_jsx_member_name(line, i, regions) {
+        JsxMemberName::Parsed { raw, after_trivia } if bytes.get(after_trivia) == Some(&b'>') => {
+            JsxCloseTag::Closed(raw, after_trivia + 1)
+        }
+        JsxMemberName::EolComment => JsxCloseTag::EolComment,
+        JsxMemberName::Parsed { .. } | JsxMemberName::Invalid => JsxCloseTag::NotClose,
     }
 }
 
@@ -1307,22 +1341,42 @@ fn try_enter_jsx_open_comments<'a>(
     branch_budget: &mut usize,
     regions: &mut Vec<CommentRegion<'a>>,
 ) -> Option<usize> {
+    let open_ctx = is_jsx_open_context(line.as_bytes(), idx, &st.paren_tracker);
+    if open_ctx == JsxOpenCtx::No {
+        return None;
+    }
     let mut sink = JsScanSink {
         branch_budget,
         regions: Some(regions),
     };
-    let tags = try_scan_jsx_open_tag(
-        line,
-        idx,
-        0,
-        Some(&st.paren_tracker),
-        opts,
-        &mut st.flags,
-        sink.reborrow(),
-    );
+    let tags = try_scan_jsx_open_tag(line, idx, 0, open_ctx, opts, &mut st.flags, sink.reborrow());
     let &first = tags.first()?;
+    if open_ctx == JsxOpenCtx::Ambiguous || tags.iter().any(|t| t.ambiguous_generic) {
+        fork_non_jsx_open_comments(line, idx, opts, st, &mut sink);
+    }
     fork_alt_jsx_tag_comments(line, &tags[1..], opts, st, &mut sink);
     Some(apply_jsx_open_tag(first, st))
+}
+
+fn fork_non_jsx_open_comments<'a>(
+    line: &'a str,
+    lt_idx: usize,
+    opts: JsLiteralOpts,
+    st: &mut JsScanState<'a>,
+    sink: &mut JsScanSink<'a, '_>,
+) {
+    let Some(out) = sink.regions.as_deref_mut() else {
+        return;
+    };
+    if *sink.branch_budget == 0 {
+        extract_raw_js_comments_from(line, lt_idx, out);
+        return;
+    }
+    *sink.branch_budget -= 1;
+    let mut alt_st = st.clone();
+    alt_st.paren_tracker.observe_byte(line.as_bytes(), lt_idx);
+    scan_js_comment_regions_from(line, lt_idx + 1, opts, &mut alt_st, sink.branch_budget, out);
+    merge_scan_flags(st, &alt_st);
 }
 
 fn try_enter_jsx_open_brace<'a>(
@@ -1333,18 +1387,50 @@ fn try_enter_jsx_open_brace<'a>(
     sink: &mut JsScanSink<'a, '_>,
     closes: &mut Vec<usize>,
 ) -> Option<usize> {
+    let open_ctx = is_jsx_open_context(line.as_bytes(), idx, &st.paren_tracker);
+    if open_ctx == JsxOpenCtx::No {
+        return None;
+    }
     let tags = try_scan_jsx_open_tag(
         line,
         idx,
         ctx.depth + 1,
-        Some(&st.paren_tracker),
+        open_ctx,
         ctx.opts,
         &mut st.flags,
         sink.reborrow(),
     );
     let &first = tags.first()?;
+    if open_ctx == JsxOpenCtx::Ambiguous || tags.iter().any(|t| t.ambiguous_generic) {
+        fork_non_jsx_open_brace(line, idx, ctx, st, sink, closes);
+    }
     fork_alt_jsx_tag_braces(line, &tags[1..], ctx, st, sink, closes);
     Some(apply_jsx_open_tag(first, st))
+}
+
+fn fork_non_jsx_open_brace<'a>(
+    line: &'a str,
+    lt_idx: usize,
+    ctx: BraceScanCtx,
+    st: &mut JsScanState<'a>,
+    sink: &mut JsScanSink<'a, '_>,
+    closes: &mut Vec<usize>,
+) {
+    if sink.regions.is_none() {
+        return;
+    }
+    if *sink.branch_budget == 0 {
+        if let Some(out) = sink.regions.as_deref_mut() {
+            extract_raw_js_comments_from(line, lt_idx, out);
+        }
+        return;
+    }
+    *sink.branch_budget -= 1;
+    let mut alt_st = st.clone();
+    alt_st.paren_tracker.observe_byte(line.as_bytes(), lt_idx);
+    let sub = scan_js_brace_expr_from(line, lt_idx + 1, ctx, &mut alt_st, sink);
+    merge_unique_indices(closes, sub);
+    merge_scan_flags(st, &alt_st);
 }
 
 fn fork_alt_jsx_tag_braces<'a>(
@@ -1387,7 +1473,7 @@ fn step_jsx_text_brace<'a>(
         line,
         idx,
         ctx.depth + 1,
-        None,
+        JsxOpenCtx::Yes,
         ctx.opts,
         &mut st.flags,
         sink.reborrow(),
@@ -1396,7 +1482,7 @@ fn step_jsx_text_brace<'a>(
         fork_alt_jsx_tag_braces(line, &tags[1..], ctx, st, sink, closes);
         return apply_jsx_open_tag(first, st);
     }
-    if parse_jsx_tag_name(line, idx).is_some() {
+    if is_jsx_open_ident_start(line, idx + 1) {
         st.flags.need_plain = true;
     }
     idx + 1

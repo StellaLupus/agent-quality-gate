@@ -3425,6 +3425,8 @@ fn fg3g_f5_jsx_close_tag_eol_comment_and_spaced_member_name() -> Result<(), Stri
         "const el = <p>ok</p /* eslint-disable </p>",
         "const el = <p>ok</ /* eslint-disable </p>",
         r#"const el = <Foo.Bar>ok</Foo . Bar>; /* eslint-disable */ const s = "</Foo.Bar>";"#,
+        "const el = <Foo.Bar>'90s</Foo /* eslint-disable */ . Bar>; const s = 'x';",
+        "const el = <Foo.Bar>'90s</Foo . /* eslint-disable ' </Foo.Bar>",
     ];
     for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
         for line in cases {
@@ -3543,6 +3545,64 @@ fn fg3g_review_f1_f2_f3_block_comment_line_term_jsx_member_and_isolated_asi() ->
                 &check_suppressions(path, Some(""), line, ctx, &engine),
                 DecisionKind::Deny,
                 &format!("Gate3g Rev F3 TS/TSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3h_f1_f4_symmetric_jsx_member_tag_with_trivia() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3h-f1-f4")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let jsx_tsx_cases = [
+        r#"const el = <Foo . Bar>ok</Foo . Bar>; /* eslint-disable */ const s = "</Foo>";"#,
+        r#"const el = <Foo /* c */ . Bar>ok</Foo /* d */ . Bar>; /* eslint-disable */ const s = "</Foo>";"#,
+        r#"const el = <Foo . Bar>ok</Foo.Bar>; /* eslint-disable */ const s = "</Foo>";"#,
+        "const el = <Foo . Bar>'90s</Foo . Bar>; /* eslint-disable */ const s = 'x';",
+        "const el = <Foo /* c */ . Bar>'90s</Foo.Bar>; /* eslint-disable */ const s = 'x';",
+        "const el = <Foo /* eslint-disable */ . Bar>'90s</Foo.Bar>; const s = 'x';",
+        "const el = <Foo . /* eslint-disable ' </Foo.Bar>",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in jsx_tsx_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3h F1/F4 JSX/TSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let tsx_case = "const el = <Foo . Bar<T>>'90s</Foo . Bar>; /* eslint-disable */ const s = 'x';";
+    assert_decision(
+        &check_suppressions(Path::new("src/app.tsx"), Some(""), tsx_case, ctx, &engine),
+        DecisionKind::Deny,
+        &format!("Gate3h F1/F4 TSX type args deny: {tsx_case}"),
+    );
+    Ok(())
+}
+
+#[test]
+fn fg3h_f3_local_non_jsx_fork_on_ambiguous_open() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3h-f3")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        "const el = <div>'90s { a\u{2028}<b && c > d /* eslint-disable */ } '00s</div>;",
+        "const el = <div>'90s { a /*\u{2028}*/ <b && c > d /* eslint-disable */ } '00s</div>;",
+        "const el = <div>'90s { `${a\u{2028}<b && c > d /* eslint-disable */ }` } '00s</div>;",
+        "const el = <div>'90s { () => { return {} <b && c > d; /* eslint-disable */ } } '00s</div>;",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3h F3 JSX/TSX deny ({}): {line}", path.display()),
             );
         }
     }
