@@ -1,0 +1,703 @@
+//! Integration tests for the `quality_guard::policy` engine.
+
+mod common;
+
+use std::fs;
+
+use common::TempDir;
+use quality_guard::DecisionKind;
+use quality_guard::policy::{
+    EmbeddedPolicies, Forge, GuardEnv, GuardMode, PolicyEngine, Profile, Scope, TestTamperGuard,
+};
+
+fn minimal_config_json(mode: Option<&str>) -> String {
+    match mode {
+        Some(m) => {
+            format!(r#"{{"schema_version":1,"min_engine_version":"0.1.0","mode":"{m}"}}"#)
+        }
+        None => r#"{"schema_version":1,"min_engine_version":"0.1.0"}"#.to_owned(),
+    }
+}
+
+fn assert_denied<T: std::fmt::Debug>(
+    result: Result<T, quality_guard::policy::PolicyError>,
+    context: &str,
+) {
+    assert!(result.is_err(), "{context}: expected Err, got {result:?}");
+    if let Err(err) = result {
+        let decision = err.to_decision();
+        assert_eq!(decision.kind(), DecisionKind::Deny, "{context}");
+        assert!(
+            decision.reason().is_some_and(|r| !r.trim().is_empty()),
+            "{context}: empty deny reason"
+        );
+    }
+}
+
+#[test]
+fn embedded_registries_cover_self_protection_and_protected_globs() -> Result<(), String> {
+    let embedded = EmbeddedPolicies::load().map_err(|err| err.to_string())?;
+
+    assert!(
+        !embedded
+            .protected_globs
+            .globs
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case("cargo.lock") || g.ends_with("/Cargo.lock")),
+        "Cargo.lock must not be in embedded protected-globs.json"
+    );
+    assert!(!embedded.protected_globs_set().is_match("Cargo.lock"));
+    assert!(!embedded.protected_globs_set().is_match("sub/Cargo.lock"));
+
+    for protected in ["Makefile", "sub/Makefile", "GNUmakefile", "mk/build.mk"] {
+        assert!(
+            embedded.protected_globs_set().is_match(protected),
+            "expected protected glob match for {protected}"
+        );
+    }
+
+    for self_path in [
+        ".git/config.worktree",
+        "sub/.git/config.worktree",
+        ".gitattributes",
+        ".quality-gate.json",
+    ] {
+        assert!(
+            embedded.project_self_protection_set().is_match(self_path),
+            "expected Level 1 self-protection match for {self_path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn embedded_registries_cover_manifests_suppressions_and_test_tampering() -> Result<(), String> {
+    let embedded = EmbeddedPolicies::load().map_err(|err| err.to_string())?;
+
+    assert!(
+        embedded
+            .mixed_manifests
+            .pyproject_toml
+            .iter()
+            .any(|s| s == "tool.ruff*")
+    );
+    assert!(
+        embedded
+            .mixed_manifests
+            .cargo_toml
+            .iter()
+            .any(|s| s == "profile*")
+    );
+    assert!(
+        embedded
+            .mixed_manifests
+            .cargo_toml
+            .iter()
+            .any(|s| s == "lib.test")
+    );
+    assert!(
+        embedded
+            .mixed_manifests
+            .package_json
+            .iter()
+            .any(|s| s == "scripts.biome*")
+    );
+    assert!(
+        embedded
+            .mixed_manifests
+            .package_json
+            .iter()
+            .any(|s| s == "knip")
+    );
+
+    assert!(
+        embedded
+            .suppressions
+            .allowed_tools
+            .iter()
+            .any(|t| t == "ruff")
+    );
+    assert!(
+        embedded
+            .suppressions
+            .allowed_tools
+            .iter()
+            .any(|t| t == "clippy")
+    );
+    assert_eq!(embedded.suppressions.min_justification_non_ws_chars, 8);
+
+    assert!(
+        embedded
+            .hard_invariants
+            .ci_skip_markers
+            .iter()
+            .any(|m| m == "[skip ci]")
+    );
+    assert!(
+        embedded
+            .hard_invariants
+            .protected_env_vars
+            .iter()
+            .any(|v| v == "RUSTFLAGS")
+    );
+    assert!(
+        embedded
+            .test_tampering
+            .markers
+            .iter()
+            .any(|m| m == "test.only")
+    );
+    assert!(
+        embedded
+            .test_tampering
+            .markers
+            .iter()
+            .any(|m| m == "#[cfg(not(test))]")
+    );
+    Ok(())
+}
+
+#[test]
+fn minimal_project_config_applies_strict_defaults() -> Result<(), String> {
+    let env = GuardEnv::default();
+    let engine = PolicyEngine::from_project_json(Some(&minimal_config_json(None)), &env)
+        .map_err(|err| err.to_string())?;
+
+    assert_eq!(engine.scope(), Scope::Repo);
+    assert!(engine.is_level2_active());
+    assert_eq!(engine.effective_mode(), GuardMode::Interactive);
+
+    let cfg = engine
+        .project()
+        .ok_or_else(|| "missing project config".to_owned())?;
+    assert_eq!(cfg.schema_version, 1);
+    assert_eq!(cfg.min_engine_version, "0.1.0");
+    assert_eq!(cfg.forge, None);
+    assert_eq!(cfg.profile, None);
+    assert_eq!(cfg.stacks.len(), 0);
+    assert_eq!(cfg.mode, GuardMode::Interactive);
+    assert_eq!(cfg.protect.test_tamper_guard, TestTamperGuard::Strict);
+    assert_eq!(cfg.protect.max_new_suppressions, 0);
+    assert_eq!(cfg.protect.extra_globs.len(), 0);
+    assert_eq!(cfg.protect.extra_mixed_manifests.len(), 0);
+    assert_eq!(cfg.protect.ignore_suppression_paths.len(), 0);
+    assert_eq!(cfg.protect.allowed_suppressions.len(), 0);
+    assert!(!cfg.proof_of_done.require_fresh_check);
+    assert_eq!(cfg.proof_of_done.check_cmd_patterns.len(), 0);
+    assert!(!cfg.proof_of_done.run_check_in_stop_hook);
+    Ok(())
+}
+
+#[test]
+fn full_canonical_project_config_loads_successfully() -> Result<(), String> {
+    let json = r#"{
+        "schema_version": 1,
+        "min_engine_version": "0.1.0",
+        "forge": "github",
+        "profile": "greenfield-strict",
+        "stacks": [
+            {"lang": "rust", "root": "."},
+            {"lang": "python", "root": "services/ml"}
+        ],
+        "mode": "strict",
+        "protect": {
+            "extra_globs": ["**/Cargo.lock"],
+            "extra_mixed_manifests": [],
+            "test_tamper_guard": "strict",
+            "max_new_suppressions": 2,
+            "ignore_suppression_paths": ["**/*.pb.go"],
+            "allowed_suppressions": ["ruff:E501", "ruff:SIM102"]
+        },
+        "proof_of_done": {
+            "require_fresh_check": true,
+            "check_cmd_patterns": ["./scripts/check.sh"],
+            "run_check_in_stop_hook": false
+        }
+    }"#;
+
+    let env = GuardEnv::default();
+    let engine =
+        PolicyEngine::from_project_json(Some(json), &env).map_err(|err| err.to_string())?;
+    let cfg = engine
+        .project()
+        .ok_or_else(|| "missing project config".to_owned())?;
+
+    assert_eq!(cfg.forge, Some(Forge::Github));
+    assert_eq!(cfg.profile, Some(Profile::GreenfieldStrict));
+    assert_eq!(cfg.stacks.len(), 2);
+    assert_eq!(cfg.mode, GuardMode::Strict);
+    assert_eq!(engine.effective_mode(), GuardMode::Strict);
+    assert_eq!(cfg.protect.max_new_suppressions, 2);
+    assert_eq!(cfg.protect.ignore_suppression_paths, vec!["**/*.pb.go"]);
+    assert_eq!(
+        cfg.protect.allowed_suppressions,
+        vec!["ruff:E501", "ruff:SIM102"]
+    );
+    assert!(cfg.proof_of_done.require_fresh_check);
+    Ok(())
+}
+
+#[test]
+fn rejects_unknown_fields_duplicates_wrong_schema_and_invalid_json() {
+    let env = GuardEnv::default();
+    let cases = [
+        (
+            "unknown root field",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","extra":true}"#,
+        ),
+        (
+            "unknown stacks field",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","stacks":[{"lang":"rust","root":".","x":1}]}"#,
+        ),
+        (
+            "unknown protect field",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"unknown":1}}"#,
+        ),
+        (
+            "unknown proof_of_done field",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","proof_of_done":{"x":true}}"#,
+        ),
+        (
+            "duplicate root key",
+            r#"{"schema_version":1,"schema_version":1,"min_engine_version":"0.1.0"}"#,
+        ),
+        (
+            "duplicate nested protect key",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"max_new_suppressions":0,"max_new_suppressions":1}}"#,
+        ),
+        (
+            "duplicate key inside array object",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","stacks":[{"lang":"rust","lang":"go","root":"."}]}"#,
+        ),
+        (
+            "schema_version != 1",
+            r#"{"schema_version":2,"min_engine_version":"0.1.0"}"#,
+        ),
+        ("syntax error JSON", r#"{"schema_version":1,"#),
+    ];
+
+    for (label, payload) in cases {
+        assert_denied(PolicyEngine::from_project_json(Some(payload), &env), label);
+    }
+}
+
+#[test]
+fn rejects_non_strict_test_tamper_guard_and_non_empty_extra_mixed_manifests() {
+    let env = GuardEnv::default();
+    let cases = [
+        (
+            "test_tamper_guard off",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"test_tamper_guard":"off"}}"#,
+        ),
+        (
+            "test_tamper_guard warn",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"test_tamper_guard":"warn"}}"#,
+        ),
+        (
+            "non-empty extra_mixed_manifests",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"extra_mixed_manifests":[{"file":"foo.toml"}]}}"#,
+        ),
+    ];
+
+    for (label, payload) in cases {
+        assert_denied(PolicyEngine::from_project_json(Some(payload), &env), label);
+    }
+}
+
+#[test]
+fn rejects_level1_weakening_in_ignore_paths_and_allowed_suppressions() {
+    let env = GuardEnv::default();
+
+    let bad_paths = [
+        ".quality-gate.json",
+        ".agents/**",
+        ".git/**",
+        "**/*",
+        "../outside.py",
+        "/etc/passwd",
+        "",
+    ];
+    for path in bad_paths {
+        let json = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","protect":{{"ignore_suppression_paths":["{path}"]}}}}"#
+        );
+        assert_denied(
+            PolicyEngine::from_project_json(Some(&json), &env),
+            &format!("ignore_suppression_paths={path}"),
+        );
+    }
+
+    let bad_suppressions = [
+        "",
+        "ruff:*",
+        "ruff:ALL",
+        "ruff:S101",
+        "ruff:S",
+        "nolint:gosec",
+        "rust:unsafe_code",
+        "eslint:security/detect-eval",
+        "unknown:R1",
+        "no-colon",
+    ];
+    for entry in bad_suppressions {
+        let json = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","protect":{{"allowed_suppressions":["{entry}"]}}}}"#
+        );
+        assert_denied(
+            PolicyEngine::from_project_json(Some(&json), &env),
+            &format!("allowed_suppressions={entry}"),
+        );
+    }
+}
+
+#[test]
+fn scope_repo_requires_valid_config_and_fails_on_missing_or_broken_symlink() -> Result<(), String> {
+    let env = GuardEnv::default();
+    let dir = TempDir::new("repo-missing")?;
+    assert_denied(
+        PolicyEngine::load(Scope::Repo, dir.path(), &env),
+        "Scope::Repo missing .quality-gate.json",
+    );
+
+    #[cfg(unix)]
+    {
+        let broken_dir = TempDir::new("repo-broken-symlink")?;
+        let link = broken_dir.path().join(".quality-gate.json");
+        std::os::unix::fs::symlink(broken_dir.path().join("does-not-exist.json"), &link)
+            .map_err(|err| format!("symlink failed: {err}"))?;
+        assert_denied(
+            PolicyEngine::load(Scope::Repo, broken_dir.path(), &env),
+            "Scope::Repo broken symlink .quality-gate.json",
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn scope_global_ignores_project_config_and_level2() -> Result<(), String> {
+    let env = GuardEnv::default();
+    let empty_dir = TempDir::new("global-empty")?;
+    let engine_empty =
+        PolicyEngine::load(Scope::Global, empty_dir.path(), &env).map_err(|err| err.to_string())?;
+    assert_eq!(engine_empty.scope(), Scope::Global);
+    assert!(!engine_empty.is_level2_active());
+    assert!(engine_empty.project().is_none());
+
+    let broken_dir = TempDir::new("global-broken-cfg")?;
+    fs::write(
+        broken_dir.path().join(".quality-gate.json"),
+        "{not valid json",
+    )
+    .map_err(|err| format!("write failed: {err}"))?;
+    let engine_broken = PolicyEngine::load(Scope::Global, broken_dir.path(), &env)
+        .map_err(|err| err.to_string())?;
+    assert_eq!(engine_broken.scope(), Scope::Global);
+    assert!(!engine_broken.is_level2_active());
+    assert!(engine_broken.project().is_none());
+    Ok(())
+}
+
+#[test]
+fn pure_constructors_baseline_and_from_project_json_none() -> Result<(), String> {
+    let env = GuardEnv::default();
+    let baseline = PolicyEngine::baseline(&env).map_err(|err| err.to_string())?;
+    assert_eq!(baseline.scope(), Scope::Global);
+    assert!(!baseline.is_level2_active());
+    assert_eq!(baseline.effective_mode(), GuardMode::Interactive);
+
+    let none_engine = PolicyEngine::from_project_json(None, &env).map_err(|err| err.to_string())?;
+    assert_eq!(none_engine.scope(), Scope::Global);
+    assert!(!none_engine.is_level2_active());
+    assert_eq!(none_engine.effective_mode(), GuardMode::Interactive);
+    Ok(())
+}
+
+#[test]
+fn min_engine_version_semver_validation() -> Result<(), String> {
+    let env = GuardEnv::default();
+
+    for ok_ver in ["0.0.1", "0.1.0"] {
+        let json = format!(r#"{{"schema_version":1,"min_engine_version":"{ok_ver}"}}"#);
+        let engine =
+            PolicyEngine::from_project_json(Some(&json), &env).map_err(|err| err.to_string())?;
+        assert_eq!(engine.effective_mode(), GuardMode::Interactive);
+    }
+
+    let too_high = r#"{"schema_version":1,"min_engine_version":"99.0.0"}"#;
+    match PolicyEngine::from_project_json(Some(too_high), &env) {
+        Ok(_) => return Err("expected version mismatch error for 99.0.0".to_owned()),
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(msg.contains("99.0.0"), "missing required version in: {msg}");
+            assert!(
+                msg.contains(env!("CARGO_PKG_VERSION")),
+                "missing current version in: {msg}"
+            );
+            assert!(
+                msg.to_ascii_lowercase().contains("upgrade")
+                    || msg.to_ascii_lowercase().contains("update"),
+                "missing upgrade hint in: {msg}"
+            );
+        }
+    }
+
+    let invalid = r#"{"schema_version":1,"min_engine_version":"latest"}"#;
+    assert_denied(
+        PolicyEngine::from_project_json(Some(invalid), &env),
+        "latest semver",
+    );
+    Ok(())
+}
+
+#[test]
+fn mode_monotonicity_and_invalid_quality_guard_mode() -> Result<(), String> {
+    let interactive_json = minimal_config_json(Some("interactive"));
+    let strict_json = minimal_config_json(Some("strict"));
+
+    let escalating_envs = [
+        GuardEnv {
+            ci: Some("1".to_owned()),
+            ..GuardEnv::default()
+        },
+        GuardEnv {
+            ci: Some("TRUE".to_owned()),
+            ..GuardEnv::default()
+        },
+        GuardEnv {
+            llm_loop_run: Some("true".to_owned()),
+            ..GuardEnv::default()
+        },
+        GuardEnv {
+            agy_autonomous: Some("yes".to_owned()),
+            ..GuardEnv::default()
+        },
+        GuardEnv {
+            quality_guard_mode: Some("STRICT".to_owned()),
+            ..GuardEnv::default()
+        },
+    ];
+
+    for env in &escalating_envs {
+        let engine = PolicyEngine::from_project_json(Some(&interactive_json), env)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(engine.effective_mode(), GuardMode::Strict);
+        assert_eq!(
+            engine.level2_decision("protected").kind(),
+            DecisionKind::Deny
+        );
+    }
+
+    let downgrade_attempt = GuardEnv {
+        quality_guard_mode: Some("interactive".to_owned()),
+        ..GuardEnv::default()
+    };
+    let engine = PolicyEngine::from_project_json(Some(&strict_json), &downgrade_attempt)
+        .map_err(|err| err.to_string())?;
+    assert_eq!(engine.effective_mode(), GuardMode::Strict);
+
+    for bad_mode in ["", "permissive", "\u{FFFD}"] {
+        let bad_env = GuardEnv {
+            quality_guard_mode: Some(bad_mode.to_owned()),
+            ..GuardEnv::default()
+        };
+        assert_denied(
+            PolicyEngine::from_project_json(Some(&interactive_json), &bad_env),
+            &format!("QUALITY_GUARD_MODE={bad_mode}"),
+        );
+        assert_denied(
+            PolicyEngine::from_project_json(Some(&strict_json), &bad_env),
+            &format!("strict + QUALITY_GUARD_MODE={bad_mode}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn allowed_suppressions_blocks_clippy_groups_and_allows_specific_clippy_rules() -> Result<(), String>
+{
+    let env = GuardEnv::default();
+
+    for forbidden in [
+        "rust:clippy::all",
+        "clippy:clippy::pedantic",
+        "rust:clippy::restriction",
+        "clippy:nursery",
+        "mypy:disable-error-code",
+        "pyright:ignore",
+        "eslint:security",
+        "biome:security/noDangerouslySetInnerHtml",
+    ] {
+        let json = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","protect":{{"allowed_suppressions":["{forbidden}"]}}}}"#
+        );
+        assert_denied(
+            PolicyEngine::from_project_json(Some(&json), &env),
+            &format!("forbidden allowed_suppression={forbidden}"),
+        );
+    }
+
+    let ok_json = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"allowed_suppressions":["clippy:alloc_instead_of_core","clippy:allow_attributes"]}}"#;
+    let engine =
+        PolicyEngine::from_project_json(Some(ok_json), &env).map_err(|err| err.to_string())?;
+    let cfg = engine
+        .project()
+        .ok_or_else(|| "missing project config".to_owned())?;
+    assert_eq!(
+        cfg.protect.allowed_suppressions,
+        vec!["clippy:alloc_instead_of_core", "clippy:allow_attributes"]
+    );
+    Ok(())
+}
+
+#[test]
+fn ignore_suppression_paths_rejects_whitespace_windows_abs_and_git_dirs() -> Result<(), String> {
+    let env = GuardEnv::default();
+    for bad in [
+        " **/*.pb.go",
+        "**/*.pb.go ",
+        "C:\\\\foo.py",
+        ".git/hooks",
+        ".git/info",
+        ".git/worktrees",
+        ".git/modules",
+        "sub/.git/*",
+        "sub/.claude/*",
+        "sub/.cursor/*",
+        "sub/.codex/*",
+        "sub/**",
+        "sub/*/*",
+        "sub/.g*/*",
+        "sub/.c*/*",
+        "sub/.*/*",
+        "sub/{.git,other}/config",
+        "packages/app/.git/*",
+        "packages/app/.claude/*",
+        "packages/app/.cursor/*",
+        "packages/app/.codex/*",
+        "packages/app/.g*/*",
+        "packages/app/.*/*",
+        "packages/app/{.git,other}/config",
+        "a/b/.agents/*",
+        "a/b/.quality-gate/*",
+        "a/b/.opencode/*",
+    ] {
+        let json = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","protect":{{"ignore_suppression_paths":["{bad}"]}}}}"#
+        );
+        assert_denied(
+            PolicyEngine::from_project_json(Some(&json), &env),
+            &format!("ignore_suppression_paths={bad}"),
+        );
+    }
+
+    let ok_json = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"ignore_suppression_paths":["**/*.pb.go","generated/**/*.pb.go"]}}"#;
+    let engine =
+        PolicyEngine::from_project_json(Some(ok_json), &env).map_err(|err| err.to_string())?;
+    let cfg = engine
+        .project()
+        .ok_or_else(|| "missing project config".to_owned())?;
+    assert_eq!(
+        cfg.protect.ignore_suppression_paths,
+        vec!["**/*.pb.go", "generated/**/*.pb.go"]
+    );
+    Ok(())
+}
+
+#[test]
+fn strict_json_rejects_trailing_data_and_unicode_escaped_duplicate_keys() {
+    let env = GuardEnv::default();
+    assert_denied(
+        PolicyEngine::from_project_json(
+            Some(r#"{"schema_version":1,"min_engine_version":"0.1.0"} trailing"#),
+            &env,
+        ),
+        "trailing tokens after JSON",
+    );
+    assert_denied(
+        PolicyEngine::from_project_json(
+            Some(r#"{"schema_version":1,"schema_\u0076ersion":1,"min_engine_version":"0.1.0"}"#),
+            &env,
+        ),
+        "unicode-escaped duplicate key",
+    );
+}
+
+#[test]
+fn scope_repo_rejects_directory_and_oversized_config() -> Result<(), String> {
+    let env = GuardEnv::default();
+
+    let dir_case = TempDir::new("repo-dir-cfg")?;
+    fs::create_dir(dir_case.path().join(".quality-gate.json"))
+        .map_err(|err| format!("create_dir failed: {err}"))?;
+    assert_denied(
+        PolicyEngine::load(Scope::Repo, dir_case.path(), &env),
+        "directory at .quality-gate.json",
+    );
+
+    let big_case = TempDir::new("repo-oversized-cfg")?;
+    let oversized = " ".repeat(1024 * 1024 + 16);
+    fs::write(big_case.path().join(".quality-gate.json"), oversized)
+        .map_err(|err| format!("write failed: {err}"))?;
+    assert_denied(
+        PolicyEngine::load(Scope::Repo, big_case.path(), &env),
+        "oversized .quality-gate.json",
+    );
+    Ok(())
+}
+
+#[test]
+fn env_mode_handles_non_truthy_extra_truthy_and_non_utf8_autonomous_vars() -> Result<(), String> {
+    let interactive_json = minimal_config_json(Some("interactive"));
+
+    for falsy in ["0", "false", ""] {
+        let env = GuardEnv {
+            ci: Some(falsy.to_owned()),
+            ..GuardEnv::default()
+        };
+        let engine = PolicyEngine::from_project_json(Some(&interactive_json), &env)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(engine.effective_mode(), GuardMode::Interactive);
+    }
+
+    for env in [
+        GuardEnv {
+            agy_autonomous: Some("1".to_owned()),
+            ..GuardEnv::default()
+        },
+        GuardEnv {
+            llm_loop_run: Some("on".to_owned()),
+            ..GuardEnv::default()
+        },
+    ] {
+        let engine = PolicyEngine::from_project_json(Some(&interactive_json), &env)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(engine.effective_mode(), GuardMode::Strict);
+    }
+
+    let invalid_ci = GuardEnv {
+        ci: Some("\u{FFFD}".to_owned()),
+        ..GuardEnv::default()
+    };
+    assert_denied(
+        PolicyEngine::from_project_json(Some(&interactive_json), &invalid_ci),
+        "non-UTF-8 CI env var",
+    );
+
+    let embedded = EmbeddedPolicies::load().map_err(|err| err.to_string())?;
+    assert!(
+        !embedded
+            .suppressions
+            .bare_and_file_markers
+            .iter()
+            .any(|m| m.contains("..."))
+    );
+    assert!(
+        embedded
+            .suppressions
+            .cfg_attr_directives
+            .iter()
+            .any(|d| d == "allow")
+    );
+    Ok(())
+}

@@ -1,0 +1,644 @@
+//! Word parsing, escape/ANSI-C decoding, arithmetic inspection, and recursive `WordPiece` walks.
+
+use brush_parser::ParserOptions;
+use brush_parser::ast::{ArithmeticExpr, ArithmeticTarget};
+use brush_parser::word::{
+    self, DoubleQuotedTextKind, Parameter, ParameterExpr, TildeExpr, WordPiece, WordPieceWithSource,
+};
+
+use crate::guards::paths::strictest;
+use crate::policy::PolicyEngine;
+use crate::{Decision, DecisionKind};
+
+use super::env_vars::check_env_var_name;
+use super::preparse::MAX_AST_DEPTH;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordContext {
+    Unquoted,
+    DoubleQuoted,
+    Heredoc,
+}
+
+/// Result of statically evaluating a shell word or heredoc body.
+#[derive(Debug, Clone, Default)]
+pub(super) struct EvaluatedWord {
+    pub literal: String,
+    pub has_dynamic: bool,
+    pub embedded_commands: Vec<String>,
+}
+
+/// Parses and recursively inspects a shell word via `brush_parser::word::parse`.
+pub(super) fn evaluate_word(
+    raw: &str,
+    options: &ParserOptions,
+    engine: &PolicyEngine,
+) -> Result<EvaluatedWord, Decision> {
+    evaluate_word_with_depth(raw, WordContext::Unquoted, options, engine, 0)
+}
+
+fn evaluate_word_with_depth(
+    raw: &str,
+    ctx: WordContext,
+    options: &ParserOptions,
+    engine: &PolicyEngine,
+    depth: usize,
+) -> Result<EvaluatedWord, Decision> {
+    if depth > MAX_AST_DEPTH {
+        return Err(Decision::deny(format!(
+            "shell word nesting depth exceeds maximum limit of {MAX_AST_DEPTH} (fail-closed)"
+        )));
+    }
+    let pieces = match ctx {
+        WordContext::Unquoted => word::parse(raw, options),
+        WordContext::DoubleQuoted => {
+            word::parse_double_quoted_text(raw, DoubleQuotedTextKind::WordInDoubleQuotes, options)
+        }
+        WordContext::Heredoc => word::parse_double_quoted_text(
+            raw,
+            DoubleQuotedTextKind::WordInHereDocOrPrompt,
+            options,
+        ),
+    }
+    .map_err(|err| {
+        Decision::deny(format!(
+            "failed to parse shell word '{raw}' (fail-closed): {err}"
+        ))
+    })?;
+    let mut out = EvaluatedWord::default();
+    walk_pieces(&pieces, ctx, options, engine, depth + 1, &mut out)?;
+    Ok(out)
+}
+
+/// Parses and inspects a heredoc body, evaluating embedded expansions when unquoted.
+pub(super) fn evaluate_heredoc(
+    raw: &str,
+    requires_expansion: bool,
+    options: &ParserOptions,
+    engine: &PolicyEngine,
+) -> Result<EvaluatedWord, Decision> {
+    if !requires_expansion {
+        return Ok(EvaluatedWord {
+            literal: raw.to_owned(),
+            has_dynamic: false,
+            embedded_commands: Vec::new(),
+        });
+    }
+    let pieces = word::parse_heredoc(raw, options).map_err(|err| {
+        Decision::deny(format!(
+            "failed to parse shell heredoc (fail-closed): {err}"
+        ))
+    })?;
+    let mut out = EvaluatedWord::default();
+    walk_pieces(&pieces, WordContext::Heredoc, options, engine, 1, &mut out)?;
+    Ok(out)
+}
+
+fn walk_pieces(
+    pieces: &[WordPieceWithSource],
+    ctx: WordContext,
+    options: &ParserOptions,
+    engine: &PolicyEngine,
+    depth: usize,
+    out: &mut EvaluatedWord,
+) -> Result<(), Decision> {
+    if depth > MAX_AST_DEPTH {
+        return Err(Decision::deny(format!(
+            "shell word piece depth exceeds maximum limit of {MAX_AST_DEPTH} (fail-closed)"
+        )));
+    }
+    for (idx, piece_with_src) in pieces.iter().enumerate() {
+        match &piece_with_src.piece {
+            WordPiece::Text(text) => {
+                if text.ends_with('$')
+                    && pieces.get(idx + 1).is_some_and(
+                        |n| matches!(&n.piece, WordPiece::Text(s) if s.starts_with('{')),
+                    )
+                {
+                    return Err(Decision::deny(
+                        "unparsed '${...}' expansion or command substitution (fail-closed)",
+                    ));
+                }
+                out.literal.push_str(text);
+            }
+            WordPiece::SingleQuotedText(text) => {
+                out.literal.push_str(text);
+            }
+            WordPiece::AnsiCQuotedText(raw) => {
+                out.literal.push_str(&decode_ansi_c(raw)?);
+            }
+            WordPiece::EscapeSequence(seq) => {
+                out.literal.push_str(decode_escape_sequence(seq));
+            }
+            WordPiece::DoubleQuotedSequence(inner)
+            | WordPiece::GettextDoubleQuotedSequence(inner) => {
+                walk_pieces(
+                    inner,
+                    WordContext::DoubleQuoted,
+                    options,
+                    engine,
+                    depth + 1,
+                    out,
+                )?;
+            }
+            WordPiece::TildeExpansion(tilde) => {
+                expand_tilde(tilde, engine, out);
+            }
+            WordPiece::CommandSubstitution(cmd) | WordPiece::BackquotedCommandSubstitution(cmd) => {
+                out.has_dynamic = true;
+                out.embedded_commands.push(cmd.clone());
+            }
+            WordPiece::ArithmeticExpression(expr) => {
+                out.has_dynamic = true;
+                inspect_arith_word(&expr.value, ctx, options, engine, depth + 1, out)?;
+            }
+            WordPiece::ParameterExpansion(param_expr) => {
+                out.has_dynamic = true;
+                walk_parameter_expr(param_expr, ctx, options, engine, depth + 1, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expand_tilde(tilde: &TildeExpr, engine: &PolicyEngine, out: &mut EvaluatedWord) {
+    match tilde {
+        TildeExpr::Home => {
+            if let Some(home) = engine.env().home_dirs.first() {
+                out.literal.push_str(&home.to_string_lossy());
+            } else {
+                out.literal.push('~');
+            }
+        }
+        TildeExpr::UserHome(user) => {
+            out.has_dynamic = true;
+            out.literal.push('~');
+            out.literal.push_str(user);
+        }
+        TildeExpr::WorkingDir
+        | TildeExpr::OldWorkingDir
+        | TildeExpr::NthDirFromTopOfDirStack { .. }
+        | TildeExpr::NthDirFromBottomOfDirStack { .. } => {
+            out.has_dynamic = true;
+            out.literal.push('~');
+        }
+    }
+}
+
+fn inspect_parameter(
+    parameter: &Parameter,
+    check_assign: bool,
+    ctx: WordContext,
+    options: &ParserOptions,
+    engine: &PolicyEngine,
+    depth: usize,
+    out: &mut EvaluatedWord,
+) -> Result<(), Decision> {
+    match parameter {
+        Parameter::Named(name) => {
+            if check_assign {
+                let d = check_env_var_name(name, engine);
+                if d.kind() == DecisionKind::Deny {
+                    return Err(d);
+                }
+            }
+        }
+        Parameter::NamedWithIndex { name, index } => {
+            if check_assign {
+                let d = check_env_var_name(name, engine);
+                if d.kind() == DecisionKind::Deny {
+                    return Err(d);
+                }
+            }
+            inspect_arith_word(index, ctx, options, engine, depth + 1, out)?;
+        }
+        Parameter::Positional(_)
+        | Parameter::Special(_)
+        | Parameter::NamedWithAllIndices { .. } => {}
+    }
+    Ok(())
+}
+
+fn extract_parameter_ref(expr: &ParameterExpr) -> Option<(&Parameter, bool)> {
+    match expr {
+        ParameterExpr::AssignDefaultValues { parameter, .. } => Some((parameter, true)),
+        ParameterExpr::Parameter { parameter, .. }
+        | ParameterExpr::UseDefaultValues { parameter, .. }
+        | ParameterExpr::IndicateErrorIfNullOrUnset { parameter, .. }
+        | ParameterExpr::UseAlternativeValue { parameter, .. }
+        | ParameterExpr::ParameterLength { parameter, .. }
+        | ParameterExpr::RemoveSmallestSuffixPattern { parameter, .. }
+        | ParameterExpr::RemoveLargestSuffixPattern { parameter, .. }
+        | ParameterExpr::RemoveSmallestPrefixPattern { parameter, .. }
+        | ParameterExpr::RemoveLargestPrefixPattern { parameter, .. }
+        | ParameterExpr::Substring { parameter, .. }
+        | ParameterExpr::Transform { parameter, .. }
+        | ParameterExpr::UppercaseFirstChar { parameter, .. }
+        | ParameterExpr::UppercasePattern { parameter, .. }
+        | ParameterExpr::LowercaseFirstChar { parameter, .. }
+        | ParameterExpr::LowercasePattern { parameter, .. }
+        | ParameterExpr::ReplaceSubstring { parameter, .. } => Some((parameter, false)),
+        ParameterExpr::VariableNames { .. } | ParameterExpr::MemberKeys { .. } => None,
+    }
+}
+
+fn walk_parameter_expr(
+    expr: &ParameterExpr,
+    ctx: WordContext,
+    options: &ParserOptions,
+    engine: &PolicyEngine,
+    depth: usize,
+    out: &mut EvaluatedWord,
+) -> Result<(), Decision> {
+    if let Some((parameter, is_assign)) = extract_parameter_ref(expr) {
+        inspect_parameter(parameter, is_assign, ctx, options, engine, depth, out)?;
+    }
+
+    if let ParameterExpr::Substring { offset, length, .. } = expr {
+        inspect_arith_word(&offset.value, ctx, options, engine, depth + 1, out)?;
+        if let Some(len) = length {
+            inspect_arith_word(&len.value, ctx, options, engine, depth + 1, out)?;
+        }
+        return Ok(());
+    }
+
+    let nested_str = match expr {
+        ParameterExpr::UseDefaultValues { default_value, .. }
+        | ParameterExpr::AssignDefaultValues { default_value, .. } => default_value.as_deref(),
+        ParameterExpr::IndicateErrorIfNullOrUnset { error_message, .. } => error_message.as_deref(),
+        ParameterExpr::UseAlternativeValue {
+            alternative_value, ..
+        } => alternative_value.as_deref(),
+        ParameterExpr::RemoveSmallestSuffixPattern { pattern, .. }
+        | ParameterExpr::RemoveLargestSuffixPattern { pattern, .. }
+        | ParameterExpr::RemoveSmallestPrefixPattern { pattern, .. }
+        | ParameterExpr::RemoveLargestPrefixPattern { pattern, .. }
+        | ParameterExpr::UppercaseFirstChar { pattern, .. }
+        | ParameterExpr::UppercasePattern { pattern, .. }
+        | ParameterExpr::LowercaseFirstChar { pattern, .. }
+        | ParameterExpr::LowercasePattern { pattern, .. } => pattern.as_deref(),
+        ParameterExpr::ReplaceSubstring {
+            pattern,
+            replacement,
+            ..
+        } => {
+            inspect_nested_word(pattern, ctx, options, engine, depth + 1, out)?;
+            replacement.as_deref()
+        }
+        ParameterExpr::Parameter { .. }
+        | ParameterExpr::ParameterLength { .. }
+        | ParameterExpr::Transform { .. }
+        | ParameterExpr::VariableNames { .. }
+        | ParameterExpr::MemberKeys { .. }
+        | ParameterExpr::Substring { .. } => None,
+    };
+
+    if let Some(sub) = nested_str {
+        inspect_nested_word(sub, ctx, options, engine, depth + 1, out)?;
+    }
+    Ok(())
+}
+
+fn inspect_arith_word(
+    raw: &str,
+    ctx: WordContext,
+    options: &ParserOptions,
+    engine: &PolicyEngine,
+    depth: usize,
+    out: &mut EvaluatedWord,
+) -> Result<(), Decision> {
+    let d_raw = check_arithmetic_expr(raw, engine);
+    if d_raw.kind() == DecisionKind::Deny {
+        return Err(d_raw);
+    }
+    let decoded = inspect_nested_word(raw, ctx, options, engine, depth, out)?;
+    if decoded != raw {
+        let d_dec = check_arithmetic_expr(&decoded, engine);
+        if d_dec.kind() == DecisionKind::Deny {
+            return Err(d_dec);
+        }
+    }
+    Ok(())
+}
+
+fn inspect_nested_word(
+    raw: &str,
+    ctx: WordContext,
+    options: &ParserOptions,
+    engine: &PolicyEngine,
+    depth: usize,
+    out: &mut EvaluatedWord,
+) -> Result<String, Decision> {
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let nested = evaluate_word_with_depth(raw, ctx, options, engine, depth)?;
+    out.embedded_commands.extend(nested.embedded_commands);
+    Ok(nested.literal)
+}
+
+/// Checks an arithmetic expression for assignments (`=`, `+=`, `++`, `--`, etc.) to protected
+/// environment variables. Falls back to a conservative lexical scan when dynamic syntax prevents
+/// static arithmetic parsing.
+pub(super) fn check_arithmetic_expr(expr: &str, engine: &PolicyEngine) -> Decision {
+    if expr.trim().is_empty() {
+        return Decision::allow();
+    }
+    let normalized: std::borrow::Cow<'_, str> = if expr.contains("\\\n") {
+        std::borrow::Cow::Owned(expr.replace("\\\n", ""))
+    } else {
+        std::borrow::Cow::Borrowed(expr)
+    };
+    if let Err(d) = check_arith_preparse_depth(&normalized) {
+        return d;
+    }
+    match brush_parser::arithmetic::parse(&normalized) {
+        Ok(ast_expr) => walk_arith_expr(&ast_expr, engine, 0),
+        Err(_) => scan_arith_assignments_fallback(&normalized, engine),
+    }
+}
+
+fn check_arith_preparse_depth(expr: &str) -> Result<(), Decision> {
+    let mut depth: usize = 0;
+    for b in expr.bytes() {
+        match b {
+            b'(' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > MAX_AST_DEPTH {
+                    return Err(Decision::deny(format!(
+                        "arithmetic expression nesting depth exceeds maximum limit of {MAX_AST_DEPTH} (fail-closed)"
+                    )));
+                }
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn walk_arith_expr(expr: &ArithmeticExpr, engine: &PolicyEngine, depth: usize) -> Decision {
+    if depth > MAX_AST_DEPTH {
+        return Decision::deny(format!(
+            "arithmetic expression nesting depth exceeds maximum limit of {MAX_AST_DEPTH} (fail-closed)"
+        ));
+    }
+    match expr {
+        ArithmeticExpr::Literal(_) => Decision::allow(),
+        ArithmeticExpr::Reference(target) => match target {
+            ArithmeticTarget::Variable(_) => Decision::allow(),
+            ArithmeticTarget::ArrayElement(_, idx) => walk_arith_expr(idx, engine, depth + 1),
+        },
+        ArithmeticExpr::UnaryOp(_, inner) => walk_arith_expr(inner, engine, depth + 1),
+        ArithmeticExpr::BinaryOp(_, lhs, rhs) => strictest(
+            walk_arith_expr(lhs, engine, depth + 1),
+            walk_arith_expr(rhs, engine, depth + 1),
+        ),
+        ArithmeticExpr::Conditional(cond, then_e, else_e) => {
+            let d = strictest(
+                walk_arith_expr(cond, engine, depth + 1),
+                walk_arith_expr(then_e, engine, depth + 1),
+            );
+            strictest(d, walk_arith_expr(else_e, engine, depth + 1))
+        }
+        ArithmeticExpr::Assignment(target, rhs)
+        | ArithmeticExpr::BinaryAssignment(_, target, rhs) => strictest(
+            check_arith_target(target, engine, depth + 1),
+            walk_arith_expr(rhs, engine, depth + 1),
+        ),
+        ArithmeticExpr::UnaryAssignment(_, target) => check_arith_target(target, engine, depth + 1),
+    }
+}
+
+fn check_arith_target(target: &ArithmeticTarget, engine: &PolicyEngine, depth: usize) -> Decision {
+    match target {
+        ArithmeticTarget::Variable(name) => check_env_var_name(name, engine),
+        ArithmeticTarget::ArrayElement(name, idx) => strictest(
+            check_env_var_name(name, engine),
+            walk_arith_expr(idx, engine, depth + 1),
+        ),
+    }
+}
+
+/// Conservative identifier scanner for arithmetic expressions that fail static parsing
+/// (e.g. containing `$var` or `$(...)`).
+fn scan_arith_assignments_fallback(expr: &str, engine: &PolicyEngine) -> Decision {
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let name = &expr[start..i];
+        let mut after = i;
+        if bytes.get(after) == Some(&b'[') {
+            match skip_balanced_brackets(bytes, after) {
+                Ok(end) => after = end,
+                Err(d) => return d,
+            }
+        }
+        if has_prefix_inc_dec(bytes, start) || has_assign_or_postfix_op(bytes, after) {
+            let d = check_env_var_name(name, engine);
+            if d.kind() == DecisionKind::Deny {
+                return d;
+            }
+        }
+    }
+    Decision::allow()
+}
+
+fn skip_balanced_brackets(bytes: &[u8], mut i: usize) -> Result<usize, Decision> {
+    let mut depth: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            depth = depth.saturating_add(1);
+            if depth > MAX_AST_DEPTH {
+                return Err(Decision::deny(format!(
+                    "arithmetic bracket nesting depth exceeds maximum limit of {MAX_AST_DEPTH} (fail-closed)"
+                )));
+            }
+        } else if bytes[i] == b']' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Ok(i + 1);
+            }
+        }
+        i += 1;
+    }
+    Ok(i)
+}
+
+fn has_prefix_inc_dec(bytes: &[u8], ident_start: usize) -> bool {
+    let mut j = ident_start;
+    while j > 0 && matches!(bytes[j - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        j -= 1;
+    }
+    j >= 2
+        && ((bytes[j - 1] == b'+' && bytes[j - 2] == b'+')
+            || (bytes[j - 1] == b'-' && bytes[j - 2] == b'-'))
+}
+
+fn has_assign_or_postfix_op(bytes: &[u8], mut i: usize) -> bool {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(&b'=') => bytes.get(i + 1) != Some(&b'='),
+        Some(&b'+') => matches!(bytes.get(i + 1), Some(&b'+' | &b'=')),
+        Some(&b'-') => matches!(bytes.get(i + 1), Some(&b'-' | &b'=')),
+        Some(&b'*' | &b'/' | &b'%' | &b'&' | &b'^' | &b'|') => bytes.get(i + 1) == Some(&b'='),
+        Some(&b'<') => bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'='),
+        Some(&b'>') => bytes.get(i + 1) == Some(&b'>') && bytes.get(i + 2) == Some(&b'='),
+        _ => false,
+    }
+}
+
+fn decode_escape_sequence(seq: &str) -> &str {
+    let Some(rest) = seq.strip_prefix('\\') else {
+        return seq;
+    };
+    if rest == "\n" { "" } else { rest }
+}
+
+fn decode_ansi_c(raw: &str) -> Result<String, Decision> {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\0' {
+            return Err(nul_escape_deny());
+        }
+        if chars[i] != '\\' || i + 1 >= chars.len() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        decode_ansi_c_escape(&chars, &mut i, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn decode_ansi_c_escape(chars: &[char], i: &mut usize, out: &mut String) -> Result<(), Decision> {
+    match chars[*i] {
+        'a' => out.push('\x07'),
+        'b' => out.push('\x08'),
+        'e' | 'E' => out.push('\x1b'),
+        'f' => out.push('\x0c'),
+        'n' => out.push('\n'),
+        'r' => out.push('\r'),
+        't' => out.push('\t'),
+        'v' => out.push('\x0b'),
+        '\\' => out.push('\\'),
+        '\'' => out.push('\''),
+        '"' => out.push('"'),
+        '?' => out.push('?'),
+        'c' => {
+            decode_ansi_c_ctrl(chars, i, out)?;
+            return Ok(());
+        }
+        esc @ ('x' | 'u' | 'U') => {
+            let max_digits = match esc {
+                'x' => 2,
+                'u' => 4,
+                _ => 8,
+            };
+            *i += 1;
+            decode_ansi_c_hex(chars, i, esc, max_digits, out)?;
+            return Ok(());
+        }
+        '0'..='7' => {
+            let val = parse_octal_escape(chars, i);
+            if val == 0 {
+                return Err(nul_escape_deny());
+            }
+            out.push(char::from(val));
+            return Ok(());
+        }
+        other => {
+            out.push('\\');
+            out.push(other);
+        }
+    }
+    *i += 1;
+    Ok(())
+}
+
+fn decode_ansi_c_ctrl(chars: &[char], i: &mut usize, out: &mut String) -> Result<(), Decision> {
+    *i += 1;
+    if *i >= chars.len() {
+        out.push_str("\\c");
+        return Ok(());
+    }
+    let ch = chars[*i];
+    *i += 1;
+    if ch == '\\' && chars.get(*i) == Some(&'\\') {
+        *i += 1;
+    }
+    if ch.is_ascii() {
+        let ctrl = if ch == '?' { 0x7f } else { (ch as u8) & 0x1f };
+        if ctrl == 0 {
+            return Err(nul_escape_deny());
+        }
+        out.push(char::from(ctrl));
+    } else {
+        out.push(ch);
+    }
+    Ok(())
+}
+
+fn decode_ansi_c_hex(
+    chars: &[char],
+    i: &mut usize,
+    esc: char,
+    max_digits: usize,
+    out: &mut String,
+) -> Result<(), Decision> {
+    let mut value: u32 = 0;
+    let mut count = 0;
+    while count < max_digits && *i < chars.len() {
+        let Some(digit) = chars[*i].to_digit(16) else {
+            break;
+        };
+        value = value.saturating_mul(16).saturating_add(digit);
+        *i += 1;
+        count += 1;
+    }
+    if count == 0 {
+        out.push('\\');
+        out.push(esc);
+        return Ok(());
+    }
+    if value == 0 {
+        return Err(nul_escape_deny());
+    }
+    if let Some(ch) = char::from_u32(value) {
+        out.push(ch);
+    }
+    Ok(())
+}
+
+fn parse_octal_escape(chars: &[char], idx: &mut usize) -> u8 {
+    let mut value: u32 = 0;
+    let mut count = 0;
+    while count < 3 && *idx < chars.len() {
+        let Some(digit) = chars[*idx].to_digit(8) else {
+            break;
+        };
+        value = value.saturating_mul(8).saturating_add(digit);
+        *idx += 1;
+        count += 1;
+    }
+    (value & 0xff) as u8
+}
+
+fn nul_escape_deny() -> Decision {
+    Decision::deny("ANSI-C escape sequence produces NUL byte (fail-closed)")
+}

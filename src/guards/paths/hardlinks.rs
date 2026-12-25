@@ -1,0 +1,807 @@
+//! Unix hardlink alias detection by `(st_dev, st_ino)`.
+
+#[cfg(unix)]
+use std::collections::HashSet;
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
+
+use globset::GlobSet;
+
+use crate::Decision;
+#[cfg(unix)]
+use crate::DecisionKind;
+use crate::policy::{PolicyEngine, PolicyError};
+
+#[cfg(unix)]
+use super::ancestors::{dir_protection_signature, is_ancestor_of_any_pattern};
+#[cfg(unix)]
+use super::resolve::{path_to_normalized_string, resolve_best_effort, strip_path_prefix};
+use super::{PathContext, ResolvedPath};
+#[cfg(unix)]
+use super::{classify_mixed_manifest, extract_home_scan_prefixes, strictest};
+
+/// Checks whether an existing target file has Unix hardlink aliases (`nlink > 1`)
+/// pointing to any Level 1 self-protected file, global self-protection file,
+/// foreign `source_root` file, Level 2 protected config, or mixed manifest.
+///
+/// # Errors
+///
+/// Returns [`PolicyError`] on unexpected filesystem errors (anything other than `NotFound`).
+#[cfg(unix)]
+pub(super) fn check_hardlinks(
+    resolved: &ResolvedPath,
+    ctx: PathContext<'_>,
+    git_dirs: &[PathBuf],
+    foreign_source_roots: &[PathBuf],
+    extra_globs: Option<&GlobSet>,
+    engine: &PolicyEngine,
+) -> Result<Decision, PolicyError> {
+    let targets = collect_target_file_ids(resolved)?;
+    if targets.is_empty() {
+        return Ok(Decision::allow());
+    }
+
+    let global_verdict = check_global_hardlinks(&targets, engine)?;
+    if global_verdict.kind() == DecisionKind::Deny {
+        return Ok(global_verdict);
+    }
+
+    let git_verdict = check_git_dirs_hardlinks(&targets, git_dirs)?;
+    if git_verdict.kind() == DecisionKind::Deny {
+        return Ok(git_verdict);
+    }
+
+    let src_verdict = check_source_roots_hardlinks(&targets, foreign_source_roots)?;
+    if src_verdict.kind() == DecisionKind::Deny {
+        return Ok(src_verdict);
+    }
+
+    let repo_verdict = check_repo_hardlinks(&targets, ctx.repo_root, extra_globs, engine)?;
+    Ok(strictest(
+        strictest(global_verdict, git_verdict),
+        strictest(src_verdict, repo_verdict),
+    ))
+}
+
+#[cfg(not(unix))]
+pub(super) fn check_hardlinks(
+    _resolved: &ResolvedPath,
+    _ctx: PathContext<'_>,
+    _git_dirs: &[std::path::PathBuf],
+    _foreign_source_roots: &[std::path::PathBuf],
+    _extra_globs: Option<&GlobSet>,
+    _engine: &PolicyEngine,
+) -> Result<Decision, PolicyError> {
+    Ok(Decision::allow())
+}
+
+#[cfg(unix)]
+type FileId = (u64, u64);
+
+#[cfg(unix)]
+type DirProtectionSignature = Vec<(u8, usize, usize)>;
+
+#[cfg(unix)]
+const MAX_REPO_SYMLINK_DIR_VISITS: usize = 64;
+
+#[cfg(unix)]
+struct RepoWalkState {
+    active_dirs: HashSet<(FileId, DirProtectionSignature)>,
+    symlink_dir_visits: usize,
+}
+
+#[cfg(unix)]
+struct TreeWalkState {
+    visited_dirs: HashSet<(FileId, GitWalkPos)>,
+    symlink_dir_visits: usize,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum GitWalkPos {
+    Outside,
+    GitDir,
+    Modules,
+}
+
+#[cfg(unix)]
+fn collect_target_file_ids(resolved: &ResolvedPath) -> Result<HashSet<FileId>, PolicyError> {
+    let mut ids = HashSet::new();
+    for path in [&resolved.canonical, &resolved.lexical] {
+        for meta_res in [fs::symlink_metadata(path), fs::metadata(path)] {
+            match meta_res {
+                Ok(meta) => {
+                    if !meta.file_type().is_dir() && meta.nlink() > 1 {
+                        ids.insert((meta.dev(), meta.ino()));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(PolicyError::new(format!(
+                        "failed to inspect hardlink metadata for '{}' (fail-closed): {err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
+#[cfg(unix)]
+fn check_global_hardlinks(
+    targets: &HashSet<FileId>,
+    engine: &PolicyEngine,
+) -> Result<Decision, PolicyError> {
+    let embedded = engine.embedded();
+    let env = engine.env();
+
+    for abs in &embedded.hard_invariants.global_absolute_paths {
+        if path_matches_file_id(Path::new(abs), targets)? {
+            return Ok(Decision::deny(format!(
+                "hardlink alias to Level 1 global protected path '{abs}'"
+            )));
+        }
+    }
+    if let Some(exe) = &env.current_exe
+        && path_matches_file_id(exe, targets)?
+    {
+        return Ok(Decision::deny(
+            "hardlink alias to quality-guard executable (Level 1)",
+        ));
+    }
+
+    let prefixes = extract_home_scan_prefixes(&embedded.hard_invariants.global_home_globs);
+    for home in &env.home_dirs {
+        let scan_home = resolve_best_effort(home)?;
+        for prefix in &prefixes {
+            let mut visited_dirs = HashSet::new();
+            let candidate = scan_home.join(prefix);
+            let verdict =
+                scan_home_prefix(&scan_home, &candidate, targets, engine, &mut visited_dirs)?;
+            if verdict.kind() == DecisionKind::Deny {
+                return Ok(verdict);
+            }
+        }
+    }
+    Ok(Decision::allow())
+}
+
+#[cfg(unix)]
+fn scan_home_prefix(
+    home: &Path,
+    candidate: &Path,
+    targets: &HashSet<FileId>,
+    engine: &PolicyEngine,
+    visited_dirs: &mut HashSet<FileId>,
+) -> Result<Decision, PolicyError> {
+    let link_meta = match fs::symlink_metadata(candidate) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Decision::allow()),
+        Err(err) => {
+            return Err(PolicyError::new(format!(
+                "failed to stat home path '{}' during hardlink check (fail-closed): {err}",
+                candidate.display()
+            )));
+        }
+    };
+
+    if link_meta.file_type().is_symlink() {
+        let link_verdict = check_home_file_match(home, candidate, &link_meta, targets, engine);
+        if link_verdict.kind() == DecisionKind::Deny {
+            return Ok(link_verdict);
+        }
+        let target_meta = match fs::metadata(candidate) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Decision::allow()),
+            Err(err) => {
+                return Err(PolicyError::new(format!(
+                    "failed to follow home symlink '{}' during hardlink check (fail-closed): {err}",
+                    candidate.display()
+                )));
+            }
+        };
+        if !target_meta.file_type().is_dir() {
+            return Ok(check_home_file_match(
+                home,
+                candidate,
+                &target_meta,
+                targets,
+                engine,
+            ));
+        }
+        return scan_home_directory(home, candidate, &target_meta, targets, engine, visited_dirs);
+    }
+
+    if !link_meta.file_type().is_dir() {
+        return Ok(check_home_file_match(
+            home, candidate, &link_meta, targets, engine,
+        ));
+    }
+
+    scan_home_directory(home, candidate, &link_meta, targets, engine, visited_dirs)
+}
+
+#[cfg(unix)]
+fn scan_home_directory(
+    home: &Path,
+    dir: &Path,
+    dir_meta: &fs::Metadata,
+    targets: &HashSet<FileId>,
+    engine: &PolicyEngine,
+    visited_dirs: &mut HashSet<FileId>,
+) -> Result<Decision, PolicyError> {
+    if !visited_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
+        return Ok(Decision::allow());
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Decision::allow()),
+        Err(err) => {
+            return Err(PolicyError::new(format!(
+                "failed to read home directory '{}' during hardlink check (fail-closed): {err}",
+                dir.display()
+            )));
+        }
+    };
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            PolicyError::new(format!(
+                "failed to iterate home directory '{}' during hardlink check (fail-closed): {err}",
+                dir.display()
+            ))
+        })?;
+        let verdict = scan_home_prefix(home, &entry.path(), targets, engine, visited_dirs)?;
+        if verdict.kind() == DecisionKind::Deny {
+            return Ok(verdict);
+        }
+    }
+    Ok(Decision::allow())
+}
+
+#[cfg(unix)]
+fn check_home_file_match(
+    home: &Path,
+    candidate: &Path,
+    meta: &fs::Metadata,
+    targets: &HashSet<FileId>,
+    engine: &PolicyEngine,
+) -> Decision {
+    if meta.nlink() > 1
+        && targets.contains(&(meta.dev(), meta.ino()))
+        && let Some(rel) = strip_path_prefix(candidate, home)
+    {
+        let rel_str = path_to_normalized_string(&rel);
+        if engine.embedded().global_home_globs_set().is_match(&rel_str) {
+            return Decision::deny(format!(
+                "hardlink alias to Level 1 global protected file '~/{rel_str}'"
+            ));
+        }
+    }
+    Decision::allow()
+}
+
+#[cfg(unix)]
+fn check_git_dirs_hardlinks(
+    targets: &HashSet<FileId>,
+    git_dirs: &[PathBuf],
+) -> Result<Decision, PolicyError> {
+    check_roots_hardlinks(
+        git_dirs,
+        targets,
+        true,
+        "git metadata directory",
+        "hardlink alias to Level 1 git metadata under",
+    )
+}
+
+#[cfg(unix)]
+fn check_source_roots_hardlinks(
+    targets: &HashSet<FileId>,
+    foreign_source_roots: &[PathBuf],
+) -> Result<Decision, PolicyError> {
+    check_roots_hardlinks(
+        foreign_source_roots,
+        targets,
+        false,
+        "source root",
+        "hardlink alias to Level 1 agent-quality-gate source root",
+    )
+}
+
+#[cfg(unix)]
+fn check_roots_hardlinks(
+    roots: &[PathBuf],
+    targets: &HashSet<FileId>,
+    is_git_root: bool,
+    label: &str,
+    deny_prefix: &str,
+) -> Result<Decision, PolicyError> {
+    let mut visited_roots = HashSet::new();
+    for root in roots {
+        let meta = match fs::metadata(root) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(PolicyError::new(format!(
+                    "failed to inspect {label} '{}' during hardlink check (fail-closed): {err}",
+                    root.display()
+                )));
+            }
+        };
+        let root_id = (meta.dev(), meta.ino());
+        if !visited_roots.insert(root_id) {
+            continue;
+        }
+        let initial_pos = if is_git_root {
+            GitWalkPos::GitDir
+        } else {
+            GitWalkPos::Outside
+        };
+        let mut state = TreeWalkState {
+            visited_dirs: HashSet::from([(root_id, initial_pos)]),
+            symlink_dir_visits: 0,
+        };
+        if walk_tree_for_any_match(root, targets, initial_pos, &mut state)? {
+            return Ok(Decision::deny(format!(
+                "{deny_prefix} '{}'",
+                root.display()
+            )));
+        }
+    }
+    Ok(Decision::allow())
+}
+
+#[cfg(unix)]
+fn check_repo_hardlinks(
+    targets: &HashSet<FileId>,
+    repo_root: &Path,
+    extra_globs: Option<&GlobSet>,
+    engine: &PolicyEngine,
+) -> Result<Decision, PolicyError> {
+    let scan_root = resolve_best_effort(repo_root)?;
+    let root_meta = match fs::metadata(&scan_root) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Decision::allow()),
+        Err(err) => {
+            return Err(PolicyError::new(format!(
+                "failed to inspect repository root '{}' during hardlink check (fail-closed): {err}",
+                scan_root.display()
+            )));
+        }
+    };
+    let root_sig = dir_protection_signature("", engine);
+    let mut state = RepoWalkState {
+        active_dirs: HashSet::from([((root_meta.dev(), root_meta.ino()), root_sig)]),
+        symlink_dir_visits: 0,
+    };
+    walk_repo_for_hardlinks(&scan_root, "", targets, extra_globs, engine, &mut state)
+}
+
+#[cfg(unix)]
+fn walk_repo_for_hardlinks(
+    dir: &Path,
+    rel_prefix: &str,
+    targets: &HashSet<FileId>,
+    extra_globs: Option<&GlobSet>,
+    engine: &PolicyEngine,
+    state: &mut RepoWalkState,
+) -> Result<Decision, PolicyError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Decision::allow()),
+        Err(err) => {
+            return Err(PolicyError::new(format!(
+                "failed to read repository directory '{}' during hardlink check (fail-closed): {err}",
+                dir.display()
+            )));
+        }
+    };
+
+    let mut verdict = Decision::allow();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            PolicyError::new(format!(
+                "failed to iterate repository directory '{}' during hardlink check (fail-closed): {err}",
+                dir.display()
+            ))
+        })?;
+        let name = path_to_normalized_string(Path::new(&entry.file_name()));
+        let child_rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if child_rel == ".git/objects" || child_rel.ends_with("/.git/objects") {
+            continue;
+        }
+
+        let child_path = entry.path();
+        let meta = match fs::symlink_metadata(&child_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(PolicyError::new(format!(
+                    "failed to stat '{}' during hardlink check (fail-closed): {err}",
+                    child_path.display()
+                )));
+            }
+        };
+
+        let child_verdict = if meta.file_type().is_symlink() {
+            check_repo_symlink_entry(
+                &child_path,
+                &child_rel,
+                &meta,
+                targets,
+                extra_globs,
+                engine,
+                state,
+            )?
+        } else if meta.file_type().is_dir() {
+            let key = (
+                (meta.dev(), meta.ino()),
+                dir_protection_signature(&child_rel, engine),
+            );
+            if state.active_dirs.insert(key.clone()) {
+                let res = walk_repo_for_hardlinks(
+                    &child_path,
+                    &child_rel,
+                    targets,
+                    extra_globs,
+                    engine,
+                    state,
+                );
+                state.active_dirs.remove(&key);
+                res?
+            } else {
+                Decision::allow()
+            }
+        } else if meta.nlink() > 1 && targets.contains(&(meta.dev(), meta.ino())) {
+            classify_hardlink_repo_file(&child_rel, extra_globs, engine)
+        } else {
+            Decision::allow()
+        };
+
+        verdict = strictest(verdict, child_verdict);
+        if verdict.kind() == DecisionKind::Deny {
+            return Ok(verdict);
+        }
+    }
+    Ok(verdict)
+}
+
+#[cfg(unix)]
+fn check_repo_symlink_entry(
+    child_path: &Path,
+    child_rel: &str,
+    link_meta: &fs::Metadata,
+    targets: &HashSet<FileId>,
+    extra_globs: Option<&GlobSet>,
+    engine: &PolicyEngine,
+    state: &mut RepoWalkState,
+) -> Result<Decision, PolicyError> {
+    let mut verdict =
+        if link_meta.nlink() > 1 && targets.contains(&(link_meta.dev(), link_meta.ino())) {
+            classify_hardlink_repo_file(child_rel, extra_globs, engine)
+        } else {
+            Decision::allow()
+        };
+    if verdict.kind() == DecisionKind::Deny {
+        return Ok(verdict);
+    }
+
+    let target_meta = match fs::metadata(child_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(verdict),
+        Err(err) => {
+            return Err(PolicyError::new(format!(
+                "failed to follow symlink '{}' during hardlink check (fail-closed): {err}",
+                child_path.display()
+            )));
+        }
+    };
+
+    if target_meta.file_type().is_dir() {
+        if is_protected_or_ancestor_repo_dir(child_rel, extra_globs, engine) {
+            let key = (
+                (target_meta.dev(), target_meta.ino()),
+                dir_protection_signature(child_rel, engine),
+            );
+            if state.active_dirs.insert(key.clone()) {
+                state.symlink_dir_visits = state.symlink_dir_visits.saturating_add(1);
+                if state.symlink_dir_visits > MAX_REPO_SYMLINK_DIR_VISITS {
+                    state.active_dirs.remove(&key);
+                    return Err(PolicyError::new(format!(
+                        "symlink directory traversal limit exceeded at '{}' (fail-closed)",
+                        child_path.display()
+                    )));
+                }
+                let res = walk_repo_for_hardlinks(
+                    child_path,
+                    child_rel,
+                    targets,
+                    extra_globs,
+                    engine,
+                    state,
+                );
+                state.active_dirs.remove(&key);
+                verdict = strictest(verdict, res?);
+            }
+        }
+    } else if target_meta.nlink() > 1 && targets.contains(&(target_meta.dev(), target_meta.ino())) {
+        let file_verdict = classify_hardlink_repo_file(child_rel, extra_globs, engine);
+        verdict = strictest(verdict, file_verdict);
+    }
+
+    Ok(verdict)
+}
+
+/// Returns `true` when `rel_dir` is itself protected or an ancestor of a protected glob.
+///
+/// Intentionally does not traverse arbitrary unprotected symlinked directories (e.g.
+/// `sub -> /outside/dir`) to avoid scanning unbounded external trees.
+#[cfg(unix)]
+fn is_protected_or_ancestor_repo_dir(
+    rel_dir: &str,
+    extra_globs: Option<&GlobSet>,
+    engine: &PolicyEngine,
+) -> bool {
+    let embedded = engine.embedded();
+    if embedded.project_self_protection_set().is_match(rel_dir)
+        || is_ancestor_of_any_pattern(rel_dir, &embedded.hard_invariants.project_globs)
+    {
+        return true;
+    }
+    if !engine.is_level2_active() {
+        return false;
+    }
+    if embedded.protected_globs_set().is_match(rel_dir)
+        || is_ancestor_of_any_pattern(rel_dir, &embedded.protected_globs.globs)
+        || extra_globs.is_some_and(|set| set.is_match(rel_dir))
+    {
+        return true;
+    }
+    engine
+        .project()
+        .is_some_and(|project| is_ancestor_of_any_pattern(rel_dir, &project.protect.extra_globs))
+}
+
+#[cfg(unix)]
+fn classify_hardlink_repo_file(
+    rel_path: &str,
+    extra_globs: Option<&GlobSet>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let embedded = engine.embedded();
+    if embedded.project_self_protection_set().is_match(rel_path) {
+        return Decision::deny(format!(
+            "hardlink alias to Level 1 self-protected file '{rel_path}'"
+        ));
+    }
+    if !engine.is_level2_active() {
+        return Decision::allow();
+    }
+    if embedded.protected_globs_set().is_match(rel_path)
+        || extra_globs.is_some_and(|set| set.is_match(rel_path))
+    {
+        return engine.level2_decision(format!(
+            "hardlink alias to Level 2 protected file '{rel_path}'"
+        ));
+    }
+    if classify_mixed_manifest(rel_path).is_some() {
+        return engine.level2_decision(format!(
+            "hardlink alias to protected mixed manifest '{rel_path}'"
+        ));
+    }
+    Decision::allow()
+}
+
+#[cfg(unix)]
+fn next_git_walk_pos(
+    pos: GitWalkPos,
+    name: &std::ffi::OsStr,
+    target_is_dot_git: bool,
+) -> GitWalkPos {
+    if name == ".git" || target_is_dot_git {
+        GitWalkPos::GitDir
+    } else if pos == GitWalkPos::GitDir && name == "modules" {
+        GitWalkPos::Modules
+    } else if pos == GitWalkPos::Modules {
+        GitWalkPos::GitDir
+    } else {
+        GitWalkPos::Outside
+    }
+}
+
+#[cfg(unix)]
+fn walk_tree_for_any_match(
+    dir: &Path,
+    targets: &HashSet<FileId>,
+    git_pos: GitWalkPos,
+    state: &mut TreeWalkState,
+) -> Result<bool, PolicyError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(PolicyError::new(format!(
+                "failed to read directory '{}' during hardlink scan (fail-closed): {err}",
+                dir.display()
+            )));
+        }
+    };
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            PolicyError::new(format!(
+                "failed to iterate directory '{}' during hardlink scan (fail-closed): {err}",
+                dir.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        if git_pos == GitWalkPos::GitDir && name == "objects" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(PolicyError::new(format!(
+                    "failed to stat '{}' during hardlink scan (fail-closed): {err}",
+                    path.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            if check_tree_symlink_entry(&path, &name, &meta, targets, git_pos, state)? {
+                return Ok(true);
+            }
+        } else if meta.file_type().is_dir() {
+            if name == "target" && path.join("CACHEDIR.TAG").exists() {
+                continue;
+            }
+            let child_pos = next_git_walk_pos(git_pos, &name, false);
+            if state
+                .visited_dirs
+                .insert(((meta.dev(), meta.ino()), child_pos))
+                && walk_tree_for_any_match(&path, targets, child_pos, state)?
+            {
+                return Ok(true);
+            }
+        } else if meta.nlink() > 1 && targets.contains(&(meta.dev(), meta.ino())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn check_tree_symlink_entry(
+    path: &Path,
+    name: &std::ffi::OsStr,
+    link_meta: &fs::Metadata,
+    targets: &HashSet<FileId>,
+    git_pos: GitWalkPos,
+    state: &mut TreeWalkState,
+) -> Result<bool, PolicyError> {
+    if link_meta.nlink() > 1 && targets.contains(&(link_meta.dev(), link_meta.ino())) {
+        return Ok(true);
+    }
+    let target_meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(PolicyError::new(format!(
+                "failed to follow symlink '{}' during hardlink scan (fail-closed): {err}",
+                path.display()
+            )));
+        }
+    };
+    if target_meta.file_type().is_dir() {
+        if name == "target" && path.join("CACHEDIR.TAG").exists() {
+            return Ok(false);
+        }
+        let target_is_dot_git = resolve_best_effort(path)?
+            .file_name()
+            .is_some_and(|n| n == ".git");
+        let child_pos = next_git_walk_pos(git_pos, name, target_is_dot_git);
+        if state
+            .visited_dirs
+            .insert(((target_meta.dev(), target_meta.ino()), child_pos))
+        {
+            state.symlink_dir_visits = state.symlink_dir_visits.saturating_add(1);
+            if state.symlink_dir_visits > MAX_REPO_SYMLINK_DIR_VISITS {
+                return Err(PolicyError::new(format!(
+                    "symlink directory traversal limit exceeded at '{}' during hardlink scan (fail-closed)",
+                    path.display()
+                )));
+            }
+            return walk_tree_for_any_match(path, targets, child_pos, state);
+        }
+        return Ok(false);
+    }
+    Ok(target_meta.nlink() > 1 && targets.contains(&(target_meta.dev(), target_meta.ino())))
+}
+
+#[cfg(unix)]
+fn path_matches_file_id(path: &Path, targets: &HashSet<FileId>) -> Result<bool, PolicyError> {
+    for meta_res in [fs::symlink_metadata(path), fs::metadata(path)] {
+        match meta_res {
+            Ok(meta) => {
+                if !meta.file_type().is_dir()
+                    && meta.nlink() > 1
+                    && targets.contains(&(meta.dev(), meta.ino()))
+                {
+                    return Ok(true);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(PolicyError::new(format!(
+                    "failed to inspect global path '{}' during hardlink check (fail-closed): {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn walk_tree_revisits_dir_under_distinct_git_walk_pos() -> Result<(), String> {
+        let base = TestDir(std::env::temp_dir().join(format!(
+            "qg-hardlinks-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|err| err.to_string())?
+                .as_nanos()
+        )));
+        let ext_gitdir = base.0.join("ext_gitdir");
+        let hooks_dir = ext_gitdir.join("hooks");
+        let hooks_objects = hooks_dir.join("objects");
+        fs::create_dir_all(&hooks_objects).map_err(|err| err.to_string())?;
+
+        let payload = hooks_objects.join("payload");
+        let alias = base.0.join("alias_payload");
+        fs::write(&payload, "secret\n").map_err(|err| err.to_string())?;
+        fs::hard_link(&payload, &alias).map_err(|err| err.to_string())?;
+
+        let hooks_meta = fs::metadata(&hooks_dir).map_err(|err| err.to_string())?;
+        let hooks_id = (hooks_meta.dev(), hooks_meta.ino());
+        let payload_meta = fs::metadata(&payload).map_err(|err| err.to_string())?;
+        let targets = HashSet::from([(payload_meta.dev(), payload_meta.ino())]);
+
+        // Simulate `modules/sub -> ../hooks` having already visited `hooks` as `GitWalkPos::GitDir`.
+        let mut state = TreeWalkState {
+            visited_dirs: HashSet::from([(hooks_id, GitWalkPos::GitDir)]),
+            symlink_dir_visits: 0,
+        };
+        let found = walk_tree_for_any_match(&ext_gitdir, &targets, GitWalkPos::GitDir, &mut state)
+            .map_err(|err| err.to_string())?;
+        assert!(
+            found,
+            "hooks/objects/payload must still be scanned under GitWalkPos::Outside even if hooks was previously visited under GitWalkPos::GitDir"
+        );
+        Ok(())
+    }
+}

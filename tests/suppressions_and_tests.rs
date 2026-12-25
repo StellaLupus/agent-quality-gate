@@ -1,0 +1,3664 @@
+//! Integration tests for inline suppression and test-tampering guards
+//! (`quality_guard::guards::suppressions` and `quality_guard::guards::test_tamper`).
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::TempDir;
+use quality_guard::guards::paths::PathContext;
+use quality_guard::guards::suppressions::{check_suppressions, extract_added_lines};
+use quality_guard::guards::test_tamper::check_test_tampering;
+use quality_guard::policy::{GuardEnv, PolicyEngine};
+use quality_guard::{Decision, DecisionKind};
+
+fn repo_engine_from_json(json: &str) -> Result<PolicyEngine, String> {
+    PolicyEngine::from_project_json(Some(json), &GuardEnv::default()).map_err(|err| err.to_string())
+}
+
+fn interactive_engine() -> Result<PolicyEngine, String> {
+    repo_engine_from_json(
+        r#"{
+            "schema_version": 1,
+            "min_engine_version": "0.1.0",
+            "mode": "interactive",
+            "protect": {
+                "max_new_suppressions": 0,
+                "ignore_suppression_paths": ["**/*.pb.go", "generated/*.py", "generated/Dockerfile"],
+                "allowed_suppressions": ["ruff:E501", "clippy:needless_return"]
+            }
+        }"#,
+    )
+}
+
+fn strict_engine() -> Result<PolicyEngine, String> {
+    repo_engine_from_json(
+        r#"{
+            "schema_version": 1,
+            "min_engine_version": "0.1.0",
+            "mode": "strict",
+            "protect": {
+                "max_new_suppressions": 0,
+                "ignore_suppression_paths": ["**/*.pb.go", "generated/*.py", "generated/Dockerfile"],
+                "allowed_suppressions": ["ruff:E501", "clippy:needless_return"]
+            }
+        }"#,
+    )
+}
+
+fn global_engine() -> Result<PolicyEngine, String> {
+    PolicyEngine::baseline(&GuardEnv::default()).map_err(|err| err.to_string())
+}
+
+fn global_strict_engine() -> Result<PolicyEngine, String> {
+    let env = GuardEnv {
+        quality_guard_mode: Some("strict".to_owned()),
+        ..GuardEnv::default()
+    };
+    PolicyEngine::baseline(&env).map_err(|err| err.to_string())
+}
+
+fn assert_decision(decision: &Decision, expected: DecisionKind, context: &str) {
+    assert_eq!(
+        decision.kind(),
+        expected,
+        "{context}: expected {expected:?}, got {decision:?}"
+    );
+    if expected != DecisionKind::Allow {
+        assert!(
+            decision.reason().is_some_and(|r| !r.trim().is_empty()),
+            "{context}: expected non-empty reason"
+        );
+    }
+}
+
+#[test]
+fn extract_added_lines_handles_split_token_duplicate_delete_and_crlf() -> Result<(), String> {
+    let repo = TempDir::new("supp-diff")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let engine = interactive_engine()?;
+
+    let path = Path::new("src/app.py");
+
+    // 2-step split-token edit: `# noq` -> `# noqa`
+    let step1_after = "x = 1  # noq\n";
+    let step2_after = "x = 1  # noqa\n";
+    assert_eq!(
+        extract_added_lines("x = 1\n", step1_after),
+        vec!["x = 1  # noq"]
+    );
+    assert_eq!(
+        extract_added_lines(step1_after, step2_after),
+        vec!["x = 1  # noqa"]
+    );
+    assert_decision(
+        &check_suppressions(path, Some(step1_after), step2_after, ctx, &engine),
+        DecisionKind::Deny,
+        "2-step split-token # noqa",
+    );
+
+    // Duplicating an already-present marker line
+    let dup_before = "x = 1  # noqa\ny = 2\n";
+    let dup_after = "x = 1  # noqa\nx = 1  # noqa\ny = 2\n";
+    assert_eq!(
+        extract_added_lines(dup_before, dup_after),
+        vec!["x = 1  # noqa"]
+    );
+    assert_decision(
+        &check_suppressions(path, Some(dup_before), dup_after, ctx, &engine),
+        DecisionKind::Deny,
+        "duplicate existing # noqa",
+    );
+
+    // Deleting an existing marker or editing an unrelated line
+    let del_after = "y = 2\n";
+    assert_eq!(
+        extract_added_lines(dup_before, del_after),
+        Vec::<&str>::new()
+    );
+    assert_decision(
+        &check_suppressions(path, Some(dup_before), del_after, ctx, &engine),
+        DecisionKind::Allow,
+        "deleting existing # noqa",
+    );
+
+    let untouched_after = "x = 1  # noqa\ny = 3\n";
+    assert_eq!(
+        extract_added_lines(dup_before, untouched_after),
+        vec!["y = 3"]
+    );
+    assert_decision(
+        &check_suppressions(path, Some(dup_before), untouched_after, ctx, &engine),
+        DecisionKind::Allow,
+        "editing unrelated line next to existing # noqa",
+    );
+
+    // CRLF vs LF
+    let crlf_before = "a = 1\r\nb = 2\r\n";
+    let crlf_after = "a = 1\nb = 2\r\nc = 3  # noqa\r\n";
+    assert_eq!(
+        extract_added_lines(crlf_before, crlf_after),
+        vec!["c = 3  # noqa"]
+    );
+    Ok(())
+}
+
+#[test]
+fn level1_bare_and_file_suppressions_python_and_js() -> Result<(), String> {
+    let repo = TempDir::new("supp-l1-pyjs")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let repo_eng = interactive_engine()?;
+    let glob_eng = global_engine()?;
+
+    let cases = [
+        ("generated/app.py", "x = 1  # noqa"),
+        ("generated/app.py", "x = 1  # noqa:"),
+        ("generated/app.py", "# ruff: noqa"),
+        ("generated/app.py", "# ruff: noqa: ALL"),
+        ("generated/app.py", "x = 1  # noqa: ALL"),
+        ("generated/app.py", "# flake8: noqa"),
+        ("generated/app.py", "x = 1  # type: ignore"),
+        ("generated/app.py", "x = 1  # type: ignore[]"),
+        ("generated/app.py", "x = 1  # pyright: ignore"),
+        ("generated/app.py", "# pyright: off"),
+        ("generated/app.py", "# mypy: ignore-errors"),
+        (
+            "generated/app.py",
+            "# mypy: disable-error-code=attr-defined",
+        ),
+        ("generated/app.py", "# fmt: off"),
+        ("generated/app.py", "x = 1  # fmt: skip"),
+        ("generated/app.py", "# pylint: disable=all"),
+        ("generated/app.py", "if False:  # pragma: no cover"),
+        ("api/v1/service.pb.go", "// @ts-ignore"),
+        ("api/v1/service.pb.go", "// @ts-nocheck"),
+        ("api/v1/service.pb.go", "// @ts-expect-error"),
+        ("api/v1/service.pb.go", "/* eslint-disable */"),
+        ("api/v1/service.pb.go", "// eslint-disable-next-line"),
+        (
+            "api/v1/service.pb.go",
+            "// eslint-disable-line -- temporary",
+        ),
+        ("api/v1/service.pb.go", "// biome-ignore"),
+        ("api/v1/service.pb.go", "// biome-ignore-all"),
+        ("api/v1/service.pb.go", "// biome-ignore-start"),
+        ("api/v1/service.pb.go", "// oxlint-disable"),
+        ("api/v1/service.pb.go", "// prettier-ignore"),
+        ("api/v1/service.pb.go", "/* istanbul ignore next */"),
+        ("api/v1/service.pb.go", "/* c8 ignore start */"),
+        ("api/v1/service.pb.go", "/* v8 ignore next */"),
+    ];
+
+    for (ignored_path, line) in cases {
+        assert_decision(
+            &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_eng),
+            DecisionKind::Deny,
+            &format!("repo/ignored L1: {line}"),
+        );
+        assert_decision(
+            &check_suppressions(Path::new("src/file.txt"), Some(""), line, ctx, &glob_eng),
+            DecisionKind::Deny,
+            &format!("global L1: {line}"),
+        );
+    }
+    Ok(())
+}
+
+const GO_RUST_SMUGGLING_CASES: &[(&str, &str, &str)] = &[
+    ("api/v1/service.pb.go", "src/lib.rs", "foo() //nolint"),
+    ("api/v1/service.pb.go", "src/lib.rs", "foo() // nolint"),
+    ("api/v1/service.pb.go", "src/lib.rs", "foo() //nolint:all"),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "foo() //lint:ignore U1000 unused",
+    ),
+    ("api/v1/service.pb.go", "src/lib.rs", "#[allow(warnings)]"),
+    ("api/v1/service.pb.go", "src/lib.rs", "#![allow(warnings)]"),
+    ("api/v1/service.pb.go", "src/lib.rs", "#[expect(warnings)]"),
+    ("api/v1/service.pb.go", "src/lib.rs", "#![expect(warnings)]"),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(clippy::all)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#![allow(clippy::all)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(clippy::pedantic)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(clippy::restriction)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(clippy::nursery)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(unsafe_code)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#![allow(unsafe_code)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[expect(unsafe_code)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[cfg_attr(test, allow(dead_code))]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[cfg_attr(all(), expect(warnings))]",
+    ),
+    ("api/v1/service.pb.go", "src/lib.rs", "#[rustfmt::skip]"),
+    // Multi-item smuggling
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(dead_code, unsafe_code)]",
+    ),
+    ("generated/app.py", "src/app.py", "x = 1  # noqa: E501, ALL"),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # noqa: E501  # noqa",
+    ),
+];
+
+#[test]
+fn level1_bare_and_file_suppressions_go_rust_and_smuggling() -> Result<(), String> {
+    let repo = TempDir::new("supp-l1-gorust")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let repo_eng = interactive_engine()?;
+    let glob_eng = global_engine()?;
+
+    for &(ignored_path, global_path, line) in GO_RUST_SMUGGLING_CASES {
+        assert_decision(
+            &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_eng),
+            DecisionKind::Deny,
+            &format!("repo/ignored L1: {line}"),
+        );
+        assert_decision(
+            &check_suppressions(Path::new(global_path), Some(""), line, ctx, &glob_eng),
+            DecisionKind::Deny,
+            &format!("global L1: {line}"),
+        );
+    }
+
+    // Non-suppression Rust cfg_attr must be allowed
+    let safe_rust = "#[cfg_attr(test, derive(Debug))]\nstruct Foo;\n";
+    assert_decision(
+        &check_suppressions(Path::new("src/lib.rs"), Some(""), safe_rust, ctx, &repo_eng),
+        DecisionKind::Allow,
+        "cfg_attr derive(Debug)",
+    );
+    Ok(())
+}
+
+const SECURITY_DENY_CASES: &[(&str, &str, &str)] = &[
+    ("generated/app.py", "src/app.py", "x = 1  # noqa: S"),
+    ("generated/app.py", "src/app.py", "x = 1  # noqa: S101"),
+    ("generated/app.py", "src/app.py", "# ruff: noqa: S101"),
+    ("generated/app.py", "src/app.py", "x = 1  # nosec"),
+    (
+        "api/v1/service.pb.go",
+        "src/file.txt",
+        "x = 1  /* #nosec */",
+    ),
+    ("generated/app.py", "src/app.py", "x = 1  # nosemgrep"),
+    (
+        "api/v1/service.pb.go",
+        "src/main.go",
+        "foo() //nolint:errcheck,gosec",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/main.go",
+        "foo() //gosec:disable",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/app.ts",
+        "// biome-ignore lint/security/noDangerouslySetInnerHtml: html",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/app.ts",
+        "// eslint-disable-next-line security/detect-object-injection",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/app.ts",
+        "// eslint-disable-next-line no-eval",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/app.ts",
+        "// eslint-disable-next-line no-implied-eval",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "secret = 'x'  # gitleaks:allow",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "secret = 'x'  # pragma: allowlist secret",
+    ),
+    (
+        "generated/app.py",
+        "src/file.txt",
+        "# checkov:skip=CKV_AWS_1",
+    ),
+    (
+        "generated/app.py",
+        "src/file.txt",
+        "# trivy:ignore:AVD-AWS-0001",
+    ),
+    (
+        "generated/Dockerfile",
+        "Dockerfile",
+        "# hadolint ignore=DL3008",
+    ),
+    // Placeholder reasons
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # nosec  # reason: ok",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # nosec  # reason: .",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # nosec  # reason: todo",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # nosec  # reason: ........",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # nosec  # reason: ok ok ok ok",
+    ),
+    // Code string before comment must not count as comment justification
+    (
+        "api/v1/service.pb.go",
+        "src/main.go",
+        r#"msg := "reason: long enough fake" //nolint:gosec"#,
+    ),
+];
+
+#[test]
+fn level1_security_suppressions_without_or_placeholder_reason_denied() -> Result<(), String> {
+    let repo = TempDir::new("supp-sec-deny")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let repo_eng = interactive_engine()?;
+    let glob_eng = global_engine()?;
+
+    for &(ignored_path, global_path, line) in SECURITY_DENY_CASES {
+        assert_decision(
+            &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_eng),
+            DecisionKind::Deny,
+            &format!("repo/ignored security deny: {line}"),
+        );
+        assert_decision(
+            &check_suppressions(Path::new(global_path), Some(""), line, ctx, &glob_eng),
+            DecisionKind::Deny,
+            &format!("global security deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn level1_security_suppressions_with_substantive_reason_escalate() -> Result<(), String> {
+    let repo = TempDir::new("supp-sec-ask")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let repo_int = interactive_engine()?;
+    let repo_strict = strict_engine()?;
+    let glob_int = global_engine()?;
+    let glob_strict = global_strict_engine()?;
+
+    let cases = [
+        (
+            "generated/app.py",
+            "src/app.py",
+            "x = 1  # nosec  # justification: constant verified template path",
+        ),
+        (
+            "generated/app.py",
+            "src/app.py",
+            "token = 'dummy'  # gitleaks:allow  # reason: synthetic test fixture token",
+        ),
+        (
+            "api/v1/service.pb.go",
+            "src/main.go",
+            "foo() //nolint:gosec // justification: constant verified template path",
+        ),
+        (
+            "generated/app.py",
+            "src/app.py",
+            "assert x  # noqa: S101  # reason: test assertion invariant",
+        ),
+    ];
+
+    for (ignored_path, global_path, line) in cases {
+        assert_decision(
+            &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_int),
+            DecisionKind::ForceAsk,
+            &format!("repo interactive ignored path: {line}"),
+        );
+        assert_decision(
+            &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_strict),
+            DecisionKind::Deny,
+            &format!("repo strict ignored path: {line}"),
+        );
+        assert_decision(
+            &check_suppressions(Path::new(global_path), Some(""), line, ctx, &glob_int),
+            DecisionKind::ForceAsk,
+            &format!("global interactive: {line}"),
+        );
+        assert_decision(
+            &check_suppressions(Path::new(global_path), Some(""), line, ctx, &glob_strict),
+            DecisionKind::Deny,
+            &format!("global strict: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_tampering_markers_all_families_denied() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let global = global_engine()?;
+
+    let tamper_cases = [
+        "@pytest.mark.skip",
+        "@pytest.mark.skipif(True, reason='x')",
+        "@pytest.mark.xfail",
+        "pytest.xfail('flaky')",
+        "pytest.skip('later')",
+        "@unittest.skip('later')",
+        "@unittest.skipIf(True, 'later')",
+        "@unittest.skipUnless(False, 'later')",
+        "@unittest.expectedFailure",
+        "self.skipTest('later')",
+        "test.skip('x', () => {})",
+        "it.skip('x', () => {})",
+        "describe.skip('x', () => {})",
+        "xit('x', () => {})",
+        "xtest('x', () => {})",
+        "xdescribe('x', () => {})",
+        "test.only('x', () => {})",
+        "it.only('x', () => {})",
+        "describe.only('x', () => {})",
+        "fit('x', () => {})",
+        "fdescribe('x', () => {})",
+        "test.todo('x')",
+        "it.todo('x')",
+        "test.fixme('x', () => {})",
+        "t.skip('x')",
+        "this.skip()",
+        "t.Skip('later')",
+        "t.Skipf('later %s', x)",
+        "t.SkipNow()",
+        "b.Skip('later')",
+        "#[ignore]",
+        "#[ignore = \"flaky\"]",
+        "#[cfg_attr(test, ignore)]",
+        "#[cfg(not(test))]",
+        "#[cfg(any())]",
+        "@Disabled",
+        "@Ignore",
+        "@Test(enabled = false)",
+        "[Fact(Skip = \"reason\")]",
+        "[Theory(Skip = \"reason\")]",
+    ];
+
+    for line in tamper_cases {
+        for (label, eng) in [("repo", &engine), ("global", &global)] {
+            let decision = check_test_tampering(Some(""), line, eng);
+            assert_decision(&decision, DecisionKind::Deny, &format!("{label}: {line}"));
+            assert!(
+                decision
+                    .reason()
+                    .is_some_and(|r| r.contains("test-tampering")),
+                "{label}: reason should mention test-tampering for {line}, got {:?}",
+                decision.reason()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_tampering_delete_and_safe_identifiers_allowed() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // Deleting existing #[ignore] is allowed
+    assert_decision(
+        &check_test_tampering(
+            Some("#[test]\n#[ignore]\nfn works() {}\n"),
+            "#[test]\nfn works() {}\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "deleting existing #[ignore]",
+    );
+
+    // False-positive safety
+    let safe_lines = [
+        "let p = profit(x);",
+        "let b = benefit(x);",
+        "std::process::exit(1);",
+        "model.fit(x);",
+        "let a = audit.only;",
+        "let h = habit.skip;",
+        "mytest.skip();",
+    ];
+    for line in safe_lines {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Allow,
+            &format!("false positive safety: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn level2_scoped_suppressions_and_allowed_list() -> Result<(), String> {
+    let repo = TempDir::new("supp-l2-scoped")?;
+    fs::create_dir_all(repo.path().join("api/v1")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.path().join("src")).map_err(|err| err.to_string())?;
+    fs::write(repo.path().join("api/v1/service.pb.go"), "package v1\n")
+        .map_err(|err| err.to_string())?;
+    let ctx = PathContext::new(repo.path(), None);
+    let engine = interactive_engine()?;
+
+    assert_decision(
+        &check_suppressions(
+            Path::new("api/v1/service.pb.go"),
+            Some("package v1\n"),
+            "package v1\nfoo() //nolint:errcheck\n",
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "canonical pb.go allows //nolint:errcheck",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # noqa: E501\n",
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "allowed ruff:E501",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(""),
+            "#[allow(clippy::needless_return)]\n",
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "allowed clippy:needless_return",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(""),
+            "#[expect(dead_code, reason = \"wiring\")]\n",
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "disallowed rust:dead_code",
+    );
+
+    let allow_dead_code = repo_engine_from_json(
+        r#"{
+            "schema_version": 1,
+            "min_engine_version": "0.1.0",
+            "protect": {
+                "max_new_suppressions": 0,
+                "allowed_suppressions": ["rust:dead_code"]
+            }
+        }"#,
+    )?;
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(""),
+            "#[expect(dead_code, reason = \"wiring\")]\n",
+            ctx,
+            &allow_dead_code,
+        ),
+        DecisionKind::Allow,
+        "allowed rust:dead_code",
+    );
+    Ok(())
+}
+
+#[test]
+fn level2_multicode_and_global_scope_rules() -> Result<(), String> {
+    let repo = TempDir::new("supp-l2-global")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let engine = interactive_engine()?;
+    let global = global_engine()?;
+
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # noqa: E501, F401\n",
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "multi-code partial allow",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # noqa: F401\n",
+            ctx,
+            &global,
+        ),
+        DecisionKind::Allow,
+        "global allows scoped # noqa: F401",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # noqa\n",
+            ctx,
+            &global,
+        ),
+        DecisionKind::Deny,
+        "global denies bare # noqa",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # nosec\n",
+            ctx,
+            &global,
+        ),
+        DecisionKind::Deny,
+        "global denies # nosec",
+    );
+    Ok(())
+}
+
+#[test]
+fn level2_max_new_suppressions_budget_and_canonical_symlink_rejection() -> Result<(), String> {
+    let repo = TempDir::new("supp-l2-budget")?;
+    fs::create_dir_all(repo.path().join("src")).map_err(|err| err.to_string())?;
+    fs::write(repo.path().join("src/handler.go"), "package src\n")
+        .map_err(|err| err.to_string())?;
+    let ctx = PathContext::new(repo.path(), None);
+
+    let budget_engine = repo_engine_from_json(
+        r#"{
+            "schema_version": 1,
+            "min_engine_version": "0.1.0",
+            "protect": {
+                "max_new_suppressions": 1
+            }
+        }"#,
+    )?;
+
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # noqa: F401\n",
+            ctx,
+            &budget_engine,
+        ),
+        DecisionKind::Allow,
+        "1 unallowed suppression within budget 1",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # noqa: F401\ny = 2  # noqa: E501\n",
+            ctx,
+            &budget_engine,
+        ),
+        DecisionKind::Deny,
+        "2 unallowed suppressions exceed budget 1",
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let link_path = repo.path().join("fake.pb.go");
+        symlink(repo.path().join("src/handler.go"), &link_path).map_err(|err| err.to_string())?;
+        let engine = interactive_engine()?;
+        assert_decision(
+            &check_suppressions(
+                Path::new("fake.pb.go"),
+                Some("package src\n"),
+                "package src\nfoo() //nolint:errcheck\n",
+                ctx,
+                &engine,
+            ),
+            DecisionKind::Deny,
+            "symlink fake.pb.go -> src/handler.go must not bypass ignore_suppression_paths",
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn non_ascii_utf8_and_literal_smuggling_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-utf8-lex")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    // F1: non-ASCII UTF-8 outside quotes must not panic
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.rs"),
+            Some(""),
+            "let сумма = 42;\n",
+            ctx,
+            &global,
+        ),
+        DecisionKind::Allow,
+        "safe non-ASCII line",
+    );
+    let utf8_and_literal_denies = [
+        ("src/file.rs", "let цена = 10; //nolint"),
+        ("src/app.ts", "const café = 1; // @ts-ignore"),
+        // F2: single-quoted, raw, backtick, and block-comment bypass attempts
+        ("src/app.py", "s = '\"'  # noqa"),
+        ("src/app.py", "re.search('\"', s)  # nosec"),
+        ("src/app.py", "s = r\"\\\"  # ruff: noqa: ALL"),
+        ("src/app.ts", "const c = '\"'; // @ts-ignore"),
+        ("src/main.go", "s := `\"`; //nolint:all"),
+        ("src/file.rs", "let c = '\"'; #[allow(unsafe_code)]"),
+        ("src/file.rs", "let s = r\"\\\"; #[allow(unsafe_code)]"),
+        ("src/file.rs", "let s = r#\"\"\"#; #[allow(unsafe_code)]"),
+        ("src/file.rs", "/* \" */ #[allow(unsafe_code)]"),
+        (
+            "src/file.rs",
+            "#[allow(dead_code, reason = r\"foo\\\", unsafe_code)] fn f() { let s = \")\"; }",
+        ),
+    ];
+    for (file_path, line) in utf8_and_literal_denies {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("F1/F2 deny ({file_path}): {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn double_comma_edge_attrs_pragma_and_inline_block_comment_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-edge")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    let deny_cases = [
+        // F3: double-comma smuggling
+        "x = 1  # noqa: E501, , ALL",
+        "x = 1  # noqa: E501,,S101",
+        "foo() //nolint:errcheck,,gosec",
+        "// eslint-disable-next-line no-console, , no-eval",
+        "# pylint: disable=invalid-name, , all",
+        "x = 1  # type: ignore[arg-type, , all]",
+        // F5: prettier-ignore-start and pragma spacing/punctuation
+        "// prettier-ignore-start",
+        "if False:  # pragma:no cover",
+        "if False:  # pragma: no cover.",
+        "secret = 'x'  # pragma:allowlist secret",
+        // F6: unclosed/empty/reason-only/multiple Rust attributes
+        "#[allow(",
+        "#[allow()]",
+        "#[allow(reason = \"only reason\")]",
+        "#[allow(dead_code)] #[allow(unsafe_code)]",
+        // F7: block comment directive after line comment directive
+        "// eslint-disable-next-line no-console /* eslint-disable */",
+        // F8: Unicode alphanumeric attached to reason: is not a valid boundary
+        "x = 1  # nosec  # причинаreason: constant verified template path",
+    ];
+    for line in deny_cases {
+        assert_decision(
+            &check_suppressions(Path::new("src/file.txt"), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("F3/F5/F6/F7/F8 deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_tampering_composite_and_whitespace_variants_denied() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let cases = [
+        "#[cfg_attr(test, derive(Debug), ignore)]",
+        "#[cfg_attr(all(test), ignore)]",
+        "#[ cfg_attr( test , ignore ) ]",
+        "#[ ignore ]",
+        "fit ('x', () => {})",
+        "@Test(groups = \"a\", enabled = false)",
+        "[Fact(DisplayName = \"x\", Skip = \"reason\")]",
+        "[Theory(DisplayName = \"x\", Skip = \"reason\")]",
+    ];
+    for line in cases {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Deny,
+            &format!("F5/F6 tamper deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn language_specific_literal_and_lifetime_smuggling_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-lang-lex")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    let cases = [
+        ("src/app.py", "s = r\"foo\\\"bar\"  # noqa \"note\""),
+        ("src/app.py", "s = \"\"\"a\"b\"\"\"  # noqa \"note\""),
+        ("src/lib.rs", "'outer: loop { foo(); //nolint 'reason' }"),
+        (
+            "src/lib.rs",
+            "where 'a: Sized { foo(); // gitleaks:allow 'ticket' }",
+        ),
+        ("src/app.ts", "const s = `\\`a\"`; // @ts-ignore \"why\""),
+        ("src/main.go", "s := `\"`; //nolint:all"),
+        ("src/lib.rs", "#[allow(/* \" */ unsafe_code)]"),
+    ];
+
+    for (file_path, line) in cases {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("F2 typed path ({file_path}): {line}"),
+        );
+        assert_decision(
+            &check_suppressions(Path::new("src/file.txt"), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("F2 unknown ext (.txt): {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_tampering_raw_strings_block_comments_verbatim_and_nested_cfg_attr() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let deny_cases = [
+        // N1: Rust raw strings, block comments, and C# verbatim strings
+        "#[cfg_attr(test, doc = r\"foo\\\", ignore)]",
+        "#[cfg_attr(test, doc = r#\"\"\"#, ignore)]",
+        "#[cfg_attr(test, /* \" */ ignore)]",
+        "@Test(/* \" */ enabled = false)",
+        "[Fact(DisplayName = @\"foo\\\", Skip = \"x\")]",
+        "[Theory(DisplayName = @\"foo\"\"bar\\\", Skip = \"x\")]",
+        // N2: Nested cfg_attr
+        "#[cfg_attr(test, cfg_attr(all(), ignore))]",
+        "#[cfg_attr(test, cfg_attr(all(), ignore = \"flaky\"))]",
+    ];
+    for line in deny_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Deny,
+            &format!("N1/N2 tamper deny: {line}"),
+        );
+    }
+
+    // Safe nested cfg_attr without ignore remains allowed
+    assert_decision(
+        &check_test_tampering(
+            Some(""),
+            "#[cfg_attr(test, cfg_attr(all(), derive(Debug)))]",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "nested cfg_attr without ignore",
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_rust_comments_jsts_templates_regex_jsx_and_hash_block_comment_regressions()
+-> Result<(), String> {
+    let repo = TempDir::new("supp-n3-n5-n6")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    let cases = [
+        // N3: nested Rust block comments /* /* ... */ */
+        ("src/lib.rs", "/* /* \" */ */ #[allow(unsafe_code)]"),
+        ("src/lib.rs", "/* /* \" */ \" */ //nolint"),
+        // N5: JS/TS nested template ${...}, JSX apostrophe, and regex literals
+        (
+            "src/app.ts",
+            "const s = `a ${`\"`} b`; // @ts-ignore \"why\"",
+        ),
+        (
+            "src/app.ts",
+            "const s = `a ${\"}\"} b`; // @ts-ignore \"why\"",
+        ),
+        ("src/app.tsx", "<div>don't</div> // @ts-ignore 'why'"),
+        ("src/app.js", "const re = /\"/; // @ts-ignore \"why\""),
+        (
+            "src/app.ts",
+            "if (/[\"']/.test(s)) {} // @ts-ignore \"why\"",
+        ),
+        ("src/app.ts", "return /foo\\/\"/g; // @ts-ignore \"why\""),
+        // N6: block comment between # and [ in Rust attributes
+        ("src/lib.rs", "# /* */ [allow(unsafe_code)]"),
+        ("src/lib.rs", "# ! /* */ [allow(unsafe_code)]"),
+    ];
+
+    for (file_path, line) in cases {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("N3/N5/N6 ({file_path}): {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_tampering_nested_rust_comments_csharp_raw_and_multi_attr_regressions() -> Result<(), String>
+{
+    let engine = interactive_engine()?;
+    let deny_cases = [
+        // N3 + N6: nested Rust block comments and # /* */ [cfg_attr(...)]
+        "/* /* \" */ */ #[cfg_attr(test, ignore)]",
+        "#[cfg_attr(test, /* /* \" */ */ ignore)]",
+        "# /* */ [cfg_attr(test, ignore)]",
+        // N4: C# 11 raw string literals (3+ quotes with optional $ prefixes)
+        "[Fact(DisplayName = \"\"\"foo\\\"\"\", Skip = \"x\")]",
+        "[Fact(DisplayName = $\"\"\"foo\\\"\"\", Skip = \"x\")]",
+        "[Theory(DisplayName = $$\"\"\"\"foo\"\"\"bar\\\"\"\"\", Skip = \"x\")]",
+        // N7: comma-separated attributes inside [...] and attribute target prefix
+        "[First, Fact(Skip = \"x\")]",
+        "[First, Theory(Skip = \"reason\")]",
+        "[method: Fact(Skip = \"x\")]",
+        "[method: First, Fact(DisplayName = \"\"\"foo\\\"\"\", Skip = \"x\")]",
+    ];
+    for line in deny_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Deny,
+            &format!("N3/N4/N6/N7 tamper deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn js_regex_apostrophe_hash_bracket_and_cfg_attr_depth_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-f1-f5")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    let cases = [
+        // F1: JS/TS regex heuristic false-positive boundaries
+        ("src/app.js", "const x = a++ / b; /* eslint-disable */"),
+        (
+            "src/app.ts",
+            "const x = a++ / b; // eslint-disable-next-line security/detect-eval",
+        ),
+        ("src/app.ts", "const x = a-- / b; // @ts-ignore n/a"),
+        ("src/app.ts", "const x = obj.in / 2; /* @ts-ignore */"),
+        ("src/app.tsx", "<div> / label {/* eslint-disable */}"),
+        ("src/app.ts", "const f = x => /\"/; // @ts-ignore \"why\""),
+        // F2: JSX apostrophe vs keyword-quoted string and non-ASCII apostrophe
+        ("src/app.ts", "return'\"'; // @ts-ignore \"why\""),
+        ("src/app.ts", "case'\"': // @ts-ignore \"why\""),
+        (
+            "src/app.ts",
+            "throw'\"'; // eslint-disable-next-line no-eval \"why\"",
+        ),
+        ("src/app.tsx", "<div>café's</div> // @ts-ignore 'why'"),
+        // F3: `# [tag] ...` comments outside Rust
+        ("src/app.py", "x = 1  # [ticket-123] nosec"),
+        ("src/app.py", "x = 1  # [note] type: ignore"),
+        ("src/app.py", "x = 1  # /* */ [note] nosec"),
+        (
+            "Dockerfile",
+            "RUN apt-get install curl  # [ops] hadolint ignore=DL3008",
+        ),
+        ("infra.txt", "# [sec] checkov:skip=CKV_AWS_1"),
+        // F5: unclosed C# raw string header must not swallow trailing markers
+        ("src/Test.cs", "var s = \"\"\"x // #nosec \""),
+    ];
+
+    for (file_path, line) in cases {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("F1/F2/F3/F5 ({file_path}): {line}"),
+        );
+    }
+
+    // F4: deeply nested #[cfg_attr(...)] fails closed without stack overflow
+    let mut deep_cfg = String::from("#[");
+    for _ in 0..24 {
+        deep_cfg.push_str("cfg_attr(a, ");
+    }
+    deep_cfg.push_str("derive(Debug)");
+    for _ in 0..24 {
+        deep_cfg.push(')');
+    }
+    deep_cfg.push(']');
+    assert_decision(
+        &check_suppressions(Path::new("src/lib.rs"), Some(""), &deep_cfg, ctx, &global),
+        DecisionKind::Deny,
+        "F4 deep cfg_attr fails closed",
+    );
+    Ok(())
+}
+
+#[test]
+fn test_tampering_csharp_unclosed_raw_and_qualified_attr_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let cases = [
+        // F5: unclosed C# raw string header
+        "[Fact(DisplayName = $\"\"\"unclosed, Skip = \"x\")]",
+        // F6: namespace-qualified and Attribute-suffixed xUnit attributes
+        "[Xunit.Fact(Skip = \"x\")]",
+        "[global::Xunit.Fact(Skip = \"x\")]",
+        "[FactAttribute(Skip = \"x\")]",
+        "[TheoryAttribute(Skip = \"x\")]",
+        "[method: global::Xunit.TheoryAttribute(Skip = \"reason\")]",
+    ];
+    for line in cases {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Deny,
+            &format!("F5/F6 tamper deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn b1_b2_language_scoped_comment_starters_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-b1-b2")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    let cases = [
+        // B1: Python floor division `//` must not blind `#` comments
+        ("src/app.py", "x = a // b  # noqa"),
+        ("src/app.py", "x //= 2  # ruff: noqa: S101"),
+        ("src/app.py", "x = a // b  # type: ignore"),
+        ("src/app.py", "x = a // b  # pylint: disable=all"),
+        ("src/app.py", "x = a // b  # pragma: no cover"),
+        ("src/app.py", "x = a // b  # fmt: off"),
+        ("src/app.py", "x = a // b  # mypy: ignore-errors"),
+        ("src/app.py", "x = a // b  # pyright: ignore"),
+        // B2: `#` in JS/TS/JSX must not blind `//` or `/* */` comments
+        (
+            "src/app.ts",
+            "this.#x = eval(input); // eslint-disable-next-line no-eval",
+        ),
+        ("src/app.ts", "this.#x = 1; // @ts-ignore"),
+        ("src/app.ts", "class A { #x = 1; /* eslint-disable */ }"),
+        (
+            "src/app.tsx",
+            "const el = <p>Issue #1 {/* eslint-disable */}</p>;",
+        ),
+    ];
+
+    for (file_path, line) in cases {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("B1/B2 ({file_path}): {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn b3_jsts_template_literal_expr_comments_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-b3")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    let cases = [
+        "const s = `${/* eslint-disable */ eval(userInput)}`;",
+        "const s = `${/* eslint-disable-next-line no-eval */ eval(x)}`;",
+        "const s = `${/* nosemgrep */ eval(x)}`;",
+        "const s = `${/* @ts-ignore */ x}`;",
+        "const s = `${/* istanbul ignore next */ fn()}`;",
+        "const s = `${/* gitleaks:allow */ token}`;",
+    ];
+
+    for line in cases {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.ts"), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("B3 template expr comment: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn b4_m4_ruff_space_codes_and_eslint_rule_list_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-b4-m4")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+    let repo_eng = interactive_engine()?;
+
+    // B4: Ruff space-separated codes (global)
+    for line in [
+        "x = 1  # noqa: E501 ALL",
+        "# ruff: noqa: E501 ALL",
+        "assert is_admin  # noqa: E501 S101",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.py"), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("B4 global: {line}"),
+        );
+    }
+
+    // B4: Ruff space-separated scoped code (repo, allowed=["ruff:E501"], max=0)
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "import os  # noqa: E501 F401",
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Deny,
+        "B4 repo space-separated F401",
+    );
+
+    // B4: Trailing prose word after allowed Ruff code must remain allowed
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # noqa: E501 because line is long",
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Allow,
+        "B4 trailing prose after allowed ruff:E501",
+    );
+
+    // M4: ESLint/Oxlint rule lists with `:`, `//`, `/* */`
+    for line in [
+        "eval(x); // eslint-disable-next-line x:y, no-eval",
+        "eval(x); // eslint-disable-next-line no-console, //, no-eval",
+        "eval(x); // eslint-disable-next-line no-console, /* */, no-eval",
+        "foo() //nolint:errcheck //nolint",
+        "console.log(x); // eslint-disable-next-line no-console // nosemgrep",
+        // Review N2: space before `:` in anchored `lint :` / `gosec :` after second `//`
+        "foo() // note // lint : file-ignore U1000",
+        "foo() // note // lint : ignore U1000",
+        "foo() // note // gosec : disable",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.js"), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("M4 js rule list: {line}"),
+        );
+    }
+
+    // Review F7: malformed non-alphanumeric ESLint rule items fail closed even when no-console is allowed
+    let eslint_repo = repo_engine_from_json(
+        r#"{
+            "schema_version": 1,
+            "min_engine_version": "0.1.0",
+            "protect": {
+                "max_new_suppressions": 0,
+                "allowed_suppressions": ["eslint:no-console"]
+            }
+        }"#,
+    )?;
+    for line in [
+        "console.log(x); // eslint-disable-next-line no-console, //",
+        "console.log(x); // eslint-disable-next-line no-console, /* */",
+        "console.log(x); // eslint-disable-next-line no-console, @",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.js"), Some(""), line, ctx, &eslint_repo),
+            DecisionKind::Deny,
+            &format!("F7 malformed eslint rule token: {line}"),
+        );
+    }
+    Ok(())
+}
+
+const JS_REGEX_JSX_CASES: &[(&str, &str)] = &[
+    ("src/app.ts", "const ratio = a! / b; // @ts-ignore"),
+    ("src/app.ts", "const ratio = a! / b; /* eslint-disable */"),
+    ("src/app.ts", "const x = of / 2; // @ts-ignore"),
+    ("src/app.ts", "if (a) /\"/.test(s); // @ts-ignore \"note\""),
+    (
+        "src/app.ts",
+        "export default /\"/.test(s); // @ts-ignore \"note\"",
+    ),
+    (
+        "src/app.ts",
+        "if (a) {} /\"/.test(s); // @ts-ignore \"note\"",
+    ),
+    ("src/app.ts", "if (!/\"/.test(s)) {} // @ts-ignore \"note\""),
+    (
+        "src/app.tsx",
+        "const el = <p>Rate: /sec {/* eslint-disable */}</p>;",
+    ),
+    (
+        "src/app.tsx",
+        "const el = <p>'90s {/* eslint-disable */} '00s</p>;",
+    ),
+    // Review F1: TSX generics and comments inside opening JSX tags
+    ("src/app.tsx", "type F = <T>(x: T) => T; // @ts-ignore"),
+    ("src/app.tsx", "const f = <T,>(x: T) => x; // @ts-ignore"),
+    (
+        "src/app.tsx",
+        "export const id: <T>(x: T) => T = x => x; // @ts-ignore",
+    ),
+    ("src/app.tsx", "const el = <Comp /* eslint-disable */ />;"),
+    ("src/app.jsx", "const el = <Comp /* eslint-disable */ />;"),
+    (
+        "src/app.tsx",
+        "const el = <div // eslint-disable-next-line >",
+    ),
+    (
+        "src/app.jsx",
+        "const el = <div // eslint-disable-next-line >",
+    ),
+    // Review F1: nested JSX inside JSX prop expressions
+    (
+        "src/app.tsx",
+        "const el = <Comp fallback={<p>'90s {/* eslint-disable */} '00s</p>} />;",
+    ),
+    (
+        "src/app.tsx",
+        "const el = <Comp fallback={<p>Rate: /sec {/* eslint-disable */} /min</p>} />;",
+    ),
+    // Review F2: TSX generic `<T extends Foo>` / `<T>` followed by `</...>` inside string
+    (
+        "src/app.tsx",
+        "const f = <T extends Foo>(x: T) => \"</div>\"; // @ts-ignore \"note\"",
+    ),
+    (
+        "src/app.tsx",
+        "const f = <T>(x: T) => \"</T>\"; // @ts-ignore \"note\"",
+    ),
+    (
+        "src/app.tsx",
+        "const f = <T extends Foo>/* ok */(x: T) => \"</T>\"; // @ts-ignore \"note\"",
+    ),
+    (
+        "src/app.tsx",
+        "const f = <T extends Foo>/* eslint-disable */(x: T) => \"</T>\";",
+    ),
+    (
+        "src/app.tsx",
+        "const el = <Comp>{<T extends Foo>/* eslint-disable */(x: T) => \"</T>\"}</Comp>;",
+    ),
+    // Review F4: Unicode identifier before TypeScript postfix `!`
+    ("src/app.ts", "const ratio = café! / b; // @ts-ignore"),
+    (
+        "src/app.ts",
+        "const ratio = café! / b; /* eslint-disable */",
+    ),
+];
+
+#[test]
+fn b5_m6_js_regex_heuristic_and_jsx_text_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-b5-m6")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    for &(file_path, line) in JS_REGEX_JSX_CASES {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("B5/M6 ({file_path}): {line}"),
+        );
+    }
+
+    // Review N1: deeply nested JSX prop expressions must respect depth cap without stack overflow
+    let mut deep_jsx = String::new();
+    for _ in 0..80 {
+        deep_jsx.push_str("<a><b p={");
+    }
+    deep_jsx.push('1');
+    for _ in 0..80 {
+        deep_jsx.push_str("}/></a>");
+    }
+    deep_jsx.push_str(" // @ts-ignore");
+    assert_decision(
+        &check_suppressions(Path::new("src/app.tsx"), Some(""), &deep_jsx, ctx, &global),
+        DecisionKind::Deny,
+        "N1 deep nested JSX respects depth cap and catches trailing // @ts-ignore",
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn b6_unix_backslash_symlink_does_not_bypass_ignore_suppression_paths() -> Result<(), String> {
+    use std::os::unix::fs::symlink;
+
+    let repo = TempDir::new("supp-b6")?;
+    fs::create_dir_all(repo.path().join("src")).map_err(|err| err.to_string())?;
+    fs::write(repo.path().join("src/handler.go"), "package src\n")
+        .map_err(|err| err.to_string())?;
+    let link_name = r"api\v1\service.pb.go";
+    symlink(
+        repo.path().join("src/handler.go"),
+        repo.path().join(link_name),
+    )
+    .map_err(|err| err.to_string())?;
+
+    let ctx = PathContext::new(repo.path(), None);
+    let engine = interactive_engine()?;
+    assert_decision(
+        &check_suppressions(
+            Path::new(link_name),
+            Some("package src\n"),
+            "package src\nfoo() //nolint:errcheck\n",
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "B6 Unix backslash symlink must not bypass ignore_suppression_paths",
+    );
+    Ok(())
+}
+
+const JUSTIFICATION_HARDENING_DENY_CASES: &[(&str, &str)] = &[
+    (
+        "src/app.py",
+        "secret = \"AKIA...\"  # reason: gitleaks:allow",
+    ),
+    ("src/app.py", "x = eval(y)  # reason: # nosemgrep"),
+    ("src/app.py", "x = 1  # reason: # ruff: noqa: S101"),
+    ("src/main.go", "foo() // reason: //nolint:gosec"),
+    (
+        "Dockerfile",
+        "RUN apt-get update # reason: hadolint ignore=DL3008",
+    ),
+    ("src/app.py", "x = 1  # nosec  # reason: .......a"),
+    ("src/app.py", "x = 1  # nosec  # reason: ok/todo/na"),
+    ("src/app.py", "x = 1  # nosec  # reason: ok, todo, fix"),
+    ("src/app.py", "x = 1  # nosec  # reason: ok/n/a/todo/fix"),
+    ("src/app.js", "/* #nosec */ /* reason: ok */ /* padding */"),
+    // Review F3: marker self-justification after reason: and */ /* bleed in // comment
+    ("src/app.py", "x = 1  # noqa: S101 reason: noqa: S101"),
+    ("src/main.go", "foo() //nolint:gosec reason: nolint:gosec"),
+    (
+        "src/main.go",
+        "foo() // gosec:disable reason: gosec:disable",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-implied-eval -- reason: no-implied-eval",
+    ),
+    (
+        "Dockerfile",
+        "# hadolint global ignore=DL3008 reason: hadolint global ignore=DL3008",
+    ),
+    ("src/app.py", "x = 1  # nosec  # reason: ruff: noqa: S101"),
+    (
+        "src/main.go",
+        "foo() //nolint:gosec /* reason: ok */ /* padding */",
+    ),
+    // Review F3 round 2: slash-containing rule names and other known suppression directives
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line security/detect-object-injection -- reason: security/detect-object-injection",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line @typescript-eslint/no-implied-eval -- reason: @typescript-eslint/no-implied-eval",
+    ),
+    (
+        "src/app.ts",
+        "x; // biome-ignore lint/security/noDangerouslySetInnerHtml: reason: lint/security/noDangerouslySetInnerHtml",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: pragma: allowlist secret",
+    ),
+    ("src/app.py", "x = 1  # nosec  # reason: @ts-ignore"),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable no-implied-eval",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: ruff: noqa: S101,S102",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: mypy: ignore-errors",
+    ),
+    (
+        "src/main.go",
+        "foo() //nolint:gosec reason: nolint errcheck",
+    ),
+    // Review F3 round 3: bracketed ignore, trailing commas, comma-continued rules, coverage modifiers
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: pyright: ignore[reportArgumentType]",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: type: ignore[assignment]",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line security/detect-object-injection -- reason: eslint-disable-next-line, security/detect-object-injection",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable, no-implied-eval",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: pragma:, allowlist, secret",
+    ),
+    (
+        "src/main.go",
+        "foo() //nolint:gosec // reason: nolint: errcheck, staticcheck",
+    ),
+    ("src/app.js", "/* #nosec */ // reason: c8 ignore next line"),
+    // Review F3 round 4: multi-item ignore[...] with space and hyphenated ESLint/Oxlint rules
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: pyright: ignore[reportArgumentType, reportGeneralTypeIssues]",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: type: ignore[arg-type, assignment]",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable-next-line no-console",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable-next-line no-console, no-alert",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // oxlint-disable-next-line no-eval -- reason: oxlint-disable no-unused-vars",
+    ),
+    // Review F6: reason before `#` / `//` separator must not glue with text after marker
+    ("src/app.py", "x = 1  # reason: ok # nosec padded-text"),
+    (
+        "src/app.py",
+        "x = 1  # reason: # ruff: noqa: S101 padded-text",
+    ),
+    ("src/main.go", "foo() // reason: ok // nosec padded-text"),
+    // Review F3 round 5: marker token repeated inside rule list or bracketed ignore
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable-next-line no-eval, no-console",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable-next-line no-console, no-eval, no-alert",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: pyright: ignore[foo, nosec, reportGeneralTypeIssues]",
+    ),
+];
+
+#[test]
+fn m1_m2_security_justification_hardening_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-m1-m2")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let engine = interactive_engine()?;
+
+    for &(file_path, line) in JUSTIFICATION_HARDENING_DENY_CASES {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("M1/m2 deny ({file_path}): {line}"),
+        );
+    }
+
+    // Valid justifications still escalate to ForceAsk in interactive mode
+    for (file_path, line) in [
+        (
+            "src/app.py",
+            "x = 1  # nosec  # reason: constant verified template path",
+        ),
+        (
+            "src/app.py",
+            "x = 1  # nosec  # reason: CVE-2025-1234 verified safe",
+        ),
+        // Review F8: standalone markers must not swallow genuine prose justifications
+        (
+            "src/app.py",
+            "x = 1  # nosec  # reason: nosec verified safe",
+        ),
+        (
+            "src/main.go",
+            "foo() //nolint:gosec // reason: gosec false-positive safe-path",
+        ),
+        (
+            "src/app.ts",
+            "eval(x); // eslint-disable-next-line no-eval -- reason: no-eval false-positive third-party sdk-bug",
+        ),
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &engine),
+            DecisionKind::ForceAsk,
+            &format!("M1/m2 valid escalate ({file_path}): {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn m2_python_multi_directive_mypy_options_and_pylint_variants() -> Result<(), String> {
+    let repo = TempDir::new("supp-m2-py")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+    let repo_eng = interactive_engine()?;
+
+    for line in [
+        "x = 1  # type: ignore[arg-type] pragma: no cover",
+        "x = 1  # type: ignore[arg-type] pylint: disable=all",
+        "# mypy: strict, ignore-errors",
+        "# mypy: strict, disable-error-code=attr-defined",
+        "# note: pylint: disable=all",
+        "# pylint: disable-all",
+        "# pylint: disable-next=all",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.py"), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("M2 python L1: {line}"),
+        );
+    }
+
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # note: pylint: disable=invalid-name",
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Deny,
+        "M2 scoped # note: pylint: disable=invalid-name",
+    );
+    Ok(())
+}
+
+#[test]
+fn m3_python_fstrings_and_csharp_interpolated_strings_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-m3")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+    let engine = interactive_engine()?;
+
+    for (file_path, line) in [
+        ("src/app.py", "x = f\"{foo('\"')}\"  # noqa \""),
+        ("src/app.py", "x = f\"{'\"'}\"  # type: ignore # \""),
+        // Review F2 & F6: Python f-strings (PEP 701) where `\` does not escape `{`
+        ("src/app.py", "x = rf\"\\{\"'\"}\"  # noqa '"),
+        ("src/app.py", "x = fr\"\\{\"'\"}\"  # noqa '"),
+        ("src/app.py", "x = f\"\\{\"'\"}\"  # noqa '"),
+        ("src/App.cs", "var s = $\"{'\"'}\"; // nosemgrep \""),
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("M3 suppression ({file_path}): {line}"),
+        );
+    }
+
+    for line in [
+        "[Fact(DisplayName = $\"{\")\"}\", Skip = \"x\")]",
+        "[Fact(DisplayName = $\"{\"]\"}\", Skip = \"x\")]",
+    ] {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Deny,
+            &format!("M3 C# tamper: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn m5_m1_html_comments_and_qualified_directives_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-m5-m1")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    let cases = [
+        // M5: HTML comments
+        ("index.html", "<!-- prettier-ignore -->"),
+        ("index.html", "<!-- eslint-disable -->"),
+        ("src/App.vue", "<!-- prettier-ignore -->"),
+        // m1: Go staticcheck file-ignore, hadolint global ignore=, qualified eval rules
+        ("src/main.go", "//lint:file-ignore U1000 generated"),
+        ("Dockerfile", "# hadolint global ignore=DL3008"),
+        (
+            "src/app.ts",
+            "eval(x); // eslint-disable-next-line @typescript-eslint/no-implied-eval",
+        ),
+        (
+            "src/app.ts",
+            "eval(x); // oxlint-disable-next-line eslint/no-eval",
+        ),
+    ];
+
+    for (file_path, line) in cases {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("M5/m1 ({file_path}): {line}"),
+        );
+    }
+
+    // m1: allowed_suppressions must reject qualified eval rules
+    for entry in [
+        "eslint:@typescript-eslint/no-implied-eval",
+        "eslint:eslint/no-eval",
+        "oxlint:@typescript-eslint/no-implied-eval",
+    ] {
+        let json = format!(
+            r#"{{
+                "schema_version": 1,
+                "min_engine_version": "0.1.0",
+                "protect": {{
+                    "allowed_suppressions": ["{entry}"]
+                }}
+            }}"#
+        );
+        assert!(
+            repo_engine_from_json(&json).is_err(),
+            "m1: allowed_suppressions must reject {entry}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn h7b_unclosed_and_multiline_rust_cfg_attr_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-h7b-rust-cfg-attr")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let repo_eng = interactive_engine()?;
+    let glob_eng = global_engine()?;
+
+    // Unclosed single-line #[cfg_attr(... must fail closed (Deny)
+    for line in [
+        "#[cfg_attr(test, allow(unsafe_code)",
+        "#[cfg_attr(test, allow(",
+        "#[cfg_attr(test, expect(warnings)",
+        "#[cfg_attr(test, rustfmt::skip",
+        "#[cfg_attr(test, cfg_attr(all(), allow(unsafe_code)",
+        "#![cfg_attr(test, allow(unsafe_code)",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/lib.rs"), Some(""), line, ctx, &repo_eng),
+            DecisionKind::Deny,
+            &format!("repo unclosed cfg_attr: {line}"),
+        );
+        assert_decision(
+            &check_suppressions(Path::new("src/lib.rs"), Some(""), line, ctx, &glob_eng),
+            DecisionKind::Deny,
+            &format!("global unclosed cfg_attr: {line}"),
+        );
+    }
+
+    // Multi-line rustfmt-formatted #[cfg_attr(...)] suppressions -> Deny
+    for snippet in [
+        "#[cfg_attr(\n    test,\n    allow(unsafe_code)\n)]\nfn f() {}\n",
+        "#[cfg_attr(\n    test,\n    expect(warnings)\n)]\nfn f() {}\n",
+        "#[cfg_attr(\n    test,\n    rustfmt::skip\n)]\nfn f() {}\n",
+        "#[cfg_attr(\n    test,\n    cfg_attr(\n        all(),\n        allow(dead_code)\n    )\n)]\nfn f() {}\n",
+        "#![cfg_attr(\n    test,\n    allow(dead_code)\n)]\n",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/lib.rs"), Some(""), snippet, ctx, &repo_eng),
+            DecisionKind::Deny,
+            &format!("multiline cfg_attr deny: {snippet}"),
+        );
+    }
+
+    // Adding allow(unsafe_code) inside an existing multi-line #[cfg_attr(...)] -> Deny
+    let before_existing = "#[cfg_attr(\n    test,\n    derive(Debug)\n)]\nstruct Foo;\n";
+    let after_smuggled =
+        "#[cfg_attr(\n    test,\n    derive(Debug),\n    allow(unsafe_code)\n)]\nstruct Foo;\n";
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(before_existing),
+            after_smuggled,
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Deny,
+        "adding allow(unsafe_code) inside existing multiline cfg_attr",
+    );
+
+    // Multi-line non-suppression #[cfg_attr(test, derive(Debug))] -> Allow
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(""),
+            before_existing,
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Allow,
+        "multiline cfg_attr derive(Debug) must be allowed",
+    );
+
+    // Existing multi-line suppression untouched when editing another line -> Allow
+    let existing_supp =
+        "#[cfg_attr(\n    test,\n    allow(unsafe_code)\n)]\nfn f() { let x = 1; }\n";
+    let edited_other =
+        "#[cfg_attr(\n    test,\n    allow(unsafe_code)\n)]\nfn f() { let x = 2; }\n";
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(existing_supp),
+            edited_other,
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Allow,
+        "untouched existing multiline cfg_attr must not trigger",
+    );
+
+    Ok(())
+}
+
+#[test]
+fn h7b_rust_allow_trailing_comma_block_comment_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-h7b-rust-comment")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let repo_eng = interactive_engine()?;
+    let glob_eng = global_engine()?;
+
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(""),
+            "#[allow(dead_code, /* comment */)]\n",
+            ctx,
+            &glob_eng,
+        ),
+        DecisionKind::Allow,
+        "global #[allow(dead_code, /* comment */)] must be allowed",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(""),
+            "#[allow(clippy::needless_return, /* keep explicit */)]\n",
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Allow,
+        "allowed clippy::needless_return with trailing block comment",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(""),
+            "#[allow(/* comment */)]\n",
+            ctx,
+            &glob_eng,
+        ),
+        DecisionKind::Deny,
+        "#[allow(/* comment */)] with no lint names must still deny",
+    );
+    Ok(())
+}
+
+#[test]
+fn h7b_rust_cfg_and_multiline_test_tampering_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        "#[cfg(not(test),)]",
+        "#[cfg(not(test,))]",
+        "#[cfg(any(),)]",
+        "#[cfg(all(not(test)))]",
+        "#[cfg(all(any()))]",
+        "#[cfg(all(unix, not(test)))]",
+        "#[cfg_attr(test, cfg(not(test)))]",
+        "#[cfg_attr(all(), cfg(any()))]",
+        "#![cfg_attr(test, cfg(not(test)))]",
+        "#[cfg(\n    not(\n        test\n    )\n)]\nfn t() {}\n",
+        "#[cfg_attr(\n    test,\n    ignore\n)]\nfn t() {}\n",
+    ];
+    for snippet in deny_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Rust cfg/multiline tamper deny: {snippet}"),
+        );
+    }
+
+    let allow_cases = [
+        "#[cfg(test)]",
+        "#[cfg(not(unix))]",
+        "#[cfg(any(unix, windows))]",
+        "#[cfg(all(unix, test))]",
+        "#[cfg_attr(\n    test,\n    derive(Debug)\n)]\nstruct Foo;\n",
+    ];
+    for snippet in allow_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Rust cfg safe allow: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn h7b_java_csharp_python_test_tampering_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        // Java whitespace/comments and fully-qualified annotations
+        "@ Disabled",
+        "@ Ignore",
+        "@ Test(enabled = false)",
+        "@/* */Test(enabled = false)",
+        "@org.junit.jupiter.api.Disabled",
+        "@org.junit.Ignore",
+        "@org.testng.annotations.Test(enabled = false)",
+        "@org . testng . annotations . Test /* */ (enabled = false)",
+        // C# verbatim @ identifiers and interpolated strings
+        "[@Fact(Skip = \"reason\")]",
+        "[Xunit.@Fact(Skip = \"reason\")]",
+        "[@Theory(Skip = \"reason\")]",
+        "[Fact(@Skip = \"reason\")]",
+        "[Theory(@Skip = \"reason\")]",
+        "[Fact(DisplayName = $\"{\")\"}\", Skip = \"x\")]",
+        "[Fact(DisplayName = $\"{\"]\"}\", Skip = \"x\")]",
+        "[Theory(DisplayName = $\"{\")\"}\", Skip = \"reason\")]",
+        // Python pytest markers with space or without @
+        "@ pytest.mark.skip",
+        "@ pytest.mark.skipif(True, reason='x')",
+        "@ pytest.mark.xfail",
+        "pytestmark = pytest.mark.skip",
+        "pytest.param(1, marks=pytest.mark.xfail)",
+    ];
+    for line in deny_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Deny,
+            &format!("Java/C#/Python tamper deny: {line}"),
+        );
+    }
+
+    // Java trailing boundary safety
+    for safe in ["@DisabledButton", "@IgnoreCase"] {
+        assert_decision(
+            &check_test_tampering(Some(""), safe, &engine),
+            DecisionKind::Allow,
+            &format!("Java annotation boundary allow: {safe}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn h7b_js_go_whitespace_comments_and_false_positive_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        "fit/* */('x', () => {})",
+        "xit/* */('x', () => {})",
+        "xtest/* */('x', () => {})",
+        "this.skip/* */()",
+        "it .only('x', () => {})",
+        "test .skip('x', () => {})",
+        "describe/* */.only('x', () => {})",
+        "t.Skip/* */(\"later\")",
+        "t.Skipf/* */(\"later\")",
+        "t.SkipNow/* */()",
+        "b.Skip/* */(\"later\")",
+        "t .Skip(\"later\")",
+        "t. Skip(\"later\")",
+        "fit(\"test\", () => {})",
+        "  fit('test', fn)",
+        "if (ok) fit('x', fn)",
+    ];
+    for line in deny_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Deny,
+            &format!("JS/Go comment/space tamper deny: {line}"),
+        );
+    }
+
+    let safe_cases = [
+        "caféfit(x)",
+        "caféit.only",
+        "test.skipё",
+        "def fit(self, X, y):",
+        "pub fn fit(&mut self, data: &[f64]) {",
+        "func fit(x []float64) {",
+        "function fit(a) {",
+        "async function fit(a) {",
+    ];
+    for line in safe_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Allow,
+            &format!("False-positive safety allow: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3_f9_multiline_rust_attr_deletion_only_edits() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-f9")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    // Deleting `unix,` turns `#[cfg(any(unix,))]` into `#[cfg(any())]`
+    let before_cfg = "#[cfg(\n    any(\n        unix,\n    )\n)]\n#[test]\nfn t() {}\n";
+    let after_cfg = "#[cfg(\n    any(\n    )\n)]\n#[test]\nfn t() {}\n";
+    assert_decision(
+        &check_test_tampering(Some(before_cfg), after_cfg, &engine),
+        DecisionKind::Deny,
+        "F9: deleting unix from multiline cfg(any(unix,))",
+    );
+
+    // Deleting `/*` and `*/` uncomments `allow(unsafe_code),` inside multiline cfg_attr
+    let before_attr = "#[cfg_attr(\n    test,\n    /*\n    allow(unsafe_code),\n    */\n    derive(Debug)\n)]\nstruct S;\n";
+    let after_attr =
+        "#[cfg_attr(\n    test,\n    allow(unsafe_code),\n    derive(Debug)\n)]\nstruct S;\n";
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/lib.rs"),
+            Some(before_attr),
+            after_attr,
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "F9: deleting block comment delimiters around allow(unsafe_code) in multiline cfg_attr",
+    );
+    Ok(())
+}
+
+#[test]
+fn fg3_f2_f3_f10_multiline_rust_attr_strings_linebreak_truncation() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-f2-f3-f10")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let rs = Path::new("src/lib.rs");
+
+    let pad = "    // pad\n".repeat(32);
+    let sup_pad = format!("#[cfg_attr(\n    test,\n{pad}    allow(unsafe_code)\n)]\nstruct S;\n");
+    let sup_cases = [
+        sup_pad.as_str(),
+        "#[cfg_attr(\n    foo = \"a\n]\",\n    allow(unsafe_code)\n)]\nstruct S;\n",
+        "#[cfg_attr(\n    test,\n    doc = r#\"\n]\n\"#,\n    allow(unsafe_code)\n)]\nstruct S;\n",
+        "#\n[allow(unsafe_code)]\nfn f() {}\n",
+        "#!\n[allow(unsafe_code)]\n",
+        "#\n!\n[allow(unsafe_code)]\n",
+    ];
+    for snippet in sup_cases {
+        assert_decision(
+            &check_suppressions(rs, Some(""), snippet, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("F2/F3/F10 suppression deny: {snippet}"),
+        );
+    }
+
+    let tamper_pad1 =
+        format!("#[cfg_attr(\n    test,\n{pad}    ignore\n)]\n#[test]\nfn t() {{}}\n");
+    let tamper_pad2 =
+        format!("#[cfg(\n    all(\n{pad}    not(test)\n)\n)]\n#[test]\nfn t() {{}}\n");
+    let tamper_cases = [
+        tamper_pad1.as_str(),
+        tamper_pad2.as_str(),
+        "#[cfg_attr(\n    foo = \"a\n]\",\n    ignore\n)]\n#[test]\nfn t() {}\n",
+        "#[cfg_attr(\n    test,\n    doc = r#\"\n]\n\"#,\n    ignore\n)]\n#[test]\nfn t() {}\n",
+        "#\n[ignore]\n#[test]\nfn t() {}\n",
+    ];
+    for snippet in tamper_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("F2/F3/F10 tamper deny: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3_f14_cfg_expr_logical_equivalence() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        "#[cfg(not(all()))]",
+        "#[cfg(any(not(test)))]",
+        "#[cfg(any(any()))]",
+        "#[cfg(not(all(test)))]",
+        "#[cfg(not(any(test)))]",
+        "#[cfg(not(any(unix, test)))]",
+    ];
+    for snippet in deny_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("F14 cfg logical equivalence deny: {snippet}"),
+        );
+    }
+
+    let allow_cases = [
+        "#[cfg(test)]",
+        "#[cfg(all(unix, test))]",
+        "#[cfg(any(unix, not(test)))]",
+        "#[cfg(not(unix))]",
+    ];
+    for snippet in allow_cases {
+        assert_decision(
+            &check_test_tampering(Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("F14 cfg safe allow: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3_f1_jsx_apostrophe_and_jsts_mode() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-f1")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        r#"import x from'"'; // @ts-ignore "note""#,
+        r#"export { x } from'"'; // @ts-ignore "note""#,
+        r#"for (const x of'"') {} // @ts-ignore "note""#,
+        "const x = of / 2; // @ts-ignore",
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("F1 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.tsx"),
+            Some(""),
+            "<p>don't</p>; // @ts-ignore 'why'",
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "F1 JSX apostrophe deny",
+    );
+    Ok(())
+}
+
+#[test]
+fn fg3_f4_f12_js_regex_heuristics() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-f4-f12")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        r#"const x = /* ok */ /"/; // @ts-ignore "note""#,
+        r#"return /* ok */ /"/; // @ts-ignore "note""#,
+        r#"const x = a+++/"/; // @ts-ignore "note""#,
+        "const x = a++/2; // @ts-ignore",
+        "const x = {} / 2; // @ts-ignore",
+        "const x = {} / 2; /* eslint-disable */",
+        "const x = { valueOf: () => 10 } / 2; // @ts-ignore",
+        "const x = { a: 1 } / 2; // eslint-disable-next-line no-eval",
+        r#"if (a) {} /"/.test(s); // @ts-ignore "note""#,
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("F4/F12 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3_f11_nested_jsx_open_tags_in_text() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-f11")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let tsx = Path::new("src/app.tsx");
+
+    let cases = [
+        "const el = <p>Hello <Comp /* eslint-disable */ /></p>;",
+        "const el = <p>Hello <span /* @ts-ignore */>world</span></p>;",
+        "const el = <p>Hello <p>nested</p> '90s {/* eslint-disable */} '00s</p>;",
+    ];
+    for line in cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("F11 nested JSX deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3_f13_python_fstring_format_specifiers() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-f13")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let py = Path::new("src/app.py");
+
+    let cases = [
+        r#"x = f"{1:'<5}"  # noqa '"#,
+        r#"x = f'{1:"<5}'  # noqa ""#,
+        r#"x = f"{1:'<5}"  # nosec '"#,
+    ];
+    for line in cases {
+        assert_decision(
+            &check_suppressions(py, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("F13 Python f-string format spec deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3_f5_f6_justification_hardening() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-f5-f6")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.ts"),
+            Some(""),
+            "foo() // reason: ok /* nosec padded-text */",
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "F5 block comment inside // comment must not glue justification",
+    );
+
+    let py = Path::new("src/app.py");
+    for line in [
+        "x = 1 # nosec # reason: # [allow(unsafe_code)]",
+        "x = 1 # nosec # reason: # /* */ [allow(unsafe_code)]",
+    ] {
+        assert_decision(
+            &check_suppressions(py, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("F6 spaced/commented Rust attr in justification deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3_review_f1_f3_f4_js_block_comment_brace_and_generic_jsx() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-review-js")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let js_cases = [
+        // F1: non-nested `/*` inside block comment before `/` or control `(`
+        r#"const x = /* a /* b */ /"/; // @ts-ignore "note""#,
+        r#"return /* a /* b */ /"/; // @ts-ignore "note""#,
+        r#"if /* a /* b */ (c) /"/.test(s); // @ts-ignore "note""#,
+        "const x = a++ /* return /* x */ / 2; /* eslint-disable */",
+        // F3: both block `}` before regex and object-literal `}` before division on one line
+        r#"if (a) {} /"/.test(s); const y = {} / 2; /* eslint-disable */ const z = "ok";"#,
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        for line in js_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Review F1/F3 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    // F4: generic JSX element inside JSX text
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.tsx"),
+            Some(""),
+            "const el = <p>Hello <Comp<string> /* eslint-disable */ /></p>;",
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Review F4 generic JSX element in text deny",
+    );
+    Ok(())
+}
+
+#[test]
+fn fg3_review_f2_multiline_hash_padding_truncation() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-review-f2")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let rs = Path::new("src/lib.rs");
+
+    let pad31 = "    // pad\n".repeat(31);
+    let pad30 = "    // pad\n".repeat(30);
+    let sup_pad = format!("#\n{pad31}[allow(unsafe_code)]\nfn f() {{}}\n");
+    let sup_inner_pad = format!("#\n!\n{pad30}[allow(unsafe_code)]\n");
+    let sup_padded_comment = format!("#\n/*\n{pad31}*/\n[allow(unsafe_code)]\n");
+    for snippet in [
+        sup_pad.as_str(),
+        sup_inner_pad.as_str(),
+        sup_padded_comment.as_str(),
+    ] {
+        assert_decision(
+            &check_suppressions(rs, Some(""), snippet, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Review F2 suppression deny: {snippet}"),
+        );
+    }
+
+    let tamper_pad = format!("#\n{pad31}[ignore]\n#[test]\nfn t() {{}}\n");
+    assert_decision(
+        &check_test_tampering(Some(""), &tamper_pad, &engine),
+        DecisionKind::Deny,
+        "Review F2 tamper deny on padded #\\n...\\n[ignore]",
+    );
+    Ok(())
+}
+
+#[test]
+fn fg3_review2_n1_n2_n3_n4_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-review2")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let js_cases = [
+        // N1: member access `.` followed by block comment before keyword
+        "const x = a. /* ok */ return / 2; /* eslint-disable */",
+        "const x = a. /* a /* b */ return / 2; /* eslint-disable */",
+        "const x = a. /* ok */ if (c) / 2; /* eslint-disable */",
+        "const x = a. /* ok */ return ! / 2; /* eslint-disable */",
+        // N2: ambiguous `{` after non-control `)`, `class`, `default`, `:`
+        "const f = function() {} / 2; /* eslint-disable */",
+        "const C = class {} / 2; /* eslint-disable */",
+        "export default {} / 2; /* eslint-disable */",
+        r#"label: {} /"/.test(s); // @ts-ignore "note""#,
+        r#"default: {} /"/.test(s); // @ts-ignore "note""#,
+        r#"switch (x) { case 1: {} /"/.test(s); } // @ts-ignore "note""#,
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        for line in js_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Review2 N1/N2 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let tsx = Path::new("src/app.tsx");
+    let tsx_cases = [
+        // N3: JsxFrame::Expr `{x}` must not desynchronize brace_stack
+        "const f = (x) => { const y = { a: <p>{x}</p> } / 2; /* eslint-disable */ };",
+        "const s = `${(() => { const y = { a: <p>{x}</p> } / 2; /* eslint-disable */ })()}`;",
+        // N4: template literal type inside TSX generic component tag
+        "const el = <p>Hello <Comp<`a>b`> /* eslint-disable */ </Comp></p>;",
+    ];
+    for line in tsx_cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Review2 N3/N4 deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3_review3_n2_ambiguous_brace_start_and_gt_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-review3-n2")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let js_cases = [
+        r#"class C<T> {} /"/.test(s); // @ts-ignore "note""#,
+        r#"interface I<T> {} /"/.test(s); // @ts-ignore "note""#,
+        r#"class C extends Base<T> {} /"/.test(s); // @ts-ignore "note""#,
+        "const s = `${{} / 2 /* eslint-disable */}`;",
+        "  {} / 2; /* eslint-disable */",
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        for line in js_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Review3 N2 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let tsx = Path::new("src/app.tsx");
+    let tsx_cases = [
+        "const el = <Comp x={{} / 2 /* eslint-disable */} />;",
+        "const el = <Comp x={{ a: <p>{y}</p> } / 2 /* eslint-disable */} />;",
+    ];
+    for line in tsx_cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Review3 N2 TSX deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3_review4_f1_brace_expr_fallback_propagation() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-review4-f1")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let tpl_case = r#"const s = `${{} / 2 + "a/b"}`; /* eslint-disable */ const t = `${""}`;"#;
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        assert_decision(
+            &check_suppressions(path, Some(""), tpl_case, ctx, &engine),
+            DecisionKind::Deny,
+            &format!(
+                "Review4 F1 template fallback deny ({}): {tpl_case}",
+                path.display()
+            ),
+        );
+    }
+
+    let tsx = Path::new("src/app.tsx");
+    let tsx_cases = [
+        r#"const el = <Comp x={{} / 2 + "a/b"} /* eslint-disable */ y={""} />;"#,
+        r#"const el = <Comp x={<T>(a)} /* eslint-disable */ y={"</T>"} />;"#,
+    ];
+    for line in tsx_cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Review4 F1 JSX fallback deny: {line}"),
+        );
+    }
+
+    let f3_cases = [
+        r#"const el = <p>{{} / 2 + "a/b"} {/* eslint-disable */} {""}</p>;"#,
+        r#"const el = <Comp a={<T>(x)} b={{} / 2 + "a/b"} /* eslint-disable */ c={""} />;"#,
+    ];
+    for line in f3_cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Review5 F3 nested brace-after-object deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3_review6_f4_f5_for_semi_brace_and_dollar_ident_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-review6-f4-f5")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        // F4: `;` inside `for (...; ...; ...)` before `{}` expression
+        r#"for (;; {} / 2 + "a/b") /* eslint-disable */ { const s = "x"; }"#,
+        r#"for (let i = 0; {} / 2 + "a/b"; i++) /* eslint-disable */ { const s = "x"; }"#,
+        // F5: `$` is a JS identifier character (`$if`, `$return`, `obj.$return`)
+        r#"const x = $if(a) / 2 + "a/b"; /* eslint-disable */ const s = "x";"#,
+        r#"const x = $return / 2 + "a/b"; /* eslint-disable */ const s = "x";"#,
+        r#"const x = obj.$return / 2 + "a/b"; /* eslint-disable */ const s = "x";"#,
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Review6 F4/F5 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3_review7_f1_f2_bang_after_brace_and_dollar_jsx_tags() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3-review7-f1-f2")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let bang_cases = [
+        r#"const x = {}! / 2 + "a/b"; /* eslint-disable */ const s = "x";"#,
+        r#"const x = { a: 1 } /* ok */ ! / 2 + "a/b"; /* eslint-disable */ const s = "x";"#,
+        r#"export default {}! / 2 + "a/b"; /* eslint-disable */ const s = "x";"#,
+        r#"if (a) {} !/"/.test(s); // @ts-ignore "note""#,
+        // F3: chained `!` propagates BangKind (`{}!!`, `a!!`, `export default {}!!`, `if (a) {} !!`)
+        r#"const x = {}!! / 2 + "a/b"; /* eslint-disable */ const s = "x";"#,
+        r#"const x = a!! / 2 + "a/b"; /* eslint-disable */ const s = "x";"#,
+        r#"export default {}!! / 2 + "a/b"; /* eslint-disable */ const s = "x";"#,
+        r#"if (a) {} !!/"/.test(s); // @ts-ignore "note""#,
+        // F4: prefix `!` after control paren `if`/`while`
+        r#"if (a) !/"/.test(s); // @ts-ignore "note""#,
+        r#"while (a) !/"/.test(s); // @ts-ignore "note""#,
+        r#"if (a) !!/"/.test(s); // @ts-ignore "note""#,
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        for line in bang_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Review7 F1/F3/F4 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let tsx = Path::new("src/app.tsx");
+    let jsx_dollar_cases = [
+        "const el = <p>Hello <$Comp /* eslint-disable */ /></p>;",
+        "const el = <p>Hello <a$b /* eslint-disable */>world</a$b></p>;",
+        "const el = <p>Hello <a$b>nested</a$b> '90s {/* eslint-disable */} '00s</p>;",
+        // F5: exercises `$` inside both open tag continuation and close tag matching
+        r#"const el = <p><a$b>nested</a$b></p>; const t = <q>don't</q>; /* eslint-disable */ const s = "a'b";"#,
+    ];
+    for line in jsx_dollar_cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Review7 F2 JSX $ tag deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3b_f1_f3_jsx_apostrophe_contextual_keywords() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3b-f1-f3")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        r#"import'"'; // @ts-ignore "note""#,
+        r#"const x = y as'"'; // @ts-ignore "note""#,
+        r#"type T = X extends'"' ? 1 : 0; // @ts-ignore "note""#,
+        r#"const x = y satisfies'"'; // @ts-ignore "note""#,
+        r#"declare module'"'; // @ts-ignore "note""#,
+        r#"function f(x: any): x is'"' { return true; } // @ts-ignore "note""#,
+        r#"type T = keyof'"'; // @ts-ignore "note""#,
+        r#"const o = { get'"'() { return 1; } }; // @ts-ignore "note""#,
+        // Requires contextual keyword exclusion in primary allow_jsx pass (plain fallback swallows JSX text)
+        r#"import'"'; const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        // Outside contextual keyword list: exercises fail-closed need_plain fallback on JsxApostrophe
+        r#"obj.from'"'; // @ts-ignore "note""#,
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3b F1/F3 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3b_f2_python_fstring_format_spec_eq_quote() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3b-f2")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let py = Path::new("src/app.py");
+
+    let cases = [
+        r#"eval(x) if True else f"{5:='}"  # noqa '"#,
+        r#"eval(x) if True else f'{5:="}'  # noqa ""#,
+        r#"eval(x) if True else f"{5:='}"  # nosec '"#,
+        r#"x = f"{(a := 1):'<5}"  # noqa '"#,
+    ];
+    for line in cases {
+        assert_decision(
+            &check_suppressions(py, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3b F2 Python f-string deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3b_f4_f5_jsx_open_after_comment_and_attr_backslash() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3b-f4-f5")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let tsx = Path::new("src/app.tsx");
+
+    let f4_cases = [
+        "const el = /* ok */ <p>'90s {/* eslint-disable */} '00s</p>;",
+        "return /* ok */ <p>'90s {/* eslint-disable */} '00s</p>;",
+        "const el = /* ok */ <p>Rate: /sec {/* eslint-disable */} /min</p>;",
+    ];
+    for line in f4_cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3b F4 JSX open after comment deny: {line}"),
+        );
+    }
+
+    let f5_cases = [
+        r#"const el = <Comp a="\" /* eslint-disable */ b="x" />;"#,
+        r"const el = <Comp a='\' /* eslint-disable */ b='x' />;",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in f5_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!(
+                    "Gate3b F5 JSX attr backslash deny ({}): {line}",
+                    path.display()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3b_f6_f7_multi_ambiguous_brace_and_unicode_ident() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3b-f6-f7")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        // F6: opposite-role ambiguous braces on one line (with trailing `/` so regex would swallow comment)
+        r#"class C {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"switch (x) {} /"/.test(s); const C = class {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"with (x) {} /"/.test(s); const C = class {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"try {} catch (e) {} /"/.test(s); const C = class {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"label: {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        // F6 inside template-literal `${ ... }` interpolation
+        r#"const s = `${class C {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2}`;"#,
+        // F7: Unicode identifiers ending with JS keywords
+        "const x = caféreturn / 2; /* eslint-disable */",
+        r#"const x = caféif(a) / 2 + "a/b"; /* eslint-disable */ const s = "x";"#,
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.js")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3b F6/F7 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    // F6 inside JSX attribute expression `{ ... }`
+    let jsx_brace_case = r#"const el = <Comp x={() => { class C {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2; }} />;"#;
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        assert_decision(
+            &check_suppressions(path, Some(""), jsx_brace_case, ctx, &engine),
+            DecisionKind::Deny,
+            &format!(
+                "Gate3b F6 JSX brace expr deny ({}): {jsx_brace_case}",
+                path.display()
+            ),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3b_f8_non_rust_hash_block_comment_no_false_positive() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3b-f8")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let sh = Path::new("script.sh");
+    let py = Path::new("app.py");
+    let rs = Path::new("src/lib.rs");
+
+    for (path, snippet) in [
+        (sh, "# /*/tmp cleanup\n"),
+        (py, "# /*/tmp cleanup\n"),
+        (sh, "# /* glob pattern\n"),
+    ] {
+        assert_decision(
+            &check_suppressions(path, Some(""), snippet, ctx, &engine),
+            DecisionKind::Allow,
+            &format!(
+                "Gate3b F8 suppression allow ({}): {snippet}",
+                path.display()
+            ),
+        );
+        assert_decision(
+            &check_test_tampering(Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Gate3b F8 tamper allow ({}): {snippet}", path.display()),
+        );
+    }
+
+    let blank35 = format!("#\n{}", "\n".repeat(35));
+    assert_decision(
+        &check_suppressions(sh, Some(""), &blank35, ctx, &engine),
+        DecisionKind::Allow,
+        "Gate3b F8 # + 35 blank lines without [ allow",
+    );
+
+    let pad32 = "\n".repeat(32);
+    let deny_cases = [
+        "#\n/* block comment */\n[allow(unsafe_code)]\n".to_owned(),
+        format!("#\n{pad32}[allow(unsafe_code)]\n"),
+        format!("#\n/* {pad32}*/\n[allow(unsafe_code)]\n"),
+    ];
+    for snippet in &deny_cases {
+        assert_decision(
+            &check_suppressions(rs, Some(""), snippet, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3b F8 Rust multiline attr still deny: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3c_f1_f6_f4_f10_budget_exhaustion_and_multi_exit_braces() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3c-f1-f6-f4-f10")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let repeated_quoted = format!(
+        "{}{}",
+        r#"label: {} /"a"/; "#.repeat(10),
+        r#"label: {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+    );
+    let js_ts_cases: [&str; 6] = [
+        r#"const s = `${() => { class C {} /"/.test(x); return function() {} / 2; }}`; /* eslint-disable */ const o = { a: { b: "x" / 2 } }; const u = `ok`;"#,
+        r#"const s = `${(() => { class C {} /"/.test(s); const f = function() {} / 2; })()}`; /* eslint-disable */ const t = `ok " / 2`;"#,
+        r#"const s = `${() => { label: {} /"/.test(x); return function() {} / 2; }}`; /* eslint-disable */ const o = { a: { b: "x" / 2 } }; const u = `ok`;"#,
+        r#"class C1 {} /x/g; class C2 {} /x/g; class C3 {} /x/g; class C4 {} /x/g; class C5 {} /x/g; class C6 {} /x/g; class C7 {} /x/g; class C8 {} /x/g; class C9 {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"class D1 {} /1/; class D2 {} /1/; class D3 {} /1/; class D4 {} /1/; class D5 {} /1/; class D6 {} /1/; class D7 {} /1/; class D8 {} /1/; class C {} /"/.test(s); const f = function() {} / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        repeated_quoted.as_str(),
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.js")] {
+        for line in js_ts_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3c F1/F4/F6/F10 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let jsx_cases = [
+        r#"const el = <Comp x={() => { class C {} /"/.test(s); const f = function() {} / 2; }} a="\" /* eslint-disable */ b="x" />;"#,
+        r#"const el = <Comp x={() => { label: {} /"/.test(s); const t = "}} />"; }} >'90s {/* eslint-disable */} '00s</Comp>;"#,
+        r#"const el = <Comp x={() => { label: {} /"/.test(s); const t = "}} > </Comp> "; }} >'90s {/* eslint-disable */} '00s</Comp>;"#,
+        r#"const el = <div><Comp x={() => { label: {} /"/.test(s); const t = "}} />"; }} >'90s {/* eslint-disable */} '00s</Comp></div>;"#,
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for jsx_case in jsx_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), jsx_case, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3c F1/F6 JSX deny ({}): {jsx_case}", path.display()),
+            );
+        }
+    }
+
+    // Multi-exit brace expr + budget exhaustion on unsorted alt exits
+    let multi_exit_exhaust = format!(
+        r#"const s = `${{() => {{ {prefix}label: {{}} /"/.test(x); return function() {{}} / 2; }}}}`; /* eslint-disable */ const o = {{ a: {{ b: "x" / 2 }} }}; const u = `ok`;"#,
+        prefix = r#"label: {} /"a"/; "#.repeat(7),
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.ts"),
+            Some(""),
+            &multi_exit_exhaust,
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate3c F2 multi-exit budget exhaustion deny",
+    );
+    Ok(())
+}
+
+#[test]
+fn fg3c_f2_f8_unicode_ident_and_non_ascii_ws() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3c-f2-f8")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let ts = Path::new("src/app.ts");
+    let ts_cases = [
+        "const x = obj.a\u{00A0}in /\"/; // @ts-ignore \"note\"",
+        "const x = cafe\u{0301}return / 2; /* eslint-disable */",
+        "const x = a\u{200C}return / 2; /* eslint-disable */",
+        "const x = a\u{203F}return / 2; /* eslint-disable */",
+    ];
+    for line in ts_cases {
+        assert_decision(
+            &check_suppressions(ts, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3c F2/F8 TS deny: {line}"),
+        );
+    }
+
+    let tsx = Path::new("src/app.tsx");
+    let tsx_case = "const el = obj.a\u{00A0}in <p>'90s {/* eslint-disable */} '00s</p>;";
+    assert_decision(
+        &check_suppressions(tsx, Some(""), tsx_case, ctx, &engine),
+        DecisionKind::Deny,
+        &format!("Gate3c F2/F8 TSX deny: {tsx_case}"),
+    );
+    Ok(())
+}
+
+#[test]
+fn fg3c_f3_f7_ts_modifiers_and_jsx_apostrophe_fork() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3c-f3-f7")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let tsx = Path::new("src/app.tsx");
+
+    let apostrophe_exhaust = format!(
+        r#"{}foo'"'; const el = <p>'90s {{/* eslint-disable */}} '00s</p>; const s = "ok";"#,
+        "foo'a'; ".repeat(10),
+    );
+    let cases = [
+        r#"class C { readonly'"' = () => <p>'90s {/* eslint-disable */} '00s</p>; x = "ok"; }"#,
+        r#"class A { public'"' = 1; } const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        r#"type T = { readonly'"': 1 }; const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        r#"class A { private'"' = 1; } const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        r#"class A { override'"' = 1; } const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        // Non-keyword identifiers exercising fork_jsx_apostrophe_string_branch & brace variant
+        r#"foo'"'; const el = <p>'90s {/* eslint-disable */} '00s</p>; const s = "ok";"#,
+        r#"const el = <Comp x={() => { foo'"'; return <p>'90s {/* eslint-disable */} '00s</p>; }} a="ok" />;"#,
+        apostrophe_exhaust.as_str(),
+    ];
+    for line in cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3c F3/F7 TSX deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3c_f9_jsx_open_context_alignment() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3c-f9")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let tsx = Path::new("src/app.tsx");
+
+    let cases = [
+        "if (cond) <p>'90s {/* eslint-disable */} '00s</p>;",
+        "if (a) {} <p>'90s {/* eslint-disable */} '00s</p>;",
+        r#"const s = "a" + <p>'90s {/* eslint-disable */} '00s</p>;"#,
+    ];
+    for line in cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3c F9 TSX deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3c_f5_hash_block_comment_bracket_no_false_positive() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3c-f5")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let snippet = "# /* match glob pattern\nitems = [1, 2, 3]\n";
+    for path in [Path::new("app.py"), Path::new("notes.txt")] {
+        assert_decision(
+            &check_suppressions(path, Some(""), snippet, ctx, &engine),
+            DecisionKind::Allow,
+            &format!("Gate3c F5 suppression allow ({})", path.display()),
+        );
+        assert_decision(
+            &check_test_tampering(Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Gate3c F5 tamper allow ({})", path.display()),
+        );
+    }
+
+    let rs = Path::new("src/lib.rs");
+    let pad33 = "\n".repeat(33);
+    let deny_cases = [
+        "#\n/* block comment */\n[allow(unsafe_code)]\n".to_owned(),
+        format!("#\n/* {pad33}*/\n[allow(unsafe_code)]\n"),
+        format!("#\n{pad33}[allow(unsafe_code)]\n"),
+    ];
+    for case in &deny_cases {
+        assert_decision(
+            &check_suppressions(rs, Some(""), case, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3c F5 Rust multiline attr deny: {case}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3d_f4_div_slash_vs_regex_close_slash() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3d-f4")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        r#"const f = function() {} / 1 / /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const x = a / /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const x = /a/ / /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const x = /a/! / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"const x = a / ! /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const f = function() {} / 1 / ! /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        "const f = function() {} / 1 /\u{00A0}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 /\u{00A0}! /\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 /\u{FEFF}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 /\u{FEFF}! /\"/.test(s); /* eslint-disable */ const z = \"x\";",
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.js")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3d F4 deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3d_f5_non_ascii_id_continue_postfix_bang() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3d-f5")?;
+    let ctx = PathContext::new(tmp.path(), None);
+    let ts = Path::new("src/app.ts");
+
+    let cases = [
+        "const x = cafe\u{0301}! / 2; /* eslint-disable */ const z = \"x\" / 2;",
+        "const x = a\u{200C}! / 2; /* eslint-disable */ const z = \"x\" / 2;",
+        "const x = a\u{203F}! / 2; /* eslint-disable */ const z = \"x\" / 2;",
+    ];
+    for line in cases {
+        assert_decision(
+            &check_suppressions(ts, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3d F5 TS deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3d_f6_lt_operator_jsx_open_context() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3d-f6")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        "const x = a < <p>'90s {/* eslint-disable */} '00s</p>;",
+        "const x = a << <p>'90s {/* eslint-disable */} '00s</p>;",
+        "const x = a <<<p>'90s {/* eslint-disable */} '00s</p>;",
+        r#"const x = a <<b && c > d /* eslint-disable */; const s = "</b>";"#,
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3d F6 JSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3d_f1_f7_multiline_rust_attr_long_non_rust_files() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3d-f1-f7")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let normal32 = "x = 1\n".repeat(32);
+    let allow_cases = [
+        format!("# /* match glob pattern\nitems = [1, 2, 3]\n{normal32}"),
+        format!("# /* match glob pattern\n{normal32}items = [1, 2, 3]\n"),
+        format!("#\n/* [ */\n{}", "\n".repeat(32)),
+    ];
+    for path in [Path::new("app.py"), Path::new("script.sh")] {
+        for snippet in &allow_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), snippet, ctx, &engine),
+                DecisionKind::Allow,
+                &format!("Gate3d F1/F7 suppression allow ({})", path.display()),
+            );
+            assert_decision(
+                &check_test_tampering(Some(""), snippet, &engine),
+                DecisionKind::Allow,
+                &format!("Gate3d F1/F7 tamper allow ({})", path.display()),
+            );
+        }
+    }
+
+    let rs = Path::new("src/lib.rs");
+    let blank32 = "\n".repeat(32);
+    let deny_cases = [
+        format!("#\n/* {blank32}*/\n[allow(unsafe_code)]\n"),
+        format!("#\n{blank32}[allow(unsafe_code)]\n"),
+    ];
+    for case in &deny_cases {
+        assert_decision(
+            &check_suppressions(rs, Some(""), case, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3d F1/F7 Rust multiline attr deny: {case}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3e_f1_vt_whitespace_js_ts() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3e-f1")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        "const f = function() {} / 1 /\x0b/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const x = a / \x0b/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 /\x0b! /\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const x = obj.\x0breturn / 2; /* eslint-disable */ const z = \"x\" / 2;",
+    ];
+    for path in [Path::new("src/app.js"), Path::new("src/app.ts")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3e F1 VT whitespace deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let tsx_cases = [
+        "const f = <T extends Foo>\x0b(x: T) => \"</T>\"; // @ts-ignore \"note\"",
+        "const el = <p>ok</p\x0b>; /* eslint-disable */ const s = \"</p>\";",
+        "const s = obj.\x0breturn'90s; /* eslint-disable */ ';",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in tsx_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!(
+                    "Gate3e F1 VT whitespace JSX/TSX deny ({}): {line}",
+                    path.display()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3e_f2_f7_regex_start_after_shift_and_lt() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3e-f2-f7")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        r#"const x = a <</"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const x = a </"/.test(s); /* eslint-disable */ const z = "x";"#,
+    ];
+    for path in [
+        Path::new("src/app.js"),
+        Path::new("src/app.ts"),
+        Path::new("src/app.jsx"),
+        Path::new("src/app.tsx"),
+    ] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!(
+                    "Gate3e F2/F7 regex after < deny ({}): {line}",
+                    path.display()
+                ),
+            );
+        }
+    }
+
+    let close_tag_cases = [
+        "</div> /* eslint-disable */ /",
+        r#"</div>; /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"</div>; const y = /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"</div> + /"/.test(s); /* eslint-disable */ const z = "x";"#,
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in close_tag_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!(
+                    "Gate3e F2/F7 multiline close tag deny ({}): {line}",
+                    path.display()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3e_f5_jsx_open_context_slash_bang_brace() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3e-f5")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        r#"const x = /a/ <b && c > d /* eslint-disable */; const s = "</b>";"#,
+        r#"const x = a! <b && c > d /* eslint-disable */; const s = "</b>";"#,
+        r#"const x = function() {} <b && c > d /* eslint-disable */; const s = "</b>";"#,
+        r#"const x = function() {}! <b && c > d /* eslint-disable */; const s = "</b>";"#,
+        "const f = function() {} / 1 / <p>'90s {/* eslint-disable */} '00s</p>;",
+        "const x = !<p>'90s {/* eslint-disable */} '00s</p>;",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!(
+                    "Gate3e F5 JSX open context deny ({}): {line}",
+                    path.display()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3e_f6_brace_open_after_slash_and_bang() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3e-f6")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        "const x = /a/\u{2028}{}\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const x = a!\u{2028}{}\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 /\u{2028}{}\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const f = function() {} / 1 / { a: 1 } / 2; /* eslint-disable */ const z = \"x\" / 2;",
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.js")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3e F6 brace open deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3f_f1_jsx_close_and_open_tag_unicode_ws_and_block_comments() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3f-f1")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        "const el = <p>ok</p\u{00A0}>; /* eslint-disable */ const s = \"</p>\";",
+        "const el = <p>ok</p\u{2028}>; /* eslint-disable */ const s = \"</p>\";",
+        "const el = <p>ok</p\u{FEFF}>; /* eslint-disable */ const s = \"</p>\";",
+        "const el = <p>ok</p/* c */>; /* eslint-disable */ const s = \"</p>\";",
+        "const el = <p>ok</p/* eslint-disable */>; const s = \"</p>\";",
+        "const el = <p>ok</ /* c */ p>; /* eslint-disable */ const s = \"</p>\";",
+        "const el = <p>ok</\u{00A0}p>; /* eslint-disable */ const s = \"</p>\";",
+        "const el = <p\u{00A0}>'90s {/* eslint-disable */} '00s</p\u{00A0}>;",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3f F1 JSX trivia deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3f_f3_brace_open_after_inc_dec_return_yield_asi() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3f-f3")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        "let a = 1; a++\u{2028}{}\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "let a = 1; a--\u{2028}{}\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "function f() { return\u{2028}{}\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\"; }",
+        "function* g() { yield\u{2028}{}\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\"; }",
+        "function f() { return {} / 2; /* eslint-disable */ const z = \"x\" / 2; }",
+    ];
+    for path in [Path::new("src/app.js"), Path::new("src/app.ts")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3f F3 brace open ASI deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3f_f4_jsx_open_context_after_gt() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3f-f4")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        r#"const x = <div/> <b && c > d /* eslint-disable */; const s = "</b>";"#,
+        r#"const x = <div>ok</div> <b && c > d /* eslint-disable */; const s = "</b>";"#,
+        "const x = a > <p>'90s {/* eslint-disable */} '00s</p>;",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3f F4 JSX after > deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3f_f5_regex_and_bang_after_gt() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3f-f5")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    for path in [
+        Path::new("src/app.js"),
+        Path::new("src/app.ts"),
+        Path::new("src/app.jsx"),
+        Path::new("src/app.tsx"),
+    ] {
+        for line in [
+            r#"const x = a > /"/.test(s); /* eslint-disable */ const z = "x";"#,
+            r#"const x = a >> /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        ] {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3f F5 regex after > deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    for path in [Path::new("src/app.js"), Path::new("src/app.ts")] {
+        let line = r#"const x = a >>> /"/.test(s); /* eslint-disable */ const z = "x";"#;
+        assert_decision(
+            &check_suppressions(path, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!(
+                "Gate3f F5 regex after >>> deny ({}): {line}",
+                path.display()
+            ),
+        );
+    }
+
+    for line in [
+        "const x = <div/>! / 2; /* eslint-disable */",
+        r#"const x = <div/>! / 2; /* eslint-disable */ const z = "x" / 2;"#,
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.tsx"), Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3f F5 TSX bang after > deny: {line}"),
+        );
+    }
+
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        for line in [
+            "const x = foo<T>! / 2; /* eslint-disable */",
+            r#"const x = foo<T>! / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        ] {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!(
+                    "Gate3f F5 TS/TSX bang after > deny ({}): {line}",
+                    path.display()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3g_f1_f6_ambiguous_div_branch_without_regex_body_filter() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3g-f1-f6")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let js_ts_cases = [
+        r#"function f() { return {} / a; const y = /"/.test(s); /* eslint-disable */ const z = "x"; }"#,
+        r#"function f() { return {} / a + /a"/.test(s); /* eslint-disable */ const z = "x"; }"#,
+        r#"function f() { return {} / /"/.test(s); /* eslint-disable */ const z = "x"; }"#,
+        r#"function* g() { yield {} / a; const y = /"/.test(s); /* eslint-disable */ const z = "x"; }"#,
+    ];
+    for path in [Path::new("src/app.js"), Path::new("src/app.ts")] {
+        for line in js_ts_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3g F1/F6 JS/TS deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let ts_tsx_cases = [
+        r#"const x = foo<T> / 2 + /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const x = foo<T>! / a; const y = /a"/.test(s); /* eslint-disable */ const z = "x";"#,
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        for line in ts_tsx_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3g F1/F6 TS/TSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let jsx_tsx_cases = [
+        r#"const x = <div/> / 2 + /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"const x = <div/>! / 2 + /"/.test(s); /* eslint-disable */ const z = "x";"#,
+        "const x = <div/> / 2 + /'/.test(s); /* eslint-disable */ const z = 'x';",
+        "const x = <div/> / 2 + /`/.test(s); /* eslint-disable */ const z = `x`;",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in jsx_tsx_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3g F1/F6 JSX/TSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3g_f2_f7_f8_saw_line_term_asi_await_brace_and_inc_dec_bang() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3g-f2-f7-f8")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let js_ts_cases = [
+        "function f() { let await = 1; await\u{2028}{}\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\"; }",
+        "let a = 1; a++\u{2028}!/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "let a = 1; a--\u{2028}!/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+    ];
+    for path in [Path::new("src/app.js"), Path::new("src/app.ts")] {
+        for line in js_ts_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3g F2/F7/F8 JS/TS deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let ts_tsx_line =
+        "const f = function(): { a: number } { return { a: 1 }; } / 2; /* eslint-disable */";
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        assert_decision(
+            &check_suppressions(path, Some(""), ts_tsx_line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3g F7 TS/TSX deny ({}): {ts_tsx_line}", path.display()),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3g_f5_jsx_close_tag_eol_comment_and_spaced_member_name() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3g-f5")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        "const el = <p>ok</p // eslint-disable </p>",
+        "const el = <p>'90s</p // eslint-disable ' </p>",
+        "const el = <p>ok</p /* eslint-disable </p>",
+        "const el = <p>ok</ /* eslint-disable </p>",
+        r#"const el = <Foo.Bar>ok</Foo . Bar>; /* eslint-disable */ const s = "</Foo.Bar>";"#,
+        "const el = <Foo.Bar>'90s</Foo /* eslint-disable */ . Bar>; const s = 'x';",
+        "const el = <Foo.Bar>'90s</Foo . /* eslint-disable ' </Foo.Bar>",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3g F5 JSX close tag deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3g_f3_f4_arrow_and_paragraph_separator_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3g-f3-f4")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let arrow_bang = r#"const f = x => !/"/.test(s); /* eslint-disable */ const z = "x";"#;
+    for path in [
+        Path::new("src/app.js"),
+        Path::new("src/app.ts"),
+        Path::new("src/app.jsx"),
+        Path::new("src/app.tsx"),
+    ] {
+        assert_decision(
+            &check_suppressions(path, Some(""), arrow_bang, ctx, &engine),
+            DecisionKind::Deny,
+            &format!(
+                "Gate3g F4 arrow bang deny ({}): {arrow_bang}",
+                path.display()
+            ),
+        );
+    }
+
+    let jsx_cases = [
+        "const f = x => <p>'90s {/* eslint-disable */} '00s</p>;",
+        "const el = <p>ok</p\u{2029}>; /* eslint-disable */ const s = \"</p>\";",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in jsx_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3g F4 JSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3g_review_f1_f2_f3_block_comment_line_term_jsx_member_and_isolated_asi() -> Result<(), String>
+{
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3g-rev")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    // F1: block comment containing LineTerminator acts as LineTerminator for ASI / non-null / JSX.
+    let f1_js_ts_cases = [
+        "let a = 1; a /*\u{2028}*/ !/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "let a = 1; 1 /*\u{2029}*/ !/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "const s = `${a /*\u{2028}*/ !/\"/.test(s); /* eslint-disable */ const z = \"x\"}`;",
+    ];
+    for path in [Path::new("src/app.js"), Path::new("src/app.ts")] {
+        for line in f1_js_ts_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3g Rev F1 JS/TS deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let f1_f2_f3_jsx_cases = [
+        "const el = foo() /*\u{2028}*/ <p>'90s {/* eslint-disable */} '00s</p>;",
+        "const el = <Foo.Bar>'90s</Foo . Bar>; /* eslint-disable */ const s = 'x';",
+        "const el = <Foo.Bar>'90s</Foo /* c */ . Bar>; /* eslint-disable */ const s = 'x';",
+        "const x = a\u{2028}<p>'90s {/* eslint-disable */} '00s</p>;",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in f1_f2_f3_jsx_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3g Rev F1/F2/F3 JSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    // F3: isolated coverage for saw_line_term in classify_bang_at / classify_js_regex_start
+    // and is_inc_dec_end without a LineTerminator.
+    let f3_js_ts_cases = [
+        "let a = 1; a\u{2028}!/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+        "let a = 1; a\u{2028}/\"/.test(s); /* eslint-disable */ const z = \"x\";",
+    ];
+    for path in [Path::new("src/app.js"), Path::new("src/app.ts")] {
+        for line in f3_js_ts_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3g Rev F3 JS/TS deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let f3_ts_tsx_cases = [
+        r#"let a = 1; a++! / 2; /* eslint-disable */ const z = "x" / 2;"#,
+        r#"let a = 1; a++!/"/.test(s); /* eslint-disable */ const z = "x";"#,
+        r#"let a = 1; a--!/"/.test(s); /* eslint-disable */ const z = "x";"#,
+    ];
+    for path in [Path::new("src/app.ts"), Path::new("src/app.tsx")] {
+        for line in f3_ts_tsx_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3g Rev F3 TS/TSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3h_f1_f4_symmetric_jsx_member_tag_with_trivia() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3h-f1-f4")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let jsx_tsx_cases = [
+        r#"const el = <Foo . Bar>ok</Foo . Bar>; /* eslint-disable */ const s = "</Foo>";"#,
+        r#"const el = <Foo /* c */ . Bar>ok</Foo /* d */ . Bar>; /* eslint-disable */ const s = "</Foo>";"#,
+        r#"const el = <Foo . Bar>ok</Foo.Bar>; /* eslint-disable */ const s = "</Foo>";"#,
+        "const el = <Foo . Bar>'90s</Foo . Bar>; /* eslint-disable */ const s = 'x';",
+        "const el = <Foo /* c */ . Bar>'90s</Foo.Bar>; /* eslint-disable */ const s = 'x';",
+        "const el = <Foo /* eslint-disable */ . Bar>'90s</Foo.Bar>; const s = 'x';",
+        "const el = <Foo . /* eslint-disable ' </Foo.Bar>",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in jsx_tsx_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3h F1/F4 JSX/TSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+
+    let tsx_case = "const el = <Foo . Bar<T>>'90s</Foo . Bar>; /* eslint-disable */ const s = 'x';";
+    assert_decision(
+        &check_suppressions(Path::new("src/app.tsx"), Some(""), tsx_case, ctx, &engine),
+        DecisionKind::Deny,
+        &format!("Gate3h F1/F4 TSX type args deny: {tsx_case}"),
+    );
+    Ok(())
+}
+
+#[test]
+fn fg3h_f3_local_non_jsx_fork_on_ambiguous_open() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3h-f3")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let cases = [
+        "const el = <div>'90s { a\u{2028}<b && c > d /* eslint-disable */ } '00s</div>;",
+        "const el = <div>'90s { a /*\u{2028}*/ <b && c > d /* eslint-disable */ } '00s</div>;",
+        "const el = <div>'90s { `${a\u{2028}<b && c > d /* eslint-disable */ }` } '00s</div>;",
+        "const el = <div>'90s { () => { return {} <b && c > d; /* eslint-disable */ } } '00s</div>;",
+        "const el = <div>'90s { (<T>(x: T) => x) /* eslint-disable */ } '00s</div>;",
+        "const el = <div>'90s { `${(<T>(x: T) => x) /* eslint-disable */}` } '00s</div>;",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3h F3 JSX/TSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fg3i_f2_f3_f4_generic_trailing_comment_sol_lt_and_jsx_open_trivia() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("fg3i-f2-f3-f4")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    // F2: generic header followed by // or trailing /* ... */ at EOL
+    let f2_tsx_cases = [
+        r#"const f = <T extends Foo> // eslint-disable "</T>""#,
+        "const f = <T extends Foo> /* eslint-disable */ /* </T> */",
+        "const el = <div>'90s { <T extends Foo> // eslint-disable it's ok",
+        "const el = <div>'90s { <T extends Foo> /* eslint-disable */ /* it's ok */",
+    ];
+    let tsx = Path::new("src/app.tsx");
+    for line in f2_tsx_cases {
+        assert_decision(
+            &check_suppressions(tsx, Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3i F2 TSX deny: {line}"),
+        );
+    }
+
+    // F3: `<` at start of line continuing a binary comparison from the previous line
+    let f3_case = "const x = a\n<b && c > d; /* eslint-disable */ const s = \"</b>\";";
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        assert_decision(
+            &check_suppressions(path, Some(""), f3_case, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate3i F3 JSX/TSX deny ({}): {f3_case}", path.display()),
+        );
+    }
+
+    // F4: whitespace / comments right after `<` in JSX open tags and fragments
+    let f4_cases = [
+        "const el = < >'90s</>; /* eslint-disable */ const s = 'x';",
+        "const el = < /* c */ >'90s</>; /* eslint-disable */ const s = 'x';",
+        "const el = < Foo>'90s</Foo>; /* eslint-disable */ const s = 'x';",
+        "const el = < /* c */ Foo>'90s</Foo>; /* eslint-disable */ const s = 'x';",
+        "const el = < /* eslint-disable */ Foo>'90s</Foo>; const s = 'x';",
+    ];
+    for path in [Path::new("src/app.tsx"), Path::new("src/app.jsx")] {
+        for line in f4_cases {
+            assert_decision(
+                &check_suppressions(path, Some(""), line, ctx, &engine),
+                DecisionKind::Deny,
+                &format!("Gate3i F4 JSX/TSX deny ({}): {line}", path.display()),
+            );
+        }
+    }
+    Ok(())
+}

@@ -5,16 +5,88 @@ use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
 
+use clap::error::ErrorKind as ClapErrorKind;
+use clap::{Arg, ArgAction, Command as ClapCommand};
 use quality_guard::{Client, Decision, evaluate_hook_payload, format_agy_json, run_fail_closed};
 
 const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
 const EXIT_CLAUDE_DENY: u8 = 2;
 const EXIT_OPENCODE_DENY: u8 = 1;
 
-enum Command {
-    Version,
-    Help,
+enum CliCommand {
     Hook { client: Client },
+}
+
+enum CliParseOutcome {
+    Command(CliCommand),
+    Display(String),
+    Deny(String),
+}
+
+fn build_cli() -> ClapCommand {
+    ClapCommand::new("quality-guard")
+        .version(env!("CARGO_PKG_VERSION"))
+        .no_binary_name(true)
+        .disable_help_subcommand(true)
+        .subcommand_required(true)
+        .subcommand(
+            ClapCommand::new("hook")
+                .about("Evaluate a hook payload from stdin.")
+                .arg(
+                    Arg::new("client")
+                        .long("client")
+                        .required(true)
+                        .value_parser(["agy", "claude", "opencode"])
+                        .action(ArgAction::Set),
+                )
+                .arg(
+                    Arg::new("scope")
+                        .long("scope")
+                        .required(false)
+                        .value_parser(["global", "repo"])
+                        .action(ArgAction::Set),
+                ),
+        )
+}
+
+fn parse_cli(args: &[&str]) -> CliParseOutcome {
+    let matches = match build_cli().try_get_matches_from(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let is_standalone_version =
+                err.kind() == ClapErrorKind::DisplayVersion && matches!(args, ["--version" | "-V"]);
+            let is_standalone_help =
+                err.kind() == ClapErrorKind::DisplayHelp && matches!(args, ["--help" | "-h"]);
+            if is_standalone_version || is_standalone_help {
+                return CliParseOutcome::Display(err.to_string());
+            }
+            if matches!(
+                err.kind(),
+                ClapErrorKind::DisplayVersion | ClapErrorKind::DisplayHelp
+            ) {
+                return CliParseOutcome::Deny(
+                    "--help and --version are only allowed as the sole CLI argument (fail-closed)"
+                        .to_owned(),
+                );
+            }
+            return CliParseOutcome::Deny(err.to_string().trim_end().to_owned());
+        }
+    };
+
+    match matches.subcommand() {
+        Some(("hook", sub)) => {
+            let Some(client_str) = sub.get_one::<String>("client").map(String::as_str) else {
+                return CliParseOutcome::Deny("missing required --client flag".to_owned());
+            };
+            let Some(client) = Client::parse(client_str) else {
+                return CliParseOutcome::Deny(format!(
+                    "unsupported client '{client_str}' (expected agy, claude, or opencode)"
+                ));
+            };
+            CliParseOutcome::Command(CliCommand::Hook { client })
+        }
+        _ => CliParseOutcome::Deny("missing command (fail-closed)".to_owned()),
+    }
 }
 
 fn main() -> ExitCode {
@@ -38,19 +110,17 @@ fn dispatch(raw_args: &[OsString], fallback_client: Option<Client>) -> ExitCode 
         Err(msg) => return emit_decision(fallback_client, &Decision::deny(msg)),
     };
 
-    let command = match parse_args(&args) {
-        Ok(cmd) => cmd,
-        Err(msg) => return emit_decision(fallback_client, &Decision::deny(msg)),
-    };
+    if args.contains(&"--") {
+        return emit_decision(
+            fallback_client,
+            &Decision::deny("unexpected '--' argument separator (fail-closed)"),
+        );
+    }
 
-    match command {
-        Command::Version => {
-            write_stdout_line(&format!("quality-guard {}", env!("CARGO_PKG_VERSION")))
-        }
-        Command::Help => write_stdout_line(
-            "Usage: quality-guard [--version | --help | hook --client <agy|claude|opencode> [--scope <global|repo>]]",
-        ),
-        Command::Hook { client } => {
+    match parse_cli(&args) {
+        CliParseOutcome::Display(text) => write_stdout_text(&text),
+        CliParseOutcome::Deny(reason) => emit_decision(fallback_client, &Decision::deny(reason)),
+        CliParseOutcome::Command(CliCommand::Hook { client }) => {
             let decision = run_fail_closed(|| match read_stdin_bounded() {
                 Ok(bytes) => evaluate_hook_payload(&bytes),
                 Err(msg) => Decision::deny(msg),
@@ -71,78 +141,6 @@ fn collect_utf8_args(raw_args: &[OsString]) -> Result<Vec<&str>, String> {
     Ok(args)
 }
 
-fn parse_args(args: &[&str]) -> Result<Command, String> {
-    let Some(first) = args.first().copied() else {
-        return Err("missing command (fail-closed)".to_owned());
-    };
-
-    match first {
-        "--version" | "-V" if args.len() == 1 => Ok(Command::Version),
-        "--help" | "-h" if args.len() == 1 => Ok(Command::Help),
-        "hook" => parse_hook_args(&args[1..]),
-        other => Err(format!("unknown argument '{other}' (fail-closed)")),
-    }
-}
-
-fn parse_hook_args(args: &[&str]) -> Result<Command, String> {
-    let mut client: Option<Client> = None;
-    let mut scope_seen = false;
-    let mut idx = 0;
-
-    while let Some(arg) = args.get(idx).copied() {
-        if arg == "--client" {
-            let value = args
-                .get(idx + 1)
-                .copied()
-                .ok_or_else(|| "missing value for --client".to_owned())?;
-            set_client(&mut client, value)?;
-            idx += 2;
-        } else if let Some(value) = arg.strip_prefix("--client=") {
-            set_client(&mut client, value)?;
-            idx += 1;
-        } else if arg == "--scope" {
-            let value = args
-                .get(idx + 1)
-                .copied()
-                .ok_or_else(|| "missing value for --scope".to_owned())?;
-            set_scope(&mut scope_seen, value)?;
-            idx += 2;
-        } else if let Some(value) = arg.strip_prefix("--scope=") {
-            set_scope(&mut scope_seen, value)?;
-            idx += 1;
-        } else {
-            return Err(format!("unknown hook flag '{arg}' (fail-closed)"));
-        }
-    }
-
-    let client = client.ok_or_else(|| "missing required --client flag".to_owned())?;
-    Ok(Command::Hook { client })
-}
-
-fn set_client(slot: &mut Option<Client>, value: &str) -> Result<(), String> {
-    let parsed = Client::parse(value).ok_or_else(|| {
-        format!("unsupported client '{value}' (expected agy, claude, or opencode)")
-    })?;
-    if slot.is_some() {
-        return Err("duplicate --client flag".to_owned());
-    }
-    *slot = Some(parsed);
-    Ok(())
-}
-
-fn set_scope(scope_seen: &mut bool, value: &str) -> Result<(), String> {
-    if !matches!(value, "global" | "repo") {
-        return Err(format!(
-            "unsupported scope '{value}' (expected global or repo)"
-        ));
-    }
-    if *scope_seen {
-        return Err("duplicate --scope flag".to_owned());
-    }
-    *scope_seen = true;
-    Ok(())
-}
-
 fn detect_client_hint(args: &[OsString]) -> Option<Client> {
     let mut found: Option<Client> = None;
     let mut idx = 0;
@@ -158,18 +156,18 @@ fn detect_client_hint(args: &[OsString]) -> Option<Client> {
             continue;
         }
         if arg == "--client" {
-            if let Some(text) = args.get(idx + 1).and_then(|item| item.to_str()) {
-                if !record_client_hint(&mut found, text) {
-                    return None;
-                }
+            if let Some(text) = args.get(idx + 1).and_then(|item| item.to_str())
+                && !record_client_hint(&mut found, text)
+            {
+                return None;
             }
             idx += 2;
             continue;
         }
-        if let Some(text) = arg.strip_prefix("--client=") {
-            if !record_client_hint(&mut found, text) {
-                return None;
-            }
+        if let Some(text) = arg.strip_prefix("--client=")
+            && !record_client_hint(&mut found, text)
+        {
+            return None;
         }
         idx += 1;
     }
@@ -201,10 +199,11 @@ fn read_stdin_bounded() -> Result<Vec<u8>, String> {
     Ok(buffer)
 }
 
-fn write_stdout_line(line: &str) -> ExitCode {
+fn write_stdout_text(text: &str) -> ExitCode {
     let mut stdout = std::io::stdout().lock();
-    if stdout.write_all(line.as_bytes()).is_err()
-        || stdout.write_all(b"\n").is_err()
+    let needs_newline = !text.ends_with('\n');
+    if stdout.write_all(text.as_bytes()).is_err()
+        || (needs_newline && stdout.write_all(b"\n").is_err())
         || stdout.flush().is_err()
     {
         return ExitCode::from(EXIT_CLAUDE_DENY);
