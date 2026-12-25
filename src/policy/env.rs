@@ -39,6 +39,18 @@ impl GuardEnv {
         }
     }
 
+    /// Builds the additive list of protected `agent-quality-gate` source roots
+    /// from the compiled `CARGO_MANIFEST_DIR` and an optional `QUALITY_GUARD_SOURCE_ROOT`
+    /// override.
+    ///
+    /// Empty values are ignored so they cannot clear the built-in root. Non-empty values
+    /// (including relative, whitespace-only, or non-UTF-8 entries) are preserved so the
+    /// path guard can reject them fail-closed.
+    #[must_use]
+    pub fn source_roots_with_override(extra: Option<&OsStr>) -> Vec<PathBuf> {
+        collect_source_roots_with(option_env!("CARGO_MANIFEST_DIR"), extra)
+    }
+
     /// Resolves the effective [`GuardMode`] monotonically (`Interactive` -> `Strict` only).
     ///
     /// # Errors
@@ -228,14 +240,21 @@ fn read_env_usernames() -> Vec<String> {
 }
 
 fn collect_source_roots() -> Vec<PathBuf> {
+    let extra = std::env::var_os("QUALITY_GUARD_SOURCE_ROOT");
+    collect_source_roots_with(option_env!("CARGO_MANIFEST_DIR"), extra.as_deref())
+}
+
+fn collect_source_roots_with(compiled: Option<&str>, extra: Option<&OsStr>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(compiled) = option_env!("CARGO_MANIFEST_DIR")
-        && !compiled.trim().is_empty()
+    if let Some(dir) = compiled
+        && !dir.trim().is_empty()
     {
-        push_unique_path(&mut roots, PathBuf::from(compiled));
+        push_unique_path(&mut roots, PathBuf::from(dir));
     }
-    if let Some(extra) = read_env_path("QUALITY_GUARD_SOURCE_ROOT") {
-        push_unique_path(&mut roots, extra);
+    if let Some(val) = extra
+        && !val.is_empty()
+    {
+        push_unique_path(&mut roots, PathBuf::from(val));
     }
     roots
 }
