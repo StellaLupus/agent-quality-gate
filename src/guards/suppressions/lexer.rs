@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-const MAX_TEMPLATE_DEPTH: usize = 16;
+pub(super) const MAX_TEMPLATE_DEPTH: usize = 16;
 
 /// Language-specific literal/quoting rules for line-local scanning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,9 +10,35 @@ pub(crate) enum LexerMode {
     Rust,
     Python,
     JsTs,
+    JsxTsx,
     Go,
     CSharp,
     Generic,
+}
+
+/// Tracks JS/TS `if`/`while`/`for` control parentheses for regex-start disambiguation.
+#[derive(Debug, Default)]
+pub(super) struct JsParenTracker {
+    paren_stack: Vec<bool>,
+    last_control_paren_close: Option<usize>,
+}
+
+impl JsParenTracker {
+    pub(super) fn observe_byte(&mut self, bytes: &[u8], idx: usize) {
+        match bytes.get(idx) {
+            Some(b'(') => self
+                .paren_stack
+                .push(is_preceding_js_control_keyword(bytes, idx)),
+            Some(b')') if self.paren_stack.pop() == Some(true) => {
+                self.last_control_paren_close = Some(idx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn is_control_paren_close(&self, idx: usize) -> bool {
+        self.last_control_paren_close == Some(idx)
+    }
 }
 
 /// Infers [`LexerMode`] from a file path's extension (case-insensitive).
@@ -24,7 +50,8 @@ pub(crate) fn lexer_mode_for_path(path: &Path) -> LexerMode {
     match ext.to_ascii_lowercase().as_str() {
         "rs" => LexerMode::Rust,
         "py" | "pyi" => LexerMode::Python,
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => LexerMode::JsTs,
+        "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" => LexerMode::JsTs,
+        "jsx" | "tsx" => LexerMode::JsxTsx,
         "go" => LexerMode::Go,
         "cs" => LexerMode::CSharp,
         _ => LexerMode::Generic,
@@ -38,10 +65,10 @@ pub(crate) fn try_skip_literal(bytes: &[u8], idx: usize, mode: LexerMode) -> Opt
     let b = *bytes.get(idx)?;
     match mode {
         LexerMode::Rust => skip_rust_literal(bytes, idx, b),
-        LexerMode::Python => skip_python_literal(bytes, idx, b),
-        LexerMode::JsTs => skip_js_literal(bytes, idx, b),
+        LexerMode::Python => skip_python_literal_with_depth(bytes, idx, b, 0),
+        LexerMode::JsTs | LexerMode::JsxTsx => skip_js_literal(bytes, idx, b),
         LexerMode::Go => skip_go_literal(bytes, idx, b),
-        LexerMode::CSharp => skip_csharp_literal(bytes, idx, b),
+        LexerMode::CSharp => skip_csharp_literal_with_depth(bytes, idx, b, 0),
         LexerMode::Generic => skip_generic_literal(bytes, idx, b),
     }
 }
@@ -259,24 +286,142 @@ fn skip_rust_literal(bytes: &[u8], idx: usize, b: u8) -> Option<usize> {
     None
 }
 
-fn skip_python_literal(bytes: &[u8], idx: usize, b: u8) -> Option<usize> {
-    if b == b'"' || b == b'\'' {
-        if bytes.get(idx + 1) == Some(&b) && bytes.get(idx + 2) == Some(&b) {
-            return Some(skip_triple_quoted(bytes, idx, b));
+fn skip_python_literal_with_depth(bytes: &[u8], idx: usize, b: u8, depth: usize) -> Option<usize> {
+    if b != b'"' && b != b'\'' {
+        return None;
+    }
+    let triple = bytes.get(idx + 1) == Some(&b) && bytes.get(idx + 2) == Some(&b);
+    if let Some(is_raw) = python_fstring_prefix(bytes, idx) {
+        return skip_python_fstring(bytes, idx, b, triple, is_raw, depth);
+    }
+    if triple {
+        return Some(skip_triple_quoted(bytes, idx, b));
+    }
+    skip_quoted_escaped(bytes, idx, b)
+}
+
+fn python_fstring_prefix(bytes: &[u8], quote_idx: usize) -> Option<bool> {
+    let mut start = quote_idx;
+    let min_start = quote_idx.saturating_sub(2);
+    let mut has_f = false;
+    let mut has_r = false;
+    while start > min_start {
+        let ch = bytes[start - 1];
+        if matches!(ch, b'f' | b'F') {
+            has_f = true;
+            start -= 1;
+        } else if matches!(ch, b'r' | b'R') {
+            has_r = true;
+            start -= 1;
+        } else if matches!(ch, b'u' | b'U' | b'b' | b'B') {
+            start -= 1;
+        } else {
+            break;
         }
-        return skip_quoted_escaped(bytes, idx, b);
+    }
+    if !has_f {
+        return None;
+    }
+    if start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_') {
+        Some(has_r)
+    } else {
+        None
+    }
+}
+
+fn skip_python_fstring(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    triple: bool,
+    is_raw: bool,
+    depth: usize,
+) -> Option<usize> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return None;
+    }
+    let open_len = if triple { 3 } else { 1 };
+    let mut i = start + open_len;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && bytes.get(i + 1).is_some_and(|&next| {
+                if is_raw {
+                    next == b'\\' || next == quote
+                } else {
+                    !matches!(next, b'{' | b'}')
+                }
+            })
+        {
+            i += 2;
+            continue;
+        }
+        if triple {
+            if i + 2 < bytes.len()
+                && bytes[i] == quote
+                && bytes[i + 1] == quote
+                && bytes[i + 2] == quote
+            {
+                return Some(i + 3);
+            }
+        } else if bytes[i] == quote {
+            return Some(i + 1);
+        }
+        if bytes[i] == b'{' {
+            if bytes.get(i + 1) == Some(&b'{') {
+                i += 2;
+                continue;
+            }
+            i = skip_python_fstring_expr(bytes, i + 1, depth + 1)?;
+            continue;
+        }
+        if bytes[i] == b'}' && bytes.get(i + 1) == Some(&b'}') {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if triple { Some(start + 3) } else { None }
+}
+
+fn skip_python_fstring_expr(bytes: &[u8], start: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return None;
+    }
+    let mut brace_depth: usize = 1;
+    let mut i = start;
+    while i < bytes.len() {
+        if let Some(next) = skip_python_literal_with_depth(bytes, i, bytes[i], depth) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => brace_depth += 1,
+            b'}' => {
+                brace_depth -= 1;
+                if brace_depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
     }
     None
 }
 
 fn skip_js_literal(bytes: &[u8], idx: usize, b: u8) -> Option<usize> {
     if b == b'`' {
-        return skip_js_template_literal(bytes, idx, 0);
+        return super::js_scan::skip_js_template_literal(bytes, idx);
     }
-    skip_js_non_template_literal(bytes, idx, b)
+    skip_js_non_template_literal_with_state(bytes, idx, b, None)
 }
 
-fn skip_js_non_template_literal(bytes: &[u8], idx: usize, b: u8) -> Option<usize> {
+pub(super) fn skip_js_non_template_literal_with_state(
+    bytes: &[u8],
+    idx: usize,
+    b: u8,
+    state: Option<&JsParenTracker>,
+) -> Option<usize> {
     if b == b'"' {
         return skip_quoted_escaped(bytes, idx, b'"');
     }
@@ -288,7 +433,7 @@ fn skip_js_non_template_literal(bytes: &[u8], idx: usize, b: u8) -> Option<usize
     }
     if b == b'/'
         && !matches!(bytes.get(idx + 1), Some(b'/' | b'*'))
-        && is_js_regex_start(bytes, idx)
+        && is_js_regex_start_with_state(bytes, idx, state)
     {
         return skip_js_regex_literal(bytes, idx);
     }
@@ -322,63 +467,7 @@ fn prev_utf8_char(bytes: &[u8], idx: usize) -> Option<char> {
         .and_then(|s| s.chars().next_back())
 }
 
-fn skip_js_template_literal(bytes: &[u8], start: usize, depth: usize) -> Option<usize> {
-    if depth > MAX_TEMPLATE_DEPTH {
-        return None;
-    }
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            return Some(i + 1);
-        }
-        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
-            i = skip_js_template_expr(bytes, i + 2, depth + 1)?;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn skip_js_template_expr(bytes: &[u8], start: usize, depth: usize) -> Option<usize> {
-    if depth > MAX_TEMPLATE_DEPTH {
-        return None;
-    }
-    let mut brace_depth: usize = 1;
-    let mut i = start;
-    while i < bytes.len() {
-        if let Some(next) = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs) {
-            i = next;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            i = skip_js_template_literal(bytes, i, depth)?;
-            continue;
-        }
-        if let Some(next) = skip_js_non_template_literal(bytes, i, bytes[i]) {
-            i = next;
-            continue;
-        }
-        match bytes[i] {
-            b'{' => brace_depth += 1,
-            b'}' => {
-                brace_depth -= 1;
-                if brace_depth == 0 {
-                    return Some(i + 1);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn is_js_regex_start(bytes: &[u8], idx: usize) -> bool {
+fn is_js_regex_start_with_state(bytes: &[u8], idx: usize, state: Option<&JsParenTracker>) -> bool {
     let mut j = idx;
     while j > 0 && bytes[j - 1].is_ascii_whitespace() {
         j -= 1;
@@ -396,15 +485,21 @@ fn is_js_regex_start(bytes: &[u8], idx: usize) -> bool {
     if prev == b'>' {
         return j >= 2 && bytes[j - 2] == b'=';
     }
+    if prev == b'!' {
+        return is_prefix_bang(bytes, j - 1);
+    }
+    if prev == b')' {
+        return state.is_some_and(|s| s.is_control_paren_close(j - 1));
+    }
     if matches!(
         prev,
         b'=' | b'('
             | b'['
             | b'{'
+            | b'}'
             | b','
             | b';'
             | b':'
-            | b'!'
             | b'&'
             | b'|'
             | b'?'
@@ -421,13 +516,47 @@ fn is_js_regex_start(bytes: &[u8], idx: usize) -> bool {
     is_preceding_js_expr_keyword(bytes, j)
 }
 
-fn is_preceding_js_expr_keyword(bytes: &[u8], end: usize) -> bool {
+fn is_prefix_bang(bytes: &[u8], bang_idx: usize) -> bool {
+    let mut k = bang_idx;
+    while k > 0 && bytes[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    if k == 0 {
+        return true;
+    }
+    let prev = bytes[k - 1];
+    if matches!(prev, b')' | b']' | b'"' | b'\'' | b'`') || prev.is_ascii_digit() {
+        return false;
+    }
+    if matches!(prev, b'+' | b'-') && k >= 2 && bytes[k - 2] == prev {
+        return false;
+    }
+    if let Some(prev_ch) = prev_utf8_char(bytes, k)
+        && (prev_ch.is_alphanumeric() || matches!(prev_ch, '_' | '$'))
+    {
+        return prev_ch.is_ascii() && is_preceding_js_expr_keyword(bytes, k);
+    }
+    true
+}
+
+fn is_preceding_js_control_keyword(bytes: &[u8], idx: usize) -> bool {
+    let mut end = idx;
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
     if end == 0 {
         return false;
     }
-    let prev = bytes[end - 1];
-    if !prev.is_ascii_alphabetic() && prev != b'_' {
+    let Some(word) = preceding_js_word(bytes, end) else {
         return false;
+    };
+    matches!(word, b"if" | b"while" | b"for")
+}
+
+fn preceding_js_word(bytes: &[u8], end: usize) -> Option<&[u8]> {
+    let prev = *bytes.get(end.checked_sub(1)?)?;
+    if !prev.is_ascii_alphabetic() && prev != b'_' {
+        return None;
     }
     let mut word_start = end - 1;
     while word_start > 0
@@ -440,17 +569,23 @@ fn is_preceding_js_expr_keyword(bytes: &[u8], end: usize) -> bool {
         before_word -= 1;
     }
     if before_word > 0 && bytes[before_word - 1] == b'.' {
-        return false;
+        return None;
     }
+    Some(&bytes[word_start..end])
+}
+
+pub(super) fn is_preceding_js_expr_keyword(bytes: &[u8], end: usize) -> bool {
+    let Some(word) = preceding_js_word(bytes, end) else {
+        return false;
+    };
     matches!(
-        &bytes[word_start..end],
+        word,
         b"return"
             | b"case"
             | b"typeof"
             | b"void"
             | b"delete"
             | b"in"
-            | b"of"
             | b"instanceof"
             | b"new"
             | b"throw"
@@ -458,6 +593,7 @@ fn is_preceding_js_expr_keyword(bytes: &[u8], end: usize) -> bool {
             | b"await"
             | b"else"
             | b"do"
+            | b"default"
     )
 }
 
@@ -499,12 +635,15 @@ fn skip_go_literal(bytes: &[u8], idx: usize, b: u8) -> Option<usize> {
     None
 }
 
-fn skip_csharp_literal(bytes: &[u8], idx: usize, b: u8) -> Option<usize> {
-    if let Some(end) = try_skip_csharp_raw_string(bytes, idx) {
+fn skip_csharp_literal_with_depth(bytes: &[u8], idx: usize, b: u8, depth: usize) -> Option<usize> {
+    if let Some(end) = try_skip_csharp_raw_string(bytes, idx, depth) {
         return Some(end);
     }
-    if let Some(end) = try_skip_csharp_verbatim(bytes, idx) {
+    if let Some(end) = try_skip_csharp_verbatim(bytes, idx, depth) {
         return Some(end);
+    }
+    if bytes[idx..].starts_with(b"$\"") {
+        return skip_csharp_interpolated(bytes, idx + 2, depth);
     }
     if b == b'"' {
         return skip_quoted_escaped(bytes, idx, b'"');
@@ -525,11 +664,15 @@ fn skip_generic_literal(bytes: &[u8], idx: usize, b: u8) -> Option<usize> {
     None
 }
 
-fn try_skip_csharp_raw_string(bytes: &[u8], idx: usize) -> Option<usize> {
+fn try_skip_csharp_raw_string(bytes: &[u8], idx: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return None;
+    }
     let mut i = idx;
     while bytes.get(i) == Some(&b'$') {
         i += 1;
     }
+    let dollar_count = i - idx;
     let quote_start = i;
     while bytes.get(i) == Some(&b'"') {
         i += 1;
@@ -551,17 +694,39 @@ fn try_skip_csharp_raw_string(bytes: &[u8], idx: usize) -> Option<usize> {
             }
             continue;
         }
+        if dollar_count > 0 && bytes[i] == b'{' {
+            let run_start = i;
+            while bytes.get(i) == Some(&b'{') {
+                i += 1;
+            }
+            let run_len = i - run_start;
+            if dollar_count == 1 && run_len == 2 {
+                continue;
+            }
+            if run_len >= dollar_count {
+                let Some(after_expr) = skip_csharp_interp_expr(bytes, i, dollar_count, depth + 1)
+                else {
+                    return Some(after_open);
+                };
+                i = after_expr;
+                continue;
+            }
+            continue;
+        }
         i += 1;
     }
     // Unclosed raw string header: advance past opening quotes so trailing tokens stay visible.
     Some(after_open)
 }
 
-fn try_skip_csharp_verbatim(bytes: &[u8], idx: usize) -> Option<usize> {
-    let quote_idx = if bytes[idx..].starts_with(b"@\"") {
-        idx + 1
+fn try_skip_csharp_verbatim(bytes: &[u8], idx: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return None;
+    }
+    let (quote_idx, interpolated) = if bytes[idx..].starts_with(b"@\"") {
+        (idx + 1, false)
     } else if bytes[idx..].starts_with(b"$@\"") || bytes[idx..].starts_with(b"@$\"") {
-        idx + 2
+        (idx + 2, true)
     } else {
         return None;
     };
@@ -575,9 +740,94 @@ fn try_skip_csharp_verbatim(bytes: &[u8], idx: usize) -> Option<usize> {
             }
             return Some(i + 1);
         }
+        if interpolated && bytes[i] == b'{' {
+            if bytes.get(i + 1) == Some(&b'{') {
+                i += 2;
+                continue;
+            }
+            i = skip_csharp_interp_expr(bytes, i + 1, 1, depth + 1)?;
+            continue;
+        }
+        if interpolated && bytes[i] == b'}' && bytes.get(i + 1) == Some(&b'}') {
+            i += 2;
+            continue;
+        }
         i += 1;
     }
     None
+}
+
+fn skip_csharp_interpolated(bytes: &[u8], start: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return None;
+    }
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(i + 1);
+        }
+        if bytes[i] == b'{' {
+            if bytes.get(i + 1) == Some(&b'{') {
+                i += 2;
+                continue;
+            }
+            i = skip_csharp_interp_expr(bytes, i + 1, 1, depth + 1)?;
+            continue;
+        }
+        if bytes[i] == b'}' && bytes.get(i + 1) == Some(&b'}') {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_csharp_interp_expr(
+    bytes: &[u8],
+    start: usize,
+    close_braces: usize,
+    depth: usize,
+) -> Option<usize> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return None;
+    }
+    let mut inner_brace_depth: usize = 0;
+    let mut i = start;
+    while i < bytes.len() {
+        if let Some(next) = try_skip_block_comment_for_mode(bytes, i, LexerMode::CSharp) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_csharp_literal_with_depth(bytes, i, bytes[i], depth) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            inner_brace_depth += 1;
+            i += 1;
+        } else if bytes[i] == b'}' {
+            if inner_brace_depth > 0 {
+                inner_brace_depth -= 1;
+                i += 1;
+            } else if has_n_bytes(bytes, i, b'}', close_braces) {
+                return Some(i + close_braces);
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn has_n_bytes(bytes: &[u8], start: usize, target: u8, count: usize) -> bool {
+    (0..count).all(|offset| bytes.get(start + offset) == Some(&target))
 }
 
 fn skip_triple_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {

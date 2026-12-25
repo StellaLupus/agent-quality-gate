@@ -374,6 +374,10 @@ fn is_forbidden_tool_rule(tool: &str, rule: &str, embedded: &EmbeddedPolicies) -
         return true;
     }
 
+    if is_qualified_js_eval_rule(tool, normalized_rule) {
+        return true;
+    }
+
     let Some(prefixes) = embedded
         .suppressions
         .security_rule_prefixes_by_tool
@@ -394,6 +398,11 @@ fn is_forbidden_tool_rule(tool: &str, rule: &str, embedded: &EmbeddedPolicies) -
         }
     }
     false
+}
+
+pub(crate) fn is_qualified_js_eval_rule(tool: &str, rule_lower: &str) -> bool {
+    matches!(tool, "eslint" | "oxlint")
+        && (rule_lower.ends_with("/no-eval") || rule_lower.ends_with("/no-implied-eval"))
 }
 
 fn is_ruff_security_code(rule_lower: &str) -> bool {

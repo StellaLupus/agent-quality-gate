@@ -25,7 +25,7 @@ fn interactive_engine() -> Result<PolicyEngine, String> {
             "mode": "interactive",
             "protect": {
                 "max_new_suppressions": 0,
-                "ignore_suppression_paths": ["**/*.pb.go"],
+                "ignore_suppression_paths": ["**/*.pb.go", "generated/*.py", "generated/Dockerfile"],
                 "allowed_suppressions": ["ruff:E501", "clippy:needless_return"]
             }
         }"#,
@@ -40,7 +40,7 @@ fn strict_engine() -> Result<PolicyEngine, String> {
             "mode": "strict",
             "protect": {
                 "max_new_suppressions": 0,
-                "ignore_suppression_paths": ["**/*.pb.go"],
+                "ignore_suppression_paths": ["**/*.pb.go", "generated/*.py", "generated/Dockerfile"],
                 "allowed_suppressions": ["ruff:E501", "clippy:needless_return"]
             }
         }"#,
@@ -152,47 +152,47 @@ fn level1_bare_and_file_suppressions_python_and_js() -> Result<(), String> {
     let glob_eng = global_engine()?;
 
     let cases = [
-        "x = 1  # noqa",
-        "x = 1  # noqa:",
-        "# ruff: noqa",
-        "# ruff: noqa: ALL",
-        "x = 1  # noqa: ALL",
-        "# flake8: noqa",
-        "x = 1  # type: ignore",
-        "x = 1  # type: ignore[]",
-        "x = 1  # pyright: ignore",
-        "# pyright: off",
-        "# mypy: ignore-errors",
-        "# mypy: disable-error-code=attr-defined",
-        "# fmt: off",
-        "x = 1  # fmt: skip",
-        "# pylint: disable=all",
-        "if False:  # pragma: no cover",
-        "// @ts-ignore",
-        "// @ts-nocheck",
-        "// @ts-expect-error",
-        "/* eslint-disable */",
-        "// eslint-disable-next-line",
-        "// eslint-disable-line -- temporary",
-        "// biome-ignore",
-        "// biome-ignore-all",
-        "// biome-ignore-start",
-        "// oxlint-disable",
-        "// prettier-ignore",
-        "/* istanbul ignore next */",
-        "/* c8 ignore start */",
-        "/* v8 ignore next */",
+        ("generated/app.py", "x = 1  # noqa"),
+        ("generated/app.py", "x = 1  # noqa:"),
+        ("generated/app.py", "# ruff: noqa"),
+        ("generated/app.py", "# ruff: noqa: ALL"),
+        ("generated/app.py", "x = 1  # noqa: ALL"),
+        ("generated/app.py", "# flake8: noqa"),
+        ("generated/app.py", "x = 1  # type: ignore"),
+        ("generated/app.py", "x = 1  # type: ignore[]"),
+        ("generated/app.py", "x = 1  # pyright: ignore"),
+        ("generated/app.py", "# pyright: off"),
+        ("generated/app.py", "# mypy: ignore-errors"),
+        (
+            "generated/app.py",
+            "# mypy: disable-error-code=attr-defined",
+        ),
+        ("generated/app.py", "# fmt: off"),
+        ("generated/app.py", "x = 1  # fmt: skip"),
+        ("generated/app.py", "# pylint: disable=all"),
+        ("generated/app.py", "if False:  # pragma: no cover"),
+        ("api/v1/service.pb.go", "// @ts-ignore"),
+        ("api/v1/service.pb.go", "// @ts-nocheck"),
+        ("api/v1/service.pb.go", "// @ts-expect-error"),
+        ("api/v1/service.pb.go", "/* eslint-disable */"),
+        ("api/v1/service.pb.go", "// eslint-disable-next-line"),
+        (
+            "api/v1/service.pb.go",
+            "// eslint-disable-line -- temporary",
+        ),
+        ("api/v1/service.pb.go", "// biome-ignore"),
+        ("api/v1/service.pb.go", "// biome-ignore-all"),
+        ("api/v1/service.pb.go", "// biome-ignore-start"),
+        ("api/v1/service.pb.go", "// oxlint-disable"),
+        ("api/v1/service.pb.go", "// prettier-ignore"),
+        ("api/v1/service.pb.go", "/* istanbul ignore next */"),
+        ("api/v1/service.pb.go", "/* c8 ignore start */"),
+        ("api/v1/service.pb.go", "/* v8 ignore next */"),
     ];
 
-    for line in cases {
+    for (ignored_path, line) in cases {
         assert_decision(
-            &check_suppressions(
-                Path::new("api/v1/service.pb.go"),
-                Some(""),
-                line,
-                ctx,
-                &repo_eng,
-            ),
+            &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_eng),
             DecisionKind::Deny,
             &format!("repo/ignored L1: {line}"),
         );
@@ -205,6 +205,84 @@ fn level1_bare_and_file_suppressions_python_and_js() -> Result<(), String> {
     Ok(())
 }
 
+const GO_RUST_SMUGGLING_CASES: &[(&str, &str, &str)] = &[
+    ("api/v1/service.pb.go", "src/lib.rs", "foo() //nolint"),
+    ("api/v1/service.pb.go", "src/lib.rs", "foo() // nolint"),
+    ("api/v1/service.pb.go", "src/lib.rs", "foo() //nolint:all"),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "foo() //lint:ignore U1000 unused",
+    ),
+    ("api/v1/service.pb.go", "src/lib.rs", "#[allow(warnings)]"),
+    ("api/v1/service.pb.go", "src/lib.rs", "#![allow(warnings)]"),
+    ("api/v1/service.pb.go", "src/lib.rs", "#[expect(warnings)]"),
+    ("api/v1/service.pb.go", "src/lib.rs", "#![expect(warnings)]"),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(clippy::all)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#![allow(clippy::all)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(clippy::pedantic)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(clippy::restriction)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(clippy::nursery)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(unsafe_code)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#![allow(unsafe_code)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[expect(unsafe_code)]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[cfg_attr(test, allow(dead_code))]",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[cfg_attr(all(), expect(warnings))]",
+    ),
+    ("api/v1/service.pb.go", "src/lib.rs", "#[rustfmt::skip]"),
+    // Multi-item smuggling
+    (
+        "api/v1/service.pb.go",
+        "src/lib.rs",
+        "#[allow(dead_code, unsafe_code)]",
+    ),
+    ("generated/app.py", "src/app.py", "x = 1  # noqa: E501, ALL"),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # noqa: E501  # noqa",
+    ),
+];
+
 #[test]
 fn level1_bare_and_file_suppressions_go_rust_and_smuggling() -> Result<(), String> {
     let repo = TempDir::new("supp-l1-gorust")?;
@@ -212,46 +290,14 @@ fn level1_bare_and_file_suppressions_go_rust_and_smuggling() -> Result<(), Strin
     let repo_eng = interactive_engine()?;
     let glob_eng = global_engine()?;
 
-    let deny_cases = [
-        "foo() //nolint",
-        "foo() // nolint",
-        "foo() //nolint:all",
-        "foo() //lint:ignore U1000 unused",
-        "#[allow(warnings)]",
-        "#![allow(warnings)]",
-        "#[expect(warnings)]",
-        "#![expect(warnings)]",
-        "#[allow(clippy::all)]",
-        "#![allow(clippy::all)]",
-        "#[allow(clippy::pedantic)]",
-        "#[allow(clippy::restriction)]",
-        "#[allow(clippy::nursery)]",
-        "#[allow(unsafe_code)]",
-        "#![allow(unsafe_code)]",
-        "#[expect(unsafe_code)]",
-        "#[cfg_attr(test, allow(dead_code))]",
-        "#[cfg_attr(all(), expect(warnings))]",
-        "#[rustfmt::skip]",
-        // Multi-item smuggling
-        "#[allow(dead_code, unsafe_code)]",
-        "x = 1  # noqa: E501, ALL",
-        "x = 1  # noqa: E501  # noqa",
-    ];
-
-    for line in deny_cases {
+    for &(ignored_path, global_path, line) in GO_RUST_SMUGGLING_CASES {
         assert_decision(
-            &check_suppressions(
-                Path::new("api/v1/service.pb.go"),
-                Some(""),
-                line,
-                ctx,
-                &repo_eng,
-            ),
+            &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_eng),
             DecisionKind::Deny,
             &format!("repo/ignored L1: {line}"),
         );
         assert_decision(
-            &check_suppressions(Path::new("src/lib.rs"), Some(""), line, ctx, &glob_eng),
+            &check_suppressions(Path::new(global_path), Some(""), line, ctx, &glob_eng),
             DecisionKind::Deny,
             &format!("global L1: {line}"),
         );
@@ -267,6 +313,106 @@ fn level1_bare_and_file_suppressions_go_rust_and_smuggling() -> Result<(), Strin
     Ok(())
 }
 
+const SECURITY_DENY_CASES: &[(&str, &str, &str)] = &[
+    ("generated/app.py", "src/app.py", "x = 1  # noqa: S"),
+    ("generated/app.py", "src/app.py", "x = 1  # noqa: S101"),
+    ("generated/app.py", "src/app.py", "# ruff: noqa: S101"),
+    ("generated/app.py", "src/app.py", "x = 1  # nosec"),
+    (
+        "api/v1/service.pb.go",
+        "src/file.txt",
+        "x = 1  /* #nosec */",
+    ),
+    ("generated/app.py", "src/app.py", "x = 1  # nosemgrep"),
+    (
+        "api/v1/service.pb.go",
+        "src/main.go",
+        "foo() //nolint:errcheck,gosec",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/main.go",
+        "foo() //gosec:disable",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/app.ts",
+        "// biome-ignore lint/security/noDangerouslySetInnerHtml: html",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/app.ts",
+        "// eslint-disable-next-line security/detect-object-injection",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/app.ts",
+        "// eslint-disable-next-line no-eval",
+    ),
+    (
+        "api/v1/service.pb.go",
+        "src/app.ts",
+        "// eslint-disable-next-line no-implied-eval",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "secret = 'x'  # gitleaks:allow",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "secret = 'x'  # pragma: allowlist secret",
+    ),
+    (
+        "generated/app.py",
+        "src/file.txt",
+        "# checkov:skip=CKV_AWS_1",
+    ),
+    (
+        "generated/app.py",
+        "src/file.txt",
+        "# trivy:ignore:AVD-AWS-0001",
+    ),
+    (
+        "generated/Dockerfile",
+        "Dockerfile",
+        "# hadolint ignore=DL3008",
+    ),
+    // Placeholder reasons
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # nosec  # reason: ok",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # nosec  # reason: .",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # nosec  # reason: todo",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # nosec  # reason: ........",
+    ),
+    (
+        "generated/app.py",
+        "src/app.py",
+        "x = 1  # nosec  # reason: ok ok ok ok",
+    ),
+    // Code string before comment must not count as comment justification
+    (
+        "api/v1/service.pb.go",
+        "src/main.go",
+        r#"msg := "reason: long enough fake" //nolint:gosec"#,
+    ),
+];
+
 #[test]
 fn level1_security_suppressions_without_or_placeholder_reason_denied() -> Result<(), String> {
     let repo = TempDir::new("supp-sec-deny")?;
@@ -274,48 +420,14 @@ fn level1_security_suppressions_without_or_placeholder_reason_denied() -> Result
     let repo_eng = interactive_engine()?;
     let glob_eng = global_engine()?;
 
-    let cases = [
-        "x = 1  # noqa: S",
-        "x = 1  # noqa: S101",
-        "# ruff: noqa: S101",
-        "x = 1  # nosec",
-        "x = 1  /* #nosec */",
-        "x = 1  # nosemgrep",
-        "foo() //nolint:errcheck,gosec",
-        "foo() //gosec:disable",
-        "// biome-ignore lint/security/noDangerouslySetInnerHtml: html",
-        "// eslint-disable-next-line security/detect-object-injection",
-        "// eslint-disable-next-line no-eval",
-        "// eslint-disable-next-line no-implied-eval",
-        "secret = 'x'  # gitleaks:allow",
-        "secret = 'x'  # pragma: allowlist secret",
-        "# checkov:skip=CKV_AWS_1",
-        "# trivy:ignore:AVD-AWS-0001",
-        "# hadolint ignore=DL3008",
-        // Placeholder reasons
-        "x = 1  # nosec  # reason: ok",
-        "x = 1  # nosec  # reason: .",
-        "x = 1  # nosec  # reason: todo",
-        "x = 1  # nosec  # reason: ........",
-        "x = 1  # nosec  # reason: ok ok ok ok",
-        // Code string before comment must not count as comment justification
-        r#"msg := "reason: long enough fake" //nolint:gosec"#,
-    ];
-
-    for line in cases {
+    for &(ignored_path, global_path, line) in SECURITY_DENY_CASES {
         assert_decision(
-            &check_suppressions(
-                Path::new("api/v1/service.pb.go"),
-                Some(""),
-                line,
-                ctx,
-                &repo_eng,
-            ),
+            &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_eng),
             DecisionKind::Deny,
             &format!("repo/ignored security deny: {line}"),
         );
         assert_decision(
-            &check_suppressions(Path::new("src/app.py"), Some(""), line, ctx, &glob_eng),
+            &check_suppressions(Path::new(global_path), Some(""), line, ctx, &glob_eng),
             DecisionKind::Deny,
             &format!("global security deny: {line}"),
         );
@@ -333,42 +445,46 @@ fn level1_security_suppressions_with_substantive_reason_escalate() -> Result<(),
     let glob_strict = global_strict_engine()?;
 
     let cases = [
-        "x = 1  # nosec  # justification: constant verified template path",
-        "token = 'dummy'  # gitleaks:allow  # reason: synthetic test fixture token",
-        "foo() //nolint:gosec // justification: constant verified template path",
-        "assert x  # noqa: S101  # reason: test assertion invariant",
+        (
+            "generated/app.py",
+            "src/app.py",
+            "x = 1  # nosec  # justification: constant verified template path",
+        ),
+        (
+            "generated/app.py",
+            "src/app.py",
+            "token = 'dummy'  # gitleaks:allow  # reason: synthetic test fixture token",
+        ),
+        (
+            "api/v1/service.pb.go",
+            "src/main.go",
+            "foo() //nolint:gosec // justification: constant verified template path",
+        ),
+        (
+            "generated/app.py",
+            "src/app.py",
+            "assert x  # noqa: S101  # reason: test assertion invariant",
+        ),
     ];
 
-    for line in cases {
+    for (ignored_path, global_path, line) in cases {
         assert_decision(
-            &check_suppressions(
-                Path::new("api/v1/service.pb.go"),
-                Some(""),
-                line,
-                ctx,
-                &repo_int,
-            ),
+            &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_int),
             DecisionKind::ForceAsk,
             &format!("repo interactive ignored path: {line}"),
         );
         assert_decision(
-            &check_suppressions(
-                Path::new("api/v1/service.pb.go"),
-                Some(""),
-                line,
-                ctx,
-                &repo_strict,
-            ),
+            &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_strict),
             DecisionKind::Deny,
             &format!("repo strict ignored path: {line}"),
         );
         assert_decision(
-            &check_suppressions(Path::new("src/app.py"), Some(""), line, ctx, &glob_int),
+            &check_suppressions(Path::new(global_path), Some(""), line, ctx, &glob_int),
             DecisionKind::ForceAsk,
             &format!("global interactive: {line}"),
         );
         assert_decision(
-            &check_suppressions(Path::new("src/app.py"), Some(""), line, ctx, &glob_strict),
+            &check_suppressions(Path::new(global_path), Some(""), line, ctx, &glob_strict),
             DecisionKind::Deny,
             &format!("global strict: {line}"),
         );
@@ -691,25 +807,28 @@ fn non_ascii_utf8_and_literal_smuggling_regressions() -> Result<(), String> {
         "safe non-ASCII line",
     );
     let utf8_and_literal_denies = [
-        "let цена = 10; //nolint",
-        "const café = 1; // @ts-ignore",
+        ("src/file.rs", "let цена = 10; //nolint"),
+        ("src/app.ts", "const café = 1; // @ts-ignore"),
         // F2: single-quoted, raw, backtick, and block-comment bypass attempts
-        "s = '\"'  # noqa",
-        "re.search('\"', s)  # nosec",
-        "s = r\"\\\"  # ruff: noqa: ALL",
-        "const c = '\"'; // @ts-ignore",
-        "s := `\"`; //nolint:all",
-        "let c = '\"'; #[allow(unsafe_code)]",
-        "let s = r\"\\\"; #[allow(unsafe_code)]",
-        "let s = r#\"\"\"#; #[allow(unsafe_code)]",
-        "/* \" */ #[allow(unsafe_code)]",
-        "#[allow(dead_code, reason = r\"foo\\\", unsafe_code)] fn f() { let s = \")\"; }",
+        ("src/app.py", "s = '\"'  # noqa"),
+        ("src/app.py", "re.search('\"', s)  # nosec"),
+        ("src/app.py", "s = r\"\\\"  # ruff: noqa: ALL"),
+        ("src/app.ts", "const c = '\"'; // @ts-ignore"),
+        ("src/main.go", "s := `\"`; //nolint:all"),
+        ("src/file.rs", "let c = '\"'; #[allow(unsafe_code)]"),
+        ("src/file.rs", "let s = r\"\\\"; #[allow(unsafe_code)]"),
+        ("src/file.rs", "let s = r#\"\"\"#; #[allow(unsafe_code)]"),
+        ("src/file.rs", "/* \" */ #[allow(unsafe_code)]"),
+        (
+            "src/file.rs",
+            "#[allow(dead_code, reason = r\"foo\\\", unsafe_code)] fn f() { let s = \")\"; }",
+        ),
     ];
-    for line in utf8_and_literal_denies {
+    for (file_path, line) in utf8_and_literal_denies {
         assert_decision(
-            &check_suppressions(Path::new("src/file.rs"), Some(""), line, ctx, &global),
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
             DecisionKind::Deny,
-            &format!("F1/F2 deny: {line}"),
+            &format!("F1/F2 deny ({file_path}): {line}"),
         );
     }
     Ok(())
@@ -1000,6 +1119,616 @@ fn test_tampering_csharp_unclosed_raw_and_qualified_attr_regressions() -> Result
             &check_test_tampering(Some(""), line, &engine),
             DecisionKind::Deny,
             &format!("F5/F6 tamper deny: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn b1_b2_language_scoped_comment_starters_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-b1-b2")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    let cases = [
+        // B1: Python floor division `//` must not blind `#` comments
+        ("src/app.py", "x = a // b  # noqa"),
+        ("src/app.py", "x //= 2  # ruff: noqa: S101"),
+        ("src/app.py", "x = a // b  # type: ignore"),
+        ("src/app.py", "x = a // b  # pylint: disable=all"),
+        ("src/app.py", "x = a // b  # pragma: no cover"),
+        ("src/app.py", "x = a // b  # fmt: off"),
+        ("src/app.py", "x = a // b  # mypy: ignore-errors"),
+        ("src/app.py", "x = a // b  # pyright: ignore"),
+        // B2: `#` in JS/TS/JSX must not blind `//` or `/* */` comments
+        (
+            "src/app.ts",
+            "this.#x = eval(input); // eslint-disable-next-line no-eval",
+        ),
+        ("src/app.ts", "this.#x = 1; // @ts-ignore"),
+        ("src/app.ts", "class A { #x = 1; /* eslint-disable */ }"),
+        (
+            "src/app.tsx",
+            "const el = <p>Issue #1 {/* eslint-disable */}</p>;",
+        ),
+    ];
+
+    for (file_path, line) in cases {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("B1/B2 ({file_path}): {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn b3_jsts_template_literal_expr_comments_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-b3")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    let cases = [
+        "const s = `${/* eslint-disable */ eval(userInput)}`;",
+        "const s = `${/* eslint-disable-next-line no-eval */ eval(x)}`;",
+        "const s = `${/* nosemgrep */ eval(x)}`;",
+        "const s = `${/* @ts-ignore */ x}`;",
+        "const s = `${/* istanbul ignore next */ fn()}`;",
+        "const s = `${/* gitleaks:allow */ token}`;",
+    ];
+
+    for line in cases {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.ts"), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("B3 template expr comment: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn b4_m4_ruff_space_codes_and_eslint_rule_list_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-b4-m4")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+    let repo_eng = interactive_engine()?;
+
+    // B4: Ruff space-separated codes (global)
+    for line in [
+        "x = 1  # noqa: E501 ALL",
+        "# ruff: noqa: E501 ALL",
+        "assert is_admin  # noqa: E501 S101",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.py"), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("B4 global: {line}"),
+        );
+    }
+
+    // B4: Ruff space-separated scoped code (repo, allowed=["ruff:E501"], max=0)
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "import os  # noqa: E501 F401",
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Deny,
+        "B4 repo space-separated F401",
+    );
+
+    // B4: Trailing prose word after allowed Ruff code must remain allowed
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # noqa: E501 because line is long",
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Allow,
+        "B4 trailing prose after allowed ruff:E501",
+    );
+
+    // M4: ESLint/Oxlint rule lists with `:`, `//`, `/* */`
+    for line in [
+        "eval(x); // eslint-disable-next-line x:y, no-eval",
+        "eval(x); // eslint-disable-next-line no-console, //, no-eval",
+        "eval(x); // eslint-disable-next-line no-console, /* */, no-eval",
+        "foo() //nolint:errcheck //nolint",
+        "console.log(x); // eslint-disable-next-line no-console // nosemgrep",
+        // Review N2: space before `:` in anchored `lint :` / `gosec :` after second `//`
+        "foo() // note // lint : file-ignore U1000",
+        "foo() // note // lint : ignore U1000",
+        "foo() // note // gosec : disable",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.js"), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("M4 js rule list: {line}"),
+        );
+    }
+
+    // Review F7: malformed non-alphanumeric ESLint rule items fail closed even when no-console is allowed
+    let eslint_repo = repo_engine_from_json(
+        r#"{
+            "schema_version": 1,
+            "min_engine_version": "0.1.0",
+            "protect": {
+                "max_new_suppressions": 0,
+                "allowed_suppressions": ["eslint:no-console"]
+            }
+        }"#,
+    )?;
+    for line in [
+        "console.log(x); // eslint-disable-next-line no-console, //",
+        "console.log(x); // eslint-disable-next-line no-console, /* */",
+        "console.log(x); // eslint-disable-next-line no-console, @",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.js"), Some(""), line, ctx, &eslint_repo),
+            DecisionKind::Deny,
+            &format!("F7 malformed eslint rule token: {line}"),
+        );
+    }
+    Ok(())
+}
+
+const JS_REGEX_JSX_CASES: &[(&str, &str)] = &[
+    ("src/app.ts", "const ratio = a! / b; // @ts-ignore"),
+    ("src/app.ts", "const ratio = a! / b; /* eslint-disable */"),
+    ("src/app.ts", "const x = of / 2; // @ts-ignore"),
+    ("src/app.ts", "if (a) /\"/.test(s); // @ts-ignore \"note\""),
+    (
+        "src/app.ts",
+        "export default /\"/.test(s); // @ts-ignore \"note\"",
+    ),
+    (
+        "src/app.ts",
+        "if (a) {} /\"/.test(s); // @ts-ignore \"note\"",
+    ),
+    ("src/app.ts", "if (!/\"/.test(s)) {} // @ts-ignore \"note\""),
+    (
+        "src/app.tsx",
+        "const el = <p>Rate: /sec {/* eslint-disable */}</p>;",
+    ),
+    (
+        "src/app.tsx",
+        "const el = <p>'90s {/* eslint-disable */} '00s</p>;",
+    ),
+    // Review F1: TSX generics and comments inside opening JSX tags
+    ("src/app.tsx", "type F = <T>(x: T) => T; // @ts-ignore"),
+    ("src/app.tsx", "const f = <T,>(x: T) => x; // @ts-ignore"),
+    (
+        "src/app.tsx",
+        "export const id: <T>(x: T) => T = x => x; // @ts-ignore",
+    ),
+    ("src/app.tsx", "const el = <Comp /* eslint-disable */ />;"),
+    ("src/app.jsx", "const el = <Comp /* eslint-disable */ />;"),
+    (
+        "src/app.tsx",
+        "const el = <div // eslint-disable-next-line >",
+    ),
+    (
+        "src/app.jsx",
+        "const el = <div // eslint-disable-next-line >",
+    ),
+    // Review F1: nested JSX inside JSX prop expressions
+    (
+        "src/app.tsx",
+        "const el = <Comp fallback={<p>'90s {/* eslint-disable */} '00s</p>} />;",
+    ),
+    (
+        "src/app.tsx",
+        "const el = <Comp fallback={<p>Rate: /sec {/* eslint-disable */} /min</p>} />;",
+    ),
+    // Review F2: TSX generic `<T extends Foo>` / `<T>` followed by `</...>` inside string
+    (
+        "src/app.tsx",
+        "const f = <T extends Foo>(x: T) => \"</div>\"; // @ts-ignore \"note\"",
+    ),
+    (
+        "src/app.tsx",
+        "const f = <T>(x: T) => \"</T>\"; // @ts-ignore \"note\"",
+    ),
+    (
+        "src/app.tsx",
+        "const f = <T extends Foo>/* ok */(x: T) => \"</T>\"; // @ts-ignore \"note\"",
+    ),
+    (
+        "src/app.tsx",
+        "const f = <T extends Foo>/* eslint-disable */(x: T) => \"</T>\";",
+    ),
+    (
+        "src/app.tsx",
+        "const el = <Comp>{<T extends Foo>/* eslint-disable */(x: T) => \"</T>\"}</Comp>;",
+    ),
+    // Review F4: Unicode identifier before TypeScript postfix `!`
+    ("src/app.ts", "const ratio = café! / b; // @ts-ignore"),
+    (
+        "src/app.ts",
+        "const ratio = café! / b; /* eslint-disable */",
+    ),
+];
+
+#[test]
+fn b5_m6_js_regex_heuristic_and_jsx_text_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-b5-m6")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    for &(file_path, line) in JS_REGEX_JSX_CASES {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("B5/M6 ({file_path}): {line}"),
+        );
+    }
+
+    // Review N1: deeply nested JSX prop expressions must respect depth cap without stack overflow
+    let mut deep_jsx = String::new();
+    for _ in 0..80 {
+        deep_jsx.push_str("<a><b p={");
+    }
+    deep_jsx.push('1');
+    for _ in 0..80 {
+        deep_jsx.push_str("}/></a>");
+    }
+    deep_jsx.push_str(" // @ts-ignore");
+    assert_decision(
+        &check_suppressions(Path::new("src/app.tsx"), Some(""), &deep_jsx, ctx, &global),
+        DecisionKind::Deny,
+        "N1 deep nested JSX respects depth cap and catches trailing // @ts-ignore",
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn b6_unix_backslash_symlink_does_not_bypass_ignore_suppression_paths() -> Result<(), String> {
+    use std::os::unix::fs::symlink;
+
+    let repo = TempDir::new("supp-b6")?;
+    fs::create_dir_all(repo.path().join("src")).map_err(|err| err.to_string())?;
+    fs::write(repo.path().join("src/handler.go"), "package src\n")
+        .map_err(|err| err.to_string())?;
+    let link_name = r"api\v1\service.pb.go";
+    symlink(
+        repo.path().join("src/handler.go"),
+        repo.path().join(link_name),
+    )
+    .map_err(|err| err.to_string())?;
+
+    let ctx = PathContext::new(repo.path(), None);
+    let engine = interactive_engine()?;
+    assert_decision(
+        &check_suppressions(
+            Path::new(link_name),
+            Some("package src\n"),
+            "package src\nfoo() //nolint:errcheck\n",
+            ctx,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "B6 Unix backslash symlink must not bypass ignore_suppression_paths",
+    );
+    Ok(())
+}
+
+const JUSTIFICATION_HARDENING_DENY_CASES: &[(&str, &str)] = &[
+    (
+        "src/app.py",
+        "secret = \"AKIA...\"  # reason: gitleaks:allow",
+    ),
+    ("src/app.py", "x = eval(y)  # reason: # nosemgrep"),
+    ("src/app.py", "x = 1  # reason: # ruff: noqa: S101"),
+    ("src/main.go", "foo() // reason: //nolint:gosec"),
+    (
+        "Dockerfile",
+        "RUN apt-get update # reason: hadolint ignore=DL3008",
+    ),
+    ("src/app.py", "x = 1  # nosec  # reason: .......a"),
+    ("src/app.py", "x = 1  # nosec  # reason: ok/todo/na"),
+    ("src/app.py", "x = 1  # nosec  # reason: ok, todo, fix"),
+    ("src/app.py", "x = 1  # nosec  # reason: ok/n/a/todo/fix"),
+    ("src/app.js", "/* #nosec */ /* reason: ok */ /* padding */"),
+    // Review F3: marker self-justification after reason: and */ /* bleed in // comment
+    ("src/app.py", "x = 1  # noqa: S101 reason: noqa: S101"),
+    ("src/main.go", "foo() //nolint:gosec reason: nolint:gosec"),
+    (
+        "src/main.go",
+        "foo() // gosec:disable reason: gosec:disable",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-implied-eval -- reason: no-implied-eval",
+    ),
+    (
+        "Dockerfile",
+        "# hadolint global ignore=DL3008 reason: hadolint global ignore=DL3008",
+    ),
+    ("src/app.py", "x = 1  # nosec  # reason: ruff: noqa: S101"),
+    (
+        "src/main.go",
+        "foo() //nolint:gosec /* reason: ok */ /* padding */",
+    ),
+    // Review F3 round 2: slash-containing rule names and other known suppression directives
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line security/detect-object-injection -- reason: security/detect-object-injection",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line @typescript-eslint/no-implied-eval -- reason: @typescript-eslint/no-implied-eval",
+    ),
+    (
+        "src/app.ts",
+        "x; // biome-ignore lint/security/noDangerouslySetInnerHtml: reason: lint/security/noDangerouslySetInnerHtml",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: pragma: allowlist secret",
+    ),
+    ("src/app.py", "x = 1  # nosec  # reason: @ts-ignore"),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable no-implied-eval",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: ruff: noqa: S101,S102",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: mypy: ignore-errors",
+    ),
+    (
+        "src/main.go",
+        "foo() //nolint:gosec reason: nolint errcheck",
+    ),
+    // Review F3 round 3: bracketed ignore, trailing commas, comma-continued rules, coverage modifiers
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: pyright: ignore[reportArgumentType]",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: type: ignore[assignment]",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line security/detect-object-injection -- reason: eslint-disable-next-line, security/detect-object-injection",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable, no-implied-eval",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: pragma:, allowlist, secret",
+    ),
+    (
+        "src/main.go",
+        "foo() //nolint:gosec // reason: nolint: errcheck, staticcheck",
+    ),
+    ("src/app.js", "/* #nosec */ // reason: c8 ignore next line"),
+    // Review F3 round 4: multi-item ignore[...] with space and hyphenated ESLint/Oxlint rules
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: pyright: ignore[reportArgumentType, reportGeneralTypeIssues]",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: type: ignore[arg-type, assignment]",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable-next-line no-console",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable-next-line no-console, no-alert",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // oxlint-disable-next-line no-eval -- reason: oxlint-disable no-unused-vars",
+    ),
+    // Review F6: reason before `#` / `//` separator must not glue with text after marker
+    ("src/app.py", "x = 1  # reason: ok # nosec padded-text"),
+    (
+        "src/app.py",
+        "x = 1  # reason: # ruff: noqa: S101 padded-text",
+    ),
+    ("src/main.go", "foo() // reason: ok // nosec padded-text"),
+    // Review F3 round 5: marker token repeated inside rule list or bracketed ignore
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable-next-line no-eval, no-console",
+    ),
+    (
+        "src/app.ts",
+        "eval(x); // eslint-disable-next-line no-eval -- reason: eslint-disable-next-line no-console, no-eval, no-alert",
+    ),
+    (
+        "src/app.py",
+        "x = 1  # nosec  # reason: pyright: ignore[foo, nosec, reportGeneralTypeIssues]",
+    ),
+];
+
+#[test]
+fn m1_m2_security_justification_hardening_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-m1-m2")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let engine = interactive_engine()?;
+
+    for &(file_path, line) in JUSTIFICATION_HARDENING_DENY_CASES {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("M1/m2 deny ({file_path}): {line}"),
+        );
+    }
+
+    // Valid justifications still escalate to ForceAsk in interactive mode
+    for (file_path, line) in [
+        (
+            "src/app.py",
+            "x = 1  # nosec  # reason: constant verified template path",
+        ),
+        (
+            "src/app.py",
+            "x = 1  # nosec  # reason: CVE-2025-1234 verified safe",
+        ),
+        // Review F8: standalone markers must not swallow genuine prose justifications
+        (
+            "src/app.py",
+            "x = 1  # nosec  # reason: nosec verified safe",
+        ),
+        (
+            "src/main.go",
+            "foo() //nolint:gosec // reason: gosec false-positive safe-path",
+        ),
+        (
+            "src/app.ts",
+            "eval(x); // eslint-disable-next-line no-eval -- reason: no-eval false-positive third-party sdk-bug",
+        ),
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &engine),
+            DecisionKind::ForceAsk,
+            &format!("M1/m2 valid escalate ({file_path}): {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn m2_python_multi_directive_mypy_options_and_pylint_variants() -> Result<(), String> {
+    let repo = TempDir::new("supp-m2-py")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+    let repo_eng = interactive_engine()?;
+
+    for line in [
+        "x = 1  # type: ignore[arg-type] pragma: no cover",
+        "x = 1  # type: ignore[arg-type] pylint: disable=all",
+        "# mypy: strict, ignore-errors",
+        "# mypy: strict, disable-error-code=attr-defined",
+        "# note: pylint: disable=all",
+        "# pylint: disable-all",
+        "# pylint: disable-next=all",
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.py"), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("M2 python L1: {line}"),
+        );
+    }
+
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # note: pylint: disable=invalid-name",
+            ctx,
+            &repo_eng,
+        ),
+        DecisionKind::Deny,
+        "M2 scoped # note: pylint: disable=invalid-name",
+    );
+    Ok(())
+}
+
+#[test]
+fn m3_python_fstrings_and_csharp_interpolated_strings_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-m3")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+    let engine = interactive_engine()?;
+
+    for (file_path, line) in [
+        ("src/app.py", "x = f\"{foo('\"')}\"  # noqa \""),
+        ("src/app.py", "x = f\"{'\"'}\"  # type: ignore # \""),
+        // Review F2 & F6: Python f-strings (PEP 701) where `\` does not escape `{`
+        ("src/app.py", "x = rf\"\\{\"'\"}\"  # noqa '"),
+        ("src/app.py", "x = fr\"\\{\"'\"}\"  # noqa '"),
+        ("src/app.py", "x = f\"\\{\"'\"}\"  # noqa '"),
+        ("src/App.cs", "var s = $\"{'\"'}\"; // nosemgrep \""),
+    ] {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("M3 suppression ({file_path}): {line}"),
+        );
+    }
+
+    for line in [
+        "[Fact(DisplayName = $\"{\")\"}\", Skip = \"x\")]",
+        "[Fact(DisplayName = $\"{\"]\"}\", Skip = \"x\")]",
+    ] {
+        assert_decision(
+            &check_test_tampering(Some(""), line, &engine),
+            DecisionKind::Deny,
+            &format!("M3 C# tamper: {line}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn m5_m1_html_comments_and_qualified_directives_regressions() -> Result<(), String> {
+    let repo = TempDir::new("supp-m5-m1")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let global = global_engine()?;
+
+    let cases = [
+        // M5: HTML comments
+        ("index.html", "<!-- prettier-ignore -->"),
+        ("index.html", "<!-- eslint-disable -->"),
+        ("src/App.vue", "<!-- prettier-ignore -->"),
+        // m1: Go staticcheck file-ignore, hadolint global ignore=, qualified eval rules
+        ("src/main.go", "//lint:file-ignore U1000 generated"),
+        ("Dockerfile", "# hadolint global ignore=DL3008"),
+        (
+            "src/app.ts",
+            "eval(x); // eslint-disable-next-line @typescript-eslint/no-implied-eval",
+        ),
+        (
+            "src/app.ts",
+            "eval(x); // oxlint-disable-next-line eslint/no-eval",
+        ),
+    ];
+
+    for (file_path, line) in cases {
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &global),
+            DecisionKind::Deny,
+            &format!("M5/m1 ({file_path}): {line}"),
+        );
+    }
+
+    // m1: allowed_suppressions must reject qualified eval rules
+    for entry in [
+        "eslint:@typescript-eslint/no-implied-eval",
+        "eslint:eslint/no-eval",
+        "oxlint:@typescript-eslint/no-implied-eval",
+    ] {
+        let json = format!(
+            r#"{{
+                "schema_version": 1,
+                "min_engine_version": "0.1.0",
+                "protect": {{
+                    "allowed_suppressions": ["{entry}"]
+                }}
+            }}"#
+        );
+        assert!(
+            repo_engine_from_json(&json).is_err(),
+            "m1: allowed_suppressions must reject {entry}"
         );
     }
     Ok(())

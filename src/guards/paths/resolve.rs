@@ -52,7 +52,7 @@ pub fn resolve_path(target: &Path, ctx: PathContext<'_>) -> Result<ResolvedPath,
 /// Returns [`PolicyError`] on empty paths, cyclic symlinks (`ELOOP`), or unexpected
 /// filesystem errors.
 #[cfg(unix)]
-pub(super) fn resolve_path_literal(
+pub(crate) fn resolve_path_literal(
     target: &Path,
     ctx: PathContext<'_>,
 ) -> Result<ResolvedPath, PolicyError> {

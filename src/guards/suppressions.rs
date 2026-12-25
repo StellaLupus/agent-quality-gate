@@ -1,6 +1,7 @@
 //! Inline suppression guard (Level 1 bare/file/security + Level 2 scoped suppressions).
 
 mod comments;
+mod js_scan;
 mod justification;
 pub(crate) mod lexer;
 mod rust_attrs;
@@ -8,6 +9,8 @@ mod rust_attrs;
 use std::collections::HashMap;
 use std::path::Path;
 
+#[cfg(unix)]
+use crate::guards::paths::resolve_path_literal;
 use crate::guards::paths::{PathContext, resolve_path};
 use crate::policy::{PolicyEngine, SuppressionRules, build_glob_set};
 use crate::{Decision, DecisionKind};
@@ -22,10 +25,10 @@ use rust_attrs::scan_rust_attributes;
 pub(super) enum Directive {
     /// Unconditional Level 1 bare, file-level, or globally-forbidden suppression.
     Level1Bare(String),
-    /// Level 1 security suppression paired with the comment text available for justification.
+    /// Level 1 security suppression paired with per-region candidate justification texts.
     Level1Security {
         marker: String,
-        comment_text: String,
+        justification_candidates: Vec<String>,
     },
     /// Level 2 scoped non-security suppression with one or more `(tool, rule)` pairs.
     Scoped(Vec<(String, String)>),
@@ -89,9 +92,10 @@ pub fn check_suppressions(
                 }
                 Directive::Level1Security {
                     marker,
-                    comment_text,
+                    justification_candidates,
                 } => {
-                    let decision = eval_security_directive(&marker, &comment_text, rules, engine);
+                    let decision =
+                        eval_security_directive(&marker, &justification_candidates, rules, engine);
                     if decision.kind() == DecisionKind::Deny {
                         return decision;
                     }
@@ -110,11 +114,14 @@ pub fn check_suppressions(
 
 fn eval_security_directive(
     marker: &str,
-    comment_text: &str,
+    justification_candidates: &[String],
     rules: &SuppressionRules,
     engine: &PolicyEngine,
 ) -> Decision {
-    if has_substantive_justification(comment_text, rules) {
+    if justification_candidates
+        .iter()
+        .any(|candidate| has_substantive_justification(marker, candidate, rules))
+    {
         engine.level2_decision(format!(
             "Level 1 security suppression '{marker}' requires explicit approval"
         ))
@@ -140,20 +147,10 @@ fn evaluate_level2_scoped(
     };
 
     if !project.protect.ignore_suppression_paths.is_empty() {
-        let resolved = match resolve_path(path, ctx) {
-            Ok(resolved) => resolved,
-            Err(err) => return err.to_decision(),
-        };
-        let glob_set = match build_glob_set(&project.protect.ignore_suppression_paths) {
-            Ok(set) => set,
-            Err(err) => return err.to_decision(),
-        };
-        if resolved
-            .repo_rel_canonical
-            .as_deref()
-            .is_some_and(|rel| glob_set.is_match(rel))
-        {
-            return Decision::allow();
+        match path_matches_ignore_globs(path, &project.protect.ignore_suppression_paths, ctx) {
+            Ok(true) => return Decision::allow(),
+            Ok(false) => {}
+            Err(decision) => return decision,
         }
     }
 
@@ -181,6 +178,31 @@ fn evaluate_level2_scoped(
     }
 
     Decision::allow()
+}
+
+fn path_matches_ignore_globs(
+    path: &Path,
+    patterns: &[String],
+    ctx: PathContext<'_>,
+) -> Result<bool, Decision> {
+    let resolved = resolve_path(path, ctx).map_err(|err| err.to_decision())?;
+    let glob_set = build_glob_set(patterns).map_err(|err| err.to_decision())?;
+    let normalized_matched = resolved
+        .repo_rel_canonical
+        .as_deref()
+        .is_some_and(|rel| glob_set.is_match(rel));
+
+    #[cfg(unix)]
+    if path.as_os_str().as_encoded_bytes().contains(&b'\\') {
+        let literal = resolve_path_literal(path, ctx).map_err(|err| err.to_decision())?;
+        let literal_matched = literal
+            .repo_rel_canonical
+            .as_deref()
+            .is_some_and(|rel| glob_set.is_match(rel));
+        return Ok(normalized_matched && literal_matched);
+    }
+
+    Ok(normalized_matched)
 }
 
 fn is_allowed_suppression(tool: &str, rule: &str, allowed: &[String]) -> bool {
@@ -236,10 +258,13 @@ pub(super) fn is_forbidden_exact_for_tool(
 }
 
 pub(super) fn is_security_rule_for_tool(tool: &str, rule: &str, rules: &SuppressionRules) -> bool {
+    let rule_lower = rule.to_ascii_lowercase();
+    if crate::policy::config::is_qualified_js_eval_rule(tool, &rule_lower) {
+        return true;
+    }
     let Some(prefixes) = rules.security_rule_prefixes_by_tool.get(tool) else {
         return false;
     };
-    let rule_lower = rule.to_ascii_lowercase();
     for prefix in prefixes {
         let prefix_lower = prefix.to_ascii_lowercase();
         if tool == "ruff" && prefix_lower == "s" {

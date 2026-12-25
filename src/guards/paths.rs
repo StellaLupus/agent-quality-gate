@@ -16,12 +16,12 @@ use globset::GlobSet;
 use crate::policy::{PolicyEngine, PolicyError, build_glob_set, read_file_utf8_bounded};
 use crate::{Decision, DecisionKind};
 
+#[cfg(unix)]
+pub(crate) use resolve::resolve_path_literal;
 pub use resolve::{ResolvedPath, normalize_separators, resolve_path};
 
 use ancestors::{check_destructive_ancestors, is_ancestor_of_any_pattern};
 use hardlinks::check_hardlinks;
-#[cfg(unix)]
-use resolve::resolve_path_literal;
 use resolve::{
     lexical_normalize, path_starts_with, path_to_normalized_string, paths_equal,
     resolve_best_effort, strip_path_prefix,
