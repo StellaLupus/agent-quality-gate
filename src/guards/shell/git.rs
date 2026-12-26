@@ -6,7 +6,9 @@ use crate::guards::paths::{PathOp, strictest};
 use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
-use super::globs::check_shell_path_target;
+use super::globs::{
+    PathTargetMode, PathTargetOpts, check_shell_path_target, check_shell_path_target_with_mode,
+};
 use super::interpreters::{PipedPayload, extract_piped_payload};
 use super::words::EvaluatedWord;
 use super::wrappers::apply_dir_change;
@@ -38,6 +40,9 @@ pub(super) fn check_git_command(
             break;
         }
         if s == "--" {
+            if arg.has_dynamic {
+                return Decision::deny("dynamic git global flag is denied (Level 1)");
+            }
             idx += 1;
             break;
         }
@@ -52,6 +57,9 @@ pub(super) fn check_git_command(
     let Some(subcmd) = args.get(idx) else {
         return Decision::allow();
     };
+    if subcmd.has_dynamic {
+        return Decision::deny("dynamic git subcommand or global flag is denied (Level 1)");
+    }
     let sub_args = &args[idx + 1..];
     let gctx = GitCtx {
         cwd: &git_cwd,
@@ -61,6 +69,7 @@ pub(super) fn check_git_command(
     };
 
     match subcmd.literal.as_str() {
+        "add" => check_git_add(sub_args, engine),
         "commit" => check_git_commit(sub_args, heredocs, pipe, engine),
         "config" => check_git_config(sub_args, &gctx),
         "update-index" => check_git_update_index(sub_args),
@@ -71,11 +80,21 @@ pub(super) fn check_git_command(
         "checkout" => check_git_checkout(sub_args, heredocs, pipe, &gctx),
         "rm" => check_git_rm(sub_args, heredocs, pipe, &gctx),
         "mv" => check_git_mv(sub_args, &gctx),
-        "push" => check_git_hook_subcmd("push", sub_args, true, false, engine),
-        "merge" => check_git_hook_subcmd("merge", sub_args, true, true, engine),
-        "rebase" => check_git_hook_subcmd("rebase", sub_args, false, false, engine),
-        "cherry-pick" => check_git_hook_subcmd("cherry-pick", sub_args, false, false, engine),
-        "am" => check_git_hook_subcmd("am", sub_args, false, false, engine),
+        "push" | "merge" | "pull" | "rebase" | "cherry-pick" | "am" => {
+            let allow_short_n = matches!(subcmd.literal.as_str(), "push" | "merge");
+            let check_merge_msg = subcmd.literal == "merge";
+            check_git_hook_subcmd(
+                &HookSubcmdCtx {
+                    subcmd: subcmd.literal.as_str(),
+                    heredocs,
+                    pipe,
+                    allow_short_n,
+                    check_merge_msg,
+                    engine,
+                },
+                sub_args,
+            )
+        }
         _ => Decision::allow(),
     }
 }
@@ -106,7 +125,7 @@ fn parse_git_global_flag(
     let arg = &args[*idx];
     let s = arg.literal.as_str();
 
-    if s == "-C" {
+    if s == "-C" && !arg.has_dynamic {
         *idx += 1;
         if let Some(dir) = args.get(*idx) {
             apply_dir_change(&dir.literal, dir.has_dynamic, git_cwd, git_cwd_unknown);
@@ -114,10 +133,13 @@ fn parse_git_global_flag(
         return Decision::allow();
     }
     if let Some(dir) = s.strip_prefix("-C") {
-        apply_dir_change(dir, arg.has_dynamic, git_cwd, git_cwd_unknown);
+        if arg.has_dynamic {
+            return Decision::deny("dynamic git -C flag is denied (Level 1)");
+        }
+        apply_dir_change(dir, false, git_cwd, git_cwd_unknown);
         return Decision::allow();
     }
-    if s == "-c" || s == "--config-env" {
+    if (s == "-c" || s == "--config-env") && !arg.has_dynamic {
         *idx += 1;
         if let Some(kv) = args.get(*idx) {
             return check_git_config_kv(&kv.literal, kv.has_dynamic);
@@ -134,6 +156,9 @@ fn parse_git_global_flag(
         return Decision::deny(format!(
             "overriding git directory/exec-path via '{s}' is denied (Level 1)"
         ));
+    }
+    if arg.has_dynamic {
+        return Decision::deny(format!("dynamic git global flag '{s}' is denied (Level 1)"));
     }
     if matches!(s, "--namespace" | "--super-prefix" | "--attr-source") {
         *idx += 1;
@@ -158,15 +183,89 @@ fn is_forbidden_git_config_key(key: &str) -> bool {
             | "core.sshcommand"
             | "core.pager"
             | "core.editor"
+            | "core.askpass"
             | "core.attributesfile"
+            | "core.excludesfile"
+            | "core.commentchar"
+            | "core.commentstring"
+            | "init.templatedir"
+            | "sequence.editor"
+            | "credential.helper"
+            | "status.showuntrackedfiles"
             | "diff.external"
             | "clean.requireforce"
             | "include.path"
-    ) || (lower.starts_with("includeif.")
-        && lower
-            .rsplit_once('.')
-            .is_some_and(|(_, suffix)| suffix == "path"))
-        || lower.starts_with("alias.")
+    ) || lower.starts_with("alias.")
+        || lower.starts_with("filter.")
+        || lower.starts_with("pager.")
+        || has_subsection_key(&lower, "includeif.", ".path")
+        || has_subsection_key(&lower, "diff.", ".textconv")
+        || has_subsection_key(&lower, "diff.", ".command")
+        || has_subsection_key(&lower, "merge.", ".driver")
+        || has_subsection_key(&lower, "credential.", ".helper")
+        || (lower.starts_with("gpg.")
+            && lower
+                .rsplit_once('.')
+                .is_some_and(|(_, suffix)| suffix == "program"))
+}
+
+fn is_forbidden_git_config_section(section_raw: &str) -> bool {
+    let section = section_raw
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        section.as_str(),
+        "core"
+            | "status"
+            | "diff"
+            | "clean"
+            | "include"
+            | "includeif"
+            | "alias"
+            | "filter"
+            | "pager"
+            | "merge"
+            | "gpg"
+            | "init"
+            | "sequence"
+    )
+}
+
+fn has_subsection_key(lower: &str, prefix: &str, suffix: &str) -> bool {
+    lower
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .is_some_and(|subsection| !subsection.is_empty())
+}
+
+fn check_git_add(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        let s = arg.literal.as_str();
+        if s == "--" && !arg.has_dynamic {
+            break;
+        }
+        if arg.has_dynamic && s.starts_with('-') {
+            return Decision::deny(format!("dynamic git add flag '{s}' is denied (Level 1)"));
+        }
+        if is_git_long_flag(s, "--pathspec-from-file", 13) {
+            idx += 2;
+            continue;
+        }
+        if is_git_long_flag(s, "--force", 3)
+            || is_git_long_flag(s, "--chmod", 3)
+            || split_git_long_flag_eq(s, "--chmod", 3).is_some()
+            || (s.starts_with('-') && !s.starts_with("--") && s.len() > 1 && s[1..].contains('f'))
+        {
+            return level2_if_active(engine, format!("git add flag '{s}' requires approval"));
+        }
+        idx += 1;
+    }
+    Decision::allow()
 }
 
 fn check_git_config_kv(kv: &str, has_dynamic: bool) -> Decision {
@@ -193,8 +292,9 @@ fn check_git_commit(
     let mut idx = 0;
 
     while idx < args.len() {
-        let s = args[idx].literal.as_str();
-        if s == "--" {
+        let arg = &args[idx];
+        let s = arg.literal.as_str();
+        if s == "--" && !arg.has_dynamic {
             break;
         }
         if is_no_verify_flag(s) {
@@ -234,7 +334,19 @@ fn check_commit_arg(
     has_amend: &mut bool,
     has_no_edit: &mut bool,
 ) -> Decision {
-    let s = args[*idx].literal.as_str();
+    let arg = &args[*idx];
+    let s = arg.literal.as_str();
+    if let Some(msg) = split_git_long_flag_eq(s, "--message", 3)
+        .or_else(|| split_git_long_flag_eq(s, "--trailer", 4))
+    {
+        return check_commit_message(msg, arg.has_dynamic, engine);
+    }
+    if s.starts_with('-') && !s.starts_with("--") {
+        return check_commit_short_flags(args, idx, heredocs, pipe, engine);
+    }
+    if arg.has_dynamic && s.starts_with('-') {
+        return Decision::deny(format!("dynamic git commit flag '{s}' is denied (Level 1)"));
+    }
     if is_git_long_flag(s, "--amend", 4) {
         *has_amend = true;
         return Decision::allow();
@@ -243,12 +355,7 @@ fn check_commit_arg(
         *has_no_edit = true;
         return Decision::allow();
     }
-    if let Some(msg) = split_git_long_flag_eq(s, "--message", 6)
-        .or_else(|| split_git_long_flag_eq(s, "--trailer", 4))
-    {
-        return check_commit_message(msg, args[*idx].has_dynamic, engine);
-    }
-    if is_git_long_flag(s, "--message", 6) || is_git_long_flag(s, "--trailer", 4) {
+    if is_git_long_flag(s, "--message", 3) || is_git_long_flag(s, "--trailer", 4) {
         *idx += 1;
         if let Some(msg) = args.get(*idx) {
             return check_commit_message(&msg.literal, msg.has_dynamic, engine);
@@ -272,9 +379,6 @@ fn check_commit_arg(
             format!("non-static git commit message source '{s}' requires approval"),
         );
     }
-    if s.starts_with('-') && !s.starts_with("--") {
-        return check_commit_short_flags(args, idx, heredocs, pipe, engine);
-    }
     Decision::allow()
 }
 
@@ -286,8 +390,8 @@ fn is_no_verify_flag(s: &str) -> bool {
 fn match_non_static_commit_long_flag(s: &str) -> Option<bool> {
     const FLAGS: &[(&str, usize)] = &[
         ("--template", 4),
-        ("--reuse-message", 6),
-        ("--reedit-message", 6),
+        ("--reuse-message", 5),
+        ("--reedit-message", 5),
         ("--fixup", 5),
         ("--squash", 4),
     ];
@@ -316,7 +420,7 @@ fn check_commit_short_flags(
         match ch {
             'n' => return Decision::deny("git commit -n (--no-verify) is denied (Level 1)"),
             'm' => {
-                let (msg, is_dynamic) = if rest.is_empty() {
+                let (msg, is_dynamic) = if rest.is_empty() && !cluster_dynamic {
                     *idx += 1;
                     args.get(*idx)
                         .map_or(("", false), |w| (w.literal.as_str(), w.has_dynamic))
@@ -326,6 +430,9 @@ fn check_commit_short_flags(
                 return check_commit_message(msg, is_dynamic, engine);
             }
             'F' => {
+                if cluster_dynamic {
+                    return Decision::deny("dynamic git commit -F flag is denied (Level 1)");
+                }
                 let file = if rest.is_empty() {
                     *idx += 1;
                     args.get(*idx).map_or("", |w| w.literal.as_str())
@@ -335,6 +442,11 @@ fn check_commit_short_flags(
                 return check_commit_file_arg(file, heredocs, pipe, engine);
             }
             't' | 'C' | 'c' => {
+                if cluster_dynamic {
+                    return Decision::deny(format!(
+                        "dynamic git commit -{ch} flag is denied (Level 1)"
+                    ));
+                }
                 if rest.is_empty() {
                     *idx += 1;
                 }
@@ -345,6 +457,9 @@ fn check_commit_short_flags(
             }
             _ => {}
         }
+    }
+    if cluster_dynamic {
+        return Decision::deny("dynamic git commit short flag is denied (Level 1)");
     }
     Decision::allow()
 }
@@ -420,18 +535,19 @@ fn check_git_config(args: &[EvaluatedWord], gctx: &GitCtx<'_>) -> Decision {
     let mut after_dash = false;
     let mut pos_idx = 0usize;
     let mut first_is_subcmd = false;
+    let mut seen_remove_section = false;
     let mut idx = 0;
 
     while idx < args.len() {
         let arg = &args[idx];
         let s = arg.literal.as_str();
-        if !after_dash && s == "--" {
+        if !after_dash && s == "--" && !arg.has_dynamic {
             after_dash = true;
             idx += 1;
             continue;
         }
         if !after_dash && s.starts_with('-') {
-            let flag_d = check_git_config_flag(args, &mut idx, gctx);
+            let flag_d = check_git_config_flag(args, &mut idx, &mut seen_remove_section, gctx);
             verdict = strictest(verdict, flag_d);
             if verdict.kind() == DecisionKind::Deny {
                 return verdict;
@@ -439,7 +555,12 @@ fn check_git_config(args: &[EvaluatedWord], gctx: &GitCtx<'_>) -> Decision {
             idx += 1;
             continue;
         }
-        let pos_d = check_git_config_positional(arg, pos_idx, &mut first_is_subcmd);
+        let pos_d = check_git_config_positional(
+            arg,
+            pos_idx,
+            &mut first_is_subcmd,
+            &mut seen_remove_section,
+        );
         verdict = strictest(verdict, pos_d);
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
@@ -450,12 +571,31 @@ fn check_git_config(args: &[EvaluatedWord], gctx: &GitCtx<'_>) -> Decision {
     verdict
 }
 
-fn check_git_config_flag(args: &[EvaluatedWord], idx: &mut usize, gctx: &GitCtx<'_>) -> Decision {
-    let s = args[*idx].literal.as_str();
-    if is_git_long_flag(s, "--rename-section", 10) {
+fn check_git_config_flag(
+    args: &[EvaluatedWord],
+    idx: &mut usize,
+    seen_remove_section: &mut bool,
+    gctx: &GitCtx<'_>,
+) -> Decision {
+    let arg = &args[*idx];
+    let s = arg.literal.as_str();
+    if split_git_long_flag_eq(s, "--comment", 3).is_some() {
+        return Decision::allow();
+    }
+    if arg.has_dynamic {
+        return Decision::deny(format!("dynamic git config flag '{s}' is denied (Level 1)"));
+    }
+    if is_git_long_flag(s, "--rename-section", 5) {
         return Decision::deny("git config --rename-section is denied (Level 1)");
     }
-    if s == "-f" || is_git_long_flag(s, "--file", 5) {
+    if is_git_long_flag(s, "--edit", 4) {
+        return Decision::deny("git config --edit is denied (Level 1)");
+    }
+    if is_git_long_flag(s, "--remove-section", 5) {
+        *seen_remove_section = true;
+        return Decision::allow();
+    }
+    if is_git_long_flag(s, "--file", 5) {
         *idx += 1;
         if let Some(target) = args.get(*idx) {
             return check_shell_path_target(
@@ -470,11 +610,7 @@ fn check_git_config_flag(args: &[EvaluatedWord], idx: &mut usize, gctx: &GitCtx<
         }
         return Decision::allow();
     }
-    if let Some(path) = s
-        .strip_prefix("-f")
-        .filter(|p| !p.is_empty())
-        .or_else(|| split_git_long_flag_eq(s, "--file", 5))
-    {
+    if let Some(path) = split_git_long_flag_eq(s, "--file", 5) {
         return check_shell_path_target(
             path,
             PathOp::Write,
@@ -485,11 +621,60 @@ fn check_git_config_flag(args: &[EvaluatedWord], idx: &mut usize, gctx: &GitCtx<
             gctx.engine,
         );
     }
-    if matches!(
-        s,
-        "--blob" | "--type" | "--default" | "--value" | "--comment"
-    ) {
+    if is_git_config_value_long_flag(s) {
         *idx += 1;
+        return Decision::allow();
+    }
+    if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
+        return check_git_config_short_cluster(args, idx, gctx);
+    }
+    Decision::allow()
+}
+
+fn is_git_config_value_long_flag(s: &str) -> bool {
+    is_git_long_flag(s, "--blob", 4)
+        || is_git_long_flag(s, "--type", 3)
+        || is_git_long_flag(s, "--default", 3)
+        || is_git_long_flag(s, "--value", 3)
+        || is_git_long_flag(s, "--comment", 3)
+        || is_git_long_flag(s, "--url", 3)
+}
+
+fn check_git_config_short_cluster(
+    args: &[EvaluatedWord],
+    idx: &mut usize,
+    gctx: &GitCtx<'_>,
+) -> Decision {
+    let cluster = &args[*idx].literal[1..];
+    for (pos, ch) in cluster.char_indices() {
+        let rest = &cluster[pos + ch.len_utf8()..];
+        match ch {
+            'e' => return Decision::deny("git config -e (--edit) is denied (Level 1)"),
+            'f' => {
+                let target = if rest.is_empty() {
+                    *idx += 1;
+                    args.get(*idx).map_or("", |w| w.literal.as_str())
+                } else {
+                    rest
+                };
+                return check_shell_path_target(
+                    target,
+                    PathOp::Write,
+                    false,
+                    gctx.cwd,
+                    gctx.cwd_unknown,
+                    gctx.state.ctx,
+                    gctx.engine,
+                );
+            }
+            't' => {
+                if rest.is_empty() {
+                    *idx += 1;
+                }
+                return Decision::allow();
+            }
+            _ => {}
+        }
     }
     Decision::allow()
 }
@@ -498,26 +683,40 @@ fn check_git_config_positional(
     arg: &EvaluatedWord,
     pos_idx: usize,
     first_is_subcmd: &mut bool,
+    seen_remove_section: &mut bool,
 ) -> Decision {
     let s = arg.literal.as_str();
-    if pos_idx == 0 && s == "rename-section" {
+    if pos_idx == 0 && !arg.has_dynamic && s == "rename-section" {
         return Decision::deny("git config rename-section is denied (Level 1)");
     }
-    if pos_idx == 0
-        && matches!(
-            s,
-            "set" | "unset" | "get" | "list" | "edit" | "remove-section"
-        )
-    {
+    if pos_idx == 0 && !arg.has_dynamic && s == "edit" {
+        return Decision::deny("git config edit is denied (Level 1)");
+    }
+    if pos_idx == 0 && !arg.has_dynamic && s == "remove-section" {
+        *first_is_subcmd = true;
+        *seen_remove_section = true;
+        return Decision::allow();
+    }
+    if pos_idx == 0 && !arg.has_dynamic && matches!(s, "set" | "unset" | "get" | "list") {
         *first_is_subcmd = true;
         return Decision::allow();
+    }
+    let is_key_pos = (pos_idx == 0 && !*first_is_subcmd) || (pos_idx == 1 && *first_is_subcmd);
+    if *seen_remove_section && is_key_pos {
+        if arg.has_dynamic {
+            return Decision::deny("removing dynamic git config section is denied (Level 1)");
+        }
+        if is_forbidden_git_config_section(s) {
+            return Decision::deny(format!(
+                "removing protected git config section '{s}' is denied (Level 1)"
+            ));
+        }
     }
     if is_forbidden_git_config_key(s) {
         return Decision::deny(format!(
             "modifying git config '{s}' via git config is denied (Level 1)"
         ));
     }
-    let is_key_pos = (pos_idx == 0 && !*first_is_subcmd) || (pos_idx == 1 && *first_is_subcmd);
     if is_key_pos && arg.has_dynamic {
         return Decision::deny("modifying dynamic git config key is denied (Level 1)");
     }
@@ -526,12 +725,14 @@ fn check_git_config_positional(
 
 fn check_git_update_index(args: &[EvaluatedWord]) -> Decision {
     for arg in args {
+        if arg.has_dynamic {
+            return Decision::deny("dynamic git update-index argument is denied (Level 1)");
+        }
         let s = arg.literal.as_str();
         if s == "--" {
             break;
         }
-        if is_git_long_flag(s, "--skip-worktree", 8)
-            || is_git_long_flag(s, "--assume-unchanged", 10)
+        if is_git_long_flag(s, "--skip-worktree", 4) || is_git_long_flag(s, "--assume-unchanged", 4)
         {
             return Decision::deny(format!("git update-index '{s}' is denied (Level 1)"));
         }
@@ -539,50 +740,32 @@ fn check_git_update_index(args: &[EvaluatedWord]) -> Decision {
     Decision::allow()
 }
 
-fn check_git_hook_subcmd(
-    subcmd: &str,
-    args: &[EvaluatedWord],
+struct HookSubcmdCtx<'a> {
+    subcmd: &'a str,
+    heredocs: &'a [HeredocInput],
+    pipe: &'a PipeInput,
     allow_short_n: bool,
     check_merge_msg: bool,
-    engine: &PolicyEngine,
-) -> Decision {
+    engine: &'a PolicyEngine,
+}
+
+fn check_git_hook_subcmd(hctx: &HookSubcmdCtx<'_>, args: &[EvaluatedWord]) -> Decision {
     let mut verdict = Decision::allow();
     let mut idx = 0;
     while idx < args.len() {
-        let s = args[idx].literal.as_str();
-        if s == "--" {
+        let arg = &args[idx];
+        let s = arg.literal.as_str();
+        if s == "--" && !arg.has_dynamic {
             break;
         }
         if is_no_verify_flag(s) {
-            return Decision::deny(format!("git {subcmd} --no-verify is denied (Level 1)"));
+            return Decision::deny(format!(
+                "git {} --no-verify is denied (Level 1)",
+                hctx.subcmd
+            ));
         }
-        if check_merge_msg {
-            if let Some(msg) = split_git_long_flag_eq(s, "--message", 6) {
-                verdict = strictest(
-                    verdict,
-                    check_commit_message(msg, args[idx].has_dynamic, engine),
-                );
-            } else if is_git_long_flag(s, "--message", 6) {
-                idx += 1;
-                if let Some(msg) = args.get(idx) {
-                    verdict = strictest(
-                        verdict,
-                        check_commit_message(&msg.literal, msg.has_dynamic, engine),
-                    );
-                }
-            }
-        }
-        if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
-            let short_d = check_hook_subcmd_short(
-                subcmd,
-                args,
-                &mut idx,
-                allow_short_n,
-                check_merge_msg,
-                engine,
-            );
-            verdict = strictest(verdict, short_d);
-        }
+        let step = check_hook_subcmd_arg(hctx, args, &mut idx);
+        verdict = strictest(verdict, step);
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
         }
@@ -591,31 +774,90 @@ fn check_git_hook_subcmd(
     verdict
 }
 
-fn check_hook_subcmd_short(
-    subcmd: &str,
+fn check_hook_subcmd_arg(
+    hctx: &HookSubcmdCtx<'_>,
     args: &[EvaluatedWord],
     idx: &mut usize,
-    allow_short_n: bool,
-    check_merge_msg: bool,
-    engine: &PolicyEngine,
+) -> Decision {
+    let arg = &args[*idx];
+    let s = arg.literal.as_str();
+    if hctx.check_merge_msg
+        && let Some(msg) = split_git_long_flag_eq(s, "--message", 3)
+    {
+        return check_commit_message(msg, arg.has_dynamic, hctx.engine);
+    }
+    if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
+        return check_hook_subcmd_short(hctx, args, idx);
+    }
+    if arg.has_dynamic && s.starts_with('-') {
+        return Decision::deny(format!(
+            "dynamic git {} flag '{s}' is denied (Level 1)",
+            hctx.subcmd
+        ));
+    }
+    if hctx.check_merge_msg {
+        if is_git_long_flag(s, "--message", 3) {
+            *idx += 1;
+            if let Some(msg) = args.get(*idx) {
+                return check_commit_message(&msg.literal, msg.has_dynamic, hctx.engine);
+            }
+            return Decision::allow();
+        }
+        if let Some(file) = split_git_long_flag_eq(s, "--file", 4) {
+            return check_commit_file_arg(file, hctx.heredocs, hctx.pipe, hctx.engine);
+        }
+        if is_git_long_flag(s, "--file", 4) {
+            *idx += 1;
+            let file = args.get(*idx).map_or("", |w| w.literal.as_str());
+            return check_commit_file_arg(file, hctx.heredocs, hctx.pipe, hctx.engine);
+        }
+    }
+    Decision::allow()
+}
+
+fn check_hook_subcmd_short(
+    hctx: &HookSubcmdCtx<'_>,
+    args: &[EvaluatedWord],
+    idx: &mut usize,
 ) -> Decision {
     let cluster = &args[*idx].literal[1..];
     let cluster_dynamic = args[*idx].has_dynamic;
     for (pos, ch) in cluster.char_indices() {
         let rest = &cluster[pos + ch.len_utf8()..];
-        if ch == 'n' && allow_short_n {
-            return Decision::deny(format!("git {subcmd} -n is denied (Level 1)"));
+        if ch == 'n' && hctx.allow_short_n {
+            return Decision::deny(format!("git {} -n is denied (Level 1)", hctx.subcmd));
         }
-        if ch == 'm' && check_merge_msg {
-            let (msg, is_dynamic) = if rest.is_empty() {
+        if ch == 'm' && hctx.check_merge_msg {
+            let (msg, is_dynamic) = if rest.is_empty() && !cluster_dynamic {
                 *idx += 1;
                 args.get(*idx)
                     .map_or(("", false), |w| (w.literal.as_str(), w.has_dynamic))
             } else {
                 (rest, cluster_dynamic)
             };
-            return check_commit_message(msg, is_dynamic, engine);
+            return check_commit_message(msg, is_dynamic, hctx.engine);
         }
+        if ch == 'F' && hctx.check_merge_msg {
+            if cluster_dynamic {
+                return Decision::deny(format!(
+                    "dynamic git {} -F flag is denied (Level 1)",
+                    hctx.subcmd
+                ));
+            }
+            let file = if rest.is_empty() {
+                *idx += 1;
+                args.get(*idx).map_or("", |w| w.literal.as_str())
+            } else {
+                rest
+            };
+            return check_commit_file_arg(file, hctx.heredocs, hctx.pipe, hctx.engine);
+        }
+    }
+    if cluster_dynamic {
+        return Decision::deny(format!(
+            "dynamic git {} short flag is denied (Level 1)",
+            hctx.subcmd
+        ));
     }
     Decision::allow()
 }
@@ -632,11 +874,16 @@ fn check_git_apply(
     let mut idx = 0;
 
     while idx < sub_args.len() {
-        let s = sub_args[idx].literal.as_str();
-        if s == "--" {
+        let arg = &sub_args[idx];
+        let s = arg.literal.as_str();
+        if s == "--" && !arg.has_dynamic {
             break;
         }
-        if s == "--directory" {
+        if let Some(dir) = split_git_long_flag_eq(s, "--directory", 3) {
+            apply_dir_change(dir, arg.has_dynamic, &mut eff_cwd, &mut eff_unknown);
+        } else if arg.has_dynamic && s.starts_with('-') {
+            return Decision::deny(format!("dynamic git apply flag '{s}' is denied (Level 1)"));
+        } else if is_git_long_flag(s, "--directory", 3) {
             idx += 1;
             if let Some(dir) = sub_args.get(idx) {
                 apply_dir_change(
@@ -646,13 +893,6 @@ fn check_git_apply(
                     &mut eff_unknown,
                 );
             }
-        } else if let Some(dir) = s.strip_prefix("--directory=") {
-            apply_dir_change(
-                dir,
-                sub_args[idx].has_dynamic,
-                &mut eff_cwd,
-                &mut eff_unknown,
-            );
         } else if s == "-p" {
             idx += 1;
             let Some(n_str) = sub_args.get(idx).map(|w| w.literal.as_str()) else {
@@ -969,12 +1209,15 @@ fn split_diff_git_tokens(rest: &str) -> Result<Vec<String>, Decision> {
 fn check_git_reset(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
     for arg in args {
         let s = arg.literal.as_str();
-        if s == "--" {
+        if s == "--" && !arg.has_dynamic {
             break;
         }
-        if is_git_long_flag(s, "--hard", 4)
-            || is_git_long_flag(s, "--merge", 5)
-            || is_git_long_flag(s, "--keep", 4)
+        if arg.has_dynamic && s.starts_with('-') {
+            return Decision::deny(format!("dynamic git reset flag '{s}' is denied (Level 1)"));
+        }
+        if is_git_long_flag(s, "--hard", 3)
+            || is_git_long_flag(s, "--merge", 4)
+            || is_git_long_flag(s, "--keep", 3)
         {
             return level2_if_active(
                 engine,
@@ -988,10 +1231,13 @@ fn check_git_reset(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
 fn check_git_clean(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
     for arg in args {
         let s = arg.literal.as_str();
-        if s == "--" {
+        if s == "--" && !arg.has_dynamic {
             break;
         }
-        if is_git_long_flag(s, "--force", 4)
+        if arg.has_dynamic && s.starts_with('-') {
+            return Decision::deny(format!("dynamic git clean flag '{s}' is denied (Level 1)"));
+        }
+        if is_git_long_flag(s, "--force", 3)
             || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains(['f', 'x']))
         {
             return level2_if_active(engine, "global mutator 'git clean' requires approval");
@@ -1011,12 +1257,16 @@ fn check_git_rm(
     let mut idx = 0;
 
     while idx < args.len() {
-        let s = args[idx].literal.as_str();
+        let arg = &args[idx];
+        let s = arg.literal.as_str();
         if !after_dash {
-            if s == "--" {
+            if s == "--" && !arg.has_dynamic {
                 after_dash = true;
                 idx += 1;
                 continue;
+            }
+            if arg.has_dynamic && s.starts_with('-') {
+                return Decision::deny(format!("dynamic git rm flag '{s}' is denied (Level 1)"));
             }
             if let Some(d) = try_check_pathspec_from_file_flag(args, &mut idx, heredocs, pipe, gctx)
             {
@@ -1048,9 +1298,12 @@ fn check_git_mv(args: &[EvaluatedWord], gctx: &GitCtx<'_>) -> Decision {
     for arg in args {
         let s = arg.literal.as_str();
         if !after_dash {
-            if s == "--" {
+            if s == "--" && !arg.has_dynamic {
                 after_dash = true;
                 continue;
+            }
+            if arg.has_dynamic && s.starts_with('-') {
+                return Decision::deny(format!("dynamic git mv flag '{s}' is denied (Level 1)"));
             }
             if s.starts_with('-') {
                 continue;
@@ -1115,12 +1368,18 @@ fn check_git_restore(
     let mut idx = 0;
 
     while idx < args.len() {
-        let s = args[idx].literal.as_str();
+        let arg = &args[idx];
+        let s = arg.literal.as_str();
         if !after_dash {
-            if s == "--" {
+            if s == "--" && !arg.has_dynamic {
                 after_dash = true;
                 idx += 1;
                 continue;
+            }
+            if arg.has_dynamic && s.starts_with('-') {
+                return Decision::deny(format!(
+                    "dynamic git restore flag '{s}' is denied (Level 1)"
+                ));
             }
             if let Some(d) = try_check_pathspec_from_file_flag(args, &mut idx, heredocs, pipe, gctx)
             {
@@ -1131,7 +1390,10 @@ fn check_git_restore(
                 idx += 1;
                 continue;
             }
-            if matches!(s, "-s" | "--source" | "--conflict") {
+            if s == "-s"
+                || is_git_long_flag(s, "--source", 4)
+                || is_git_long_flag(s, "--conflict", 3)
+            {
                 idx += 2;
                 continue;
             }
@@ -1161,12 +1423,18 @@ fn check_git_checkout(
     let mut idx = 0;
 
     while idx < args.len() {
-        let s = args[idx].literal.as_str();
+        let arg = &args[idx];
+        let s = arg.literal.as_str();
         if !after_dash {
-            if s == "--" {
+            if s == "--" && !arg.has_dynamic {
                 after_dash = true;
                 idx += 1;
                 continue;
+            }
+            if arg.has_dynamic && s.starts_with('-') {
+                return Decision::deny(format!(
+                    "dynamic git checkout flag '{s}' is denied (Level 1)"
+                ));
             }
             if let Some(d) = try_check_pathspec_from_file_flag(args, &mut idx, heredocs, pipe, gctx)
             {
@@ -1177,11 +1445,14 @@ fn check_git_checkout(
                 idx += 1;
                 continue;
             }
-            if matches!(s, "-b" | "-B" | "--orphan" | "--conflict") {
+            if matches!(s, "-b" | "-B")
+                || is_git_long_flag(s, "--orphan", 4)
+                || is_git_long_flag(s, "--conflict", 3)
+            {
                 idx += 2;
                 continue;
             }
-            if is_git_long_flag(s, "--force", 4)
+            if is_git_long_flag(s, "--force", 3)
                 || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains('f'))
             {
                 verdict = strictest(
@@ -1300,28 +1571,37 @@ fn check_pathspec_lines(text: &str, gctx: &GitCtx<'_>) -> Decision {
     verdict
 }
 
+fn eval_git_pathspec(
+    target: &str,
+    mode: PathTargetMode,
+    eff_cwd: &Path,
+    gctx: &GitCtx<'_>,
+) -> Decision {
+    check_shell_path_target_with_mode(
+        target,
+        PathTargetOpts {
+            op: PathOp::DestructiveOrMove,
+            hardlink: false,
+            mode,
+        },
+        eff_cwd,
+        gctx.cwd_unknown,
+        gctx.state.ctx,
+        gctx.engine,
+    )
+}
+
 fn check_pathspec_target(raw: &str, gctx: &GitCtx<'_>) -> Decision {
     if !raw.starts_with(':') {
-        return check_shell_path_target(
-            raw,
-            PathOp::DestructiveOrMove,
-            false,
-            gctx.cwd,
-            gctx.cwd_unknown,
-            gctx.state.ctx,
-            gctx.engine,
-        );
+        return eval_git_pathspec(raw, PathTargetMode::GitDefault, gctx.cwd, gctx);
     }
     if let Some(rest) = raw.strip_prefix(":/") {
         let target = if rest.is_empty() { "." } else { rest };
-        return check_shell_path_target(
+        return eval_git_pathspec(
             target,
-            PathOp::DestructiveOrMove,
-            false,
+            PathTargetMode::GitDefault,
             gctx.state.ctx.repo_root,
-            gctx.cwd_unknown,
-            gctx.state.ctx,
-            gctx.engine,
+            gctx,
         );
     }
     let Some(after_open) = raw.strip_prefix(":(") else {
@@ -1336,11 +1616,15 @@ fn check_pathspec_target(raw: &str, gctx: &GitCtx<'_>) -> Decision {
     };
 
     let mut is_top = false;
+    let mut is_literal = false;
+    let mut is_glob = false;
     if !magic_str.is_empty() {
         for kw in magic_str.split(',') {
             match kw {
                 "top" => is_top = true,
-                "literal" | "icase" | "glob" => {}
+                "literal" => is_literal = true,
+                "glob" => is_glob = true,
+                "icase" => {}
                 _ => {
                     return Decision::deny(format!(
                         "unsupported git pathspec magic '{raw}' is denied (fail-closed)"
@@ -1349,6 +1633,11 @@ fn check_pathspec_target(raw: &str, gctx: &GitCtx<'_>) -> Decision {
             }
         }
     }
+    if is_literal && is_glob {
+        return Decision::deny(format!(
+            "incompatible git pathspec magic 'literal' and 'glob' in '{raw}' (fail-closed)"
+        ));
+    }
 
     let target = if path_part.is_empty() { "." } else { path_part };
     let eff_cwd = if is_top {
@@ -1356,13 +1645,12 @@ fn check_pathspec_target(raw: &str, gctx: &GitCtx<'_>) -> Decision {
     } else {
         gctx.cwd
     };
-    check_shell_path_target(
-        target,
-        PathOp::DestructiveOrMove,
-        false,
-        eff_cwd,
-        gctx.cwd_unknown,
-        gctx.state.ctx,
-        gctx.engine,
-    )
+    let mode = if is_literal {
+        PathTargetMode::GitLiteral
+    } else if is_glob {
+        PathTargetMode::GitGlob
+    } else {
+        PathTargetMode::GitDefault
+    };
+    eval_git_pathspec(target, mode, eff_cwd, gctx)
 }

@@ -2,7 +2,11 @@
 
 use std::path::Path;
 
-pub(super) const MAX_TEMPLATE_DEPTH: usize = 16;
+pub(crate) use super::js_scan::{
+    JsxOpenCtx, is_jsx_open_ident_start, jsx_tag_names_match, scan_jsx_close_ident,
+};
+
+pub(crate) const MAX_TEMPLATE_DEPTH: usize = 16;
 
 /// Language-specific literal/quoting rules for line-local scanning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +39,7 @@ pub(super) enum BangKind {
 /// Tracks JS/TS control parentheses, brace kinds, `++`/`--`, dot-qualified identifiers,
 /// and last significant token end for forward-accurate regex-start disambiguation.
 #[derive(Debug, Default, Clone)]
-pub(super) struct JsParenTracker {
+pub(crate) struct JsParenTracker {
     paren_stack: Vec<bool>,
     brace_stack: Vec<BraceKind>,
     last_control_paren_close: Option<usize>,
@@ -49,7 +53,7 @@ pub(super) struct JsParenTracker {
 }
 
 impl JsParenTracker {
-    pub(super) fn observe_byte(&mut self, bytes: &[u8], idx: usize) {
+    pub(crate) fn observe_byte(&mut self, bytes: &[u8], idx: usize) {
         let Some(&b) = bytes.get(idx) else {
             return;
         };
@@ -125,7 +129,7 @@ impl JsParenTracker {
         self.last_sig_end = Some(idx + 1);
     }
 
-    pub(super) fn push_jsx_expr_brace(&mut self, open_idx: usize) {
+    pub(crate) fn push_jsx_expr_brace(&mut self, open_idx: usize) {
         self.brace_stack.push(BraceKind::Object);
         self.last_div_slash = None;
         self.current_word_after_dot = false;
@@ -133,7 +137,7 @@ impl JsParenTracker {
         self.last_sig_end = Some(open_idx + 1);
     }
 
-    pub(super) fn observe_inc_dec(&mut self, end_idx: usize) {
+    pub(crate) fn observe_inc_dec(&mut self, end_idx: usize) {
         self.last_inc_dec_end = Some(end_idx);
         self.last_div_slash = None;
         self.current_word_after_dot = false;
@@ -141,7 +145,7 @@ impl JsParenTracker {
         self.last_sig_end = Some(end_idx);
     }
 
-    pub(super) fn observe_token_end(&mut self, end_idx: usize) {
+    pub(crate) fn observe_token_end(&mut self, end_idx: usize) {
         self.last_div_slash = None;
         self.current_word_after_dot = false;
         self.saw_line_term = false;
@@ -152,7 +156,7 @@ impl JsParenTracker {
         self.saw_line_term
     }
 
-    pub(super) fn mark_line_term(&mut self) {
+    pub(crate) fn mark_line_term(&mut self) {
         self.saw_line_term = true;
     }
 
@@ -189,7 +193,7 @@ impl JsParenTracker {
 
 /// Result of attempting to skip a non-template JS/TS/JSX literal at an index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum JsLiteralSkip {
+pub(crate) enum JsLiteralSkip {
     Skipped { next: usize, after_brace: bool },
     JsxApostrophe,
     None,
@@ -197,9 +201,9 @@ pub(super) enum JsLiteralSkip {
 
 /// Options controlling JS/TS/JSX literal scanning behavior.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct JsLiteralOpts {
-    pub(super) allow_jsx: bool,
-    pub(super) regex_after_brace: bool,
+pub(crate) struct JsLiteralOpts {
+    pub(crate) allow_jsx: bool,
+    pub(crate) regex_after_brace: bool,
 }
 
 /// Infers [`LexerMode`] from a file path's extension (case-insensitive).
@@ -210,7 +214,7 @@ pub(crate) fn lexer_mode_for_path(path: &Path) -> LexerMode {
     };
     match ext.to_ascii_lowercase().as_str() {
         "rs" => LexerMode::Rust,
-        "py" | "pyi" => LexerMode::Python,
+        "py" | "pyi" | "pyw" => LexerMode::Python,
         "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" => LexerMode::JsTs,
         "jsx" | "tsx" => LexerMode::JsxTsx,
         "go" => LexerMode::Go,
@@ -290,12 +294,12 @@ pub(crate) fn skip_ws_and_block_comments(bytes: &[u8], mut idx: usize, mode: Lex
 }
 
 /// Returns `true` for ASCII whitespace bytes including ECMAScript `<VT>` (`0x0B`).
-pub(super) const fn is_js_ascii_whitespace(b: u8) -> bool {
+pub(crate) const fn is_js_ascii_whitespace(b: u8) -> bool {
     b.is_ascii_whitespace() || b == 0x0B
 }
 
 /// Returns `true` for ECMAScript whitespace characters (Unicode whitespace or BOM `\u{FEFF}`).
-pub(super) fn is_js_ws_char(ch: char) -> bool {
+pub(crate) fn is_js_ws_char(ch: char) -> bool {
     ch.is_whitespace() || ch == '\u{FEFF}'
 }
 
@@ -506,7 +510,7 @@ fn python_fstring_prefix(bytes: &[u8], quote_idx: usize) -> Option<bool> {
     let mut has_r = false;
     while start > min_start {
         let ch = bytes[start - 1];
-        if matches!(ch, b'f' | b'F') {
+        if matches!(ch, b'f' | b'F' | b't' | b'T') {
             has_f = true;
             start -= 1;
         } else if matches!(ch, b'r' | b'R') {
@@ -645,8 +649,41 @@ fn skip_js_literal(bytes: &[u8], idx: usize, b: u8, allow_jsx: bool) -> Option<u
     }
 }
 
+/// Returns `true` if `bytes[i..]` begins an ECMAScript line terminator
+/// (`\n`, `\r`, `\u{2028}`, or `\u{2029}`).
+pub(crate) fn is_js_line_term_at(bytes: &[u8], i: usize) -> bool {
+    let Some(&b) = bytes.get(i) else {
+        return false;
+    };
+    if matches!(b, b'\n' | b'\r') {
+        return true;
+    }
+    b == 0xE2 && bytes.get(i + 1) == Some(&0x80) && matches!(bytes.get(i + 2), Some(0xA8 | 0xA9))
+}
+
+/// Returns `true` if `bytes` contains an ECMAScript line terminator
+/// (`\n`, `\r`, `\u{2028}`, or `\u{2029}`).
+pub(crate) fn bytes_have_js_line_term(bytes: &[u8]) -> bool {
+    (0..bytes.len()).any(|i| is_js_line_term_at(bytes, i))
+}
+
+/// Observes a JS/TS `++` or `--` operator at `i` and returns the next byte index.
+pub(crate) fn try_observe_inc_dec(
+    bytes: &[u8],
+    i: usize,
+    tracker: &mut JsParenTracker,
+) -> Option<usize> {
+    let b = bytes[i];
+    if matches!(b, b'+' | b'-') && bytes.get(i + 1) == Some(&b) {
+        tracker.observe_inc_dec(i + 2);
+        Some(i + 2)
+    } else {
+        None
+    }
+}
+
 /// Skips a JS string or regex literal at `idx`.
-pub(super) fn skip_js_non_template_literal_with_state(
+pub(crate) fn skip_js_non_template_literal_with_state(
     bytes: &[u8],
     idx: usize,
     b: u8,
@@ -1024,7 +1061,13 @@ fn skip_js_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
     let mut in_class = false;
     while i < bytes.len() {
+        if is_js_line_term_at(bytes, i) {
+            return None;
+        }
         if bytes[i] == b'\\' {
+            if is_js_line_term_at(bytes, i + 1) {
+                return None;
+            }
             i += 2;
             continue;
         }
@@ -1284,7 +1327,7 @@ pub(super) fn skip_quoted_escaped(bytes: &[u8], start: usize, quote: u8) -> Opti
     None
 }
 
-pub(super) fn skip_until_byte(bytes: &[u8], mut i: usize, target: u8) -> Option<usize> {
+pub(crate) fn skip_until_byte(bytes: &[u8], mut i: usize, target: u8) -> Option<usize> {
     while i < bytes.len() {
         if bytes[i] == target {
             return Some(i + 1);
@@ -1294,7 +1337,7 @@ pub(super) fn skip_until_byte(bytes: &[u8], mut i: usize, target: u8) -> Option<
     None
 }
 
-fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
     let next = *bytes.get(start + 1)?;
     if next == b'\\' {
         let max_end = bytes.len().min(start + 14);
@@ -1324,7 +1367,7 @@ fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
 
 /// Parses the opening delimiter of a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`).
 /// Returns `(index_after_open_quote, hash_count)` when valid.
-pub(super) fn rust_raw_string_open(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
+pub(crate) fn rust_raw_string_open(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
     if !matches!(bytes.get(idx), Some(b'r' | b'b' | b'c')) {
         return None;
     }
@@ -1349,7 +1392,11 @@ pub(super) fn rust_raw_string_open(bytes: &[u8], idx: usize) -> Option<(usize, u
     (bytes.get(i) == Some(&b'"')).then_some((i + 1, hashes))
 }
 
-fn skip_rust_raw_string_body(bytes: &[u8], content_start: usize, hashes: usize) -> Option<usize> {
+pub(crate) fn skip_rust_raw_string_body(
+    bytes: &[u8],
+    content_start: usize,
+    hashes: usize,
+) -> Option<usize> {
     let mut i = content_start;
     while i < bytes.len() {
         if bytes[i] == b'"' {
@@ -1360,10 +1407,57 @@ fn skip_rust_raw_string_body(bytes: &[u8], content_start: usize, hashes: usize) 
             if matched == hashes {
                 return Some(i + 1 + hashes);
             }
+            i += 1 + matched;
+            continue;
         }
         i += 1;
     }
     None
+}
+
+/// Strips Rust `r#` raw-identifier prefixes outside literals while preserving raw string
+/// openers (`r#"..."#`) and non-boundary occurrences (`ar#foo`).
+pub(crate) fn strip_rust_raw_idents(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next) = try_skip_literal(bytes, i, LexerMode::Rust) {
+            if let Some(slice) = text.get(i..next) {
+                out.push_str(slice);
+            }
+            i = next;
+            continue;
+        }
+        let prev_is_ident =
+            prev_utf8_char(bytes, i).is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let next_is_ident_start = text
+            .get(i + 2..)
+            .and_then(|s| s.chars().next())
+            .is_some_and(|c| c.is_alphabetic() || c == '_');
+        if bytes[i] == b'r'
+            && bytes.get(i + 1) == Some(&b'#')
+            && !prev_is_ident
+            && next_is_ident_start
+        {
+            i += 2;
+            continue;
+        }
+        let width = utf8_char_width(bytes[i]);
+        let end = (i + width).min(bytes.len());
+        if let Some(slice) = text.get(i..end) {
+            out.push_str(slice);
+        }
+        i = end;
+    }
+    out
+}
+
+/// Removes ASCII whitespace, nested Rust block comments, and `r#` raw-identifier prefixes
+/// outside literals. Callers inspecting `cfg` boolean literals (`true`/`false`) MUST use
+/// [`strip_ws_and_block_comments`] directly so `r#true` is not collapsed to `true`.
+pub(crate) fn strip_ws_comments_and_raw_idents(text: &str) -> String {
+    strip_rust_raw_idents(&strip_ws_and_block_comments(text, LexerMode::Rust))
 }
 
 const fn utf8_char_width(first_byte: u8) -> usize {

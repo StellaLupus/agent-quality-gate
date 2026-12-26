@@ -9,7 +9,7 @@ use super::{
     strip_ascii_prefix,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CommentKind {
     Hash,
     SlashSlash,
@@ -111,26 +111,16 @@ fn extract_comment_regions(line: &str, mode: LexerMode) -> Vec<CommentRegion<'_>
         LexerMode::Go,
         LexerMode::CSharp,
     ] {
-        for region in extract_comment_regions_with_mode(line, candidate_mode) {
-            push_unique_region(&mut combined, region);
-        }
+        combined.extend(extract_comment_regions_with_mode(line, candidate_mode));
     }
-    for region in extract_html_comment_regions(line) {
-        push_unique_region(&mut combined, region);
-    }
-    combined.sort_by_key(|r| (r.start, r.end));
+    combined.extend(extract_html_comment_regions(line));
+    sort_and_dedup_regions(&mut combined);
     combined
 }
 
-pub(super) fn push_unique_region<'a>(
-    regions: &mut Vec<CommentRegion<'a>>,
-    region: CommentRegion<'a>,
-) {
-    if !regions.iter().any(|existing| {
-        existing.start == region.start && existing.end == region.end && existing.kind == region.kind
-    }) {
-        regions.push(region);
-    }
+pub(super) fn sort_and_dedup_regions(regions: &mut Vec<CommentRegion<'_>>) {
+    regions.sort_by_key(|r| (r.start, r.end, r.kind));
+    regions.dedup_by(|a, b| a.start == b.start && a.end == b.end && a.kind == b.kind);
 }
 
 fn extract_comment_regions_with_mode(line: &str, mode: LexerMode) -> Vec<CommentRegion<'_>> {
@@ -298,7 +288,11 @@ fn split_slash_slash_segments(body: &str) -> Vec<(usize, &str)> {
         if bytes[i] == b'/' && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
             let seg_start = i + 2;
             let raw_tail = &body[seg_start..];
-            let trimmed_tail = raw_tail.trim_end().trim_end_matches("*/");
+            let trimmed_tail = if bytes[i + 1] == b'*' {
+                raw_tail.split("*/").next().unwrap_or(raw_tail).trim_end()
+            } else {
+                raw_tail.trim_end().trim_end_matches("*/")
+            };
             if starts_with_anchored_slash_directive(trimmed_tail.trim_start()) {
                 out.push((seg_start, trimmed_tail));
             }
@@ -480,7 +474,7 @@ fn scan_html_segment(
     out: &mut Vec<Directive>,
 ) {
     if find_word_span_ci(seg, "prettier-ignore").is_some() {
-        out.push(Directive::Level1Bare(seg.to_owned()));
+        out.push(Directive::Level1Bare("prettier-ignore".to_owned()));
     }
     scan_js_linter_directives(seg, jctx, rules, out);
 }
@@ -496,12 +490,17 @@ fn scan_js_and_go_segment(
             out.push(Directive::Level1Bare(ts_marker.to_owned()));
         }
     }
-    if find_word_span_ci(seg, "prettier-ignore").is_some()
-        || find_phrase_span_ci(seg, &["istanbul", "ignore"]).is_some()
-        || find_phrase_span_ci(seg, &["c8", "ignore"]).is_some()
-        || find_phrase_span_ci(seg, &["v8", "ignore"]).is_some()
-    {
-        out.push(Directive::Level1Bare(seg.to_owned()));
+    if find_word_span_ci(seg, "prettier-ignore").is_some() {
+        out.push(Directive::Level1Bare("prettier-ignore".to_owned()));
+    }
+    if find_phrase_span_ci(seg, &["istanbul", "ignore"]).is_some() {
+        out.push(Directive::Level1Bare("istanbul ignore".to_owned()));
+    }
+    if find_phrase_span_ci(seg, &["c8", "ignore"]).is_some() {
+        out.push(Directive::Level1Bare("c8 ignore".to_owned()));
+    }
+    if find_phrase_span_ci(seg, &["v8", "ignore"]).is_some() {
+        out.push(Directive::Level1Bare("v8 ignore".to_owned()));
     }
 
     if scan_js_linter_directives(seg, jctx, rules, out) {
@@ -723,6 +722,7 @@ fn parse_js_linter_disable(
     let codes: Vec<&str> = before_desc
         .split(',')
         .filter_map(|part| part.split_whitespace().next())
+        .map(clean_rule_token)
         .collect();
     if codes.is_empty() {
         out.push(Directive::Level1Bare(kw.to_owned()));
@@ -778,7 +778,7 @@ fn parse_biome_ignore(
         return;
     }
     let raw_token = trimmed.split_whitespace().next().unwrap_or("");
-    let rule = raw_token.trim_end_matches(':');
+    let rule = clean_rule_token(raw_token).trim_end_matches(':');
     if rule.is_empty()
         || is_global_forbidden(rule, rules)
         || rule.eq_ignore_ascii_case("lint")
@@ -819,7 +819,8 @@ fn parse_nolint(
     let marker_end = seg_len - after_colon.len() + consumed;
 
     let mut scoped = Vec::new();
-    for code in codes {
+    for raw_code in codes {
+        let code = clean_rule_token(raw_code);
         if is_global_forbidden(code, rules) {
             out.push(Directive::Level1Bare(format!("//nolint:{code}")));
         } else if is_security_rule_for_tool("nolint", code, rules) {
@@ -863,6 +864,26 @@ fn parse_code_list(raw: &str) -> (Vec<&str>, usize) {
 fn code_token_len(rest: &str) -> usize {
     rest.find(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-' | '/' | '@' | '.'))
         .unwrap_or(rest.len())
+}
+
+/// Strips trailing inline comment markers (`//`, `/*`, `*/`) and stray trailing slashes from a
+/// parsed rule token while preserving single `/` inside qualified names (`security/detect-...`)
+/// and preserving standalone non-alphanumeric malformed tokens (`//`, `/*`).
+fn clean_rule_token(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut cut = raw.len();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if (bytes[i] == b'/' && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*'))
+            || (bytes[i] == b'*' && bytes[i + 1] == b'/')
+        {
+            cut = i;
+            break;
+        }
+        i += 1;
+    }
+    let cleaned = raw[..cut].trim_end_matches('/');
+    if cleaned.is_empty() { raw } else { cleaned }
 }
 
 fn strip_keyword_ci<'a>(text: &'a str, kw: &str) -> Option<&'a str> {
@@ -1040,7 +1061,7 @@ fn sec_dir(
     marker_end: usize,
 ) -> Directive {
     Directive::Level1Security {
-        marker: marker.to_owned(),
+        marker: marker.to_ascii_lowercase(),
         justification_candidates: jctx.build_candidates(marker_start, marker_end),
     }
 }

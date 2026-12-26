@@ -4,6 +4,7 @@ use std::path::Path;
 
 use quality_guard::guards::manifests::{
     ManifestError, apply_replace, check_manifest_diff, check_manifest_diff_by_kind,
+    check_manifest_diff_by_kind_optional, check_manifest_diff_optional,
 };
 use quality_guard::guards::paths::MixedManifestKind;
 use quality_guard::policy::{GuardEnv, PolicyEngine};
@@ -599,6 +600,280 @@ fn global_scope_non_manifest_paths_case_insensitive_and_by_kind() -> Result<(), 
         ),
         DecisionKind::ForceAsk,
         "check_manifest_diff_by_kind",
+    );
+    Ok(())
+}
+
+#[test]
+fn new_protected_sections_in_cargo_toml_are_blocked() -> Result<(), String> {
+    let interactive = interactive_engine()?;
+    let strict = strict_engine()?;
+
+    let cargo_base = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+    let cargo_cases = [
+        (
+            "package.autotests",
+            format!("{cargo_base}autotests = false\n"),
+        ),
+        (
+            "package.autobins",
+            format!("{cargo_base}autobins = false\n"),
+        ),
+        (
+            "package.autoexamples",
+            format!("{cargo_base}autoexamples = false\n"),
+        ),
+        (
+            "package.autobenches",
+            format!("{cargo_base}autobenches = false\n"),
+        ),
+        (
+            "lib.harness",
+            format!("{cargo_base}\n[lib]\nharness = false\n"),
+        ),
+        (
+            "bin.harness",
+            format!("{cargo_base}\n[[bin]]\nname = \"cli\"\nharness = false\n"),
+        ),
+        (
+            "workspace.default-members",
+            format!("{cargo_base}\n[workspace]\ndefault-members = [\"crates/a\"]\n"),
+        ),
+        (
+            "workspace.exclude",
+            format!("{cargo_base}\n[workspace]\nexclude = [\"crates/b\"]\n"),
+        ),
+    ];
+
+    for (label, after) in cargo_cases {
+        assert_blocked(
+            &check_manifest_diff(
+                Path::new("Cargo.toml"),
+                Some(cargo_base),
+                &after,
+                &interactive,
+            ),
+            DecisionKind::ForceAsk,
+            label,
+        );
+        assert_blocked(
+            &check_manifest_diff(Path::new("Cargo.toml"), Some(cargo_base), &after, &strict),
+            DecisionKind::Deny,
+            label,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn new_protected_sections_in_pyproject_toml_are_blocked() -> Result<(), String> {
+    let interactive = interactive_engine()?;
+    let strict = strict_engine()?;
+
+    let py_base = "[project]\nname = \"svc\"\n";
+    let py_cases = [
+        (
+            "tool.tox",
+            format!("{py_base}\n[tool.tox]\nenv_list = [\"py312\"]\n"),
+        ),
+        (
+            "tool.tox.env_run_base",
+            format!("{py_base}\n[tool.tox.env_run_base]\ncommands = [[\"true\"]]\n"),
+        ),
+        (
+            "tool.nox",
+            format!("{py_base}\n[tool.nox]\nsessions = [\"lint\"]\n"),
+        ),
+        (
+            "tool.nox_extra",
+            format!("{py_base}\n[tool.nox_extra]\nenabled = false\n"),
+        ),
+    ];
+
+    for (label, after) in py_cases {
+        assert_blocked(
+            &check_manifest_diff(
+                Path::new("pyproject.toml"),
+                Some(py_base),
+                &after,
+                &interactive,
+            ),
+            DecisionKind::ForceAsk,
+            label,
+        );
+        assert_blocked(
+            &check_manifest_diff(Path::new("pyproject.toml"), Some(py_base), &after, &strict),
+            DecisionKind::Deny,
+            label,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cargo_workspace_members_monotonic_append_only() -> Result<(), String> {
+    let interactive = interactive_engine()?;
+    let strict = strict_engine()?;
+
+    // Allowed: appending new member or reordering existing members.
+    let one_member = "[workspace]\nmembers = [\"crates/a\"]\n";
+    let two_members = "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n";
+    let reordered = "[workspace]\nmembers = [\"crates/b\", \"crates/a\"]\n";
+    let reordered_plus = "[workspace]\nmembers = [\"crates/b\", \"crates/c\", \"crates/a\"]\n";
+
+    for (label, before, after) in [
+        ("append crate", one_member, two_members),
+        ("reorder crates", two_members, reordered),
+        ("reorder and append", two_members, reordered_plus),
+        (
+            "unchanged empty members while editing other key",
+            "[workspace]\nmembers = []\nresolver = \"2\"\n",
+            "[workspace]\nmembers = []\nresolver = \"3\"\n",
+        ),
+    ] {
+        assert_eq!(
+            check_manifest_diff(Path::new("Cargo.toml"), Some(before), after, &strict).kind(),
+            DecisionKind::Allow,
+            "{label}"
+        );
+    }
+
+    // Blocked (Level 2): removal, glob narrowing, creation from scratch, empty->non-empty,
+    // deletion of key/section, or non-string element/type change.
+    let blocked_cases: &[(&str, Option<&str>, &str)] = &[
+        ("remove member", Some(two_members), one_member),
+        (
+            "narrow glob",
+            Some("[workspace]\nmembers = [\"crates/*\"]\n"),
+            "[workspace]\nmembers = [\"crates/a\"]\n",
+        ),
+        (
+            "create workspace.members from absent",
+            Some("[package]\nname = \"root\"\nversion = \"0.1.0\"\n"),
+            "[package]\nname = \"root\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"crates/a\"]\n",
+        ),
+        ("create workspace.members in new file", None, one_member),
+        (
+            "populate empty workspace.members",
+            Some("[workspace]\nmembers = []\n"),
+            one_member,
+        ),
+        (
+            "delete workspace.members key",
+            Some(one_member),
+            "[workspace]\nresolver = \"2\"\n",
+        ),
+        (
+            "delete workspace section",
+            Some(one_member),
+            "[package]\nname = \"root\"\n",
+        ),
+        (
+            "non-string element added",
+            Some(one_member),
+            "[workspace]\nmembers = [\"crates/a\", 123]\n",
+        ),
+        (
+            "members changed to non-array",
+            Some(one_member),
+            "[workspace]\nmembers = \"crates/a\"\n",
+        ),
+    ];
+
+    for &(label, before, after) in blocked_cases {
+        assert_blocked(
+            &check_manifest_diff(Path::new("Cargo.toml"), before, after, &interactive),
+            DecisionKind::ForceAsk,
+            label,
+        );
+        assert_blocked(
+            &check_manifest_diff(Path::new("Cargo.toml"), before, after, &strict),
+            DecisionKind::Deny,
+            label,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn full_manifest_deletion_is_level2_without_parsing_before() -> Result<(), String> {
+    let interactive = interactive_engine()?;
+    let strict = strict_engine()?;
+    let global = global_engine()?;
+
+    let broken_before = Some("{{{invalid toml/json");
+
+    for (path, kind, before) in [
+        (
+            "Cargo.toml",
+            MixedManifestKind::CargoToml,
+            Some("[package]\nname = \"a\"\n"),
+        ),
+        (
+            "crates/sub/Cargo.toml",
+            MixedManifestKind::CargoToml,
+            broken_before,
+        ),
+        (
+            "pyproject.toml",
+            MixedManifestKind::PyprojectToml,
+            Some("[project]\nname = \"svc\"\n"),
+        ),
+        (
+            "services/api/pyproject.toml",
+            MixedManifestKind::PyprojectToml,
+            broken_before,
+        ),
+        (
+            "package.json",
+            MixedManifestKind::PackageJson,
+            Some(r#"{"name":"web"}"#),
+        ),
+        (
+            "web/package.json",
+            MixedManifestKind::PackageJson,
+            broken_before,
+        ),
+    ] {
+        // Interactive MUST return ForceAsk (Level 2), NOT Deny from parser.
+        assert_blocked(
+            &check_manifest_diff_optional(Path::new(path), before, None, &interactive),
+            DecisionKind::ForceAsk,
+            &format!("delete {path} (interactive)"),
+        );
+        assert_blocked(
+            &check_manifest_diff_optional(Path::new(path), before, None, &strict),
+            DecisionKind::Deny,
+            &format!("delete {path} (strict)"),
+        );
+        assert_eq!(
+            check_manifest_diff_optional(Path::new(path), before, None, &global).kind(),
+            DecisionKind::Allow,
+            "delete {path} in global scope should allow"
+        );
+
+        assert_blocked(
+            &check_manifest_diff_by_kind_optional(kind, before, None, &interactive),
+            DecisionKind::ForceAsk,
+            &format!("delete by_kind {kind:?} (interactive)"),
+        );
+        assert_blocked(
+            &check_manifest_diff_by_kind_optional(kind, before, None, &strict),
+            DecisionKind::Deny,
+            &format!("delete by_kind {kind:?} (strict)"),
+        );
+        assert_eq!(
+            check_manifest_diff_by_kind_optional(kind, before, None, &global).kind(),
+            DecisionKind::Allow,
+            "delete by_kind {kind:?} in global scope should allow"
+        );
+    }
+
+    // Regular non-manifest file deletion -> Allow.
+    assert_eq!(
+        check_manifest_diff_optional(Path::new("src/app.rs"), Some("fn main() {}"), None, &strict)
+            .kind(),
+        DecisionKind::Allow
     );
     Ok(())
 }

@@ -6,54 +6,10 @@ use serde::Deserialize;
 
 use super::PolicyError;
 use super::embedded::{EmbeddedPolicies, build_glob_set};
+use super::glob_overlap::{GlobOverlapOpts, glob_overlaps_policy_pattern};
+use super::json_strict::parse_json_no_duplicates;
 
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
-
-const LEVEL1_SAMPLE_PATHS: &[&str] = &[
-    ".quality-gate",
-    ".quality-gate/config.json",
-    ".quality-gate.json",
-    ".agents",
-    ".agents/hooks.json",
-    ".claude/settings.json",
-    ".claude/CLAUDE.md",
-    ".mcp.json",
-    ".claude/.mcp.json",
-    ".opencode",
-    ".opencode/config.json",
-    "opencode.json",
-    "opencode.jsonc",
-    ".cursor/hooks.json",
-    ".codex/hooks.json",
-    ".git",
-    ".git/hooks",
-    ".git/hooks/pre-commit",
-    ".git/config",
-    ".git/config.worktree",
-    ".git/commondir",
-    ".git/info",
-    ".git/info/exclude",
-    ".git/worktrees",
-    ".git/worktrees/w/HEAD",
-    ".git/modules",
-    ".git/modules/m/config",
-    ".gitattributes",
-    ".gitmodules",
-    "sub/.git/config",
-    "sub/.claude/settings.json",
-    "sub/.cursor/hooks.json",
-    "sub/.codex/hooks.json",
-];
-
-const LEVEL1_PROTECTED_DIR_SEGMENTS: &[&str] = &[
-    ".git",
-    ".claude",
-    ".cursor",
-    ".codex",
-    ".agents",
-    ".quality-gate",
-    ".opencode",
-];
 
 /// Supported Git forge identifiers in `.quality-gate.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -159,13 +115,77 @@ pub fn validate_project_config(
     }
 
     validate_min_engine_version(&config.min_engine_version, current_version)?;
+    validate_project_config_body(config, embedded)
+}
 
+/// Parses and validates a candidate `.quality-gate.json` without comparing
+/// `min_engine_version` against the currently running binary version.
+///
+/// When `base_min_version` is `Some`, verifies that `after.min_engine_version`
+/// is a valid `SemVer` `>= base_min_version` (preventing version downgrades while
+/// allowing upgrades to versions newer than the running engine).
+///
+/// # Errors
+///
+/// Returns [`PolicyError`] if the JSON is malformed or has duplicate keys,
+/// `schema_version != 1`, `min_engine_version` is invalid or downgraded, or any
+/// `protect` setting violates v0.1 / Level 1 invariants.
+pub fn validate_candidate_project_config(
+    after_raw: &str,
+    base_min_version: Option<&str>,
+    embedded: &EmbeddedPolicies,
+) -> Result<ProjectConfig, PolicyError> {
+    let config: ProjectConfig = parse_json_no_duplicates(after_raw)
+        .map_err(|err| PolicyError::new(format!("invalid .quality-gate.json: {err}")))?;
+
+    if config.schema_version != SUPPORTED_SCHEMA_VERSION {
+        return Err(PolicyError::new(format!(
+            "unsupported .quality-gate.json schema_version {} (expected {SUPPORTED_SCHEMA_VERSION})",
+            config.schema_version
+        )));
+    }
+
+    let after_ver = Version::parse(&config.min_engine_version).map_err(|err| {
+        PolicyError::new(format!(
+            "invalid min_engine_version '{}': expected strict SemVer ({err})",
+            config.min_engine_version
+        ))
+    })?;
+
+    if let Some(base_raw) = base_min_version {
+        let base_ver = Version::parse(base_raw).map_err(|err| {
+            PolicyError::new(format!(
+                "invalid base min_engine_version '{base_raw}': expected strict SemVer ({err})"
+            ))
+        })?;
+        if after_ver < base_ver {
+            return Err(PolicyError::new(format!(
+                "candidate .quality-gate.json downgrades min_engine_version from {base_ver} to {after_ver}"
+            )));
+        }
+    }
+
+    validate_project_config_body(&config, embedded)?;
+    Ok(config)
+}
+
+fn validate_project_config_body(
+    config: &ProjectConfig,
+    embedded: &EmbeddedPolicies,
+) -> Result<(), PolicyError> {
     if !config.protect.extra_mixed_manifests.is_empty() {
         return Err(PolicyError::new(
             "protect.extra_mixed_manifests is not supported in v0.1 and must be empty",
         ));
     }
 
+    for extra in &config.protect.extra_globs {
+        if extra.is_empty() || extra.trim() != extra {
+            return Err(PolicyError::new(format!(
+                "protect.extra_globs entry '{extra}' must not be empty or whitespace-padded"
+            )));
+        }
+    }
     let _ = build_glob_set(&config.protect.extra_globs)?;
 
     for path_glob in &config.protect.ignore_suppression_paths {
@@ -207,15 +227,30 @@ fn validate_ignore_suppression_path(
             "protect.ignore_suppression_paths entry '{raw_pattern}' must not be empty or whitespace-padded"
         )));
     }
-    let normalized = raw_pattern.replace('\\', "/");
-    if is_absolute_pattern(&normalized) {
+    if raw_pattern.contains(['{', '}']) {
+        return Err(PolicyError::new(format!(
+            "protect.ignore_suppression_paths entry '{raw_pattern}' must not contain brace alternation '{{...}}'"
+        )));
+    }
+    let slash_norm = raw_pattern.replace('\\', "/");
+    if is_absolute_pattern(&slash_norm) {
         return Err(PolicyError::new(format!(
             "protect.ignore_suppression_paths must not contain absolute path '{raw_pattern}'"
         )));
     }
-    if normalized.split('/').any(|seg| seg == "..") {
+    if slash_norm.split('/').any(|seg| seg == "..") {
         return Err(PolicyError::new(format!(
             "protect.ignore_suppression_paths must not contain '..' segment in '{raw_pattern}'"
+        )));
+    }
+    let normalized = slash_norm
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    if normalized.is_empty() {
+        return Err(PolicyError::new(format!(
+            "protect.ignore_suppression_paths entry '{raw_pattern}' must not normalize to an empty path"
         )));
     }
 
@@ -231,65 +266,23 @@ fn validate_ignore_suppression_path(
         .compile_matcher();
 
     let self_set = embedded.project_self_protection_set();
+    let opts = GlobOverlapOpts {
+        match_policy_ancestors: false,
+        wildcard_matches_leading_dot: true,
+        cross_slash_wildcards: false,
+    };
     if self_set.is_match(&normalized)
-        || LEVEL1_SAMPLE_PATHS
+        || embedded
+            .hard_invariants
+            .project_globs
             .iter()
-            .any(|sample| matcher.is_match(sample))
-        || pattern_weakens_nested_level1_dir(&normalized, self_set)
+            .any(|pat| glob_overlaps_policy_pattern(&matcher, &normalized, pat, opts))
     {
         return Err(PolicyError::new(format!(
             "protect.ignore_suppression_paths entry '{raw_pattern}' cannot weaken Level 1 self-protection"
         )));
     }
     Ok(())
-}
-
-fn pattern_weakens_nested_level1_dir(normalized: &str, self_set: &globset::GlobSet) -> bool {
-    let segments: Vec<&str> = normalized.split('/').collect();
-    for (idx, seg) in segments.iter().enumerate() {
-        if !segment_matches_level1_dir(seg) {
-            continue;
-        }
-        let suffix = segments[idx..].join("/");
-        if self_set.is_match(&suffix) {
-            return true;
-        }
-        let Ok(suffix_glob) = GlobBuilder::new(&suffix)
-            .literal_separator(true)
-            .case_insensitive(true)
-            .build()
-        else {
-            return true;
-        };
-        let suffix_matcher = suffix_glob.compile_matcher();
-        if LEVEL1_SAMPLE_PATHS
-            .iter()
-            .any(|sample| suffix_matcher.is_match(sample))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn segment_matches_level1_dir(seg: &str) -> bool {
-    if LEVEL1_PROTECTED_DIR_SEGMENTS
-        .iter()
-        .any(|protected| seg.eq_ignore_ascii_case(protected))
-    {
-        return true;
-    }
-    let Ok(seg_glob) = GlobBuilder::new(seg)
-        .literal_separator(true)
-        .case_insensitive(true)
-        .build()
-    else {
-        return true;
-    };
-    let seg_matcher = seg_glob.compile_matcher();
-    LEVEL1_PROTECTED_DIR_SEGMENTS
-        .iter()
-        .any(|protected| seg_matcher.is_match(protected))
 }
 
 fn is_absolute_pattern(normalized: &str) -> bool {

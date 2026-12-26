@@ -1,11 +1,12 @@
 //! JS/TS/JSX comment and template-literal scanner (shared between `comments.rs` and `lexer.rs`).
 
-use super::comments::{CommentKind, CommentRegion, push_unique_region};
+use super::comments::{CommentKind, CommentRegion, sort_and_dedup_regions};
 use super::lexer::{
     BangKind, BraceKind, JsLiteralOpts, JsLiteralSkip, JsParenTracker, LexerMode,
-    MAX_TEMPLATE_DEPTH, is_js_ascii_whitespace, is_js_ws_char, is_preceding_js_expr_keyword,
-    skip_js_non_template_literal_with_state, skip_js_ws_and_block_comments, skip_quoted_escaped,
-    skip_until_byte, try_skip_block_comment_for_mode,
+    MAX_TEMPLATE_DEPTH, bytes_have_js_line_term, is_js_ascii_whitespace, is_js_line_term_at,
+    is_js_ws_char, is_preceding_js_expr_keyword, skip_js_non_template_literal_with_state,
+    skip_js_ws_and_block_comments, skip_quoted_escaped, skip_until_byte, try_observe_inc_dec,
+    try_skip_block_comment_for_mode,
 };
 
 const MAX_AMBIGUOUS_SLASH_BRANCHES: usize = 16;
@@ -70,7 +71,7 @@ fn extract_js_comment_regions_with_opts(line: &str, opts: JsLiteralOpts) -> Vec<
     scan_js_comment_regions_from(line, 0, opts, &mut st, &mut branch_budget, &mut regions);
     st.flags.need_plain |= has_open_jsx_text(&st.jsx_stack);
     merge_js_fallback_regions(line, opts, st.flags, &mut regions);
-    regions.sort_by_key(|r| (r.start, r.end));
+    sort_and_dedup_regions(&mut regions);
     regions
 }
 
@@ -290,15 +291,12 @@ fn extract_raw_js_comments_from<'a>(
                 }
             }
             let end = cached_close.unwrap_or(line.len());
-            push_unique_region(
-                regions,
-                CommentRegion {
-                    kind: CommentKind::Block,
-                    raw: &line[i..end],
-                    start: i,
-                    end,
-                },
-            );
+            regions.push(CommentRegion {
+                kind: CommentKind::Block,
+                raw: &line[i..end],
+                start: i,
+                end,
+            });
             i += 2;
         } else {
             i += 1;
@@ -324,29 +322,19 @@ fn merge_js_fallback_regions<'a>(
     flags: JsFallbackFlags,
     regions: &mut Vec<CommentRegion<'a>>,
 ) {
-    let mut merged = false;
     if opts.allow_jsx && flags.need_plain {
         let plain_opts = JsLiteralOpts {
             allow_jsx: false,
             regex_after_brace: opts.regex_after_brace,
         };
-        for region in extract_js_comment_regions_with_opts(line, plain_opts) {
-            push_unique_region(regions, region);
-        }
-        merged = true;
+        regions.extend(extract_js_comment_regions_with_opts(line, plain_opts));
     }
     if opts.regex_after_brace && flags.need_div {
         let div_opts = JsLiteralOpts {
             allow_jsx: opts.allow_jsx,
             regex_after_brace: false,
         };
-        for region in extract_js_comment_regions_with_opts(line, div_opts) {
-            push_unique_region(regions, region);
-        }
-        merged = true;
-    }
-    if merged {
-        regions.sort_by_key(|r| (r.start, r.end));
+        regions.extend(extract_js_comment_regions_with_opts(line, div_opts));
     }
 }
 
@@ -371,15 +359,12 @@ pub(super) fn skip_js_template_literal(bytes: &[u8], start: usize) -> Option<usi
 }
 
 fn push_slash_slash<'a>(regions: &mut Vec<CommentRegion<'a>>, line: &'a str, start: usize) {
-    push_unique_region(
-        regions,
-        CommentRegion {
-            kind: CommentKind::SlashSlash,
-            raw: &line[start..],
-            start,
-            end: line.len(),
-        },
-    );
+    regions.push(CommentRegion {
+        kind: CommentKind::SlashSlash,
+        raw: &line[start..],
+        start,
+        end: line.len(),
+    });
 }
 
 fn push_block_comment<'a>(
@@ -389,15 +374,12 @@ fn push_block_comment<'a>(
 ) -> usize {
     let end = try_skip_block_comment_for_mode(line.as_bytes(), start, LexerMode::JsTs)
         .unwrap_or(line.len());
-    push_unique_region(
-        regions,
-        CommentRegion {
-            kind: CommentKind::Block,
-            raw: &line[start..end],
-            start,
-            end,
-        },
-    );
+    regions.push(CommentRegion {
+        kind: CommentKind::Block,
+        raw: &line[start..end],
+        start,
+        end,
+    });
     end
 }
 
@@ -540,7 +522,7 @@ fn update_jsx_expr_braces(b: u8, jsx_stack: &mut Vec<JsxFrame<'_>>) {
     }
 }
 
-fn is_jsx_open_ident_start(line: &str, i: usize) -> bool {
+pub(crate) fn is_jsx_open_ident_start(line: &str, i: usize) -> bool {
     let Some(&b) = line.as_bytes().get(i) else {
         return false;
     };
@@ -785,7 +767,7 @@ fn next_non_ws_is_lparen(bytes: &[u8], i: usize) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum JsxOpenCtx {
+pub(crate) enum JsxOpenCtx {
     No,
     Yes,
     Ambiguous,
@@ -799,6 +781,36 @@ fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> Js
     if tracker.saw_line_term() {
         return JsxOpenCtx::Ambiguous;
     }
+    classify_jsx_open_after_sig(bytes, idx, j, tracker)
+}
+
+pub(crate) fn is_jsx_open_context_multiline(
+    bytes: &[u8],
+    idx: usize,
+    tracker: &JsParenTracker,
+) -> JsxOpenCtx {
+    let j = tracker.last_sig_end();
+    if j == 0 {
+        return JsxOpenCtx::Yes;
+    }
+    let ctx = classify_jsx_open_after_sig(bytes, idx, j, tracker);
+    if tracker.saw_line_term() {
+        if ctx == JsxOpenCtx::Yes {
+            JsxOpenCtx::Yes
+        } else {
+            JsxOpenCtx::Ambiguous
+        }
+    } else {
+        ctx
+    }
+}
+
+fn classify_jsx_open_after_sig(
+    bytes: &[u8],
+    idx: usize,
+    j: usize,
+    tracker: &JsParenTracker,
+) -> JsxOpenCtx {
     let prev = bytes[j - 1];
     if prev == b'<' && j == idx && (j < 2 || bytes[j - 2] != b'<') {
         return JsxOpenCtx::No;
@@ -903,15 +915,12 @@ fn skip_jsx_trivia<'a>(
             let maybe_end = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs);
             let end = maybe_end.unwrap_or(line.len());
             if let Some(out) = regions.as_deref_mut() {
-                push_unique_region(
-                    out,
-                    CommentRegion {
-                        kind: CommentKind::Block,
-                        raw: &line[i..end],
-                        start: i,
-                        end,
-                    },
-                );
+                out.push(CommentRegion {
+                    kind: CommentKind::Block,
+                    raw: &line[i..end],
+                    start: i,
+                    end,
+                });
             }
             if maybe_end.is_none() {
                 return JsxTrivia::EolComment;
@@ -924,7 +933,7 @@ fn skip_jsx_trivia<'a>(
     JsxTrivia::Continue(i)
 }
 
-fn scan_jsx_close_ident(line: &str, mut i: usize) -> usize {
+pub(crate) fn scan_jsx_close_ident(line: &str, mut i: usize) -> usize {
     let bytes = line.as_bytes();
     while i < bytes.len() {
         let b = bytes[i];
@@ -989,8 +998,52 @@ enum JsxNameToken<'a> {
     Invalid,
 }
 
+pub(crate) fn skip_jsx_trivia_multiline(
+    raw: &str,
+    mut i: usize,
+    mut masks: Option<&mut Vec<(usize, usize)>>,
+) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_js_ascii_whitespace(b) {
+            i += 1;
+            continue;
+        }
+        if b >= 0x80
+            && raw.is_char_boundary(i)
+            && let Some(ch) = raw[i..].chars().next()
+            && is_js_ws_char(ch)
+        {
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && !is_js_line_term_at(bytes, i) {
+                i += 1;
+            }
+            if let Some(out) = masks.as_deref_mut() {
+                out.push((start, i));
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let end = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs)?;
+            if let Some(out) = masks.as_deref_mut() {
+                out.push((i, end));
+            }
+            i = end;
+            continue;
+        }
+        break;
+    }
+    Some(i)
+}
+
 fn next_jsx_name_token(raw: &str, i: usize) -> JsxNameToken<'_> {
-    let JsxTrivia::Continue(start) = skip_jsx_trivia(raw, i, None) else {
+    let Some(start) = skip_jsx_trivia_multiline(raw, i, None) else {
         return JsxNameToken::Invalid;
     };
     let bytes = raw.as_bytes();
@@ -1008,7 +1061,7 @@ fn next_jsx_name_token(raw: &str, i: usize) -> JsxNameToken<'_> {
     JsxNameToken::Token(&raw[start..end], end)
 }
 
-fn jsx_tag_names_match(open_raw: &str, close_raw: &str) -> bool {
+pub(crate) fn jsx_tag_names_match(open_raw: &str, close_raw: &str) -> bool {
     if open_raw == close_raw {
         return true;
     }
@@ -1508,16 +1561,6 @@ fn step_jsx_text_brace<'a>(
     idx + 1
 }
 
-fn try_observe_inc_dec(bytes: &[u8], i: usize, tracker: &mut JsParenTracker) -> Option<usize> {
-    let b = bytes[i];
-    if matches!(b, b'+' | b'-') && bytes.get(i + 1) == Some(&b) {
-        tracker.observe_inc_dec(i + 2);
-        Some(i + 2)
-    } else {
-        None
-    }
-}
-
 fn skip_or_push_block_comment<'a>(
     line: &'a str,
     start: usize,
@@ -1531,7 +1574,7 @@ fn skip_or_push_block_comment<'a>(
 }
 
 fn block_comment_has_line_term(comment: &str) -> bool {
-    comment.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+    bytes_have_js_line_term(comment.as_bytes())
 }
 
 fn has_open_jsx_text(jsx_stack: &[JsxFrame<'_>]) -> bool {
