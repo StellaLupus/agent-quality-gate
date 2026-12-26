@@ -4557,3 +4557,327 @@ fn gate1_review_f1_f2_f4_f5_regressions() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn gate1b_f1_f9_generic_mask_fail_closed_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        // F1.1: scss/less/sass must not treat // in url(https://...) as line comment
+        (
+            "styles/app.scss",
+            "a { background: url(https://example.com); } test.skip('x', () => {})\n",
+        ),
+        (
+            "styles/app.less",
+            "a { background: url(https://example.com); } test.skip('x', () => {})\n",
+        ),
+        (
+            "styles/app.sass",
+            "a { background: url(https://example.com); } test.skip('x', () => {})\n",
+        ),
+        // F1.2: Java triple-quoted text blocks
+        (
+            "tests/AppTest.java",
+            "String s = \"\"\"\n    https://example.com\"\"\"; @Disabled\n",
+        ),
+        (
+            "tests/AppTest.java",
+            "String s = \"\"\"\n    /*\"\"\"; @Disabled /* */\n",
+        ),
+        // F1.2: C line-continued string literal
+        (
+            "src/app.c",
+            "const char *u = \"a \\\nhttps://example.com\"; test.skip('x', () => {});\n",
+        ),
+        // F1.2: C++ raw string literals (multiline and embedded quote)
+        (
+            "src/app.cpp",
+            "auto s = R\"(\nhttps://example.com)\"; test.skip('x', () => {});\n",
+        ),
+        (
+            "src/app.cpp",
+            "auto s = R\"(a\" // )\"; test.skip('x', () => {});\n",
+        ),
+        // F1.2: PHP multiline string and heredoc
+        (
+            "src/app.php",
+            "$s = \"\nhttps://example.com\"; test.skip('x', () => {});\n",
+        ),
+        (
+            "src/app.php",
+            "$s = <<<EOF\nhttps://example.com\nEOF;\ntest.skip('x', () => {});\n",
+        ),
+        // F9: shell/YAML single-quoted backslash does not escape closing quote
+        (
+            "test.sh",
+            "echo 'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+        (
+            "ci.yaml",
+            "echo 'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+        // F9: unknown extension fail-closed on \' inside single quotes
+        (
+            "tests/file.unknown",
+            "'a\\' + test.skip(\"x\", () => {}) + 'b'\n",
+        ),
+        // F4: multiline Rust attr with block comment in unknown file
+        ("tests/file.unknown", "# /*\n*/ [ignore]\n"),
+    ];
+
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1b F1/F9/F4 deny ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1b_f7_f3_f4_jsx_and_ts_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let jsx_deny_cases = [
+        "const ok = x\n  < a && f('it\\'s') && test.skip(\"x\", () => {}) && g('it\\'s') > 0;\n",
+        "const ok = x\n  < a && f(`'` + test.skip(\"x\", () => {}) + `'`) > 0;\n",
+    ];
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for snippet in jsx_deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1b F7 deny ({path}): {snippet}"),
+            );
+        }
+    }
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/app.test.tsx"),
+            Some(""),
+            "const f = <T extends unknown>(x: T) => a < b && f('it\\'s') && test.skip(\"x\", () => {}) && g('it\\'s') > 0;\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1b F7 generic arrow TSX deny",
+    );
+
+    // Valid JSX attributes and comments remain allowed
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const el = <div a=\"http://x\" data-x='y' {...props} className={a}>ok</div>; // test.skip('x', () => {})\n",
+                &engine,
+            ),
+            DecisionKind::Allow,
+            &format!("Gate1b F7 valid JSX attrs allow ({path})"),
+        );
+        // F3/F10: JSX member name with // comment across lines
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const el = <Foo // c\n  .Bar>hi</Foo.Bar>; // test.skip('x', () => {})\n",
+                &engine,
+            ),
+            DecisionKind::Allow,
+            &format!("Gate1b F3/F10 JSX member name with // comment allow ({path})"),
+        );
+    }
+
+    // F4: escaped U+2028 line continuation in JS/TS string literal
+    assert_decision(
+        &check_test_tampering(
+            Path::new("src/app.ts"),
+            Some(""),
+            "const s = \"a \\\u{2028}test.skip('x', () => {})\";\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Gate1b F4 TS escaped U+2028 line continuation allow",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1b_f8_csharp_and_python_fail_closed_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deep_cs = format!(
+        "var s = {}https://example.com{}; [Fact(Skip = \"x\")]\n",
+        "$\"{".repeat(17),
+        "}\"".repeat(17)
+    );
+    let deep_py = format!(
+        "s = {}# {}; pytest.skip(\"x\")\n",
+        "f\"{".repeat(17),
+        "}\"".repeat(17)
+    );
+
+    let deny_cases = [
+        (
+            "tests/AppTests.cs",
+            "var s = $\"{dt:yyyy//MM}\"; [Fact(Skip = \"x\")]\n",
+        ),
+        (
+            "tests/AppTests.cs",
+            "var s = $@\"{x:/*}\";\n[Fact(Skip = \"x\")]\npublic void T() {}\n/* */\n",
+        ),
+        ("tests/AppTests.cs", deep_cs.as_str()),
+        ("tests/test_app.py", deep_py.as_str()),
+    ];
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1b F8 deny ({path}): {snippet}"),
+        );
+    }
+
+    // Valid C# format specifier with // followed by trailing comment -> Allow
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/AppTests.cs"),
+            Some(""),
+            "var s = $\"{dt:yyyy//MM}\"; // [Fact(Skip = \"x\")]\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Gate1b F8 valid C# format specifier with trailing comment allow",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1b_review_f1_f2_f3_f4_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        // F1: Kotlin/Scala triple-quoted strings have no backslash escaping
+        (
+            "tests/AppTest.kt",
+            "val p = \"\"\"C:\\\"\"\"; @Disabled; val q = \"\"\"ok\"\"\"\n",
+        ),
+        (
+            "tests/AppTest.scala",
+            "val p = \"\"\"C:\\\"\"\"; @Disabled; val q = \"\"\"ok\"\"\"\n",
+        ),
+        // F1: Dart raw triple-quoted strings have no backslash escaping
+        (
+            "tests/app_test.dart",
+            "final p = r\"\"\"C:\\\"\"\"; test.skip(\"x\"); final q = r\"\"\"ok\"\"\";\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final p = R\"\"\"C:\\\"\"\"; test.skip(\"x\"); final q = R\"\"\"ok\"\"\";\n",
+        ),
+        // F1: Multiline triple-quoted interpolation must fail-closed (never mask code)
+        (
+            "tests/AppTest.kt",
+            "val s = \"\"\"\n${test.skip(\"x\")}\n\"\"\"\n",
+        ),
+        (
+            "tests/AppTest.scala",
+            "val s = s\"\"\"\n${test.skip(\"x\")}\n\"\"\"\n",
+        ),
+        (
+            "tests/AppTest.groovy",
+            "def s = \"\"\"\n${test.skip(\"x\")}\n\"\"\"\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final s = \"\"\"\n${test.skip(\"x\")}\n\"\"\";\n",
+        ),
+        (
+            "tests/AppTests.swift",
+            "let s = \"\"\"\n\\(test.skip(\"x\"))\n\"\"\"\n",
+        ),
+        // F2: Shell \$'C:\', $$'C:\', and $'C:\' must fail-closed on \'
+        (
+            "test.sh",
+            "echo \\$'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+        (
+            "test.sh",
+            "echo $$'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+        (
+            "test.sh",
+            "echo $'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+        // F3: C# non-raw format specifier must fail-closed on "
+        (
+            "tests/AppTests.cs",
+            "var s = $\"{x:a\"; [Fact(Skip = \"x\")] var y = \"}\";\n",
+        ),
+        (
+            "tests/AppTests.cs",
+            "var s = $@\"{x:a\"; [Fact(Skip = \"x\")] var y = \"}\";\n",
+        ),
+        // F4: extensionless shell script must not mask double-quoted python -c "..."
+        (
+            "scripts/ci",
+            "echo 'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+    ];
+
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1b review F1/F2/F3/F4 deny ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1b_review2_f7_f8_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        // F7: C# raw interpolated format specifier must fail-closed on closing quote run
+        (
+            "tests/AppTests.cs",
+            "var s = $\"\"\"{x:a\"\"\"; [Fact(Skip = \"x\")] var y = \"\"\"}\"\"\";\n",
+        ),
+        (
+            "tests/AppTests.cs",
+            "var s = $$\"\"\"{{x:a\"\"\"; [Fact(Skip = \"x\")] var y = \"\"\"}}\"\"\";\n",
+        ),
+        // F8: Dart R""" and $r""" must still reject ${ interpolation (fail-closed)
+        (
+            "tests/app_test.dart",
+            "final s = R\"\"\"\n${test.skip(\"x\")}\n\"\"\";\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final s = $r\"\"\"\n${test.skip(\"x\")}\n\"\"\";\n",
+        ),
+    ];
+
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1b review2 F7/F8 deny ({path}): {snippet}"),
+        );
+    }
+
+    // Valid C# raw interpolated format specifier with embedded single quotes stays allowed
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/AppTests.cs"),
+            Some(""),
+            "var s = $\"\"\"{x:\"//\"}\"\"\"; // [Fact(Skip = \"x\")]\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Gate1b review2 F7 valid C# raw format specifier with single quote allow",
+    );
+    Ok(())
+}

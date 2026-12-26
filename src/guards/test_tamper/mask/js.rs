@@ -2,11 +2,11 @@
 
 use crate::guards::suppressions::lexer::{
     JsLiteralOpts, JsLiteralSkip, JsParenTracker, JsxOpenCtx, LexerMode, MAX_TEMPLATE_DEPTH,
-    bytes_have_js_line_term, is_js_ascii_whitespace, is_js_line_term_at, is_js_ws_char,
-    is_jsx_open_context, is_jsx_open_ident_start, jsx_tag_names_match, scan_jsx_close_ident,
-    skip_js_non_template_literal_with_state, skip_until_byte, try_observe_inc_dec,
-    try_skip_block_comment_for_mode,
+    bytes_have_js_line_term, is_js_line_term_at, is_jsx_open_context, is_jsx_open_ident_start,
+    jsx_tag_names_match, scan_jsx_close_ident, skip_js_non_template_literal_with_state,
+    skip_until_byte, try_observe_inc_dec, try_skip_block_comment_for_mode,
 };
+use crate::guards::suppressions::skip_jsx_trivia_multiline;
 
 use super::{
     SingleLineQuoteMode, apply_masks, find_single_line_escaped_quote_end, line_number_at,
@@ -403,43 +403,6 @@ fn update_jsx_expr_braces(b: u8, jsx_stack: &mut Vec<JsxFrame<'_>>) {
     }
 }
 
-fn skip_jsx_trivia_mask(
-    text: &str,
-    mut i: usize,
-    masks: &mut Vec<(usize, usize)>,
-) -> Option<usize> {
-    let bytes = text.as_bytes();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if is_js_ascii_whitespace(b) {
-            i += 1;
-            continue;
-        }
-        if b >= 0x80
-            && text.is_char_boundary(i)
-            && let Some(ch) = text[i..].chars().next()
-            && is_js_ws_char(ch)
-        {
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            let end = js_line_end(bytes, i);
-            masks.push((i, end));
-            i = end;
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let end = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs)?;
-            masks.push((i, end));
-            i = end;
-            continue;
-        }
-        break;
-    }
-    Some(i)
-}
-
 fn scan_jsx_member_name_mask<'a>(
     text: &'a str,
     start: usize,
@@ -452,11 +415,11 @@ fn scan_jsx_member_name_mask<'a>(
     }
     let mut name_end = i;
     loop {
-        let after_ws = skip_jsx_trivia_mask(text, i, masks)?;
+        let after_ws = skip_jsx_trivia_multiline(text, i, Some(masks))?;
         if bytes.get(after_ws) != Some(&b'.') {
             return Some((&text[start..name_end], after_ws));
         }
-        let seg_start = skip_jsx_trivia_mask(text, after_ws + 1, masks)?;
+        let seg_start = skip_jsx_trivia_multiline(text, after_ws + 1, Some(masks))?;
         let seg_end = scan_jsx_close_ident(text, seg_start);
         if seg_end == seg_start {
             return None;
@@ -475,7 +438,7 @@ fn try_skip_jsx_close_tag_mask<'a>(
     if bytes.get(idx) != Some(&b'<') || bytes.get(idx + 1) != Some(&b'/') {
         return None;
     }
-    let i = skip_jsx_trivia_mask(text, idx + 2, masks)?;
+    let i = skip_jsx_trivia_multiline(text, idx + 2, Some(masks))?;
     if bytes.get(i) == Some(&b'>') {
         return Some(("", i + 1));
     }
@@ -498,7 +461,7 @@ fn try_scan_jsx_open_tag_mask<'a>(
         return JsxTagScan::NotTag;
     }
     let mut local_masks = Vec::new();
-    let Some(name_start) = skip_jsx_trivia_mask(text, idx + 1, &mut local_masks) else {
+    let Some(name_start) = skip_jsx_trivia_multiline(text, idx + 1, Some(&mut local_masks)) else {
         return JsxTagScan::NotTag;
     };
     if bytes.get(name_start) == Some(&b'>') {
@@ -545,22 +508,14 @@ fn scan_jsx_open_tag_body_mask(
     masks: &mut Vec<(usize, usize)>,
 ) -> JsxBodyScan {
     let bytes = text.as_bytes();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            let end = js_line_end(bytes, i);
-            masks.push((i, end));
-            i = end;
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let Some(end) = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs) else {
-                return JsxBodyScan::NotTag;
-            };
-            masks.push((i, end));
-            i = end;
-            continue;
-        }
+    loop {
+        let Some(next) = skip_jsx_trivia_multiline(text, i, Some(masks)) else {
+            return JsxBodyScan::NotTag;
+        };
+        i = next;
+        let Some(&b) = bytes.get(i) else {
+            return JsxBodyScan::NotTag;
+        };
         if b == b'>' {
             return JsxBodyScan::Matched(i + 1, true);
         }
@@ -568,37 +523,75 @@ fn scan_jsx_open_tag_body_mask(
             return JsxBodyScan::Matched(i + 2, false);
         }
         if b == b'{' {
-            if depth >= MAX_TEMPLATE_DEPTH {
-                return JsxBodyScan::DepthExceeded;
+            match scan_jsx_attr_brace_mask(text, i + 1, depth, opts, masks) {
+                JsxBodyScan::Matched(after_brace, _) => {
+                    i = after_brace;
+                    continue;
+                }
+                other => return other,
             }
-            let Some(close_idx) = scan_js_brace_expr_mask(text, i + 1, opts, depth + 1, masks)
-            else {
-                return JsxBodyScan::DepthExceeded;
-            };
-            i = close_idx + 1;
-            continue;
         }
-        if b == b'"' || b == b'\'' {
-            let Some(next) = skip_until_byte(bytes, i + 1, b) else {
-                return JsxBodyScan::NotTag;
-            };
-            masks.push((i, next));
-            i = next;
-            continue;
-        }
-        if matches!(b, b';' | b'<' | b',') {
+        if !is_jsx_open_ident_start(text, i) {
             return JsxBodyScan::NotTag;
         }
-        if b >= 0x80
-            && text.is_char_boundary(i)
-            && let Some(ch) = text[i..].chars().next()
-        {
-            i += ch.len_utf8();
+        let attr_end = scan_jsx_close_ident(text, i);
+        if attr_end == i {
+            return JsxBodyScan::NotTag;
+        }
+        let Some(after_name) = skip_jsx_trivia_multiline(text, attr_end, Some(masks)) else {
+            return JsxBodyScan::NotTag;
+        };
+        if bytes.get(after_name) != Some(&b'=') {
+            i = after_name;
             continue;
         }
-        i += 1;
+        match scan_jsx_attr_value_mask(text, after_name + 1, depth, opts, masks) {
+            JsxBodyScan::Matched(after_val, _) => i = after_val,
+            other => return other,
+        }
     }
-    JsxBodyScan::NotTag
+}
+
+fn scan_jsx_attr_brace_mask(
+    text: &str,
+    start: usize,
+    depth: usize,
+    opts: JsLiteralOpts,
+    masks: &mut Vec<(usize, usize)>,
+) -> JsxBodyScan {
+    if depth >= MAX_TEMPLATE_DEPTH {
+        return JsxBodyScan::DepthExceeded;
+    }
+    let Some(close_idx) = scan_js_brace_expr_mask(text, start, opts, depth + 1, masks) else {
+        return JsxBodyScan::DepthExceeded;
+    };
+    JsxBodyScan::Matched(close_idx + 1, false)
+}
+
+fn scan_jsx_attr_value_mask(
+    text: &str,
+    start: usize,
+    depth: usize,
+    opts: JsLiteralOpts,
+    masks: &mut Vec<(usize, usize)>,
+) -> JsxBodyScan {
+    let bytes = text.as_bytes();
+    let Some(val_start) = skip_jsx_trivia_multiline(text, start, Some(masks)) else {
+        return JsxBodyScan::NotTag;
+    };
+    match bytes.get(val_start) {
+        Some(&q @ (b'"' | b'\'')) => {
+            let Some(next) = skip_until_byte(bytes, val_start + 1, q) else {
+                return JsxBodyScan::NotTag;
+            };
+            masks.push((val_start, next));
+            JsxBodyScan::Matched(next, false)
+        }
+        Some(&b'{') => scan_jsx_attr_brace_mask(text, val_start + 1, depth, opts, masks),
+        // Intentionally fail-closed on unbraced nested JSX elements (`<...>`):
+        // returning `NotTag` avoids committing partial attribute masks without full element matching.
+        _ => JsxBodyScan::NotTag,
+    }
 }
 
 fn skip_tsx_type_args_mask(

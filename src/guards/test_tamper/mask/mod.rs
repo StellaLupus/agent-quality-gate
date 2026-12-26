@@ -39,10 +39,7 @@ pub(super) fn mask_literals_and_comments(text: &str, path: &Path, mode: LexerMod
     let mut out = bytes.to_vec();
     let unclosed_from_line = match mode {
         LexerMode::Rust => rust::mask_rust(bytes, &mut out),
-        LexerMode::Python => {
-            python::mask_python(bytes, &mut out);
-            None
-        }
+        LexerMode::Python => python::mask_python(bytes, &mut out),
         LexerMode::JsTs => js::mask_js(text, false, &mut out),
         LexerMode::JsxTsx => js::mask_js(text, true, &mut out),
         LexerMode::Go => rust::mask_go(bytes, &mut out),

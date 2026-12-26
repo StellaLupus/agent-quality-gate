@@ -3,8 +3,8 @@
 use super::comments::{CommentKind, CommentRegion, push_unique_region};
 use super::lexer::{
     BangKind, BraceKind, JsLiteralOpts, JsLiteralSkip, JsParenTracker, LexerMode,
-    MAX_TEMPLATE_DEPTH, bytes_have_js_line_term, is_js_ascii_whitespace, is_js_ws_char,
-    is_preceding_js_expr_keyword, skip_js_non_template_literal_with_state,
+    MAX_TEMPLATE_DEPTH, bytes_have_js_line_term, is_js_ascii_whitespace, is_js_line_term_at,
+    is_js_ws_char, is_preceding_js_expr_keyword, skip_js_non_template_literal_with_state,
     skip_js_ws_and_block_comments, skip_quoted_escaped, skip_until_byte, try_observe_inc_dec,
     try_skip_block_comment_for_mode,
 };
@@ -994,8 +994,52 @@ enum JsxNameToken<'a> {
     Invalid,
 }
 
+pub(crate) fn skip_jsx_trivia_multiline(
+    raw: &str,
+    mut i: usize,
+    mut masks: Option<&mut Vec<(usize, usize)>>,
+) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_js_ascii_whitespace(b) {
+            i += 1;
+            continue;
+        }
+        if b >= 0x80
+            && raw.is_char_boundary(i)
+            && let Some(ch) = raw[i..].chars().next()
+            && is_js_ws_char(ch)
+        {
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && !is_js_line_term_at(bytes, i) {
+                i += 1;
+            }
+            if let Some(out) = masks.as_deref_mut() {
+                out.push((start, i));
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let end = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs)?;
+            if let Some(out) = masks.as_deref_mut() {
+                out.push((i, end));
+            }
+            i = end;
+            continue;
+        }
+        break;
+    }
+    Some(i)
+}
+
 fn next_jsx_name_token(raw: &str, i: usize) -> JsxNameToken<'_> {
-    let JsxTrivia::Continue(start) = skip_jsx_trivia(raw, i, None) else {
+    let Some(start) = skip_jsx_trivia_multiline(raw, i, None) else {
         return JsxNameToken::Invalid;
     };
     let bytes = raw.as_bytes();

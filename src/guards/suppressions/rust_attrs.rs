@@ -10,7 +10,7 @@ use super::lexer::{
 use super::{Directive, is_forbidden_exact_for_tool, is_global_forbidden, strip_ascii_prefix};
 
 const MAX_CFG_ATTR_DEPTH: usize = 16;
-const MAX_MULTILINE_RUST_ATTR_LINES: usize = 32;
+pub(crate) const MAX_MULTILINE_RUST_ATTR_LINES: usize = 32;
 
 /// A reconstructed multi-line Rust attribute (`#[...]` / `#![...]`) with truncation metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -520,7 +520,7 @@ fn push_utf8_char(line: &str, bytes: &[u8], i: usize, out: &mut String) -> usize
     i + ch.len_utf8()
 }
 
-fn advance_nested_block_comment(bytes: &[u8], i: usize, depth: &mut usize) -> usize {
+pub(crate) fn advance_nested_block_comment(bytes: &[u8], i: usize, depth: &mut usize) -> usize {
     if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
         *depth += 1;
         i + 2

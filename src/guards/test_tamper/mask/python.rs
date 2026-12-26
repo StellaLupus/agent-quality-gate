@@ -3,10 +3,11 @@
 use crate::guards::suppressions::lexer::MAX_TEMPLATE_DEPTH;
 
 use super::{
-    SingleLineQuoteMode, apply_masks, find_single_line_escaped_quote_end, line_end, mask_range,
+    SingleLineQuoteMode, apply_masks, find_single_line_escaped_quote_end, line_end, line_number_at,
+    mask_range,
 };
 
-pub(super) fn mask_python(bytes: &[u8], out: &mut [u8]) {
+pub(super) fn mask_python(bytes: &[u8], out: &mut [u8]) -> Option<u32> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'#' {
@@ -17,17 +18,16 @@ pub(super) fn mask_python(bytes: &[u8], out: &mut [u8]) {
         }
         if matches!(bytes[i], b'"' | b'\'') {
             let mut masks = Vec::new();
-            if let Some(end) = scan_python_string_at(bytes, i, 0, &mut masks) {
-                apply_masks(out, &masks);
-                i = end;
-                continue;
-            }
-            let triple = bytes.get(i + 1) == Some(&bytes[i]) && bytes.get(i + 2) == Some(&bytes[i]);
-            i += if triple { 3 } else { 1 };
+            let Some(end) = scan_python_string_at(bytes, i, 0, &mut masks) else {
+                return Some(line_number_at(bytes, i));
+            };
+            apply_masks(out, &masks);
+            i = end;
             continue;
         }
         i += 1;
     }
+    None
 }
 
 fn python_string_prefix(bytes: &[u8], quote_idx: usize) -> (bool, bool) {

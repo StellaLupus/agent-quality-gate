@@ -34,10 +34,7 @@ pub(super) fn mask_csharp(bytes: &[u8], out: &mut [u8]) -> Option<u32> {
                 i = end;
                 continue;
             }
-            CSharpScan::Unclosed(skip_to) => {
-                i = skip_to;
-                continue;
-            }
+            CSharpScan::Unclosed => return Some(line_number_at(bytes, i)),
             CSharpScan::NotString => {}
         }
         i += 1;
@@ -48,7 +45,7 @@ pub(super) fn mask_csharp(bytes: &[u8], out: &mut [u8]) -> Option<u32> {
 enum CSharpScan {
     NotString,
     Closed(usize),
-    Unclosed(usize),
+    Unclosed,
 }
 
 fn scan_csharp_string_at(
@@ -60,19 +57,19 @@ fn scan_csharp_string_at(
     if let Some((after_open, dollars, quotes)) = csharp_raw_open(bytes, idx) {
         return match scan_csharp_raw_body(bytes, idx, after_open, dollars, quotes, depth, masks) {
             Some(end) => CSharpScan::Closed(end),
-            None => CSharpScan::Unclosed(after_open),
+            None => CSharpScan::Unclosed,
         };
     }
     if let Some((quote_idx, interp)) = csharp_verbatim_open(bytes, idx) {
         return match scan_csharp_verbatim_body(bytes, idx, quote_idx, interp, depth, masks) {
             Some(end) => CSharpScan::Closed(end),
-            None => CSharpScan::Unclosed(quote_idx + 1),
+            None => CSharpScan::Unclosed,
         };
     }
     if bytes[idx..].starts_with(b"$\"") {
         return match scan_csharp_interp_single(bytes, idx, depth, masks) {
             Some(end) => CSharpScan::Closed(end),
-            None => CSharpScan::Unclosed(idx + 2),
+            None => CSharpScan::Unclosed,
         };
     }
     if bytes[idx] == b'"' {
@@ -86,7 +83,7 @@ fn scan_csharp_string_at(
                 masks.push((idx, end));
                 CSharpScan::Closed(end)
             }
-            None => CSharpScan::Unclosed(idx + 1),
+            None => CSharpScan::Unclosed,
         };
     }
     if bytes[idx] == b'\''
@@ -159,8 +156,14 @@ fn scan_csharp_raw_body(
             }
             if run_len >= dollars {
                 masks.push((seg_start, i));
-                let (close_start, after_close) =
-                    scan_csharp_expr_mask(bytes, i, dollars, depth + 1, masks)?;
+                let (close_start, after_close) = scan_csharp_expr_mask(
+                    bytes,
+                    i,
+                    dollars,
+                    CSharpInterpKind::Raw(quotes),
+                    depth + 1,
+                    masks,
+                )?;
                 seg_start = close_start;
                 i = after_close;
             }
@@ -199,8 +202,14 @@ fn scan_csharp_verbatim_body(
                 continue;
             }
             masks.push((seg_start, i + 1));
-            let (close_start, after_close) =
-                scan_csharp_expr_mask(bytes, i + 1, 1, depth + 1, masks)?;
+            let (close_start, after_close) = scan_csharp_expr_mask(
+                bytes,
+                i + 1,
+                1,
+                CSharpInterpKind::Verbatim,
+                depth + 1,
+                masks,
+            )?;
             seg_start = close_start;
             i = after_close;
             continue;
@@ -249,8 +258,14 @@ fn scan_csharp_interp_single(
                 continue;
             }
             masks.push((seg_start, i + 1));
-            let (close_start, after_close) =
-                scan_csharp_expr_mask(bytes, i + 1, 1, depth + 1, masks)?;
+            let (close_start, after_close) = scan_csharp_expr_mask(
+                bytes,
+                i + 1,
+                1,
+                CSharpInterpKind::SingleLine,
+                depth + 1,
+                masks,
+            )?;
             seg_start = close_start;
             i = after_close;
             continue;
@@ -264,10 +279,31 @@ fn scan_csharp_interp_single(
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CSharpInterpKind {
+    Raw(usize),
+    Verbatim,
+    SingleLine,
+}
+
+impl CSharpInterpKind {
+    const fn allow_newline(self) -> bool {
+        !matches!(self, Self::SingleLine)
+    }
+
+    const fn closing_quote_run(self) -> usize {
+        match self {
+            Self::Raw(quotes) => quotes,
+            Self::Verbatim | Self::SingleLine => 1,
+        }
+    }
+}
+
 fn scan_csharp_expr_mask(
     bytes: &[u8],
     start: usize,
     close_braces: usize,
+    kind: CSharpInterpKind,
     depth: usize,
     masks: &mut Vec<(usize, usize)>,
 ) -> Option<(usize, usize)> {
@@ -275,6 +311,8 @@ fn scan_csharp_expr_mask(
         return None;
     }
     let mut inner_brace_depth: usize = 0;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
     let mut i = start;
     while i < bytes.len() {
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
@@ -294,24 +332,62 @@ fn scan_csharp_expr_mask(
                 i = end;
                 continue;
             }
-            CSharpScan::Unclosed(_) => return None,
+            CSharpScan::Unclosed => return None,
             CSharpScan::NotString => {}
         }
-        if bytes[i] == b'{' {
-            inner_brace_depth += 1;
-            i += 1;
-        } else if bytes[i] == b'}' {
-            if inner_brace_depth > 0 {
-                inner_brace_depth -= 1;
-                i += 1;
-            } else if (0..close_braces).all(|off| bytes.get(i + off) == Some(&b'}')) {
+        if bytes[i] == b':' {
+            if bytes.get(i + 1) == Some(&b':') {
+                i += 2;
+                continue;
+            }
+            if inner_brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                return scan_csharp_format_spec(bytes, i, close_braces, kind, masks);
+            }
+        }
+        match bytes[i] {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => inner_brace_depth += 1,
+            b'}' if inner_brace_depth > 0 => inner_brace_depth -= 1,
+            b'}' if (0..close_braces).all(|off| bytes.get(i + off) == Some(&b'}')) => {
                 return Some((i, i + close_braces));
-            } else {
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_csharp_format_spec(
+    bytes: &[u8],
+    colon_idx: usize,
+    close_braces: usize,
+    kind: CSharpInterpKind,
+    masks: &mut Vec<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    let mut i = colon_idx + 1;
+    while i < bytes.len() {
+        if !kind.allow_newline() && matches!(bytes[i], b'\n' | b'\r') {
+            return None;
+        }
+        if bytes[i] == b'"' {
+            let run_start = i;
+            while bytes.get(i) == Some(&b'"') {
                 i += 1;
             }
-        } else {
-            i += 1;
+            if i - run_start >= kind.closing_quote_run() {
+                return None;
+            }
+            continue;
         }
+        if bytes[i] == b'}' && (0..close_braces).all(|off| bytes.get(i + off) == Some(&b'}')) {
+            masks.push((colon_idx, i));
+            return Some((i, i + close_braces));
+        }
+        i += 1;
     }
     None
 }

@@ -16,11 +16,15 @@ use crate::guards::paths::{PathContext, resolve_path};
 use crate::policy::{PolicyEngine, SuppressionRules, build_glob_set};
 use crate::{Decision, DecisionKind};
 
+pub(crate) use js_scan::skip_jsx_trivia_multiline;
 pub use ratchet::{
     ScopedSuppressionFinding, SuppressionFinding, SuppressionRatchetReport,
     scan_suppression_ratchet,
 };
-pub(crate) use rust_attrs::{collect_multiline_rust_attrs_with_lines, rust_attr_head_name};
+pub(crate) use rust_attrs::{
+    MAX_MULTILINE_RUST_ATTR_LINES, advance_nested_block_comment,
+    collect_multiline_rust_attrs_with_lines, rust_attr_head_name,
+};
 
 /// A single classified suppression directive found on an added line.
 #[derive(Debug, Clone, PartialEq, Eq)]
