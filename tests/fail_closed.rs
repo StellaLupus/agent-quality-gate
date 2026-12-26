@@ -448,3 +448,107 @@ fn non_utf8_argv_fails_closed_in_client_protocol() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn check_diff_and_check_commit_msg_suppress_client_hint_and_enforce_strict_cli() -> TestResult {
+    // 2A: --client agy on check-diff / check-commit-msg must NEVER exit 0 (always stderr + exit 2).
+    let client_hint_suppressed: [&[&str]; 6] = [
+        &["check-diff", "--client", "agy"],
+        &["check-diff", "--client=agy"],
+        &["check-diff", "--client", "agy", "--help"],
+        &["check-commit-msg", "--client", "agy", "msg.txt"],
+        &["check-commit-msg", "--client=agy", "msg.txt"],
+        &["check-commit-msg", "--client", "agy", "--help"],
+    ];
+    for args in client_hint_suppressed {
+        let output = run_bin(args, b"")?;
+        assert_stderr_deny(&output, 2, &format!("{args:?}"))?;
+    }
+
+    // Conflicting flags, invalid format, and `--` separator must exit 2 with stderr.
+    let invalid_diff_cases: [&[&str]; 5] = [
+        &["check-diff", "--staged", "--base", "main"],
+        &["check-diff", "--format", "xml"],
+        &["check-diff", "--"],
+        &["check-commit-msg"],
+        &["check-commit-msg", "--", "msg.txt"],
+    ];
+    for args in invalid_diff_cases {
+        let output = run_bin(args, b"")?;
+        assert_stderr_deny(&output, 2, &format!("{args:?}"))?;
+    }
+
+    // Exact 2-arg --help / -h on check-diff and check-commit-msg must exit 0 with stdout usage.
+    let valid_help_cases: [&[&str]; 4] = [
+        &["check-diff", "--help"],
+        &["check-diff", "-h"],
+        &["check-commit-msg", "--help"],
+        &["check-commit-msg", "-h"],
+    ];
+    for args in valid_help_cases {
+        let output = run_bin(args, b"")?;
+        assert!(
+            output.status.success(),
+            "{args:?} must exit 0, got {:?}",
+            output.status
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{args:?} must keep stderr empty, got {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = std::str::from_utf8(&output.stdout)?;
+        assert!(
+            stdout.contains("Usage:"),
+            "{args:?} stdout must contain Usage:, got: {stdout:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn check_commit_msg_binary_e2e_enforces_ci_skip_and_scissors() -> TestResult {
+    let dir =
+        std::env::temp_dir().join(format!("qg-fail-closed-commit-msg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+
+    let clean_msg = dir.join("clean.txt");
+    std::fs::write(&clean_msg, "feat: add offline diff guard\n")?;
+    let clean_out = run_bin(&["check-commit-msg", clean_msg.to_str().unwrap_or("")], b"")?;
+    assert_eq!(clean_out.status.code(), Some(0));
+    assert_eq!(clean_out.stdout, b"");
+    assert_eq!(clean_out.stderr, b"");
+
+    let commented_skip = dir.join("commented_skip.txt");
+    std::fs::write(&commented_skip, "feat: regular title\n# [ci skip]\n")?;
+    let skip_out = run_bin(
+        &["check-commit-msg", commented_skip.to_str().unwrap_or("")],
+        b"",
+    )?;
+    assert_stderr_deny(&skip_out, 2, "commented [ci skip]")?;
+
+    let scissors_msg = dir.join("scissors.txt");
+    std::fs::write(
+        &scissors_msg,
+        "fix: handle scissors\n\
+         # ------------------------ >8 ------------------------\n\
+         # Do not modify or remove the line above.\n\
+         diff --git a/src/a.rs b/src/a.rs\n\
+         +// [skip ci] inside diff body\n",
+    )?;
+    let scissors_out = run_bin(
+        &["check-commit-msg", scissors_msg.to_str().unwrap_or("")],
+        b"",
+    )?;
+    assert_eq!(
+        scissors_out.status.code(),
+        Some(0),
+        "scissors diff tail must be ignored, stderr: {}",
+        String::from_utf8_lossy(&scissors_out.stderr)
+    );
+    assert_eq!(scissors_out.stdout, b"");
+    assert_eq!(scissors_out.stderr, b"");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

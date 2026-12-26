@@ -82,7 +82,8 @@ pub struct TreeEntry {
 /// Builds an isolated `git` command pinned to `repo_root`.
 ///
 /// Disables pagers, fsmonitor, path quoting, relative diff paths, commit signature
-/// verification, lazy fetches, and external diff drivers while preserving `GIT_INDEX_FILE`.
+/// verification, lazy fetches, glob/magic pathspecs, and external diff drivers while
+/// preserving `GIT_INDEX_FILE`.
 #[must_use]
 pub fn git_cmd(repo_root: &Path) -> Command {
     let mut cmd = Command::new("git");
@@ -94,6 +95,7 @@ pub fn git_cmd(repo_root: &Path) -> Command {
         .args(["-c", "diff.relative=false"])
         .args(["-c", "log.showSignature=false"])
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .env_remove("GIT_EXTERNAL_DIFF")
         .env_remove("GIT_DIFF_OPTS");
     cmd
@@ -690,7 +692,7 @@ pub fn ls_files_stage_entry(
         }
         let text = std::str::from_utf8(raw)
             .map_err(|err| format!("non-UTF-8 entry in git ls-files --stage: {err}"))?;
-        let Some((meta, _)) = text.split_once('\t') else {
+        let Some((meta, entry_path)) = text.split_once('\t') else {
             return Err(format!("malformed git ls-files --stage entry '{text}'"));
         };
         let mut fields = meta.split_ascii_whitespace();
@@ -698,7 +700,7 @@ pub fn ls_files_stage_entry(
         else {
             return Err(format!("malformed git ls-files --stage metadata '{meta}'"));
         };
-        if stage == "0" {
+        if stage == "0" && entry_path == path {
             return Ok(Some((mode.to_owned(), oid.to_owned())));
         }
     }

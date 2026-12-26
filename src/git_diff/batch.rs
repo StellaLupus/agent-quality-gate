@@ -20,7 +20,11 @@ pub enum CachedBlob {
     /// Blob within [`MAX_SOURCE_BLOB_BYTES`], shared via `Arc<[u8]>` to avoid repeated copies.
     Small(Arc<[u8]>),
     /// Blob larger than [`MAX_SOURCE_BLOB_BYTES`], streamed to `io::sink()` in `O(1)` RAM.
-    Oversized { has_nul_in_prefix: bool, size: u64 },
+    Oversized {
+        has_nul_in_prefix: bool,
+        starts_with_shebang: bool,
+        size: u64,
+    },
 }
 
 /// Long-lived `git cat-file --batch` worker scoped to a single `check_diff` invocation.
@@ -181,11 +185,13 @@ impl CatFileBatch {
             return Err(format!("failed to sniff oversized blob prefix: {err}"));
         }
         let has_nul_in_prefix = prefix.contains(&0);
+        let starts_with_shebang = prefix.starts_with(b"#!");
         let remaining = size.saturating_sub(BINARY_SNIFF_BYTES as u64);
         self.drain_exact(remaining)?;
         self.expect_trailing_newline()?;
         Ok(CachedBlob::Oversized {
             has_nul_in_prefix,
+            starts_with_shebang,
             size,
         })
     }

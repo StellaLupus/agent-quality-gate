@@ -4,6 +4,7 @@
 mod common;
 
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
 #[cfg(unix)]
@@ -125,6 +126,7 @@ fn git_cmd_sets_isolation_flags_and_preserves_git_index_file() -> Result<(), Str
 
     let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
     assert!(envs.contains(&(OsStr::new("GIT_NO_LAZY_FETCH"), Some(OsStr::new("1")))));
+    assert!(envs.contains(&(OsStr::new("GIT_LITERAL_PATHSPECS"), Some(OsStr::new("1")))));
     assert!(envs.contains(&(OsStr::new("GIT_EXTERNAL_DIFF"), None)));
     assert!(envs.contains(&(OsStr::new("GIT_DIFF_OPTS"), None)));
     assert!(
@@ -1288,5 +1290,1136 @@ fn corrupt_packed_refs_without_loose_ref_fails_closed_instead_of_unborn() -> Res
         "directory packed-refs must fail closed: {dir_staged:?}"
     );
     assert!(!dir_staged.bootstrap_init);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Package 5 E2E tests (`quality-guard` binary)
+// ---------------------------------------------------------------------------
+
+fn run_qg_bin(
+    cwd: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    remove_env: &[&str],
+) -> Result<std::process::Output, String> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quality-guard"));
+    cmd.current_dir(cwd).args(args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    for k in remove_env {
+        cmd.env_remove(k);
+    }
+    cmd.output()
+        .map_err(|err| format!("failed to run quality-guard {args:?}: {err}"))
+}
+
+fn parse_json_stdout(out: &std::process::Output) -> Result<serde_json::Value, String> {
+    assert!(
+        out.stderr.is_empty(),
+        "--format json must keep stderr empty, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout =
+        std::str::from_utf8(&out.stdout).map_err(|err| format!("stdout not UTF-8: {err}"))?;
+    assert!(
+        stdout.ends_with('\n'),
+        "--format json stdout must end with newline"
+    );
+    serde_json::from_str(stdout).map_err(|err| format!("invalid JSON stdout: {err}\n{stdout}"))
+}
+
+fn stage_git_symlink(repo: &Path, path: &str, target_bytes: &[u8]) -> Result<(), String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn git hash-object failed: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(target_bytes)
+            .map_err(|err| format!("write symlink bytes failed: {err}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|err| format!("wait git hash-object failed: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git hash-object failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let oid = String::from_utf8(out.stdout)
+        .map_err(|err| format!("hash-object stdout not UTF-8: {err}"))?;
+    let oid = oid.trim();
+    run_git(
+        repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{oid},{path}"),
+        ],
+    )?;
+    Ok(())
+}
+
+fn assert_finding_schema(val: &serde_json::Value) -> Result<(), String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("finding must be object: {val}"))?;
+    assert_eq!(obj.len(), 4, "finding must have exactly 4 keys: {val}");
+    assert!(
+        obj.get("path")
+            .is_some_and(|v| v.is_null() || v.is_string())
+    );
+    assert!(obj.get("line").is_some_and(|v| v.is_null() || v.is_u64()));
+    assert!(obj.get("rule").is_some_and(serde_json::Value::is_string));
+    assert!(obj.get("message").is_some_and(serde_json::Value::is_string));
+    Ok(())
+}
+
+// --- (b) Structural 0 / 2 / 3 stability & no $HOME ---
+
+#[test]
+fn e2e_class_a_dominates_class_b_and_scans_all_files() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-class-a-dominates")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+
+    // Simultaneously introduce Class A (bare suppression), Class B1 (.agents/hooks.json),
+    // and Class B2 (Makefile).
+    write_repo_file(repo, "src/app.py", b"x = 1  # noqa\n")?;
+    write_repo_file(repo, ".agents/hooks.json", b"{}\n")?;
+    write_repo_file(repo, "Makefile", b"all:\n\techo hi\n")?;
+    run_git(repo, &["add", "."])?;
+
+    let out = run_qg_bin(
+        repo,
+        &["check-diff", "--staged", "--format", "json"],
+        &[],
+        &[],
+    )?;
+    assert_eq!(out.status.code(), Some(2));
+    let json = parse_json_stdout(&out)?;
+    assert_eq!(json["status"], "hard_fail");
+    assert_eq!(json["exit_code"], 2);
+    assert!(
+        json["hard_violations"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "expected hard_violations: {json}"
+    );
+    assert!(
+        json["self_protection_changes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "expected self_protection_changes alongside hard_violations: {json}"
+    );
+    assert!(
+        json["protected_changes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "expected protected_changes alongside hard_violations: {json}"
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_b1_and_b2_return_exit_3_even_under_ci_true_and_strict_mode() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-b1-b2-exit-3")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"strict","protect":{"extra_globs":["ops/**"]}}"#;
+    write_repo_file(repo, ".quality-gate.json", cfg.as_bytes())?;
+    write_repo_file(
+        repo,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    write_repo_file(repo, "src/app.py", b"def ok():\n    return 1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-m", "init"])?;
+
+    let ci_env = &[("CI", "true")];
+
+    // B1: .agents/hooks.json
+    write_repo_file(repo, ".agents/hooks.json", b"{}\n")?;
+    run_git(repo, &["add", ".agents/hooks.json"])?;
+    let b1_out = run_qg_bin(
+        repo,
+        &["check-diff", "--staged", "--format", "json"],
+        ci_env,
+        &[],
+    )?;
+    assert_eq!(b1_out.status.code(), Some(3));
+    let b1_json = parse_json_stdout(&b1_out)?;
+    assert_eq!(b1_json["status"], "review_required");
+    assert_eq!(b1_json["exit_code"], 3);
+    assert!(
+        b1_json["self_protection_changes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    run_git(repo, &["reset", "--hard", "HEAD"])?;
+    let _ = fs::remove_dir_all(repo.join(".agents"));
+
+    // B1: .quality-gate.json upgrade
+    let upgraded = r#"{"schema_version":1,"min_engine_version":"0.2.0","mode":"strict","protect":{"extra_globs":["ops/**"]}}"#;
+    write_repo_file(repo, ".quality-gate.json", upgraded.as_bytes())?;
+    run_git(repo, &["add", ".quality-gate.json"])?;
+    let up_out = run_qg_bin(
+        repo,
+        &["check-diff", "--staged", "--format", "json"],
+        ci_env,
+        &[],
+    )?;
+    assert_eq!(up_out.status.code(), Some(3));
+    run_git(repo, &["reset", "--hard", "HEAD"])?;
+
+    // B2: Makefile, extra_globs, protected Cargo.toml section, justified # nosec
+    write_repo_file(repo, "Makefile", b"all:\n\techo ok\n")?;
+    write_repo_file(repo, "ops/deploy.sh", b"echo deploy\n")?;
+    write_repo_file(
+        repo,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautotests = false\n",
+    )?;
+    write_repo_file(
+        repo,
+        "src/app.py",
+        b"x = render(tpl)  # nosec # reason: verified template\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    let b2_out = run_qg_bin(
+        repo,
+        &["check-diff", "--staged", "--format", "json"],
+        ci_env,
+        &[],
+    )?;
+    assert_eq!(b2_out.status.code(), Some(3));
+    let b2_json = parse_json_stdout(&b2_out)?;
+    assert_eq!(b2_json["status"], "review_required");
+    assert_eq!(b2_json["exit_code"], 3);
+    assert!(
+        b2_json["hard_violations"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+    assert!(
+        b2_json["protected_changes"]
+            .as_array()
+            .is_some_and(|a| a.len() >= 4),
+        "expected Makefile + ops/deploy.sh + Cargo.toml + justified nosec: {b2_json}"
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_check_diff_works_without_home_env_var() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-no-home")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+
+    let clean = run_qg_bin(repo, &["check-diff"], &[], &["HOME"])?;
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    assert_eq!(clean.stdout, b"");
+    assert_eq!(clean.stderr, b"");
+
+    write_repo_file(repo, "Makefile", b"all:\n\techo hi\n")?;
+    let mk = run_qg_bin(repo, &["check-diff"], &[], &["HOME"])?;
+    assert_eq!(
+        mk.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&mk.stderr)
+    );
+    Ok(())
+}
+
+// --- (c) Renames -M, symlinks 120000, type changes T, submodules 160000 ---
+
+#[test]
+fn e2e_renames_reset_before_from_ignored_paths_or_type_change() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-renames-reset")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"strict","protect":{"ignore_suppression_paths":["gen/**/*.pb.go"]}}"#;
+    write_repo_file(repo, ".quality-gate.json", cfg.as_bytes())?;
+    write_repo_file(
+        repo,
+        "gen/foo.pb.go",
+        b"package gen\nfunc f() {\n\tdoWork() //nolint:errcheck\n}\n",
+    )?;
+    write_repo_file(repo, "README.md", b"Example: x = 1  # noqa\n")?;
+    write_repo_file(repo, "src/py_orig.py", b"/* #[allow(unused)] */\nx = 1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-m", "init"])?;
+
+    // 1. R100 from ignore_suppression_paths outward -> before = None -> exit 2
+    run_git(repo, &["mv", "gen/foo.pb.go", "src/foo.go"])?;
+    let out1 = run_qg_bin(repo, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        out1.status.code(),
+        Some(2),
+        "R100 out of ignore_suppression_paths must fail closed, stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    run_git(repo, &["reset", "--hard", "HEAD"])?;
+
+    // 2. Rename prose -> code (README.md -> src/app.py) -> before = None -> exit 2
+    run_git(repo, &["mv", "README.md", "src/app.py"])?;
+    let out2 = run_qg_bin(repo, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        out2.status.code(),
+        Some(2),
+        "rename README.md -> src/app.py must reset before and fail closed, stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    run_git(repo, &["reset", "--hard", "HEAD"])?;
+
+    // 3. Rename changing LexerMode (src/py_orig.py -> src/rs_dest.js) -> before = None -> exit 2
+    write_repo_file(
+        repo,
+        "src/py_orig.py",
+        b"x = 1  # noqa: F401\n// eslint-disable-next-line no-console\n",
+    )?;
+    run_git(repo, &["add", "src/py_orig.py"])?;
+    run_git(repo, &["commit", "-m", "add python file with js comment"])?;
+    run_git(repo, &["mv", "src/py_orig.py", "src/rs_dest.js"])?;
+    let out3 = run_qg_bin(repo, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        out3.status.code(),
+        Some(2),
+        "rename changing LexerMode (.py -> .js) must reset before, stderr: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_ignore_suppression_paths_blocks_symlink_ancestor_and_ignores_live_disk_in_staged()
+-> Result<(), String> {
+    let tmp = TempDir::new("e2e-ignore-symlink-ancestor")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"strict","protect":{"ignore_suppression_paths":["gen/**/*.py"]}}"#;
+    write_repo_file(repo, ".quality-gate.json", cfg.as_bytes())?;
+    write_repo_file(repo, "real_src/a.py", b"x = 1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-m", "init"])?;
+
+    // Case 1: In working-tree, a disk symlink `gen -> real_src` does not grant `ignore_suppression_paths` to `real_src/a.py`.
+    symlink("real_src", repo.join("gen"))
+        .map_err(|err| format!("symlink gen -> real_src failed: {err}"))?;
+    write_repo_file(repo, "real_src/a.py", b"x = 1  # noqa: F401\n")?;
+    let wt_out = run_qg_bin(repo, &["check-diff", "--format", "json"], &[], &[])?;
+    assert_eq!(
+        wt_out.status.code(),
+        Some(2),
+        "symlink ancestor in working-tree must not bypass suppression check"
+    );
+    let wt_json = parse_json_stdout(&wt_out)?;
+    assert!(
+        wt_json["hard_violations"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|f| f["rule"] == "suppression_budget_exceeded")),
+        "expected suppression_budget_exceeded, got: {wt_json}"
+    );
+
+    // Case 2: In --staged, a real directory `gen/ok.py` staged in index MUST still honor
+    // ignore_suppression_paths even if on the live disk `gen` is replaced with a symlink!
+    fs::remove_file(repo.join("gen")).map_err(|err| format!("rm gen symlink failed: {err}"))?;
+    write_repo_file(repo, "real_src/a.py", b"x = 1\n")?;
+    write_repo_file(repo, "gen/ok.py", b"x = 1  # noqa: F401\n")?;
+    run_git(repo, &["add", "gen/ok.py"])?;
+    // Replace live disk `gen` with symlink after staging.
+    fs::remove_dir_all(repo.join("gen")).map_err(|err| format!("rm gen dir failed: {err}"))?;
+    symlink("real_src", repo.join("gen"))
+        .map_err(|err| format!("symlink gen -> real_src failed: {err}"))?;
+
+    let staged_out = run_qg_bin(repo, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        staged_out.status.code(),
+        Some(0),
+        "live disk symlink must not affect --staged tree check, stderr: {}",
+        String::from_utf8_lossy(&staged_out.stderr)
+    );
+
+    // Case 3: In --staged, staging symlink `gen -> real_src` alongside `real_src/a.py`
+    // does not grant `ignore_suppression_paths` to `real_src/a.py`.
+    run_git(repo, &["reset", "--hard", "HEAD"])?;
+    let _ = fs::remove_file(repo.join("gen"));
+    stage_git_symlink(repo, "gen", b"real_src")?;
+    write_repo_file(repo, "real_src/a.py", b"x = 1  # noqa: F401\n")?;
+    run_git(repo, &["add", "real_src/a.py"])?;
+    let staged_sym_out = run_qg_bin(
+        repo,
+        &["check-diff", "--staged", "--format", "json"],
+        &[],
+        &[],
+    )?;
+    assert_eq!(staged_sym_out.status.code(), Some(2));
+    let staged_sym_json = parse_json_stdout(&staged_sym_out)?;
+    assert!(
+        staged_sym_json["hard_violations"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|f| f["rule"] == "suppression_budget_exceeded")),
+        "expected suppression_budget_exceeded with symlink in index: {staged_sym_json}"
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_mixed_manifest_delete_rename_and_overwrite() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-manifest-ops")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    write_repo_file(
+        repo,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    write_repo_file(
+        repo,
+        "plain.txt",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-m", "add Cargo.toml and plain.txt"])?;
+
+    // 1. Delete Cargo.toml -> B2 (exit 3)
+    run_git(repo, &["rm", "Cargo.toml"])?;
+    let del_out = run_qg_bin(repo, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(del_out.status.code(), Some(3));
+    run_git(repo, &["reset", "--hard", "HEAD"])?;
+
+    // 2. Rename Cargo.toml -> old_Cargo.toml -> B2 (exit 3)
+    run_git(repo, &["mv", "Cargo.toml", "old_Cargo.toml"])?;
+    let mv_out = run_qg_bin(repo, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(mv_out.status.code(), Some(3));
+    run_git(repo, &["reset", "--hard", "HEAD"])?;
+
+    // 3. Rename plain.txt over Cargo.toml (with protected section) -> B2 (exit 3)
+    write_repo_file(
+        repo,
+        "plain.txt",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautotests = false\n",
+    )?;
+    run_git(repo, &["add", "plain.txt"])?;
+    run_git(repo, &["commit", "-m", "update plain.txt"])?;
+    run_git(repo, &["mv", "-f", "plain.txt", "Cargo.toml"])?;
+    let over_out = run_qg_bin(repo, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        over_out.status.code(),
+        Some(3),
+        "overwriting Cargo.toml via rename must trigger B2, stderr: {}",
+        String::from_utf8_lossy(&over_out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_symlinks_hard_fail_vectors_in_staged_mode() -> Result<(), String> {
+    let bad_targets: &[(&str, &str, &[u8])] = &[
+        ("empty", "link_empty", b""),
+        ("non_utf8", "link_non_utf8", &[0xff, 0xfe, b'a']),
+        ("nul_byte", "link_nul", b"src/a\0b"),
+        ("backslash", "link_bs", br"src\app.py"),
+        ("abs_unix", "link_abs", b"/etc/passwd"),
+        ("abs_win", "link_win", b"C:/foo"),
+        ("escape_root", "link_escape", b"../outside"),
+        ("dot_git", "link_git", b".git"),
+        ("sub_dot_git", "link_sub_git", b"sub/.git"),
+        ("dot_git_cfg", "link_git_cfg", b".git/config"),
+    ];
+
+    for (label, path, target) in bad_targets {
+        let tmp = TempDir::new(&format!("e2e-sym-bad-{label}"))?;
+        let repo = tmp.path();
+        init_repo_with_config(repo)?;
+        stage_git_symlink(repo, path, target)?;
+
+        let out = run_qg_bin(repo, &["check-diff", "--staged"], &[], &[])?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "symlink case '{label}' must HardFail (exit 2), stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Cycle (a -> b, b -> a) -> exit 2
+    let tmp_cyc = TempDir::new("e2e-sym-cycle")?;
+    let repo_cyc = tmp_cyc.path();
+    init_repo_with_config(repo_cyc)?;
+    stage_git_symlink(repo_cyc, "a", b"b")?;
+    stage_git_symlink(repo_cyc, "b", b"a")?;
+    let cyc_out = run_qg_bin(repo_cyc, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(cyc_out.status.code(), Some(2), "symlink cycle must exit 2");
+
+    // Chain depth > 16 -> exit 2
+    let tmp_chain = TempDir::new("e2e-sym-chain")?;
+    let repo_chain = tmp_chain.path();
+    init_repo_with_config(repo_chain)?;
+    for i in 0..18 {
+        let name = format!("s{i}");
+        let target = if i == 17 {
+            "src/app.py".to_owned()
+        } else {
+            format!("s{}", i + 1)
+        };
+        stage_git_symlink(repo_chain, &name, target.as_bytes())?;
+    }
+    let chain_out = run_qg_bin(repo_chain, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        chain_out.status.code(),
+        Some(2),
+        "symlink chain depth > 16 must exit 2"
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_symlinks_tier_classification_l1_and_l2() -> Result<(), String> {
+    // L1 target/ancestor & replacing L1 file -> B1 (exit 3)
+    for (label, link_path, target) in [
+        ("dir_agents", "d", ".agents"),
+        ("dir_claude", "d", ".claude"),
+        ("hooks_file", "link", ".agents/hooks.json"),
+        ("replace_l1", ".agents/hooks.json", "src/app.py"),
+    ] {
+        let tmp = TempDir::new(&format!("e2e-sym-l1-{label}"))?;
+        let repo = tmp.path();
+        init_repo_with_config(repo)?;
+        stage_git_symlink(repo, link_path, target.as_bytes())?;
+        let out = run_qg_bin(
+            repo,
+            &["check-diff", "--staged", "--format", "json"],
+            &[],
+            &[],
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "L1 symlink '{label}' must exit 3"
+        );
+        let json = parse_json_stdout(&out)?;
+        assert!(
+            json["self_protection_changes"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "L1 symlink '{label}' must be in self_protection_changes: {json}"
+        );
+    }
+
+    // L2 target/ancestor & replacing L2 file -> B2 (exit 3)
+    for (label, link_path, target) in [
+        ("dir_github", "d", ".github"),
+        ("dir_scripts", "d", "scripts"),
+        ("makefile", "link", "Makefile"),
+        ("cargo_toml", "link", "Cargo.toml"),
+        ("replace_l2", "Makefile", "src/app.py"),
+    ] {
+        let tmp = TempDir::new(&format!("e2e-sym-l2-{label}"))?;
+        let repo = tmp.path();
+        init_repo_with_config(repo)?;
+        stage_git_symlink(repo, link_path, target.as_bytes())?;
+        let out = run_qg_bin(
+            repo,
+            &["check-diff", "--staged", "--format", "json"],
+            &[],
+            &[],
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "L2 symlink '{label}' must exit 3"
+        );
+        let json = parse_json_stdout(&out)?;
+        assert!(
+            json["protected_changes"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "L2 symlink '{label}' must be in protected_changes: {json}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn e2e_symlinks_clean_and_type_change_resets_before() -> Result<(), String> {
+    // Clean internal symlink -> exit 0
+    let tmp_clean = TempDir::new("e2e-sym-clean")?;
+    let repo_clean = tmp_clean.path();
+    init_repo_with_config(repo_clean)?;
+    stage_git_symlink(repo_clean, "link", b"src/app.py")?;
+    let clean_out = run_qg_bin(repo_clean, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "clean internal symlink must exit 0, stderr: {}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+
+    // Type change T: 120000 -> 100644 resets before = None
+    let tmp_t = TempDir::new("e2e-sym-typechange")?;
+    let repo_t = tmp_t.path();
+    init_repo_with_config(repo_t)?;
+    // Commit a symlink whose target text happens to contain `# noqa` (valid relative name).
+    stage_git_symlink(repo_t, "src/t.py", b"x = 1  # noqa")?;
+    run_git(repo_t, &["commit", "-m", "add symlink"])?;
+    // Replace symlink with regular file containing `# noqa` -> must NOT treat symlink text as before!
+    write_repo_file(repo_t, "src/t.py", b"x = 1  # noqa\n")?;
+    run_git(repo_t, &["add", "src/t.py"])?;
+    let t_out = run_qg_bin(repo_t, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        t_out.status.code(),
+        Some(2),
+        "type change 120000 -> 100644 must reset before = None and catch # noqa"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_working_tree_symlink_read_link_and_fifo_fail_closed() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-wt-symlink-fifo")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+
+    // Working-tree symlink pointing outside repo -> exit 2 (read via read_link, not followed)
+    symlink("/etc/passwd", repo.join("bad_link"))
+        .map_err(|err| format!("symlink bad_link failed: {err}"))?;
+    let link_out = run_qg_bin(repo, &["check-diff"], &[], &[])?;
+    assert_eq!(
+        link_out.status.code(),
+        Some(2),
+        "working-tree symlink to /etc/passwd must exit 2"
+    );
+    fs::remove_file(repo.join("bad_link")).map_err(|err| format!("rm bad_link failed: {err}"))?;
+
+    // Working-tree FIFO special file replacing tracked file -> exit 2
+    let fifo_path = repo.join("src/app.py");
+    fs::remove_file(&fifo_path).map_err(|err| format!("rm src/app.py failed: {err}"))?;
+    let mkfifo = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .output()
+        .map_err(|err| format!("mkfifo failed: {err}"))?;
+    assert!(mkfifo.status.success(), "mkfifo failed");
+    let fifo_out = run_qg_bin(repo, &["check-diff", "--format", "json"], &[], &[])?;
+    assert_eq!(
+        fifo_out.status.code(),
+        Some(2),
+        "working-tree FIFO must exit 2, stderr: {}",
+        String::from_utf8_lossy(&fifo_out.stderr)
+    );
+    let fifo_json = parse_json_stdout(&fifo_out)?;
+    assert!(
+        fifo_json["hard_violations"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|f| f["rule"] == "worktree_error")),
+        "expected worktree_error for FIFO: {fifo_json}"
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_submodule_gitlink_160000_triggers_b2_exit_3() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-gitlink-160000")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+
+    let head_sha = run_git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+    run_git(
+        repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head_sha},vendor/sub"),
+        ],
+    )?;
+
+    let out = run_qg_bin(
+        repo,
+        &["check-diff", "--staged", "--format", "json"],
+        &[],
+        &[],
+    )?;
+    assert_eq!(out.status.code(), Some(3));
+    let json = parse_json_stdout(&out)?;
+    assert_eq!(json["status"], "review_required");
+    assert!(
+        json["protected_changes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|f| f["path"] == "vendor/sub")),
+        "expected gitlink 160000 in protected_changes: {json}"
+    );
+    Ok(())
+}
+
+// --- (d) Code/infra registry & encoding 4A ---
+
+#[test]
+fn e2e_code_infra_encoding_registry_4a() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-encoding-4a")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    // Commit a broken non-UTF-8 source file so we can test repairing it.
+    write_repo_file(repo, "src/broken.rs", &[0xff, 0xfe, b'x', b'\n'])?;
+    run_git(repo, &["add", "src/broken.rs"])?;
+    run_git(repo, &["commit", "-m", "add broken non-utf8 file"])?;
+
+    // 1. Dockerfile with NUL -> exit 2
+    write_repo_file(repo, "Dockerfile", b"FROM alpine\0\n")?;
+    let df_out = run_qg_bin(repo, &["check-diff"], &[], &[])?;
+    assert_eq!(
+        df_out.status.code(),
+        Some(2),
+        "Dockerfile with NUL must exit 2"
+    );
+    fs::remove_file(repo.join("Dockerfile")).map_err(|err| format!("rm Dockerfile: {err}"))?;
+
+    // 2. Non-prose shebang script `bin/tool` with NUL -> exit 2
+    write_repo_file(repo, "bin/tool", b"#!/bin/sh\necho hi\0\n")?;
+    let sh_out = run_qg_bin(repo, &["check-diff"], &[], &[])?;
+    assert_eq!(
+        sh_out.status.code(),
+        Some(2),
+        "shebang script with NUL must exit 2, stderr: {}",
+        String::from_utf8_lossy(&sh_out.stderr)
+    );
+    fs::remove_file(repo.join("bin/tool")).map_err(|err| format!("rm bin/tool: {err}"))?;
+
+    // 3. Source file with invalid UTF-8 -> exit 2
+    write_repo_file(repo, "src/bad.rs", &[b'f', b'n', b' ', 0xff, b'\n'])?;
+    let rs_out = run_qg_bin(repo, &["check-diff"], &[], &[])?;
+    assert_eq!(
+        rs_out.status.code(),
+        Some(2),
+        "src/bad.rs non-UTF-8 must exit 2"
+    );
+    fs::remove_file(repo.join("src/bad.rs")).map_err(|err| format!("rm src/bad.rs: {err}"))?;
+
+    // 4. Unknown text file without NUL in first 8000 bytes, with NUL after byte 8000 -> exit 2
+    let mut custom = vec![b'a'; BINARY_SNIFF_BYTES + 16];
+    custom[BINARY_SNIFF_BYTES + 4] = 0;
+    write_repo_file(repo, "notes.custom", &custom)?;
+    let cust_out = run_qg_bin(repo, &["check-diff"], &[], &[])?;
+    assert_eq!(
+        cust_out.status.code(),
+        Some(2),
+        "notes.custom with NUL after 8000 bytes must exit 2"
+    );
+    fs::remove_file(repo.join("notes.custom")).map_err(|err| format!("rm notes.custom: {err}"))?;
+
+    // 5. Repairing broken non-UTF-8 before -> valid UTF-8 after -> exit 0
+    write_repo_file(repo, "src/broken.rs", b"pub fn fixed() {}\n")?;
+    // 6. Regular binary asset logo.png with NUL in first 8000 bytes -> exit 0
+    write_repo_file(repo, "assets/logo.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")?;
+    let clean_out = run_qg_bin(repo, &["check-diff"], &[], &[])?;
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "repairing non-UTF-8 + binary .png must exit 0, stderr: {}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    Ok(())
+}
+
+// --- (e) Cross-file and working-tree max_new_suppressions aggregation ---
+
+#[test]
+fn e2e_cross_file_and_working_tree_suppression_budget_aggregation() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-budget-agg")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"strict","protect":{"max_new_suppressions":1}}"#;
+    write_repo_file(repo, ".quality-gate.json", cfg.as_bytes())?;
+    write_repo_file(repo, "src/a.py", b"x = 1\n")?;
+    write_repo_file(repo, "src/b.py", b"y = 2\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-m", "init"])?;
+
+    // 1. Single file a.py with 1 new suppression staged AND identical in working-tree:
+    // max(1, 1) == 1 <= 1 -> Clean (exit 0), NO double counting!
+    write_repo_file(repo, "src/a.py", b"x = 1  # noqa: F401\n")?;
+    run_git(repo, &["add", "src/a.py"])?;
+    let single_wt = run_qg_bin(repo, &["check-diff"], &[], &[])?;
+    assert_eq!(
+        single_wt.status.code(),
+        Some(0),
+        "staged+identical working-tree file must not double-count, stderr: {}",
+        String::from_utf8_lossy(&single_wt.stderr)
+    );
+
+    // 2. Add 1 suppression in b.py in working-tree -> sum(max(index, wt)) = 1 + 1 = 2 > 1 -> exit 2
+    write_repo_file(repo, "src/b.py", b"y = 2  # noqa: F841\n")?;
+    let two_files = run_qg_bin(repo, &["check-diff"], &[], &[])?;
+    assert_eq!(
+        two_files.status.code(),
+        Some(2),
+        "cross-file total 2 > max_new_suppressions(1) must exit 2"
+    );
+
+    // Also in --staged when both files are staged -> 2 > 1 -> exit 2
+    run_git(repo, &["add", "src/b.py"])?;
+    let two_staged = run_qg_bin(repo, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        two_staged.status.code(),
+        Some(2),
+        "staged cross-file total 2 > 1 must exit 2"
+    );
+    Ok(())
+}
+
+// --- (f) Output format contracts: --format text (50 cap) & --format json ---
+
+#[test]
+fn e2e_output_formats_clean_and_error_json() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-formats-clean")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+
+    // Clean diff: --format text produces 0 bytes stdout & stderr; --format json produces valid JSON.
+    let clean_text = run_qg_bin(repo, &["check-diff"], &[], &[])?;
+    assert_eq!(clean_text.status.code(), Some(0));
+    assert_eq!(clean_text.stdout, b"");
+    assert_eq!(clean_text.stderr, b"");
+
+    let clean_json_out = run_qg_bin(repo, &["check-diff", "--format", "json"], &[], &[])?;
+    assert_eq!(clean_json_out.status.code(), Some(0));
+    let clean_json = parse_json_stdout(&clean_json_out)?;
+    assert_eq!(clean_json["status"], "clean");
+    assert_eq!(clean_json["exit_code"], 0);
+    assert_eq!(clean_json["bootstrap_init"], false);
+
+    // Invalid --base -n with --format json: empty stderr, valid JSON in stdout, exit 2.
+    let err_json_out = run_qg_bin(
+        repo,
+        &["check-diff", "--base", "-n", "--format", "json"],
+        &[],
+        &[],
+    )?;
+    assert_eq!(err_json_out.status.code(), Some(2));
+    let err_json = parse_json_stdout(&err_json_out)?;
+    assert_eq!(err_json["status"], "hard_fail");
+    assert_eq!(err_json["exit_code"], 2);
+    let err_findings = err_json["hard_violations"]
+        .as_array()
+        .ok_or("hard_violations must be array")?;
+    assert_ne!(err_findings.len(), 0);
+    assert_finding_schema(&err_findings[0])?;
+    Ok(())
+}
+
+#[test]
+fn e2e_output_formats_text_truncation_50_and_json_schema() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-formats")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+
+    // > 50 findings (55 bare suppressions + 1 B1 + 1 B2 = 57 total):
+    let mut big_py = String::new();
+    for i in 0..55 {
+        let _ = writeln!(big_py, "v_{i} = {i}  # noqa");
+    }
+    write_repo_file(repo, "src/big.py", big_py.as_bytes())?;
+    write_repo_file(repo, ".agents/hooks.json", b"{}\n")?;
+    write_repo_file(repo, "Makefile", b"all:\n\techo ok\n")?;
+    run_git(repo, &["add", "."])?;
+
+    // --format text: empty stdout, truncated to 50 findings + overflow line + 1 help: per category
+    let text_out = run_qg_bin(repo, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(text_out.status.code(), Some(2));
+    assert_eq!(text_out.stdout, b"");
+    let stderr =
+        std::str::from_utf8(&text_out.stderr).map_err(|err| format!("stderr not UTF-8: {err}"))?;
+    let finding_lines = stderr.lines().filter(|l| l.starts_with('[')).count();
+    assert_eq!(
+        finding_lines, 50,
+        "expected exactly 50 finding lines in text output, got {finding_lines}:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("... and 7 more finding(s) (re-run with --format json for full report)"),
+        "expected overflow line for 57 - 50 = 7 hidden findings, got:\n{stderr}"
+    );
+    let help_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("help:")).collect();
+    assert_eq!(
+        help_lines.len(),
+        3,
+        "expected exactly 1 help: line per triggered category (3), got:\n{stderr}"
+    );
+
+    // --format json: full untruncated 55 + 1 + 1 findings, strict Finding schema
+    let full_json_out = run_qg_bin(
+        repo,
+        &["check-diff", "--staged", "--format", "json"],
+        &[],
+        &[],
+    )?;
+    assert_eq!(full_json_out.status.code(), Some(2));
+    let full_json = parse_json_stdout(&full_json_out)?;
+    let hard = full_json["hard_violations"]
+        .as_array()
+        .ok_or("hard_violations array")?;
+    assert_eq!(hard.len(), 55, "JSON must not truncate > 50 findings");
+    for item in hard {
+        assert_finding_schema(item)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn e2e_symlink_target_through_existing_ancestor_symlink_and_dir_with_child_symlink()
+-> Result<(), String> {
+    // F1 (--staged): pre-existing symlink `a -> .agents`, diff adds `link -> a/hooks.json` -> B1 (exit 3)
+    let tmp1 = TempDir::new("e2e-sym-anc-staged-l1")?;
+    let repo1 = tmp1.path();
+    init_repo_with_config(repo1)?;
+    stage_git_symlink(repo1, "a", b".agents")?;
+    run_git(
+        repo1,
+        &["commit", "-m", "pre-existing symlink a -> .agents"],
+    )?;
+    stage_git_symlink(repo1, "link", b"a/hooks.json")?;
+    let out1 = run_qg_bin(
+        repo1,
+        &["check-diff", "--staged", "--format", "json"],
+        &[],
+        &[],
+    )?;
+    assert_eq!(out1.status.code(), Some(3));
+    let json1 = parse_json_stdout(&out1)?;
+    assert!(
+        json1["self_protection_changes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "link -> a/hooks.json via a -> .agents must trigger B1: {json1}"
+    );
+
+    // F1 (--staged): pre-existing symlink `a -> /etc`, diff adds `link -> a/passwd` -> HardFail (exit 2)
+    let tmp2 = TempDir::new("e2e-sym-anc-staged-abs")?;
+    let repo2 = tmp2.path();
+    init_repo_with_config(repo2)?;
+    stage_git_symlink(repo2, "a", b"/etc")?;
+    run_git(repo2, &["commit", "-m", "pre-existing symlink a -> /etc"])?;
+    stage_git_symlink(repo2, "link", b"a/passwd")?;
+    let out2 = run_qg_bin(repo2, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        out2.status.code(),
+        Some(2),
+        "link -> a/passwd via a -> /etc must HardFail (exit 2)"
+    );
+
+    // F2 (--staged): real dir `gen/` containing child symlink `gen/a_link -> ../src/app.py`
+    // plus clean symlink `link -> gen` -> must exit 0 (not confuse child symlink with `gen`)
+    let tmp3 = TempDir::new("e2e-sym-dir-child")?;
+    let repo3 = tmp3.path();
+    init_repo_with_config(repo3)?;
+    stage_git_symlink(repo3, "gen/a_link", b"../src/app.py")?;
+    stage_git_symlink(repo3, "link", b"gen")?;
+    let out3 = run_qg_bin(repo3, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        out3.status.code(),
+        Some(0),
+        "link -> gen with child symlink gen/a_link must exit 0, stderr: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_working_tree_symlink_target_through_existing_ancestor_symlink() -> Result<(), String> {
+    // F1 (working-tree): pre-existing symlink `a -> .agents`, new `link -> a/hooks.json` -> B1 (exit 3)
+    let tmp1 = TempDir::new("e2e-sym-anc-wt-l1")?;
+    let repo1 = tmp1.path();
+    init_repo_with_config(repo1)?;
+    symlink(".agents", repo1.join("a")).map_err(|err| err.to_string())?;
+    run_git(repo1, &["add", "a"])?;
+    run_git(repo1, &["commit", "-m", "pre-existing a -> .agents"])?;
+    symlink("a/hooks.json", repo1.join("link")).map_err(|err| err.to_string())?;
+    let out1 = run_qg_bin(repo1, &["check-diff", "--format", "json"], &[], &[])?;
+    assert_eq!(out1.status.code(), Some(3));
+    let json1 = parse_json_stdout(&out1)?;
+    assert!(
+        json1["self_protection_changes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "working-tree link -> a/hooks.json must trigger B1: {json1}"
+    );
+
+    // F1 (working-tree): pre-existing symlink `a -> /etc`, new `link -> a/passwd` -> HardFail (exit 2)
+    let tmp2 = TempDir::new("e2e-sym-anc-wt-abs")?;
+    let repo2 = tmp2.path();
+    init_repo_with_config(repo2)?;
+    symlink("/etc", repo2.join("a")).map_err(|err| err.to_string())?;
+    run_git(repo2, &["add", "a"])?;
+    run_git(repo2, &["commit", "-m", "pre-existing a -> /etc"])?;
+    symlink("a/passwd", repo2.join("link")).map_err(|err| err.to_string())?;
+    let out2 = run_qg_bin(repo2, &["check-diff"], &[], &[])?;
+    assert_eq!(
+        out2.status.code(),
+        Some(2),
+        "working-tree link -> a/passwd via a -> /etc must HardFail (exit 2)"
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_symlink_dotdot_through_existing_symlink_cannot_bypass_staged() -> Result<(), String> {
+    // 1. Pre-existing `a -> .agents/sub`, diff adds `link -> a/../hooks.json` -> B1 (exit 3)
+    let tmp1 = TempDir::new("e2e-sym-dd-staged-l1")?;
+    let repo1 = tmp1.path();
+    init_repo_with_config(repo1)?;
+    stage_git_symlink(repo1, "a", b".agents/sub")?;
+    run_git(repo1, &["commit", "-m", "pre-existing a -> .agents/sub"])?;
+    stage_git_symlink(repo1, "link", b"a/../hooks.json")?;
+    let out1 = run_qg_bin(
+        repo1,
+        &["check-diff", "--staged", "--format", "json"],
+        &[],
+        &[],
+    )?;
+    assert_eq!(
+        out1.status.code(),
+        Some(3),
+        "link -> a/../hooks.json via a -> .agents/sub must trigger B1"
+    );
+    let json1 = parse_json_stdout(&out1)?;
+    assert!(
+        json1["self_protection_changes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "expected self_protection_changes: {json1}"
+    );
+
+    // 2. Pre-existing `d/a -> /etc/ssl`, diff adds `link -> d/a/../passwd` -> HardFail (exit 2)
+    let tmp2 = TempDir::new("e2e-sym-dd-staged-abs")?;
+    let repo2 = tmp2.path();
+    init_repo_with_config(repo2)?;
+    stage_git_symlink(repo2, "d/a", b"/etc/ssl")?;
+    run_git(repo2, &["commit", "-m", "pre-existing d/a -> /etc/ssl"])?;
+    stage_git_symlink(repo2, "link", b"d/a/../passwd")?;
+    let out2 = run_qg_bin(repo2, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        out2.status.code(),
+        Some(2),
+        "link -> d/a/../passwd via d/a -> /etc/ssl must HardFail (exit 2)"
+    );
+
+    // 3. Pre-existing `d/a -> ../..`, diff adds `link -> d/a/../passwd` -> HardFail (exit 2)
+    let tmp3 = TempDir::new("e2e-sym-dd-staged-esc")?;
+    let repo3 = tmp3.path();
+    init_repo_with_config(repo3)?;
+    stage_git_symlink(repo3, "d/a", b"../..")?;
+    run_git(repo3, &["commit", "-m", "pre-existing d/a -> ../.."])?;
+    stage_git_symlink(repo3, "link", b"d/a/../passwd")?;
+    let out3 = run_qg_bin(repo3, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        out3.status.code(),
+        Some(2),
+        "link -> d/a/../passwd via d/a -> ../.. must HardFail (exit 2)"
+    );
+
+    // 4. Pre-existing `a -> .git/hooks`, diff adds `link -> a/../config` -> HardFail (exit 2)
+    let tmp4 = TempDir::new("e2e-sym-dd-staged-git")?;
+    let repo4 = tmp4.path();
+    init_repo_with_config(repo4)?;
+    stage_git_symlink(repo4, "a", b".git/hooks")?;
+    run_git(repo4, &["commit", "-m", "pre-existing a -> .git/hooks"])?;
+    stage_git_symlink(repo4, "link", b"a/../config")?;
+    let out4 = run_qg_bin(repo4, &["check-diff", "--staged"], &[], &[])?;
+    assert_eq!(
+        out4.status.code(),
+        Some(2),
+        "link -> a/../config via a -> .git/hooks must HardFail (exit 2)"
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_symlink_glob_named_ancestor_in_staged_triggers_b1() -> Result<(), String> {
+    // Pre-existing glob-named symlink `a[0] -> .agents/sub`, diff adds `link -> a[0]/../hooks.json` -> B1 (exit 3)
+    let tmp = TempDir::new("e2e-sym-dd-staged-glob-name")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    stage_git_symlink(repo, "a[0]", b".agents/sub")?;
+    run_git(repo, &["commit", "-m", "pre-existing a[0] -> .agents/sub"])?;
+    stage_git_symlink(repo, "link", b"a[0]/../hooks.json")?;
+    let out = run_qg_bin(
+        repo,
+        &["check-diff", "--staged", "--format", "json"],
+        &[],
+        &[],
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "link -> a[0]/../hooks.json via glob-named symlink a[0] -> .agents/sub must trigger B1"
+    );
+    let json = parse_json_stdout(&out)?;
+    assert!(
+        json["self_protection_changes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "expected self_protection_changes for glob-named symlink ancestor: {json}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_symlink_dotdot_through_existing_symlink_cannot_bypass_working_tree() -> Result<(), String> {
+    // 1. Pre-existing `a -> .agents/sub`, working-tree `link -> a/../hooks.json` -> B1 (exit 3)
+    let tmp1 = TempDir::new("e2e-sym-dd-wt-l1")?;
+    let repo1 = tmp1.path();
+    init_repo_with_config(repo1)?;
+    symlink(".agents/sub", repo1.join("a")).map_err(|err| err.to_string())?;
+    run_git(repo1, &["add", "a"])?;
+    run_git(repo1, &["commit", "-m", "pre-existing a -> .agents/sub"])?;
+    symlink("a/../hooks.json", repo1.join("link")).map_err(|err| err.to_string())?;
+    let out1 = run_qg_bin(repo1, &["check-diff", "--format", "json"], &[], &[])?;
+    assert_eq!(
+        out1.status.code(),
+        Some(3),
+        "working-tree link -> a/../hooks.json must trigger B1"
+    );
+    let json1 = parse_json_stdout(&out1)?;
+    assert!(
+        json1["self_protection_changes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "expected self_protection_changes: {json1}"
+    );
+
+    // 2. Pre-existing `d/a -> /etc/ssl`, working-tree `link -> d/a/../passwd` -> HardFail (exit 2)
+    let tmp2 = TempDir::new("e2e-sym-dd-wt-abs")?;
+    let repo2 = tmp2.path();
+    init_repo_with_config(repo2)?;
+    fs::create_dir_all(repo2.join("d")).map_err(|err| err.to_string())?;
+    symlink("/etc/ssl", repo2.join("d/a")).map_err(|err| err.to_string())?;
+    run_git(repo2, &["add", "d/a"])?;
+    run_git(repo2, &["commit", "-m", "pre-existing d/a -> /etc/ssl"])?;
+    symlink("d/a/../passwd", repo2.join("link")).map_err(|err| err.to_string())?;
+    let out2 = run_qg_bin(repo2, &["check-diff"], &[], &[])?;
+    assert_eq!(
+        out2.status.code(),
+        Some(2),
+        "working-tree link -> d/a/../passwd via d/a -> /etc/ssl must HardFail (exit 2)"
+    );
     Ok(())
 }

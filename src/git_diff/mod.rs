@@ -6,6 +6,8 @@ pub mod commit_msg;
 mod eval;
 pub mod plumbing;
 pub mod policy_load;
+pub mod report;
+mod symlink;
 
 use std::path::Path;
 
@@ -14,6 +16,7 @@ use serde::Serialize;
 use crate::policy::GuardEnv;
 
 pub use commit_msg::check_commit_msg_file;
+pub use report::{MAX_TEXT_FINDINGS, format_json_report, format_text_report};
 
 /// Selection mode for [`check_diff`].
 #[derive(Debug, Clone, PartialEq, Eq)]
