@@ -43,8 +43,8 @@ pub fn scan_test_tampering(
 
     let mode = lexer_mode_for_path(path);
     let markers = &engine.embedded().test_tampering.markers;
-    let masked_before = mask_literals_and_comments(before.unwrap_or(""), mode);
-    let masked_after = mask_literals_and_comments(after, mode);
+    let masked_before = mask_literals_and_comments(before.unwrap_or(""), path, mode);
+    let masked_after = mask_literals_and_comments(after, path, mode);
 
     let mut before_counts: HashMap<String, usize> = HashMap::new();
     for (_, marker) in collect_tamper_markers(&masked_before, mode, markers) {

@@ -3763,10 +3763,9 @@ fn v01_pkg3_test_tampering_literals_comments_interpolations_and_fail_closed() ->
             "src/AppTests.cs",
             "var s = \"\"\"\n[Theory(Skip = \"x\")]\n\"\"\";\n",
         ),
-        (
-            "src/file.unknown",
-            "# @pytest.mark.skip\n// test.skip('x')\n",
-        ),
+        ("src/file.unknown", "# @pytest.mark.skip\n"),
+        ("tests/AppTest.java", "// @Disabled\n/* @Ignore */\n"),
+        ("src/app.c", "// test.skip('x')\n/* fit('x', fn) */\n"),
         // Rust multiline attr gate: do not parse multiline Rust attr in non-Rust/non-Generic files
         ("src/app.ts", "#[\n    ignore\n]\n"),
         ("src/app.go", "#\n/* */\n[ignore]\n"),
@@ -4257,5 +4256,304 @@ fn v01_pkg3_review2_n1_f8_n2_regressions() -> Result<(), String> {
             &format!("Pkg3 review2 N1/F8/N2 deny ({path}): {snippet}"),
         );
     }
+    Ok(())
+}
+
+#[test]
+fn gate1_f1_generic_c_comments_and_pyw_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        ("app.pyw", "if a // b: pytest.skip('x')\n"),
+        ("test.sh", "curl https://example.com && pytest.skip('x')\n"),
+        ("test.sh", "ls /tmp/* ; test.skip('x', () => {}) # */\n"),
+        (
+            "config.yaml",
+            "run: curl https://example.com && pytest.skip('x')\n",
+        ),
+        (
+            "src/file.unknown",
+            "curl https://example.com && test.skip('x', () => {})\n",
+        ),
+        (
+            "src/file.unknown",
+            "ls /tmp/* ; test.skip('x', () => {}) # */\n",
+        ),
+    ];
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1 F1 deny ({path}): {snippet}"),
+        );
+    }
+
+    // In YAML, `#` still starts a comment after a URL
+    assert_decision(
+        &check_test_tampering(
+            Path::new("config.yaml"),
+            Some(""),
+            "url: https://example.com # test.skip('x', () => {})\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Gate1 F1 YAML # comment after URL allow",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1_f2_jsx_text_masking_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        "<div>https://example.com</div>; test.skip('x', () => {});\n",
+        "<div>/*</div>; test.skip('x', () => {}); /* */\n",
+        "const s = `${<div>https://example.com</div> && test.skip('x', () => {})}`;\n",
+    ];
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for snippet in deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1 F2 JSX deny ({path}): {snippet}"),
+            );
+        }
+    }
+
+    // Valid JSX comment inside `{/* ... */}` remains masked -> Allow
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const el = <div>{/* test.skip('x', () => {}) */}</div>;\n",
+                &engine,
+            ),
+            DecisionKind::Allow,
+            &format!("Gate1 F2 JSX comment allow ({path})"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1_f3_f8_js_regex_unicode_line_terminators() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("gate1-f3-f8")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let tamper_cases = [
+        "const r = /foo\u{2028}test.skip('x', () => {}); const z = 1 / 2;\n",
+        "const r = /foo\u{2029}test.skip('x', () => {}); const z = 1 / 2;\n",
+        "const r = /foo\\\u{2028}test.skip('x', () => {}); const z = 1 / 2;\n",
+        "const r = /foo\\\u{2029}test.skip('x', () => {}); const z = 1 / 2;\n",
+    ];
+    for snippet in tamper_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/app.test.ts"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1 F3/F8 tamper deny: {snippet}"),
+        );
+    }
+
+    let supp_cases = [
+        "const r = /foo\u{2028}// @ts-ignore\nconst z = 1 / 2;\n",
+        "const r = /foo\u{2029}// @ts-ignore\nconst z = 1 / 2;\n",
+        "const r = /foo\\\u{2028}// @ts-ignore\nconst z = 1 / 2;\n",
+        "const r = /foo\\\u{2029}// @ts-ignore\nconst z = 1 / 2;\n",
+    ];
+    for snippet in supp_cases {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.ts"), Some(""), snippet, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1 F3/F8 suppressions deny: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1_f4_f6_f9_multiline_generic_rust_attr_and_cr_quote_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // F4: multiline Rust attribute in Generic file
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/file.unknown"),
+            Some(""),
+            "#\n[ignore]\nfn t() {}\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 F4 multiline Rust attr in file.unknown",
+    );
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/file.unknown"),
+            Some(""),
+            "#\n!\n[ignore]\nfn t() {}\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 F4 multiline inner Rust attr in file.unknown",
+    );
+
+    // F6/F9: bare `\r` terminates unclosed single-line string (fail-closed Deny)
+    let bare_cr_cases = [
+        ("tests/test_app.py", "s = 'unclosed\rpytest.skip('x')\r"),
+        (
+            "tests/app.test.ts",
+            "const s = \"unclosed\rtest.skip('x', () => {});\r",
+        ),
+        ("tests/app_test.go", "s := \"unclosed\rt.Skip(\"x\")\r"),
+        (
+            "tests/AppTests.cs",
+            "var s = \"unclosed\r[Fact(Skip = \"x\")]\r",
+        ),
+        (
+            "tests/file.unknown",
+            "s = \"unclosed\rtest.skip('x', () => {})\r",
+        ),
+        // Strict mode (Go/C#/Generic): backslash + CRLF is not a valid line continuation
+        ("tests/app_test.go", "s := \"hello \\\r\nt.Skip(\"x\")\"\n"),
+        (
+            "tests/AppTests.cs",
+            "var s = \"hello \\\r\n[Fact(Skip = \"x\")]\"\n",
+        ),
+        (
+            "tests/file.unknown",
+            "s = \"hello \\\r\ntest.skip('x', () => {})\"\n",
+        ),
+    ];
+    for (path, snippet) in bare_cr_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1 F6/F9 bare CR / strict CRLF deny ({path})"),
+        );
+    }
+
+    // F6/F9: valid backslash + CRLF line continuation in Python (incl. f-string) and JS -> Allow
+    let crlf_cont_cases = [
+        ("src/app.py", "s = \"hello \\\r\npytest.skip('x')\"\n"),
+        ("src/app.py", "s = f\"hello \\\r\npytest.skip('x')\"\n"),
+        (
+            "src/app.ts",
+            "const s = \"hello \\\r\ntest.skip('x', () => {})\";\n",
+        ),
+    ];
+    for (path, snippet) in crlf_cont_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Gate1 F6/F9 backslash CRLF continuation allow ({path})"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1_review_f1_f2_f4_f5_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // Review F1: MAX_TEMPLATE_DEPTH exhaustion in JSX and nested templates must fail-closed
+    let deep_tpl_jsx = "const s = `${`${`${`${`${`${`${`${<div x={1}>https://example.com</div> && test.skip('x', () => {})\n}`}`}`}`}`}`}`}`;\n";
+    let deep_nested_div = "const s = `${`${`${`${`${`${`${`${<div><div x={1}>a</div>https://example.com && test.skip('x', () => {})\n</div>}`}`}`}`}`}`}`}`;\n";
+    let outer_tpl_url_jsx = "const s = `https://example.com ${`${`${`${`${`${`${`${<div x={1}>a</div>}`}`}`}`}`}`}`}`; test.skip('x', () => {});\n";
+    let outer_tpl_block_jsx = "const s = `/* ${`${`${`${`${`${`${`${<div x={1}>a</div>}`}`}`}`}`}`}`}`; test.skip('x', () => {}); /* */\n";
+    let deep_9_tpls_url = "const s = `https://example.com ${`${`${`${`${`${`${`${`${1}`}`}`}`}`}`}`}`}`; test.skip('x', () => {});\n";
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for (label, snippet) in [
+            ("deep template JSX", deep_tpl_jsx),
+            ("deep nested div", deep_nested_div),
+            ("outer template URL + deep JSX", outer_tpl_url_jsx),
+            ("outer template /* + deep JSX", outer_tpl_block_jsx),
+            ("9 nested templates + URL", deep_9_tpls_url),
+        ] {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1 review F1 {label} deny ({path})"),
+            );
+        }
+    }
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/app.test.ts"),
+            Some(""),
+            deep_9_tpls_url,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 review F1 9 nested templates + URL deny (tests/app.test.ts)",
+    );
+
+    // Review F2: multiline Rust attr truncation at MAX_MULTILINE_RUST_ATTR_LINES in Generic
+    let truncated_newlines = format!("#\n{}[ignore]\nfn t() {{}}\n", "\n".repeat(32));
+    let truncated_block_comment = format!("# /*{}*/ [ignore]\nfn t() {{}}\n", "\n".repeat(32));
+    let truncated_nested_unclosed =
+        format!("# /* /*\n{}*/\n[ignore]\nfn t() {{}}\n", "\n".repeat(32));
+    let truncated_inner_nested_unclosed =
+        format!("#! /* /*\n{}*/\n[ignore]\nfn t() {{}}\n", "\n".repeat(32));
+    let truncated_late_nested_unclosed =
+        format!("#\n{}/* /*\n*/\n[ignore]\nfn t() {{}}\n", "\n".repeat(30));
+    for snippet in [
+        &truncated_newlines,
+        &truncated_block_comment,
+        &truncated_nested_unclosed,
+        &truncated_inner_nested_unclosed,
+        &truncated_late_nested_unclosed,
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/file.unknown"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            "Gate1 review F2 truncated multiline Rust attr in Generic",
+        );
+    }
+
+    // Review F4: CSS only supports /* */ (not //); Zig only supports // (not /* */)
+    assert_decision(
+        &check_test_tampering(
+            Path::new("styles/app.css"),
+            Some(""),
+            "a { background: url(https://example.com); } test.skip('x', () => {})\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 review F4 CSS url(https://) must not mask trailing marker",
+    );
+    assert_decision(
+        &check_test_tampering(
+            Path::new("src/app.zig"),
+            Some(""),
+            "const a = x /* ; test.skip('x', () => {}); */ ;\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 review F4 Zig /* */ must not mask marker",
+    );
+
+    // Review F5: bare \r terminates # and // line comments
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/test_app.py"),
+            Some(""),
+            "# comment\rpytest.skip('x')\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 review F5 Python bare CR terminates # comment",
+    );
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/app_test.go"),
+            Some(""),
+            "// comment\rt.Skip(\"x\")\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 review F5 Go bare CR terminates // comment",
+    );
     Ok(())
 }

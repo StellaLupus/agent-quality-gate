@@ -2,6 +2,11 @@
 
 use std::path::Path;
 
+pub(crate) use super::js_scan::{
+    JsxOpenCtx, is_jsx_open_context, is_jsx_open_ident_start, jsx_tag_names_match,
+    scan_jsx_close_ident,
+};
+
 pub(crate) const MAX_TEMPLATE_DEPTH: usize = 16;
 
 /// Language-specific literal/quoting rules for line-local scanning.
@@ -125,7 +130,7 @@ impl JsParenTracker {
         self.last_sig_end = Some(idx + 1);
     }
 
-    pub(super) fn push_jsx_expr_brace(&mut self, open_idx: usize) {
+    pub(crate) fn push_jsx_expr_brace(&mut self, open_idx: usize) {
         self.brace_stack.push(BraceKind::Object);
         self.last_div_slash = None;
         self.current_word_after_dot = false;
@@ -210,7 +215,7 @@ pub(crate) fn lexer_mode_for_path(path: &Path) -> LexerMode {
     };
     match ext.to_ascii_lowercase().as_str() {
         "rs" => LexerMode::Rust,
-        "py" | "pyi" => LexerMode::Python,
+        "py" | "pyi" | "pyw" => LexerMode::Python,
         "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" => LexerMode::JsTs,
         "jsx" | "tsx" => LexerMode::JsxTsx,
         "go" => LexerMode::Go,
@@ -290,12 +295,12 @@ pub(crate) fn skip_ws_and_block_comments(bytes: &[u8], mut idx: usize, mode: Lex
 }
 
 /// Returns `true` for ASCII whitespace bytes including ECMAScript `<VT>` (`0x0B`).
-pub(super) const fn is_js_ascii_whitespace(b: u8) -> bool {
+pub(crate) const fn is_js_ascii_whitespace(b: u8) -> bool {
     b.is_ascii_whitespace() || b == 0x0B
 }
 
 /// Returns `true` for ECMAScript whitespace characters (Unicode whitespace or BOM `\u{FEFF}`).
-pub(super) fn is_js_ws_char(ch: char) -> bool {
+pub(crate) fn is_js_ws_char(ch: char) -> bool {
     ch.is_whitespace() || ch == '\u{FEFF}'
 }
 
@@ -645,23 +650,22 @@ fn skip_js_literal(bytes: &[u8], idx: usize, b: u8, allow_jsx: bool) -> Option<u
     }
 }
 
+/// Returns `true` if `bytes[i..]` begins an ECMAScript line terminator
+/// (`\n`, `\r`, `\u{2028}`, or `\u{2029}`).
+pub(crate) fn is_js_line_term_at(bytes: &[u8], i: usize) -> bool {
+    let Some(&b) = bytes.get(i) else {
+        return false;
+    };
+    if matches!(b, b'\n' | b'\r') {
+        return true;
+    }
+    b == 0xE2 && bytes.get(i + 1) == Some(&0x80) && matches!(bytes.get(i + 2), Some(0xA8 | 0xA9))
+}
+
 /// Returns `true` if `bytes` contains an ECMAScript line terminator
 /// (`\n`, `\r`, `\u{2028}`, or `\u{2029}`).
 pub(crate) fn bytes_have_js_line_term(bytes: &[u8]) -> bool {
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\n' | b'\r') {
-            return true;
-        }
-        if bytes[i] == 0xE2
-            && bytes.get(i + 1) == Some(&0x80)
-            && matches!(bytes.get(i + 2), Some(0xA8 | 0xA9))
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    (0..bytes.len()).any(|i| is_js_line_term_at(bytes, i))
 }
 
 /// Observes a JS/TS `++` or `--` operator at `i` and returns the next byte index.
@@ -1058,14 +1062,11 @@ fn skip_js_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
     let mut in_class = false;
     while i < bytes.len() {
-        if matches!(bytes[i], b'\n' | b'\r') {
+        if is_js_line_term_at(bytes, i) {
             return None;
         }
         if bytes[i] == b'\\' {
-            if bytes
-                .get(i + 1)
-                .is_some_and(|&b| matches!(b, b'\n' | b'\r'))
-            {
+            if is_js_line_term_at(bytes, i + 1) {
                 return None;
             }
             i += 2;
@@ -1327,7 +1328,7 @@ pub(super) fn skip_quoted_escaped(bytes: &[u8], start: usize, quote: u8) -> Opti
     None
 }
 
-pub(super) fn skip_until_byte(bytes: &[u8], mut i: usize, target: u8) -> Option<usize> {
+pub(crate) fn skip_until_byte(bytes: &[u8], mut i: usize, target: u8) -> Option<usize> {
     while i < bytes.len() {
         if bytes[i] == target {
             return Some(i + 1);

@@ -541,7 +541,7 @@ fn update_jsx_expr_braces(b: u8, jsx_stack: &mut Vec<JsxFrame<'_>>) {
     }
 }
 
-fn is_jsx_open_ident_start(line: &str, i: usize) -> bool {
+pub(crate) fn is_jsx_open_ident_start(line: &str, i: usize) -> bool {
     let Some(&b) = line.as_bytes().get(i) else {
         return false;
     };
@@ -786,13 +786,17 @@ fn next_non_ws_is_lparen(bytes: &[u8], i: usize) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum JsxOpenCtx {
+pub(crate) enum JsxOpenCtx {
     No,
     Yes,
     Ambiguous,
 }
 
-fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> JsxOpenCtx {
+pub(crate) fn is_jsx_open_context(
+    bytes: &[u8],
+    idx: usize,
+    tracker: &JsParenTracker,
+) -> JsxOpenCtx {
     let j = tracker.last_sig_end();
     if j == 0 {
         return JsxOpenCtx::Yes;
@@ -925,7 +929,7 @@ fn skip_jsx_trivia<'a>(
     JsxTrivia::Continue(i)
 }
 
-fn scan_jsx_close_ident(line: &str, mut i: usize) -> usize {
+pub(crate) fn scan_jsx_close_ident(line: &str, mut i: usize) -> usize {
     let bytes = line.as_bytes();
     while i < bytes.len() {
         let b = bytes[i];
@@ -1009,7 +1013,7 @@ fn next_jsx_name_token(raw: &str, i: usize) -> JsxNameToken<'_> {
     JsxNameToken::Token(&raw[start..end], end)
 }
 
-fn jsx_tag_names_match(open_raw: &str, close_raw: &str) -> bool {
+pub(crate) fn jsx_tag_names_match(open_raw: &str, close_raw: &str) -> bool {
     if open_raw == close_raw {
         return true;
     }
