@@ -3,6 +3,7 @@
 pub mod config;
 pub mod embedded;
 pub mod env;
+pub(crate) mod glob_overlap;
 pub mod json_strict;
 
 use std::fmt;

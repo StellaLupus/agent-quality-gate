@@ -904,3 +904,33 @@ fn classify_repo_rel_path_works_without_home_or_filesystem_and_separates_tiers()
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn audit_pkg3_cachedir_tag_inside_git_dir_does_not_hide_hardlink() -> Result<(), String> {
+    let tmp = TempDir::new("audit-pkg3-git-cachedir-tag")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    fs::create_dir_all(repo.join(".git/hooks/target")).map_err(|e| e.to_string())?;
+    fs::write(
+        repo.join(".git/hooks/target/CACHEDIR.TAG"),
+        b"Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let hook_file = repo.join(".git/hooks/target/pre-commit");
+    fs::write(&hook_file, b"#!/bin/sh\n").map_err(|e| e.to_string())?;
+    let alias = repo.join("alias_hook.sh");
+    fs::hard_link(&hook_file, &alias).map_err(|e| e.to_string())?;
+
+    let env = make_env(&home);
+    let engine = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+    let verdict = check_path(&alias, PathOp::Write, ctx, &engine);
+    assert_eq!(
+        verdict.kind(),
+        DecisionKind::Deny,
+        "CACHEDIR.TAG inside .git/hooks/target must not skip hardlink scan: {verdict:?}"
+    );
+    Ok(())
+}

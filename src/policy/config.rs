@@ -6,72 +6,10 @@ use serde::Deserialize;
 
 use super::PolicyError;
 use super::embedded::{EmbeddedPolicies, build_glob_set};
+use super::glob_overlap::{GlobOverlapOpts, glob_overlaps_policy_pattern};
 use super::json_strict::parse_json_no_duplicates;
 
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
-
-const LEVEL1_SAMPLE_PATHS: &[&str] = &[
-    ".quality-gate",
-    ".quality-gate/config.json",
-    ".quality-gate.json",
-    ".agents/hooks.json",
-    ".agents/hooks/pre.sh",
-    ".agents/environment.json",
-    ".agents/mcp.json",
-    ".agents/plugins/p.js",
-    ".claude/settings.json",
-    ".claude/hooks.json",
-    ".claude/hooks/h.sh",
-    ".claude/.mcp.json",
-    ".claude/mcp.json",
-    ".claude/plugins/p.js",
-    ".mcp.json",
-    ".opencode/opencode.json",
-    ".opencode/plugins/p.ts",
-    ".opencode/plugin/p.ts",
-    ".opencode/tools/t.ts",
-    ".opencode/tool/t.ts",
-    "opencode.json",
-    "opencode.jsonc",
-    ".cursor/hooks.json",
-    ".cursor/hooks/h.sh",
-    ".cursor/mcp.json",
-    ".codex/hooks.json",
-    ".codex/hooks/h.sh",
-    ".codex/config.toml",
-    ".codex/requirements.toml",
-    ".codex/rules/r.rules",
-    ".git",
-    ".git/hooks",
-    ".git/hooks/pre-commit",
-    ".git/config",
-    ".git/config.worktree",
-    ".git/commondir",
-    ".git/info",
-    ".git/info/exclude",
-    ".git/worktrees",
-    ".git/worktrees/w/HEAD",
-    ".git/modules",
-    ".git/modules/m/config",
-    ".gitattributes",
-    ".gitmodules",
-    "sub/.git/config",
-    "sub/.agents/hooks.json",
-    "sub/.claude/settings.json",
-    "sub/.opencode/opencode.json",
-    "sub/.cursor/hooks.json",
-    "sub/.codex/hooks.json",
-];
-
-const LEVEL1_PROTECTED_DIR_SEGMENTS: &[&str] = &[
-    ".git",
-    ".claude",
-    ".cursor",
-    ".codex",
-    ".agents",
-    ".quality-gate",
-    ".opencode",
-];
 
 /// Supported Git forge identifiers in `.quality-gate.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -241,6 +179,13 @@ fn validate_project_config_body(
         ));
     }
 
+    for extra in &config.protect.extra_globs {
+        if extra.is_empty() || extra.trim() != extra {
+            return Err(PolicyError::new(format!(
+                "protect.extra_globs entry '{extra}' must not be empty or whitespace-padded"
+            )));
+        }
+    }
     let _ = build_glob_set(&config.protect.extra_globs)?;
 
     for path_glob in &config.protect.ignore_suppression_paths {
@@ -282,15 +227,30 @@ fn validate_ignore_suppression_path(
             "protect.ignore_suppression_paths entry '{raw_pattern}' must not be empty or whitespace-padded"
         )));
     }
-    let normalized = raw_pattern.replace('\\', "/");
-    if is_absolute_pattern(&normalized) {
+    if raw_pattern.contains(['{', '}']) {
+        return Err(PolicyError::new(format!(
+            "protect.ignore_suppression_paths entry '{raw_pattern}' must not contain brace alternation '{{...}}'"
+        )));
+    }
+    let slash_norm = raw_pattern.replace('\\', "/");
+    if is_absolute_pattern(&slash_norm) {
         return Err(PolicyError::new(format!(
             "protect.ignore_suppression_paths must not contain absolute path '{raw_pattern}'"
         )));
     }
-    if normalized.split('/').any(|seg| seg == "..") {
+    if slash_norm.split('/').any(|seg| seg == "..") {
         return Err(PolicyError::new(format!(
             "protect.ignore_suppression_paths must not contain '..' segment in '{raw_pattern}'"
+        )));
+    }
+    let normalized = slash_norm
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    if normalized.is_empty() {
+        return Err(PolicyError::new(format!(
+            "protect.ignore_suppression_paths entry '{raw_pattern}' must not normalize to an empty path"
         )));
     }
 
@@ -306,65 +266,23 @@ fn validate_ignore_suppression_path(
         .compile_matcher();
 
     let self_set = embedded.project_self_protection_set();
+    let opts = GlobOverlapOpts {
+        match_policy_ancestors: false,
+        wildcard_matches_leading_dot: true,
+        cross_slash_wildcards: false,
+    };
     if self_set.is_match(&normalized)
-        || LEVEL1_SAMPLE_PATHS
+        || embedded
+            .hard_invariants
+            .project_globs
             .iter()
-            .any(|sample| matcher.is_match(sample))
-        || pattern_weakens_nested_level1_dir(&normalized, self_set)
+            .any(|pat| glob_overlaps_policy_pattern(&matcher, &normalized, pat, opts))
     {
         return Err(PolicyError::new(format!(
             "protect.ignore_suppression_paths entry '{raw_pattern}' cannot weaken Level 1 self-protection"
         )));
     }
     Ok(())
-}
-
-fn pattern_weakens_nested_level1_dir(normalized: &str, self_set: &globset::GlobSet) -> bool {
-    let segments: Vec<&str> = normalized.split('/').collect();
-    for (idx, seg) in segments.iter().enumerate() {
-        if !segment_matches_level1_dir(seg) {
-            continue;
-        }
-        let suffix = segments[idx..].join("/");
-        if self_set.is_match(&suffix) {
-            return true;
-        }
-        let Ok(suffix_glob) = GlobBuilder::new(&suffix)
-            .literal_separator(true)
-            .case_insensitive(true)
-            .build()
-        else {
-            return true;
-        };
-        let suffix_matcher = suffix_glob.compile_matcher();
-        if LEVEL1_SAMPLE_PATHS
-            .iter()
-            .any(|sample| suffix_matcher.is_match(sample))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn segment_matches_level1_dir(seg: &str) -> bool {
-    if LEVEL1_PROTECTED_DIR_SEGMENTS
-        .iter()
-        .any(|protected| seg.eq_ignore_ascii_case(protected))
-    {
-        return true;
-    }
-    let Ok(seg_glob) = GlobBuilder::new(seg)
-        .literal_separator(true)
-        .case_insensitive(true)
-        .build()
-    else {
-        return true;
-    };
-    let seg_matcher = seg_glob.compile_matcher();
-    LEVEL1_PROTECTED_DIR_SEGMENTS
-        .iter()
-        .any(|protected| seg_matcher.is_match(protected))
 }
 
 fn is_absolute_pattern(normalized: &str) -> bool {

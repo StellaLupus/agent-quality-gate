@@ -841,3 +841,58 @@ fn validate_candidate_project_config_allows_upgrade_and_blocks_downgrade_or_weak
     }
     Ok(())
 }
+
+#[test]
+fn audit_pkg3_ignore_suppression_paths_glob_overlap_and_extra_globs_validation()
+-> Result<(), String> {
+    let embedded = EmbeddedPolicies::load().map_err(|err| err.to_string())?;
+
+    let forbidden_ignore_globs = [
+        "{foo,.agents}/hooks/*.py",
+        "sub/{.git,other}/config",
+        ".git/hoo[k]s/*.sh",
+        ".AGENTS/HOO[k]s/*.py",
+        "?git/hooks/*.sh",
+        "*/hooks/*.py",
+        "sub/*.json",
+        "**/*.json",
+        "sub/.gitattr*",
+        "sub/opencode*",
+    ];
+    for pat in forbidden_ignore_globs {
+        let raw = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","protect":{{"ignore_suppression_paths":["{pat}"]}}}}"#
+        );
+        assert_denied(
+            validate_candidate_project_config(&raw, Some("0.1.0"), &embedded),
+            &format!("ignore_suppression_paths bypass '{pat}'"),
+        );
+    }
+
+    // Empty / whitespace-padded extra_globs must be rejected.
+    for bad_extra in ["", " ", " src/**"] {
+        let raw = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","protect":{{"extra_globs":["{bad_extra}"]}}}}"#
+        );
+        assert_denied(
+            validate_candidate_project_config(&raw, Some("0.1.0"), &embedded),
+            &format!("extra_globs whitespace/empty '{bad_extra}'"),
+        );
+    }
+
+    // Legitimate ignore_suppression_paths remain allowed.
+    for ok_pat in [
+        "**/*.pb.go",
+        "generated/**/*.pb.go",
+        "gen/**/*.py",
+        "src/legacy/*.rs",
+        ".agents/skills/**/*.md",
+    ] {
+        let raw = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","protect":{{"ignore_suppression_paths":["{ok_pat}"]}}}}"#
+        );
+        validate_candidate_project_config(&raw, Some("0.1.0"), &embedded)
+            .map_err(|err| format!("valid pattern '{ok_pat}' unexpectedly rejected: {err}"))?;
+    }
+    Ok(())
+}

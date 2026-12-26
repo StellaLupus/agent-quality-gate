@@ -149,7 +149,12 @@ fn evaluate_level2_scoped(
     };
 
     if !project.protect.ignore_suppression_paths.is_empty() {
-        match path_matches_ignore_globs(path, &project.protect.ignore_suppression_paths, ctx) {
+        match path_matches_ignore_globs(
+            path,
+            &project.protect.ignore_suppression_paths,
+            ctx,
+            engine,
+        ) {
             Ok(true) => return Decision::allow(),
             Ok(false) => {}
             Err(decision) => return decision,
@@ -175,13 +180,15 @@ fn path_matches_ignore_globs(
     path: &Path,
     patterns: &[String],
     ctx: PathContext<'_>,
+    engine: &PolicyEngine,
 ) -> Result<bool, Decision> {
     let resolved = resolve_path(path, ctx).map_err(|err| err.to_decision())?;
     let glob_set = build_glob_set(patterns).map_err(|err| err.to_decision())?;
+    let self_set = engine.embedded().project_self_protection_set();
     let normalized_matched = resolved
         .repo_rel_canonical
         .as_deref()
-        .is_some_and(|rel| glob_set.is_match(rel));
+        .is_some_and(|rel| !self_set.is_match(rel) && glob_set.is_match(rel));
 
     #[cfg(unix)]
     if path.as_os_str().as_encoded_bytes().contains(&b'\\') {
@@ -189,7 +196,7 @@ fn path_matches_ignore_globs(
         let literal_matched = literal
             .repo_rel_canonical
             .as_deref()
-            .is_some_and(|rel| glob_set.is_match(rel));
+            .is_some_and(|rel| !self_set.is_match(rel) && glob_set.is_match(rel));
         return Ok(normalized_matched && literal_matched);
     }
 

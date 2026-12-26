@@ -11,11 +11,42 @@ use crate::guards::paths::{
     strictest,
 };
 use crate::policy::PolicyEngine;
+use crate::policy::glob_overlap::{
+    GlobOverlapOpts, glob_overlaps_policy_pattern, glob_seg_matches_literal_name,
+    parse_glob_segment,
+};
 use crate::{Decision, DecisionKind};
 
 const MAX_BRACE_EXPANSIONS: usize = 64;
 const MAX_GLOB_FS_VISITS: usize = 1024;
-const MAX_GLOB_DP_CELLS: usize = 16_384;
+
+/// Controls glob matching semantics between POSIX shell commands and Git pathspecs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathTargetMode {
+    PosixShell,
+    GitLiteral,
+    GitGlob,
+    GitDefault,
+}
+
+fn overlap_opts(op: PathOp, mode: PathTargetMode) -> GlobOverlapOpts {
+    GlobOverlapOpts {
+        match_policy_ancestors: op == PathOp::DestructiveOrMove,
+        wildcard_matches_leading_dot: matches!(
+            mode,
+            PathTargetMode::GitGlob | PathTargetMode::GitDefault
+        ),
+        cross_slash_wildcards: mode == PathTargetMode::GitDefault,
+    }
+}
+
+/// Parameters controlling path-target check semantics.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PathTargetOpts {
+    pub op: PathOp,
+    pub hardlink: bool,
+    pub mode: PathTargetMode,
+}
 
 /// Checks a shell path argument (including brace expansions and globs) against `guards::paths`
 /// and mixed manifests.
@@ -31,30 +62,67 @@ pub(super) fn check_shell_path_target(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    check_shell_path_target_with_mode(
+        raw_target,
+        PathTargetOpts {
+            op,
+            hardlink,
+            mode: PathTargetMode::PosixShell,
+        },
+        cwd,
+        cwd_unknown,
+        ctx,
+        engine,
+    )
+}
+
+pub(super) fn check_shell_path_target_with_mode(
+    raw_target: &str,
+    opts: PathTargetOpts,
+    cwd: &Path,
+    cwd_unknown: bool,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
     if raw_target.is_empty() || raw_target == "-" || raw_target == "/dev/null" {
         return Decision::allow();
     }
-    if contains_extglob(raw_target) {
+    if opts.mode == PathTargetMode::GitLiteral {
+        return check_concrete_target(
+            raw_target,
+            opts.op,
+            opts.hardlink,
+            cwd,
+            cwd_unknown,
+            ctx,
+            engine,
+        );
+    }
+    if opts.mode == PathTargetMode::PosixShell && contains_extglob(raw_target) {
         return Decision::deny(format!(
             "shell extglob pattern '{raw_target}' is denied (fail-closed)"
         ));
     }
 
-    let expanded = match expand_braces(raw_target) {
-        Ok(items) => items,
-        Err(decision) => return decision,
+    let expanded = if opts.mode == PathTargetMode::PosixShell {
+        match expand_braces(raw_target) {
+            Ok(items) => items,
+            Err(decision) => return decision,
+        }
+    } else {
+        vec![raw_target.to_owned()]
     };
 
     let mut verdict = Decision::allow();
     for item in expanded {
-        let current = if contains_extglob(&item) {
+        let current = if opts.mode == PathTargetMode::PosixShell && contains_extglob(&item) {
             Decision::deny(format!(
                 "shell extglob pattern '{item}' is denied (fail-closed)"
             ))
-        } else if contains_glob_meta(&item) {
-            check_glob_target(&item, op, hardlink, cwd, cwd_unknown, ctx, engine)
+        } else if contains_glob_meta_for_mode(&item, opts.mode) {
+            check_glob_target(&item, opts, cwd, cwd_unknown, ctx, engine)
         } else {
-            check_concrete_target(&item, op, hardlink, cwd, cwd_unknown, ctx, engine)
+            check_concrete_target(&item, opts.op, opts.hardlink, cwd, cwd_unknown, ctx, engine)
         };
         verdict = strictest(verdict, current);
         if verdict.kind() == DecisionKind::Deny {
@@ -62,6 +130,14 @@ pub(super) fn check_shell_path_target(
         }
     }
     verdict
+}
+
+fn contains_glob_meta_for_mode(s: &str, mode: PathTargetMode) -> bool {
+    match mode {
+        PathTargetMode::PosixShell => contains_glob_meta(s),
+        PathTargetMode::GitLiteral => false,
+        PathTargetMode::GitGlob | PathTargetMode::GitDefault => s.contains(['*', '?', '[']),
+    }
 }
 
 fn check_concrete_target(
@@ -158,8 +234,9 @@ fn check_unexpanded_tilde_target(
     }
 
     if let Ok(rel_matcher) = compile_shell_glob(&rel) {
+        let opts = overlap_opts(op, PathTargetMode::PosixShell);
         for pat in &engine.embedded().hard_invariants.global_home_globs {
-            if glob_overlaps_policy_pattern(&rel_matcher, &rel, pat, op) {
+            if glob_overlaps_policy_pattern(&rel_matcher, &rel, pat, opts) {
                 return Decision::deny(format!(
                     "unexpanded tilde path '{target}' matches Level 1 global home path '~/{pat}'"
                 ));
@@ -217,8 +294,7 @@ fn is_mixed_manifest_target(target: &str, target_path: &Path, eff_ctx: PathConte
 
 fn check_glob_target(
     pattern: &str,
-    op: PathOp,
-    hardlink: bool,
+    opts: PathTargetOpts,
     cwd: &Path,
     cwd_unknown: bool,
     ctx: PathContext<'_>,
@@ -238,12 +314,12 @@ fn check_glob_target(
     }
 
     let norm = normalize_glob_path(&raw_norm);
-    let mut verdict = check_glob_static_prefix(&norm, op, hardlink, cwd, ctx, engine);
+    let mut verdict = check_glob_static_prefix(&norm, opts.op, opts.hardlink, cwd, ctx, engine);
     if verdict.kind() == DecisionKind::Deny {
         return verdict;
     }
 
-    let Ok(matcher) = compile_shell_glob(&norm) else {
+    let Ok(matcher) = compile_glob_for_mode(&norm, opts.mode) else {
         return Decision::deny(format!(
             "invalid shell glob pattern '{pattern}' (fail-closed)"
         ));
@@ -253,8 +329,9 @@ fn check_glob_target(
         matcher: &matcher,
         norm_pattern: &norm,
         raw_pattern: pattern,
-        op,
-        hardlink,
+        op: opts.op,
+        hardlink: opts.hardlink,
+        mode: opts.mode,
     };
     verdict = strictest(
         verdict,
@@ -264,7 +341,7 @@ fn check_glob_target(
         return verdict;
     }
 
-    let fs_verdict = match_glob_against_fs(&norm, op, hardlink, cwd, ctx, engine);
+    let fs_verdict = match_glob_against_fs(&norm, opts, cwd, ctx, engine);
     strictest(verdict, fs_verdict)
 }
 
@@ -312,6 +389,7 @@ struct GlobMatchSpec<'a> {
     raw_pattern: &'a str,
     op: PathOp,
     hardlink: bool,
+    mode: PathTargetMode,
 }
 
 fn match_glob_against_policies(
@@ -320,13 +398,14 @@ fn match_glob_against_policies(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    let opts = overlap_opts(spec.op, spec.mode);
     let repo_candidates = collect_repo_relative_globs(spec.norm_pattern, cwd, ctx);
     for candidate in &repo_candidates {
         let compiled;
         let cand_matcher = if candidate == spec.norm_pattern {
             spec.matcher
         } else {
-            let Ok(m) = compile_shell_glob(candidate) else {
+            let Ok(m) = compile_glob_for_mode(candidate, spec.mode) else {
                 return Decision::deny(format!(
                     "invalid repo-relative shell glob '{}' (fail-closed)",
                     spec.raw_pattern
@@ -336,7 +415,7 @@ fn match_glob_against_policies(
             &compiled
         };
         for pat in &engine.embedded().hard_invariants.project_globs {
-            if glob_overlaps_policy_pattern(cand_matcher, candidate, pat, spec.op) {
+            if glob_overlaps_policy_pattern(cand_matcher, candidate, pat, opts) {
                 return Decision::deny(format!(
                     "shell glob '{}' may match Level 1 protected path '{pat}'",
                     spec.raw_pattern
@@ -345,14 +424,7 @@ fn match_glob_against_policies(
         }
     }
 
-    let home_verdict = match_glob_against_home_policies(
-        spec.matcher,
-        spec.norm_pattern,
-        spec.raw_pattern,
-        spec.op,
-        cwd,
-        engine,
-    );
+    let home_verdict = match_glob_against_home_policies(spec, cwd, engine);
     if home_verdict.kind() == DecisionKind::Deny {
         return home_verdict;
     }
@@ -360,7 +432,7 @@ fn match_glob_against_policies(
     if spec.norm_pattern.starts_with('/') {
         for abs_raw in &engine.embedded().hard_invariants.global_absolute_paths {
             let abs_norm = normalize_separators(abs_raw);
-            if glob_overlaps_policy_pattern(spec.matcher, spec.norm_pattern, &abs_norm, spec.op) {
+            if glob_overlaps_policy_pattern(spec.matcher, spec.norm_pattern, &abs_norm, opts) {
                 return Decision::deny(format!(
                     "shell glob '{}' may match Level 1 global protected path '{abs_raw}'",
                     spec.raw_pattern
@@ -444,39 +516,40 @@ fn collect_repo_relative_globs(
 }
 
 fn match_glob_against_home_policies(
-    matcher: &GlobMatcher,
-    norm_pattern: &str,
-    raw_pattern: &str,
-    op: PathOp,
+    spec: &GlobMatchSpec<'_>,
     cwd: &Path,
     engine: &PolicyEngine,
 ) -> Decision {
-    if norm_pattern == "~" && op == PathOp::DestructiveOrMove {
+    let opts = overlap_opts(spec.op, spec.mode);
+    if spec.norm_pattern == "~" && spec.op == PathOp::DestructiveOrMove {
         return Decision::deny("destructive shell glob on home directory '~' is denied (Level 1)");
     }
-    if norm_pattern.starts_with('/') {
+    if spec.norm_pattern.starts_with('/') {
         for base in collect_home_bases(engine) {
             for pat in &engine.embedded().hard_invariants.global_home_globs {
                 let full_pat = format!("{base}/{pat}");
-                if glob_overlaps_policy_pattern(matcher, norm_pattern, &full_pat, op) {
+                if glob_overlaps_policy_pattern(spec.matcher, spec.norm_pattern, &full_pat, opts) {
                     return Decision::deny(format!(
-                        "shell glob '{raw_pattern}' may match Level 1 global home path '~/{pat}'"
+                        "shell glob '{}' may match Level 1 global home path '~/{pat}'",
+                        spec.raw_pattern
                     ));
                 }
             }
         }
     }
-    let home_rels = collect_home_relative_globs(norm_pattern, cwd, engine);
+    let home_rels = collect_home_relative_globs(spec.norm_pattern, cwd, engine);
     for home_rel in home_rels {
-        let Ok(home_matcher) = compile_shell_glob(&home_rel) else {
+        let Ok(home_matcher) = compile_glob_for_mode(&home_rel, spec.mode) else {
             return Decision::deny(format!(
-                "invalid home-relative shell glob '{raw_pattern}' (fail-closed)"
+                "invalid home-relative shell glob '{}' (fail-closed)",
+                spec.raw_pattern
             ));
         };
         for pat in &engine.embedded().hard_invariants.global_home_globs {
-            if glob_overlaps_policy_pattern(&home_matcher, &home_rel, pat, op) {
+            if glob_overlaps_policy_pattern(&home_matcher, &home_rel, pat, opts) {
                 return Decision::deny(format!(
-                    "shell glob '{raw_pattern}' may match Level 1 global home path '~/{pat}'"
+                    "shell glob '{}' may match Level 1 global home path '~/{pat}'",
+                    spec.raw_pattern
                 ));
             }
         }
@@ -585,7 +658,7 @@ fn match_glob_against_level2(
         let cand_matcher = if candidate == spec.norm_pattern {
             spec.matcher
         } else {
-            let Ok(m) = compile_shell_glob(candidate) else {
+            let Ok(m) = compile_glob_for_mode(candidate, spec.mode) else {
                 return Decision::deny(format!(
                     "invalid repo-relative shell glob '{}' (fail-closed)",
                     spec.raw_pattern
@@ -594,14 +667,7 @@ fn match_glob_against_level2(
             compiled = m;
             &compiled
         };
-        let d = match_single_glob_against_level2(
-            cand_matcher,
-            candidate,
-            spec.raw_pattern,
-            spec.op,
-            spec.hardlink,
-            engine,
-        );
+        let d = match_single_glob_against_level2(cand_matcher, candidate, spec, engine);
         if d.kind() != DecisionKind::Allow {
             return d;
         }
@@ -612,42 +678,41 @@ fn match_glob_against_level2(
 fn match_single_glob_against_level2(
     matcher: &GlobMatcher,
     norm_pattern: &str,
-    raw_pattern: &str,
-    op: PathOp,
-    hardlink: bool,
+    spec: &GlobMatchSpec<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    let opts = overlap_opts(spec.op, spec.mode);
     for pat in &engine.embedded().protected_globs.globs {
-        if glob_overlaps_policy_pattern(matcher, norm_pattern, pat, op) {
+        if glob_overlaps_policy_pattern(matcher, norm_pattern, pat, opts) {
             return level2_or_hardlink_deny(
-                raw_pattern,
+                spec.raw_pattern,
                 pat,
                 "Level 2 protected path",
-                hardlink,
+                spec.hardlink,
                 engine,
             );
         }
     }
     if let Some(project) = engine.project() {
         for pat in &project.protect.extra_globs {
-            if glob_overlaps_policy_pattern(matcher, norm_pattern, pat, op) {
+            if glob_overlaps_policy_pattern(matcher, norm_pattern, pat, opts) {
                 return level2_or_hardlink_deny(
-                    raw_pattern,
+                    spec.raw_pattern,
                     pat,
                     "protect.extra_globs path",
-                    hardlink,
+                    spec.hardlink,
                     engine,
                 );
             }
         }
     }
     for manifest in ["Cargo.toml", "pyproject.toml", "package.json"] {
-        if glob_overlaps_policy_pattern(matcher, norm_pattern, &format!("**/{manifest}"), op) {
+        if glob_overlaps_policy_pattern(matcher, norm_pattern, &format!("**/{manifest}"), opts) {
             return level2_or_hardlink_deny(
-                raw_pattern,
+                spec.raw_pattern,
                 manifest,
                 "mixed manifest",
-                hardlink,
+                spec.hardlink,
                 engine,
             );
         }
@@ -673,587 +738,11 @@ fn level2_or_hardlink_deny(
     }
 }
 
-/// Conservatively checks whether a shell glob overlaps with a policy glob pattern.
-fn glob_overlaps_policy_pattern(
-    shell_matcher: &GlobMatcher,
-    shell_norm: &str,
-    policy_pat: &str,
-    op: PathOp,
-) -> bool {
-    let policy_any_depth = policy_pat.starts_with("**/");
-    let stripped = policy_pat.strip_prefix("**/").unwrap_or(policy_pat);
-    if shell_matcher.is_match(stripped) {
-        return true;
-    }
-
-    let is_subtree = stripped.ends_with("/**");
-    let policy_core = stripped.strip_suffix("/**").unwrap_or(stripped);
-    let sample = policy_core.replace(['*', '?'], "x");
-    if shell_matcher.is_match(&sample) || shell_matcher.is_match(format!("sub/{sample}")) {
-        return true;
-    }
-
-    let shell_segs: Vec<&str> = shell_norm.split('/').filter(|s| !s.is_empty()).collect();
-    let policy_segs: Vec<&str> = policy_core.split('/').filter(|s| !s.is_empty()).collect();
-    segments_overlap(&shell_segs, &policy_segs, policy_any_depth, is_subtree, op)
-}
-
-fn segments_overlap(
-    shell_segs: &[&str],
-    policy_segs: &[&str],
-    policy_any_depth: bool,
-    policy_is_subtree: bool,
-    op: PathOp,
-) -> bool {
-    if shell_segs.is_empty() || policy_segs.is_empty() {
-        return false;
-    }
-    if shell_segs.contains(&"**") {
-        return segments_overlap_with_globstar(
-            shell_segs,
-            policy_segs,
-            policy_any_depth,
-            policy_is_subtree,
-            op,
-        );
-    }
-    if op == PathOp::DestructiveOrMove && shell_segs.len() < policy_segs.len() {
-        if !policy_any_depth {
-            return slice_segments_overlap(shell_segs, &policy_segs[..shell_segs.len()]);
-        }
-        for k in 1..=shell_segs.len() {
-            if slice_segments_overlap(&shell_segs[shell_segs.len() - k..], &policy_segs[..k]) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if shell_segs.len() < policy_segs.len() {
-        return false;
-    }
-    if policy_is_subtree {
-        if policy_any_depth {
-            for start in 0..=shell_segs.len() - policy_segs.len() {
-                if slice_segments_overlap(
-                    &shell_segs[start..start + policy_segs.len()],
-                    policy_segs,
-                ) {
-                    return true;
-                }
-            }
-            if op == PathOp::DestructiveOrMove && policy_segs.len() > 1 {
-                for k in 1..policy_segs.len().min(shell_segs.len() + 1) {
-                    if slice_segments_overlap(
-                        &shell_segs[shell_segs.len() - k..],
-                        &policy_segs[..k],
-                    ) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-        return slice_segments_overlap(&shell_segs[..policy_segs.len()], policy_segs);
-    }
-    if policy_any_depth && shell_segs.len() > policy_segs.len() {
-        let tail = &shell_segs[shell_segs.len() - policy_segs.len()..];
-        if slice_segments_overlap(tail, policy_segs) {
-            return true;
-        }
-        if op == PathOp::DestructiveOrMove && policy_segs.len() > 1 {
-            for k in 1..policy_segs.len() {
-                if slice_segments_overlap(&shell_segs[shell_segs.len() - k..], &policy_segs[..k]) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-    shell_segs.len() == policy_segs.len() && slice_segments_overlap(shell_segs, policy_segs)
-}
-
-/// Segment-level DP supporting `**` (0 or more segments) on the shell glob side.
-fn segments_overlap_with_globstar(
-    shell_segs: &[&str],
-    policy_segs: &[&str],
-    policy_any_depth: bool,
-    policy_is_subtree: bool,
-    op: PathOp,
-) -> bool {
-    let mut pol: Vec<&str> = Vec::with_capacity(policy_segs.len() + 2);
-    if policy_any_depth {
-        pol.push("**");
-    }
-    pol.extend_from_slice(policy_segs);
-    if policy_is_subtree {
-        pol.push("**");
-    }
-    let m = shell_segs.len();
-    let n = pol.len();
-    if m.saturating_mul(n) > MAX_GLOB_DP_CELLS {
-        return true;
-    }
-    let stride = n + 1;
-    let mut dp = vec![false; (m + 1) * stride];
-    dp[m * stride + n] = true;
-    if op == PathOp::DestructiveOrMove {
-        // Shell pattern matching a non-empty prefix of the real policy segments is destructive.
-        let first_real = usize::from(policy_any_depth);
-        for j in (first_real + 1)..=n {
-            dp[m * stride + j] = true;
-        }
-    }
-    for i in (0..m).rev() {
-        dp[i * stride + n] = shell_segs[i] == "**" && dp[(i + 1) * stride + n];
-    }
-    for j in (0..n).rev() {
-        if pol[j] == "**" && dp[m * stride + j + 1] {
-            dp[m * stride + j] = true;
-        }
-    }
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i * stride + j] = if shell_segs[i] == "**" {
-                dp[(i + 1) * stride + j] || (!pol[j].starts_with('.') && dp[i * stride + j + 1])
-            } else if pol[j] == "**" {
-                dp[i * stride + j + 1] || dp[(i + 1) * stride + j]
-            } else {
-                single_seg_overlaps(shell_segs[i], pol[j]) && dp[(i + 1) * stride + j + 1]
-            };
-        }
-    }
-    dp[0]
-}
-
-fn slice_segments_overlap(shell_segs: &[&str], policy_segs: &[&str]) -> bool {
-    shell_segs
-        .iter()
-        .zip(policy_segs.iter())
-        .all(|(s, p)| single_seg_overlaps(s, p))
-}
-
-#[derive(Debug, Clone)]
-enum GlobAtom {
-    Star,
-    NonDotStar,
-    AnyChar,
-    Literal(char),
-    CharClass {
-        negated: bool,
-        ranges: Vec<(char, char)>,
-    },
-}
-
-/// Exact DP intersection of two single-segment glob patterns (`*`, `?`, `[...]`, case-insensitive).
-fn single_seg_overlaps(shell_seg: &str, policy_seg: &str) -> bool {
-    if policy_seg.starts_with('.') && !shell_seg.starts_with('.') && !shell_seg.starts_with('[') {
-        return false;
-    }
-
-    let use_non_dot_star = is_pure_ext_filter(shell_seg);
-    let atoms_a = parse_glob_segment(shell_seg, false);
-    let atoms_b = parse_glob_segment(policy_seg, use_non_dot_star);
-    atoms_overlap(&atoms_a, &atoms_b)
-}
-
-fn glob_seg_matches_literal_name(seg: &str, seg_atoms: &[GlobAtom], name: &str) -> bool {
-    if name.starts_with('.') && !seg.starts_with('.') && !seg.starts_with('[') {
-        return false;
-    }
-    let lit_atoms: Vec<GlobAtom> = name
-        .chars()
-        .map(|c| GlobAtom::Literal(c.to_ascii_lowercase()))
-        .collect();
-    atoms_overlap(seg_atoms, &lit_atoms)
-}
-
-fn atoms_overlap(atoms_a: &[GlobAtom], atoms_b: &[GlobAtom]) -> bool {
-    let m = atoms_a.len();
-    let n = atoms_b.len();
-    if m.saturating_mul(n) > MAX_GLOB_DP_CELLS {
-        return true;
-    }
-
-    let stride = n + 1;
-    let mut dp = vec![false; (m + 1) * stride];
-    dp[m * stride + n] = true;
-
-    for i in (0..m).rev() {
-        dp[i * stride + n] = matches!(atoms_a[i], GlobAtom::Star) && dp[(i + 1) * stride + n];
-    }
-    for j in (0..n).rev() {
-        dp[m * stride + j] =
-            matches!(atoms_b[j], GlobAtom::Star | GlobAtom::NonDotStar) && dp[m * stride + j + 1];
-    }
-
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i * stride + j] = match (&atoms_a[i], &atoms_b[j]) {
-                (GlobAtom::Star, b) => {
-                    dp[(i + 1) * stride + j] || (atom_satisfiable(b) && dp[i * stride + j + 1])
-                }
-                (a, GlobAtom::Star) => {
-                    dp[i * stride + j + 1] || (atom_satisfiable(a) && dp[(i + 1) * stride + j])
-                }
-                (a, GlobAtom::NonDotStar) => {
-                    dp[i * stride + j + 1] || (atom_allows_non_dot(a) && dp[(i + 1) * stride + j])
-                }
-                (GlobAtom::NonDotStar, b) => {
-                    dp[(i + 1) * stride + j] || (atom_allows_non_dot(b) && dp[i * stride + j + 1])
-                }
-                (a, b) => atoms_intersect(a, b) && dp[(i + 1) * stride + j + 1],
-            };
-        }
-    }
-    dp[0]
-}
-
-fn parse_glob_segment(seg: &str, is_policy: bool) -> Vec<GlobAtom> {
-    let chars: Vec<char> = seg.chars().collect();
-    let mut atoms = Vec::with_capacity(chars.len());
-    let mut i = 0;
-
-    while i < chars.len() {
-        match chars[i] {
-            '*' => {
-                if !matches!(atoms.last(), Some(GlobAtom::Star)) {
-                    atoms.push(GlobAtom::Star);
-                }
-                i += 1;
-            }
-            '?' => {
-                atoms.push(GlobAtom::AnyChar);
-                i += 1;
-            }
-            '\\' => {
-                if let Some(&next) = chars.get(i + 1) {
-                    atoms.push(GlobAtom::Literal(next.to_ascii_lowercase()));
-                    i += 2;
-                } else {
-                    atoms.push(GlobAtom::Literal('\\'));
-                    i += 1;
-                }
-            }
-            '[' => {
-                if let Some((atom, next_i)) = parse_char_class(&chars, i) {
-                    atoms.push(atom);
-                    i = next_i;
-                } else {
-                    atoms.push(GlobAtom::Literal('['));
-                    i += 1;
-                }
-            }
-            ch => {
-                atoms.push(GlobAtom::Literal(ch.to_ascii_lowercase()));
-                i += 1;
-            }
-        }
-    }
-    if is_policy
-        && policy_trailing_star_is_ext_suffix(seg)
-        && let Some(last) = atoms.last_mut()
-    {
-        *last = GlobAtom::NonDotStar;
-    }
-    atoms
-}
-
-/// Returns `true` when `shell_seg` is a pure literal extension filter like `*.yml` or `*.rs`
-/// (no prefix before `*`, no second dot, and no glob metacharacters in the extension).
-fn is_pure_ext_filter(shell_seg: &str) -> bool {
-    shell_seg
-        .strip_prefix("*.")
-        .is_some_and(|ext| !ext.is_empty() && !ext.contains('.') && !contains_glob_meta(ext))
-}
-
-/// Returns `true` for policy segments like `opencode.json*` that already end with a non-empty
-/// extension before a trailing `*`, preventing false overlaps with unrelated `*.yml`/`*.rs` globs.
-fn policy_trailing_star_is_ext_suffix(seg: &str) -> bool {
-    let Some(prefix) = seg.strip_suffix('*') else {
-        return false;
-    };
-    if let Some(dot_idx) = prefix.rfind('.') {
-        dot_idx > 0 && dot_idx + 1 < prefix.len()
-    } else {
-        false
-    }
-}
-
-fn parse_char_class(chars: &[char], open_idx: usize) -> Option<(GlobAtom, usize)> {
-    let mut i = open_idx + 1;
-    if i >= chars.len() {
-        return None;
-    }
-    let negated = matches!(chars[i], '!' | '^');
-    if negated {
-        i += 1;
-    }
-    let mut ranges = Vec::new();
-    let mut first = true;
-    while i < chars.len() {
-        if chars[i] == ']' && !first {
-            return Some((GlobAtom::CharClass { negated, ranges }, i + 1));
-        }
-        first = false;
-        if chars[i] == '['
-            && let Some(next_i) = try_parse_posix_bracket_elem(chars, i, negated, &mut ranges)
-        {
-            i = next_i;
-            continue;
-        }
-        let (ch, next_i) = read_class_char(chars, i);
-        if chars.get(next_i) == Some(&'-') && next_i + 1 < chars.len() && chars[next_i + 1] != ']' {
-            let (hi_raw, after_hi) = read_class_char(chars, next_i + 1);
-            if ch <= hi_raw {
-                if negated {
-                    push_negated_case_folded_range(&mut ranges, ch, hi_raw);
-                } else {
-                    push_case_folded_range(&mut ranges, ch, hi_raw);
-                }
-            }
-            i = after_hi;
-            continue;
-        }
-        if !negated || !ch.is_ascii_alphabetic() {
-            let low = ch.to_ascii_lowercase();
-            ranges.push((low, low));
-        }
-        i = next_i;
-    }
-    None
-}
-
-fn try_parse_posix_bracket_elem(
-    chars: &[char],
-    start: usize,
-    negated: bool,
-    ranges: &mut Vec<(char, char)>,
-) -> Option<usize> {
-    let kind = *chars.get(start + 1)?;
-    if !matches!(kind, ':' | '=' | '.') {
-        return None;
-    }
-    let mut j = start + 2;
-    while j + 1 < chars.len() {
-        if chars[j] == kind && chars[j + 1] == ']' {
-            let name: String = chars[start + 2..j].iter().collect();
-            if kind == ':' {
-                push_posix_class_ranges(&name, negated, ranges);
-            } else if !negated {
-                // Conservatively over-approximate equivalence `[=x=]` / collating `[.x.]` elements.
-                ranges.push(('\0', char::MAX));
-            }
-            return Some(j + 2);
-        }
-        j += 1;
-    }
-    None
-}
-
-fn push_posix_class_ranges(name: &str, negated: bool, ranges: &mut Vec<(char, char)>) {
-    match name {
-        "lower" | "upper" => {
-            // Under case-folded matching, excluding `lower` or `upper` would drop opposite-case
-            // letters that bash still matches; leave negated ranges empty to over-approximate.
-            if !negated {
-                ranges.push(('a', 'z'));
-            }
-        }
-        "alpha" => ranges.push(('a', 'z')),
-        "digit" => ranges.push(('0', '9')),
-        "alnum" => {
-            ranges.push(('0', '9'));
-            ranges.push(('a', 'z'));
-        }
-        "xdigit" => {
-            ranges.push(('0', '9'));
-            ranges.push(('a', 'f'));
-        }
-        "word" => {
-            ranges.push(('0', '9'));
-            ranges.push(('a', 'z'));
-            ranges.push(('_', '_'));
-        }
-        "blank" => {
-            ranges.push((' ', ' '));
-            ranges.push(('\t', '\t'));
-        }
-        "space" => {
-            ranges.push(('\t', '\r'));
-            ranges.push((' ', ' '));
-        }
-        "cntrl" => {
-            ranges.push(('\0', '\x1f'));
-            ranges.push(('\x7f', '\x7f'));
-        }
-        "punct" => {
-            ranges.push(('!', '/'));
-            ranges.push((':', '@'));
-            ranges.push(('[', '`'));
-            ranges.push(('{', '~'));
-        }
-        "graph" => ranges.push(('!', '~')),
-        "print" => ranges.push((' ', '~')),
-        "ascii" => ranges.push(('\0', '\x7f')),
-        _ => {
-            if !negated {
-                ranges.push(('\0', char::MAX));
-            }
-        }
-    }
-}
-
-fn read_class_char(chars: &[char], idx: usize) -> (char, usize) {
-    if chars[idx] == '\\'
-        && let Some(&escaped) = chars.get(idx + 1)
-    {
-        (escaped, idx + 2)
-    } else {
-        (chars[idx], idx + 1)
-    }
-}
-
-/// Splits an inclusive `[start..=end]` char range around ASCII uppercase `'A'..='Z'` so
-/// cross-case ranges like `[Z-o]` or `[Z-z]` preserve all matched characters under case folding.
-fn push_case_folded_range(ranges: &mut Vec<(char, char)>, start: char, end: char) {
-    if start < 'A' {
-        ranges.push((start, end.min('@')));
-    }
-    if start <= 'Z' && end >= 'A' {
-        let lo = start.max('A').to_ascii_lowercase();
-        let hi = end.min('Z').to_ascii_lowercase();
-        ranges.push((lo, hi));
-    }
-    if end > 'Z' {
-        ranges.push((start.max('['), end));
-    }
-}
-
-/// For negated classes `[^start-end]`, only exclude non-ASCII-letter characters and ASCII letters
-/// whose upper and lower case forms are BOTH covered by `[start..=end]`.
-fn push_negated_case_folded_range(ranges: &mut Vec<(char, char)>, start: char, end: char) {
-    if start < 'A' {
-        ranges.push((start, end.min('@')));
-    }
-    if start <= '`' && end >= '[' {
-        ranges.push((start.max('['), end.min('`')));
-    }
-    if end > 'z' {
-        ranges.push((start.max('{'), end));
-    }
-    if start <= 'Z' && end >= 'A' && start <= 'z' && end >= 'a' {
-        let upper_lo = start.max('A').to_ascii_lowercase();
-        let upper_hi = end.min('Z').to_ascii_lowercase();
-        let both_lo = upper_lo.max(start.max('a'));
-        let both_hi = upper_hi.min(end.min('z'));
-        if both_lo <= both_hi {
-            ranges.push((both_lo, both_hi));
-        }
-    }
-}
-
-fn atom_satisfiable(atom: &GlobAtom) -> bool {
-    match atom {
-        GlobAtom::Star | GlobAtom::NonDotStar | GlobAtom::AnyChar | GlobAtom::Literal(_) => true,
-        GlobAtom::CharClass { negated, ranges } => *negated || !ranges.is_empty(),
-    }
-}
-
-fn atom_allows_non_dot(atom: &GlobAtom) -> bool {
-    match atom {
-        GlobAtom::Star | GlobAtom::NonDotStar | GlobAtom::AnyChar => true,
-        GlobAtom::Literal(c) => *c != '.',
-        GlobAtom::CharClass { negated, ranges } => {
-            char_classes_intersect(*negated, ranges, true, &[('.', '.')])
-        }
-    }
-}
-
-fn atoms_intersect(a: &GlobAtom, b: &GlobAtom) -> bool {
-    match (a, b) {
-        (GlobAtom::AnyChar, other) | (other, GlobAtom::AnyChar) => atom_satisfiable(other),
-        (GlobAtom::Literal(x), GlobAtom::Literal(y)) => x == y,
-        (GlobAtom::Literal(c), GlobAtom::CharClass { negated, ranges })
-        | (GlobAtom::CharClass { negated, ranges }, GlobAtom::Literal(c)) => {
-            class_contains(*negated, ranges, *c)
-        }
-        (
-            GlobAtom::CharClass {
-                negated: neg_a,
-                ranges: r_a,
-            },
-            GlobAtom::CharClass {
-                negated: neg_b,
-                ranges: r_b,
-            },
-        ) => char_classes_intersect(*neg_a, r_a, *neg_b, r_b),
-        (GlobAtom::Star | GlobAtom::NonDotStar, _) | (_, GlobAtom::Star | GlobAtom::NonDotStar) => {
-            true
-        }
-    }
-}
-
-fn class_contains(negated: bool, ranges: &[(char, char)], ch: char) -> bool {
-    let in_ranges = ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi);
-    if negated { !in_ranges } else { in_ranges }
-}
-
-fn char_classes_intersect(
-    neg_a: bool,
-    r_a: &[(char, char)],
-    neg_b: bool,
-    r_b: &[(char, char)],
-) -> bool {
-    match (neg_a, neg_b) {
-        (true, true) => true,
-        (false, false) => r_a
-            .iter()
-            .any(|&(a1, b1)| r_b.iter().any(|&(a2, b2)| a1 <= b2 && a2 <= b1)),
-        (false, true) => positive_has_uncovered_char(r_a, r_b),
-        (true, false) => positive_has_uncovered_char(r_b, r_a),
-    }
-}
-
-/// Returns `true` if any range in `pos` contains at least one character not covered by `neg`.
-fn positive_has_uncovered_char(pos: &[(char, char)], neg: &[(char, char)]) -> bool {
-    if pos.is_empty() {
-        return false;
-    }
-    if neg.is_empty() {
-        return true;
-    }
-    let mut sorted_neg = neg.to_vec();
-    sorted_neg.sort_unstable();
-
-    for &(lo, hi) in pos {
-        let mut cursor = u32::from(lo);
-        let end = u32::from(hi);
-        for &(n_lo, n_hi) in &sorted_neg {
-            let nl = u32::from(n_lo);
-            let nh = u32::from(n_hi);
-            if nh < cursor {
-                continue;
-            }
-            if nl > cursor {
-                return true;
-            }
-            if nh >= end {
-                cursor = end.saturating_add(1);
-                break;
-            }
-            cursor = nh.saturating_add(1);
-        }
-        if cursor <= end {
-            return true;
-        }
-    }
-    false
-}
-
 struct FsWalkCtx<'a> {
     is_abs: bool,
     op: PathOp,
     hardlink: bool,
+    mode: PathTargetMode,
     cwd: &'a Path,
     ctx: PathContext<'a>,
     engine: &'a PolicyEngine,
@@ -1261,8 +750,7 @@ struct FsWalkCtx<'a> {
 
 fn match_glob_against_fs(
     norm: &str,
-    op: PathOp,
-    hardlink: bool,
+    opts: PathTargetOpts,
     cwd: &Path,
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
@@ -1275,14 +763,101 @@ fn match_glob_against_fs(
     let start_dir = if is_abs { Path::new("/") } else { cwd };
     let wctx = FsWalkCtx {
         is_abs,
-        op,
-        hardlink,
+        op: opts.op,
+        hardlink: opts.hardlink,
+        mode: opts.mode,
         cwd,
         ctx,
         engine,
     };
     let mut visits = 0usize;
+    if opts.mode == PathTargetMode::GitDefault {
+        return walk_git_default_fs(start_dir, norm, &segments, &wctx, &mut visits);
+    }
     walk_glob_segments(start_dir, "", &segments, &wctx, &mut visits)
+}
+
+fn walk_git_default_fs(
+    start_dir: &Path,
+    norm: &str,
+    segments: &[&str],
+    wctx: &FsWalkCtx<'_>,
+    visits: &mut usize,
+) -> Decision {
+    let Ok(matcher) = compile_glob_for_mode(norm, PathTargetMode::GitDefault) else {
+        return Decision::deny(format!("invalid git pathspec '{norm}' (fail-closed)"));
+    };
+    let mut walk_dir = start_dir.to_path_buf();
+    let mut rel_prefix = String::new();
+    for &seg in segments {
+        if seg.contains(['*', '?', '[']) {
+            break;
+        }
+        walk_dir = walk_dir.join(seg);
+        rel_prefix = join_rel(&rel_prefix, seg, wctx.is_abs);
+    }
+    walk_git_default_dir(&walk_dir, &rel_prefix, &matcher, wctx, visits)
+}
+
+fn walk_git_default_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    matcher: &GlobMatcher,
+    wctx: &FsWalkCtx<'_>,
+    visits: &mut usize,
+) -> Decision {
+    *visits = visits.saturating_add(1);
+    if *visits > MAX_GLOB_FS_VISITS {
+        return Decision::deny("git pathspec directory traversal limit exceeded (fail-closed)");
+    }
+    let entries = match read_dir_or_allow(dir) {
+        Ok(Some(rd)) => rd,
+        Ok(None) => return Decision::allow(),
+        Err(deny) => return deny,
+    };
+    let mut verdict = Decision::allow();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                return Decision::deny(format!(
+                    "failed to iterate directory '{}' for git pathspec (fail-closed): {err}",
+                    dir.display()
+                ));
+            }
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let next_rel = join_rel(rel_prefix, name_str, wctx.is_abs);
+        if next_rel == ".git/objects" || next_rel.ends_with("/.git/objects") {
+            continue;
+        }
+        if matcher.is_match(&next_rel) {
+            let d = check_concrete_target(
+                &next_rel,
+                wctx.op,
+                wctx.hardlink,
+                wctx.cwd,
+                false,
+                wctx.ctx,
+                wctx.engine,
+            );
+            verdict = strictest(verdict, d);
+            if verdict.kind() == DecisionKind::Deny {
+                return verdict;
+            }
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            let d = walk_git_default_dir(&entry.path(), &next_rel, matcher, wctx, visits);
+            verdict = strictest(verdict, d);
+            if verdict.kind() == DecisionKind::Deny {
+                return verdict;
+            }
+        }
+    }
+    verdict
 }
 
 fn walk_glob_segments(
@@ -1333,9 +908,13 @@ fn walk_glob_segments(
         let Some(name_str) = name.to_str() else {
             continue;
         };
+        let allow_leading_dot = matches!(
+            wctx.mode,
+            PathTargetMode::GitGlob | PathTargetMode::GitDefault
+        );
         let matched = ci_matcher.is_match(name_str)
             || exact_matcher.is_match(name_str)
-            || glob_seg_matches_literal_name(seg, &seg_atoms, name_str);
+            || glob_seg_matches_literal_name(seg, &seg_atoms, name_str, allow_leading_dot);
         if !matched {
             continue;
         }
@@ -1463,12 +1042,19 @@ fn join_rel(prefix: &str, name: &str, is_abs: bool) -> String {
     }
 }
 
-fn compile_shell_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+fn compile_glob_for_mode(
+    pattern: &str,
+    mode: PathTargetMode,
+) -> Result<GlobMatcher, globset::Error> {
     GlobBuilder::new(pattern)
-        .literal_separator(true)
+        .literal_separator(mode != PathTargetMode::GitDefault)
         .case_insensitive(true)
         .build()
         .map(|g| g.compile_matcher())
+}
+
+fn compile_shell_glob(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+    compile_glob_for_mode(pattern, PathTargetMode::PosixShell)
 }
 
 fn compile_shell_glob_case_sensitive(pattern: &str) -> Result<GlobMatcher, globset::Error> {

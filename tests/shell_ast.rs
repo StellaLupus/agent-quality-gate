@@ -3753,3 +3753,162 @@ fn escalates_git_add_force_and_chmod_to_level2_while_allowing_safe_add() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn audit_pkg3_git_abbreviated_flags_and_config_remove_edit_and_dynamic_flags() -> Result<(), String>
+{
+    let (tmp, interactive, strict, global) = setup_workspace("git-audit-pkg3-flags")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // Level 1 denies: abbreviated options, config edit/remove-section, dynamic flags, new RCE keys.
+    let level1_deny_cmds = [
+        "git commit --m \"[skip ci]\"",
+        "git commit --me=\"[skip ci]\"",
+        "git merge --m \"[skip ci]\"",
+        "git update-index --sk .quality-gate.json",
+        "git update-index --as .quality-gate.json",
+        "git config -e",
+        "git config --ed",
+        "git config --edit",
+        "git config edit",
+        "git config --ren core evil",
+        "git config --remove-section core",
+        "git config --rem core",
+        "git config remove-section core",
+        "git config remove-section diff.custom",
+        "git config remove-section gpg.ssh",
+        "git config -t path \"$KEY\" /tmp/h",
+        "git config --typ path \"$KEY\" /tmp/h",
+        "git config set --comm \"note\" \"$KEY\" /tmp/h",
+        "git -c init.templateDir=/tmp/tpl init sub",
+        "git config core.askPass /tmp/evil",
+        "git config sequence.editor /tmp/evil",
+        "git config credential.helper /tmp/evil",
+        "git config credential.https://example.com.helper /tmp/evil",
+        "git pull --no-verify",
+        "git \"$FLAG\" commit --no-verify",
+        "git \"$CMD\" --no-verify",
+        "git commit --\"$F\" --no-verify",
+        "git commit -m\"$MSG\" --no-verify",
+        "git merge -m\"$MSG\" --no-verify",
+        "git commit -F\"$F\" --no-verify",
+        "git add -\"$F\" .env",
+        "git update-index \"$ARG\"",
+    ];
+    for cmd in level1_deny_cmds {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} must Level 1 Deny: {cmd}"
+            );
+        }
+    }
+
+    // Level 2 escalations: abbreviated mutators & git merge -F / --fi.
+    Ok(())
+}
+
+#[test]
+fn audit_pkg3_git_abbreviated_level2_mutators_and_safe_controls() -> Result<(), String> {
+    let (tmp, interactive, strict, _global) = setup_workspace("git-audit-pkg3-l2")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let level2_cmds = [
+        "git commit --reu HEAD",
+        "git commit --ree=HEAD",
+        "git reset --h",
+        "git reset --me",
+        "git reset --k",
+        "git clean --f",
+        "git checkout --f main",
+        "git merge -F msg.txt",
+        "git merge --fi=msg.txt",
+    ];
+    for cmd in level2_cmds {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "interactive must ForceAsk: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "strict must Deny: {cmd}"
+        );
+    }
+
+    // Safe controls must remain Allow.
+    for cmd in [
+        "git pull -n",
+        "git config remove-section user",
+        "git config --remove-section remote.origin",
+        "git add \"$FILE\"",
+        "git checkout \"$BRANCH\"",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "safe control must Allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_pkg3_git_pathspec_wildmatch_and_leading_dot_regressions() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("git-audit-pkg3-pathspec")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // `:(glob)*/*/*.yml` matches `.github/workflows/*.yml` (Level 2) and `.agents/hooks/*.yml` (Level 1)
+    // even when absent on disk, because Git `:(glob)` matches leading dots.
+    assert_eq!(
+        check_shell_command("git restore ':(glob)*/*/*.yml'", ctx, &global).kind(),
+        DecisionKind::Deny,
+        ":(glob)*/*/*.yml must match Level 1 dotdirs statically"
+    );
+    assert_eq!(
+        check_shell_command("git rm ':(literal,glob)src/a.rs'", ctx, &global).kind(),
+        DecisionKind::Deny,
+        "incompatible literal+glob pathspec must fail closed"
+    );
+    // `git rm '*.sh'` matches `**/scripts/check*.sh` statically (Level 2).
+    assert_eq!(
+        check_shell_command("git rm '*.sh'", ctx, &interactive).kind(),
+        DecisionKind::ForceAsk
+    );
+    assert_eq!(
+        check_shell_command("git rm '*.sh'", ctx, &strict).kind(),
+        DecisionKind::Deny
+    );
+    // When `.agents/hooks/pre.sh` exists on disk, `git rm '*.sh'` crosses `/` and hits Level 1 Deny.
+    std::fs::create_dir_all(repo.join(".agents/hooks")).map_err(|e| e.to_string())?;
+    std::fs::write(repo.join(".agents/hooks/pre.sh"), b"#!/bin/sh\n").map_err(|e| e.to_string())?;
+    assert_eq!(
+        check_shell_command("git rm '*.sh'", ctx, &global).kind(),
+        DecisionKind::Deny,
+        "default git pathspec '*.sh' must match .agents/hooks/pre.sh on disk (Level 1)"
+    );
+    // Benign controls: literal `*.sh` and non-protected `:(glob)src/*.rs` remain Allow.
+    assert_eq!(
+        check_shell_command("git rm ':(literal)*.sh'", ctx, &interactive).kind(),
+        DecisionKind::Allow
+    );
+    assert_eq!(
+        check_shell_command("git restore ':(glob)src/app_*.rs'", ctx, &interactive).kind(),
+        DecisionKind::Allow
+    );
+    assert_eq!(
+        check_shell_command("git rm '*.rs'", ctx, &global).kind(),
+        DecisionKind::Allow,
+        "git rm '*.rs' must not false-positive Level 1 when no .rs exists under .agents/"
+    );
+    Ok(())
+}

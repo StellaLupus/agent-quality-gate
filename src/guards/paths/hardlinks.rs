@@ -185,12 +185,12 @@ fn check_global_hardlinks(
 
     for home in &env.home_dirs {
         let scan_home = resolve_best_effort(home)?;
+        let mut state = HomeHardlinkScanState {
+            visited_dirs: HashSet::new(),
+            regular_dir_visits: 0,
+            symlink_dir_visits: 0,
+        };
         for prefix in &prefixes {
-            let mut state = HomeHardlinkScanState {
-                visited_dirs: HashSet::new(),
-                regular_dir_visits: 0,
-                symlink_dir_visits: 0,
-            };
             let candidate = scan_home.join(prefix);
             let verdict = scan_home_prefix(&scan_ctx, &candidate, prefix, &mut state)?;
             if verdict.kind() == DecisionKind::Deny {
@@ -703,7 +703,10 @@ fn walk_tree_for_any_match(
                 return Ok(true);
             }
         } else if meta.file_type().is_dir() {
-            if name == "target" && path.join("CACHEDIR.TAG").exists() {
+            if git_pos == GitWalkPos::Outside
+                && name == "target"
+                && path.join("CACHEDIR.TAG").is_file()
+            {
                 continue;
             }
             let child_pos = next_git_walk_pos(git_pos, &name, false);
@@ -744,7 +747,8 @@ fn check_tree_symlink_entry(
         }
     };
     if target_meta.file_type().is_dir() {
-        if name == "target" && path.join("CACHEDIR.TAG").exists() {
+        if git_pos == GitWalkPos::Outside && name == "target" && path.join("CACHEDIR.TAG").is_file()
+        {
             return Ok(false);
         }
         let target_is_dot_git = resolve_best_effort(path)?

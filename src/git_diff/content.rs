@@ -272,7 +272,10 @@ fn record_scoped_excess_if_applicable(
     let Some(project) = ctx.loaded.engine.project() else {
         return;
     };
-    if is_ignored_suppression_path(path, &project.protect.ignore_suppression_paths) {
+    let self_set = ctx.loaded.engine.embedded().project_self_protection_set();
+    if !self_set.is_match(path)
+        && is_ignored_suppression_path(path, &project.protect.ignore_suppression_paths)
+    {
         let mut symlink_ancestor_found = false;
         match has_symlink_ancestor_cached(
             ctx.repo_root,

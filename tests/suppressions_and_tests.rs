@@ -5511,3 +5511,36 @@ fn audit_pkg2_comment_l1_downgrade_and_multiline_csharp_java_regressions() -> Re
     );
     Ok(())
 }
+
+#[test]
+fn audit_pkg3_runtime_ignore_suppression_paths_never_exempts_level1_self_protection()
+-> Result<(), String> {
+    let tmp = TempDir::new("audit-pkg3-l1-runtime-guard")?;
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".agents/hooks")).map_err(|e| e.to_string())?;
+    let hook_go = repo.join(".agents/hooks/gen.pb.go");
+    std::fs::write(&hook_go, b"package hooks\n").map_err(|e| e.to_string())?;
+
+    let env = GuardEnv {
+        home_dirs: vec![tmp.path().join("home")],
+        ..GuardEnv::default()
+    };
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"max_new_suppressions":0,"ignore_suppression_paths":["**/*.pb.go"]}}"#;
+    let engine = PolicyEngine::from_project_json(Some(cfg), &env).map_err(|e| e.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+
+    // Even though `**/*.pb.go` is allowed in config, runtime guard must never exempt L1 paths.
+    let decision = check_suppressions(
+        &hook_go,
+        Some("package hooks\n"),
+        "package hooks\n//nolint:errcheck\n",
+        ctx,
+        &engine,
+    );
+    assert_decision(
+        &decision,
+        DecisionKind::Deny,
+        "L1 path .agents/hooks/gen.pb.go must not be exempted by **/*.pb.go",
+    );
+    Ok(())
+}

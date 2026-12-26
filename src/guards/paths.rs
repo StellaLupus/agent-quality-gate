@@ -738,7 +738,7 @@ fn check_home_rel_match(
 }
 
 pub(super) fn extract_home_scan_prefixes(globs: &[String]) -> Vec<String> {
-    let mut prefixes = Vec::new();
+    let mut raw_prefixes = Vec::new();
     for raw in globs {
         let norm = normalize_separators(raw);
         let mut static_parts = Vec::new();
@@ -750,12 +750,24 @@ pub(super) fn extract_home_scan_prefixes(globs: &[String]) -> Vec<String> {
         }
         if !static_parts.is_empty() {
             let joined = static_parts.join("/");
-            if !prefixes.contains(&joined) {
-                prefixes.push(joined);
+            if !raw_prefixes.contains(&joined) {
+                raw_prefixes.push(joined);
             }
         }
     }
-    prefixes
+    raw_prefixes.sort_by_key(|p| (p.split('/').count(), p.len()));
+    let mut deduped: Vec<String> = Vec::with_capacity(raw_prefixes.len());
+    for candidate in raw_prefixes {
+        let covered_by_parent = deduped.iter().any(|parent| {
+            candidate
+                .strip_prefix(parent.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if !covered_by_parent {
+            deduped.push(candidate);
+        }
+    }
+    deduped
 }
 
 fn check_source_roots_level1(
