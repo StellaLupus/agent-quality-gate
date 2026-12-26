@@ -61,6 +61,7 @@ pub(super) fn check_git_command(
     };
 
     match subcmd.literal.as_str() {
+        "add" => check_git_add(sub_args, engine),
         "commit" => check_git_commit(sub_args, heredocs, pipe, engine),
         "config" => check_git_config(sub_args, &gctx),
         "update-index" => check_git_update_index(sub_args),
@@ -159,14 +160,54 @@ fn is_forbidden_git_config_key(key: &str) -> bool {
             | "core.pager"
             | "core.editor"
             | "core.attributesfile"
+            | "core.excludesfile"
+            | "core.commentchar"
+            | "core.commentstring"
+            | "status.showuntrackedfiles"
             | "diff.external"
             | "clean.requireforce"
             | "include.path"
-    ) || (lower.starts_with("includeif.")
-        && lower
-            .rsplit_once('.')
-            .is_some_and(|(_, suffix)| suffix == "path"))
-        || lower.starts_with("alias.")
+    ) || lower.starts_with("alias.")
+        || lower.starts_with("filter.")
+        || lower.starts_with("pager.")
+        || has_subsection_key(&lower, "includeif.", ".path")
+        || has_subsection_key(&lower, "diff.", ".textconv")
+        || has_subsection_key(&lower, "diff.", ".command")
+        || has_subsection_key(&lower, "merge.", ".driver")
+        || (lower.starts_with("gpg.")
+            && lower
+                .rsplit_once('.')
+                .is_some_and(|(_, suffix)| suffix == "program"))
+}
+
+fn has_subsection_key(lower: &str, prefix: &str, suffix: &str) -> bool {
+    lower
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .is_some_and(|subsection| !subsection.is_empty())
+}
+
+fn check_git_add(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
+    let mut idx = 0;
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if s == "--" {
+            break;
+        }
+        if is_git_long_flag(s, "--pathspec-from-file", 13) {
+            idx += 2;
+            continue;
+        }
+        if is_git_long_flag(s, "--force", 3)
+            || is_git_long_flag(s, "--chmod", 3)
+            || split_git_long_flag_eq(s, "--chmod", 3).is_some()
+            || (s.starts_with('-') && !s.starts_with("--") && s.len() > 1 && s[1..].contains('f'))
+        {
+            return level2_if_active(engine, format!("git add flag '{s}' requires approval"));
+        }
+        idx += 1;
+    }
+    Decision::allow()
 }
 
 fn check_git_config_kv(kv: &str, has_dynamic: bool) -> Decision {

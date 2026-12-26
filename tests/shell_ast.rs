@@ -3621,3 +3621,135 @@ fn regression_gate2b_awk_and_globs() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn denies_extended_dangerous_git_config_keys_on_level1() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("git-config-keys-v01")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let keys = [
+        "core.excludesFile",
+        "CORE.EXCLUDESFILE",
+        "core.commentChar",
+        "core.commentString",
+        "status.showUntrackedFiles",
+        "filter.lfs.smudge",
+        "filter.evil.clean",
+        "FILTER.EVIL.CLEAN",
+        "diff.foo.textconv",
+        "diff.foo.command",
+        "DIFF.FOO.COMMAND",
+        "pager.status",
+        "PAGER.DIFF",
+        "merge.evil.driver",
+        "MERGE.EVIL.DRIVER",
+        "gpg.program",
+        "gpg.ssh.program",
+        "gpg.x509.program",
+        "GPG.SSH.PROGRAM",
+    ];
+
+    for key in keys {
+        let forms = [
+            format!("git -c {key}=/tmp/evil status"),
+            format!("git -c{key}=/tmp/evil status"),
+            format!("git --config-env={key}=EVIL status"),
+            format!("git config {key} /tmp/evil"),
+            format!("git config set {key} /tmp/evil"),
+        ];
+        for cmd in forms {
+            assert_eq!(
+                check_shell_command(&cmd, ctx, &interactive).kind(),
+                DecisionKind::Deny,
+                "interactive should deny git config key: {cmd}"
+            );
+            assert_eq!(
+                check_shell_command(&cmd, ctx, &global).kind(),
+                DecisionKind::Deny,
+                "global should deny git config key: {cmd}"
+            );
+        }
+    }
+
+    // Safe git config keys remain allowed.
+    let safe_cmds = [
+        "git -c user.name=Alice status",
+        "git config user.name Alice",
+        "git config set user.name Alice",
+        "git -c diff.foo.renames=true status",
+        "git -c merge.evil.name=custom status",
+        "git -c gpg.format=ssh status",
+    ];
+    for cmd in safe_cmds {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "safe git config command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn escalates_git_add_force_and_chmod_to_level2_while_allowing_safe_add() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("git-add-l2")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let level2_cmds = [
+        "git add -f .env",
+        "git add -Af",
+        "git add -af src/app.rs",
+        "git add -fn src/app.rs",
+        "git add --f secret.pem",
+        "git add --fo secret.pem",
+        "git add --force secret.pem",
+        "git add --c=+x script.sh",
+        "git add --ch=+x script.sh",
+        "git add --chmod=+x script.sh",
+        "git add --chmod +x script.sh",
+        "git add --chmod=-x script.sh",
+    ];
+
+    for cmd in level2_cmds {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "interactive should ForceAsk: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "strict should Deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "global scope should Allow Level 2 git add: {cmd}"
+        );
+    }
+
+    let safe_cmds = [
+        "git add src/app.rs",
+        "git add -A",
+        "git add -p src/app.rs",
+        "git add -- -f",
+        "git add -- --force",
+        "git add -- --chmod=+x",
+        "git add --pathspec-from-file -f",
+    ];
+    for cmd in safe_cmds {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "safe git add should allow (interactive): {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Allow,
+            "safe git add should allow (strict): {cmd}"
+        );
+    }
+    Ok(())
+}

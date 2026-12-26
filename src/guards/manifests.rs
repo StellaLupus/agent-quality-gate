@@ -121,6 +121,21 @@ pub fn check_manifest_diff(
     after: &str,
     engine: &PolicyEngine,
 ) -> Decision {
+    check_manifest_diff_optional(path, before, Some(after), engine)
+}
+
+/// Evaluates a `(before, after)` edit or deletion (`after = None`) to `path` if it classifies as
+/// a mixed manifest.
+///
+/// Returns `Allow` when Level 2 is inactive (`Scope::Global`) or `path` is not a mixed manifest.
+/// Full deletion (`after = None`) immediately returns Level 2 without parsing `before`.
+#[must_use]
+pub fn check_manifest_diff_optional(
+    path: &Path,
+    before: Option<&str>,
+    after: Option<&str>,
+    engine: &PolicyEngine,
+) -> Decision {
     if !engine.is_level2_active() {
         return Decision::allow();
     }
@@ -128,7 +143,7 @@ pub fn check_manifest_diff(
     let Some(kind) = classify_mixed_manifest(&path_str) else {
         return Decision::allow();
     };
-    check_manifest_diff_by_kind(kind, before, after, engine)
+    check_manifest_diff_by_kind_optional(kind, before, after, engine)
 }
 
 /// Evaluates a `(before, after)` edit for an already-classified [`MixedManifestKind`].
@@ -141,9 +156,30 @@ pub fn check_manifest_diff_by_kind(
     after: &str,
     engine: &PolicyEngine,
 ) -> Decision {
+    check_manifest_diff_by_kind_optional(kind, before, Some(after), engine)
+}
+
+/// Evaluates a `(before, after)` edit or deletion (`after = None`) for an already-classified
+/// [`MixedManifestKind`].
+///
+/// Full deletion (`after = None`) immediately returns Level 2 without parsing `before`.
+#[must_use]
+pub fn check_manifest_diff_by_kind_optional(
+    kind: MixedManifestKind,
+    before: Option<&str>,
+    after: Option<&str>,
+    engine: &PolicyEngine,
+) -> Decision {
     if !engine.is_level2_active() {
         return Decision::allow();
     }
+
+    let label = manifest_label(kind);
+    let Some(after_raw) = after else {
+        return engine.level2_decision(format!(
+            "deletion of mixed manifest '{label}' requires approval"
+        ));
+    };
 
     let before_tree = match before {
         Some(raw) => match parse_manifest(kind, raw, "before") {
@@ -152,14 +188,12 @@ pub fn check_manifest_diff_by_kind(
         },
         None => CanonValue::empty_table(),
     };
-    let after_tree = match parse_manifest(kind, after, "after") {
+    let after_tree = match parse_manifest(kind, after_raw, "after") {
         Ok(tree) => tree,
         Err(err) => return err.to_decision(),
     };
 
     let patterns = protected_patterns(kind, engine);
-    let label = manifest_label(kind);
-
     for pattern in patterns {
         let segments: Vec<&str> = pattern.split('.').collect();
         let before_proj = project_segments(&before_tree, &segments);
@@ -171,7 +205,70 @@ pub fn check_manifest_diff_by_kind(
         }
     }
 
+    if kind == MixedManifestKind::CargoToml {
+        return check_cargo_workspace_members(&before_tree, &after_tree, engine);
+    }
+
     Decision::allow()
+}
+
+fn check_cargo_workspace_members(
+    before_tree: &CanonValue,
+    after_tree: &CanonValue,
+    engine: &PolicyEngine,
+) -> Decision {
+    let before_members = get_nested_value(before_tree, &["workspace", "members"]);
+    let after_members = get_nested_value(after_tree, &["workspace", "members"]);
+
+    if before_members == after_members {
+        return Decision::allow();
+    }
+
+    if let (Some(before_val), Some(after_val)) = (before_members, after_members)
+        && let (Some(before_strs), Some(after_strs)) = (
+            extract_non_empty_string_array(before_val),
+            extract_string_array(after_val),
+        )
+        && before_strs.iter().all(|item| after_strs.contains(item))
+    {
+        return Decision::allow();
+    }
+
+    engine.level2_decision(
+        "modification of 'workspace.members' in mixed manifest 'Cargo.toml' requires approval",
+    )
+}
+
+fn get_nested_value<'a>(value: &'a CanonValue, path: &[&str]) -> Option<&'a CanonValue> {
+    let mut current = value;
+    for &key in path {
+        match current {
+            CanonValue::Table(map) => {
+                current = map.get(key)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+fn extract_string_array(value: &CanonValue) -> Option<Vec<&str>> {
+    let CanonValue::Array(items) = value else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let CanonValue::String(s) = item else {
+            return None;
+        };
+        out.push(s.as_str());
+    }
+    Some(out)
+}
+
+fn extract_non_empty_string_array(value: &CanonValue) -> Option<Vec<&str>> {
+    let items = extract_string_array(value)?;
+    if items.is_empty() { None } else { Some(items) }
 }
 
 fn manifest_label(kind: MixedManifestKind) -> &'static str {
