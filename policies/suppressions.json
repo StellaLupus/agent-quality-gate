@@ -96,7 +96,8 @@
       "restriction",
       "nursery",
       "warnings",
-      "unsafe_code"
+      "unsafe_code",
+      "rustdoc::all"
     ],
     "clippy": [
       "all",

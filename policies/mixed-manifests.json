@@ -15,7 +15,9 @@
     "tool.pylint*",
     "tool.bandit*",
     "tool.semgrep*",
-    "tool.vulture*"
+    "tool.vulture*",
+    "tool.tox*",
+    "tool.nox*"
   ],
   "cargo_toml": [
     "lints*",
@@ -25,11 +27,19 @@
     "profile*",
     "lib.test",
     "lib.doctest",
+    "lib.harness",
     "bin.test",
+    "bin.harness",
     "test",
+    "package.autotests",
+    "package.autobins",
+    "package.autoexamples",
+    "package.autobenches",
     "package.rust-version",
     "workspace.package.rust-version",
-    "package.build"
+    "package.build",
+    "workspace.default-members",
+    "workspace.exclude"
   ],
   "package_json": [
     "scripts.lint*",

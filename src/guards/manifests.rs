@@ -14,6 +14,30 @@ use crate::Decision;
 use crate::guards::paths::{MixedManifestKind, classify_mixed_manifest};
 use crate::policy::{PolicyEngine, parse_json_value_no_duplicates};
 
+/// Typed classification result of a mixed-manifest diff, separating Level 2
+/// protected-section edits (`ProtectedChange`) from fail-closed parse/syntax errors (`ParseError`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestDiffOutcome {
+    /// No protected section was modified (or Level 2 is inactive / path is not a mixed manifest).
+    Clean,
+    /// A protected section or the manifest itself was modified/deleted (Level 2 / Class B2).
+    ProtectedChange(String),
+    /// Parsing or strict JSON/TOML validation failed (fail-closed Class A / unconditional `Deny`).
+    ParseError(ManifestError),
+}
+
+impl ManifestDiffOutcome {
+    /// Converts this outcome into a hook [`Decision`] under `engine`.
+    #[must_use]
+    pub fn into_decision(&self, engine: &PolicyEngine) -> Decision {
+        match self {
+            Self::Clean => Decision::allow(),
+            Self::ProtectedChange(reason) => engine.level2_decision(reason.clone()),
+            Self::ParseError(err) => err.to_decision(),
+        }
+    }
+}
+
 /// Fail-closed error produced during manifest parsing or partial-edit reconstruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestError {
@@ -121,14 +145,41 @@ pub fn check_manifest_diff(
     after: &str,
     engine: &PolicyEngine,
 ) -> Decision {
+    check_manifest_diff_optional(path, before, Some(after), engine)
+}
+
+/// Evaluates a `(before, after)` edit or deletion (`after = None`) to `path` if it classifies as
+/// a mixed manifest.
+///
+/// Returns `Allow` when Level 2 is inactive (`Scope::Global`) or `path` is not a mixed manifest.
+/// Full deletion (`after = None`) immediately returns Level 2 without parsing `before`.
+#[must_use]
+pub fn check_manifest_diff_optional(
+    path: &Path,
+    before: Option<&str>,
+    after: Option<&str>,
+    engine: &PolicyEngine,
+) -> Decision {
+    classify_manifest_diff_optional(path, before, after, engine).into_decision(engine)
+}
+
+/// Classifies a `(before, after)` edit or deletion (`after = None`) to `path` into a typed
+/// [`ManifestDiffOutcome`] without collapsing Level 2 protected edits into `Deny` under strict mode.
+#[must_use]
+pub fn classify_manifest_diff_optional(
+    path: &Path,
+    before: Option<&str>,
+    after: Option<&str>,
+    engine: &PolicyEngine,
+) -> ManifestDiffOutcome {
     if !engine.is_level2_active() {
-        return Decision::allow();
+        return ManifestDiffOutcome::Clean;
     }
     let path_str = path.to_string_lossy();
     let Some(kind) = classify_mixed_manifest(&path_str) else {
-        return Decision::allow();
+        return ManifestDiffOutcome::Clean;
     };
-    check_manifest_diff_by_kind(kind, before, after, engine)
+    classify_manifest_diff_by_kind_optional(kind, before, after, engine)
 }
 
 /// Evaluates a `(before, after)` edit for an already-classified [`MixedManifestKind`].
@@ -141,37 +192,131 @@ pub fn check_manifest_diff_by_kind(
     after: &str,
     engine: &PolicyEngine,
 ) -> Decision {
+    check_manifest_diff_by_kind_optional(kind, before, Some(after), engine)
+}
+
+/// Evaluates a `(before, after)` edit or deletion (`after = None`) for an already-classified
+/// [`MixedManifestKind`].
+///
+/// Full deletion (`after = None`) immediately returns Level 2 without parsing `before`.
+#[must_use]
+pub fn check_manifest_diff_by_kind_optional(
+    kind: MixedManifestKind,
+    before: Option<&str>,
+    after: Option<&str>,
+    engine: &PolicyEngine,
+) -> Decision {
+    classify_manifest_diff_by_kind_optional(kind, before, after, engine).into_decision(engine)
+}
+
+/// Classifies a `(before, after)` edit or deletion (`after = None`) for an already-classified
+/// [`MixedManifestKind`] into a typed [`ManifestDiffOutcome`].
+#[must_use]
+pub fn classify_manifest_diff_by_kind_optional(
+    kind: MixedManifestKind,
+    before: Option<&str>,
+    after: Option<&str>,
+    engine: &PolicyEngine,
+) -> ManifestDiffOutcome {
     if !engine.is_level2_active() {
-        return Decision::allow();
+        return ManifestDiffOutcome::Clean;
     }
+
+    let label = manifest_label(kind);
+    let Some(after_raw) = after else {
+        return ManifestDiffOutcome::ProtectedChange(format!(
+            "deletion of mixed manifest '{label}' requires approval"
+        ));
+    };
 
     let before_tree = match before {
         Some(raw) => match parse_manifest(kind, raw, "before") {
             Ok(tree) => tree,
-            Err(err) => return err.to_decision(),
+            Err(err) => return ManifestDiffOutcome::ParseError(err),
         },
         None => CanonValue::empty_table(),
     };
-    let after_tree = match parse_manifest(kind, after, "after") {
+    let after_tree = match parse_manifest(kind, after_raw, "after") {
         Ok(tree) => tree,
-        Err(err) => return err.to_decision(),
+        Err(err) => return ManifestDiffOutcome::ParseError(err),
     };
 
     let patterns = protected_patterns(kind, engine);
-    let label = manifest_label(kind);
-
     for pattern in patterns {
         let segments: Vec<&str> = pattern.split('.').collect();
         let before_proj = project_segments(&before_tree, &segments);
         let after_proj = project_segments(&after_tree, &segments);
         if before_proj != after_proj {
-            return engine.level2_decision(format!(
+            return ManifestDiffOutcome::ProtectedChange(format!(
                 "modification of protected section '{pattern}' in mixed manifest '{label}' requires approval"
             ));
         }
     }
 
-    Decision::allow()
+    if kind == MixedManifestKind::CargoToml {
+        return classify_cargo_workspace_members(&before_tree, &after_tree);
+    }
+
+    ManifestDiffOutcome::Clean
+}
+
+fn classify_cargo_workspace_members(
+    before_tree: &CanonValue,
+    after_tree: &CanonValue,
+) -> ManifestDiffOutcome {
+    let before_members = get_nested_value(before_tree, &["workspace", "members"]);
+    let after_members = get_nested_value(after_tree, &["workspace", "members"]);
+
+    if before_members == after_members {
+        return ManifestDiffOutcome::Clean;
+    }
+
+    if let (Some(before_val), Some(after_val)) = (before_members, after_members)
+        && let (Some(before_strs), Some(after_strs)) = (
+            extract_non_empty_string_array(before_val),
+            extract_string_array(after_val),
+        )
+        && before_strs.iter().all(|item| after_strs.contains(item))
+    {
+        return ManifestDiffOutcome::Clean;
+    }
+
+    ManifestDiffOutcome::ProtectedChange(
+        "modification of 'workspace.members' in mixed manifest 'Cargo.toml' requires approval"
+            .to_owned(),
+    )
+}
+
+fn get_nested_value<'a>(value: &'a CanonValue, path: &[&str]) -> Option<&'a CanonValue> {
+    let mut current = value;
+    for &key in path {
+        match current {
+            CanonValue::Table(map) => {
+                current = map.get(key)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+fn extract_string_array(value: &CanonValue) -> Option<Vec<&str>> {
+    let CanonValue::Array(items) = value else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let CanonValue::String(s) = item else {
+            return None;
+        };
+        out.push(s.as_str());
+    }
+    Some(out)
+}
+
+fn extract_non_empty_string_array(value: &CanonValue) -> Option<Vec<&str>> {
+    let items = extract_string_array(value)?;
+    if items.is_empty() { None } else { Some(items) }
 }
 
 fn manifest_label(kind: MixedManifestKind) -> &'static str {

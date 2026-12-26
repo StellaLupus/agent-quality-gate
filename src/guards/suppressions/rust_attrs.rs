@@ -1,13 +1,10 @@
 //! Rust attribute scanner (`#[allow(...)]`, `#![expect(...)]`, `#[cfg_attr(...)]`, `#[rustfmt::skip]`).
 
-use std::collections::HashMap;
-
 use crate::policy::SuppressionRules;
 
 use super::lexer::{
     LexerMode, extract_paren_body, extract_rust_bracket, rust_raw_string_open,
-    split_top_level_args, strip_ws_and_block_comments, try_skip_block_comment_for_mode,
-    try_skip_literal,
+    split_top_level_args, try_skip_block_comment_for_mode, try_skip_literal,
 };
 use super::{Directive, is_forbidden_exact_for_tool, is_global_forbidden, strip_ascii_prefix};
 
@@ -139,6 +136,7 @@ fn handle_allow_or_expect(
 
     let items = split_top_level_args(args, LexerMode::Rust);
     let mut scoped_codes = Vec::new();
+    let mut emitted_bare = false;
     for raw_item in items {
         let item = raw_item.trim();
         if item.is_empty() || is_reason_meta_item(item) {
@@ -163,15 +161,16 @@ fn handle_allow_or_expect(
             out.push(Directive::Level1Bare(format!(
                 "#[{directive_name}({compact})]"
             )));
-            return;
+            emitted_bare = true;
+            continue;
         }
         scoped_codes.push((tool.to_owned(), normalized_rule.to_owned()));
     }
 
-    if scoped_codes.is_empty() {
-        out.push(Directive::Level1Bare(format!("#[{directive_name}()]")));
-    } else {
+    if !scoped_codes.is_empty() {
         out.push(Directive::Scoped(scoped_codes));
+    } else if !emitted_bare {
+        out.push(Directive::Level1Bare(format!("#[{directive_name}()]")));
     }
 }
 
@@ -188,7 +187,7 @@ fn handle_cfg_attr(args: &str, rules: &SuppressionRules, depth: usize, out: &mut
             out.push(Directive::Level1Bare(
                 "#[cfg_attr(..., rustfmt::skip)]".to_owned(),
             ));
-            return;
+            continue;
         }
         let Some((name, nested_body, _closed)) = split_attr_call(trimmed) else {
             continue;
@@ -202,7 +201,7 @@ fn handle_cfg_attr(args: &str, rules: &SuppressionRules, depth: usize, out: &mut
             out.push(Directive::Level1Bare(format!(
                 "#[cfg_attr(..., {name_compact}(...))]"
             )));
-            return;
+            continue;
         }
         if name_compact.eq_ignore_ascii_case("cfg_attr") {
             handle_cfg_attr(nested_body, rules, depth + 1, out);
@@ -234,39 +233,16 @@ fn split_attr_call(text: &str) -> Option<(&str, &str, bool)> {
     Some((name, body, closed))
 }
 
-/// Reconstructs newly added or modified multi-line Rust attributes (`#[...]` / `#![...]`).
-///
-/// Bounded to [`MAX_MULTILINE_RUST_ATTR_LINES`] per attribute and relies purely on multiset
-/// diff against `before` so deletion-only edits that transform an attribute are still caught.
-pub(crate) fn extract_added_multiline_rust_attrs(
-    before: &str,
-    after: &str,
-) -> Vec<MultilineRustAttr> {
-    let mut before_counts: HashMap<MultilineRustAttr, usize> = HashMap::new();
-    for attr in collect_multiline_rust_attrs(before) {
-        *before_counts.entry(attr).or_insert(0) += 1;
-    }
-
-    let mut added_attrs = Vec::new();
-    for attr in collect_multiline_rust_attrs(after) {
-        if let Some(count) = before_counts.get_mut(&attr)
-            && *count > 0
-        {
-            *count -= 1;
-            continue;
-        }
-        added_attrs.push(attr);
-    }
-    added_attrs
-}
-
-fn collect_multiline_rust_attrs(text: &str) -> Vec<MultilineRustAttr> {
+/// Reconstructs all multi-line Rust attributes (`#[...]` / `#![...]`) along with their
+/// `1-based` starting line numbers. Bounded to [`MAX_MULTILINE_RUST_ATTR_LINES`] per attribute.
+pub(crate) fn collect_multiline_rust_attrs_with_lines(text: &str) -> Vec<(u32, MultilineRustAttr)> {
     let lines: Vec<&str> = text.lines().collect();
     let last_open_bracket_line = lines.iter().rposition(|l| l.contains('['));
     let last_block_close_line = lines.iter().rposition(|l| l.contains("*/"));
     let mut out = Vec::new();
 
     for (start_line, line) in lines.iter().enumerate() {
+        let line_no = u32::try_from(start_line + 1).unwrap_or(u32::MAX);
         let bytes = line.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -301,7 +277,7 @@ fn collect_multiline_rust_attrs(text: &str) -> Vec<MultilineRustAttr> {
                             open_col + 1,
                             is_inner,
                         ) {
-                            out.push(attr);
+                            out.push((line_no, attr));
                             break;
                         }
                         i = if open_line == start_line {
@@ -312,10 +288,13 @@ fn collect_multiline_rust_attrs(text: &str) -> Vec<MultilineRustAttr> {
                         continue;
                     }
                     AttrOpen::Truncated { is_inner } => {
-                        out.push(MultilineRustAttr {
-                            text: if is_inner { "#!" } else { "#" }.to_owned(),
-                            truncated: true,
-                        });
+                        out.push((
+                            line_no,
+                            MultilineRustAttr {
+                                text: if is_inner { "#!" } else { "#" }.to_owned(),
+                                truncated: true,
+                            },
+                        ));
                         break;
                     }
                     AttrOpen::None => {}
@@ -587,5 +566,5 @@ fn is_reason_meta_item(item: &str) -> bool {
 }
 
 fn compact_path(text: &str) -> String {
-    strip_ws_and_block_comments(text, LexerMode::Rust)
+    super::lexer::strip_ws_comments_and_raw_idents(text)
 }

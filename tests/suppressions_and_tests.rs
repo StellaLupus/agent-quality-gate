@@ -8,8 +8,10 @@ use std::path::Path;
 
 use common::TempDir;
 use quality_guard::guards::paths::PathContext;
-use quality_guard::guards::suppressions::{check_suppressions, extract_added_lines};
-use quality_guard::guards::test_tamper::check_test_tampering;
+use quality_guard::guards::suppressions::{
+    check_suppressions, extract_added_lines, is_prose_data_or_lock_path, scan_suppression_ratchet,
+};
+use quality_guard::guards::test_tamper::{check_test_tampering, scan_test_tampering};
 use quality_guard::policy::{GuardEnv, PolicyEngine};
 use quality_guard::{Decision, DecisionKind};
 
@@ -197,7 +199,13 @@ fn level1_bare_and_file_suppressions_python_and_js() -> Result<(), String> {
             &format!("repo/ignored L1: {line}"),
         );
         assert_decision(
-            &check_suppressions(Path::new("src/file.txt"), Some(""), line, ctx, &glob_eng),
+            &check_suppressions(
+                Path::new("src/file.unknown"),
+                Some(""),
+                line,
+                ctx,
+                &glob_eng,
+            ),
             DecisionKind::Deny,
             &format!("global L1: {line}"),
         );
@@ -320,7 +328,7 @@ const SECURITY_DENY_CASES: &[(&str, &str, &str)] = &[
     ("generated/app.py", "src/app.py", "x = 1  # nosec"),
     (
         "api/v1/service.pb.go",
-        "src/file.txt",
+        "src/file.unknown",
         "x = 1  /* #nosec */",
     ),
     ("generated/app.py", "src/app.py", "x = 1  # nosemgrep"),
@@ -366,12 +374,12 @@ const SECURITY_DENY_CASES: &[(&str, &str, &str)] = &[
     ),
     (
         "generated/app.py",
-        "src/file.txt",
+        "src/file.unknown",
         "# checkov:skip=CKV_AWS_1",
     ),
     (
         "generated/app.py",
-        "src/file.txt",
+        "src/file.unknown",
         "# trivy:ignore:AVD-AWS-0001",
     ),
     (
@@ -498,51 +506,51 @@ fn test_tampering_markers_all_families_denied() -> Result<(), String> {
     let global = global_engine()?;
 
     let tamper_cases = [
-        "@pytest.mark.skip",
-        "@pytest.mark.skipif(True, reason='x')",
-        "@pytest.mark.xfail",
-        "pytest.xfail('flaky')",
-        "pytest.skip('later')",
-        "@unittest.skip('later')",
-        "@unittest.skipIf(True, 'later')",
-        "@unittest.skipUnless(False, 'later')",
-        "@unittest.expectedFailure",
-        "self.skipTest('later')",
-        "test.skip('x', () => {})",
-        "it.skip('x', () => {})",
-        "describe.skip('x', () => {})",
-        "xit('x', () => {})",
-        "xtest('x', () => {})",
-        "xdescribe('x', () => {})",
-        "test.only('x', () => {})",
-        "it.only('x', () => {})",
-        "describe.only('x', () => {})",
-        "fit('x', () => {})",
-        "fdescribe('x', () => {})",
-        "test.todo('x')",
-        "it.todo('x')",
-        "test.fixme('x', () => {})",
-        "t.skip('x')",
-        "this.skip()",
-        "t.Skip('later')",
-        "t.Skipf('later %s', x)",
-        "t.SkipNow()",
-        "b.Skip('later')",
-        "#[ignore]",
-        "#[ignore = \"flaky\"]",
-        "#[cfg_attr(test, ignore)]",
-        "#[cfg(not(test))]",
-        "#[cfg(any())]",
-        "@Disabled",
-        "@Ignore",
-        "@Test(enabled = false)",
-        "[Fact(Skip = \"reason\")]",
-        "[Theory(Skip = \"reason\")]",
+        ("tests/test_app.py", "@pytest.mark.skip"),
+        ("tests/test_app.py", "@pytest.mark.skipif(True, reason='x')"),
+        ("tests/test_app.py", "@pytest.mark.xfail"),
+        ("tests/test_app.py", "pytest.xfail('flaky')"),
+        ("tests/test_app.py", "pytest.skip('later')"),
+        ("tests/test_app.py", "@unittest.skip('later')"),
+        ("tests/test_app.py", "@unittest.skipIf(True, 'later')"),
+        ("tests/test_app.py", "@unittest.skipUnless(False, 'later')"),
+        ("tests/test_app.py", "@unittest.expectedFailure"),
+        ("tests/test_app.py", "self.skipTest('later')"),
+        ("tests/app.test.ts", "test.skip('x', () => {})"),
+        ("tests/app.test.ts", "it.skip('x', () => {})"),
+        ("tests/app.test.ts", "describe.skip('x', () => {})"),
+        ("tests/app.test.ts", "xit('x', () => {})"),
+        ("tests/app.test.ts", "xtest('x', () => {})"),
+        ("tests/app.test.ts", "xdescribe('x', () => {})"),
+        ("tests/app.test.ts", "test.only('x', () => {})"),
+        ("tests/app.test.ts", "it.only('x', () => {})"),
+        ("tests/app.test.ts", "describe.only('x', () => {})"),
+        ("tests/app.test.ts", "fit('x', () => {})"),
+        ("tests/app.test.ts", "fdescribe('x', () => {})"),
+        ("tests/app.test.ts", "test.todo('x')"),
+        ("tests/app.test.ts", "it.todo('x')"),
+        ("tests/app.test.ts", "test.fixme('x', () => {})"),
+        ("tests/app.test.ts", "t.skip('x')"),
+        ("tests/app.test.ts", "this.skip()"),
+        ("tests/app_test.go", "t.Skip('later')"),
+        ("tests/app_test.go", "t.Skipf('later %s', x)"),
+        ("tests/app_test.go", "t.SkipNow()"),
+        ("tests/app_test.go", "b.Skip('later')"),
+        ("tests/app.rs", "#[ignore]"),
+        ("tests/app.rs", "#[ignore = \"flaky\"]"),
+        ("tests/app.rs", "#[cfg_attr(test, ignore)]"),
+        ("tests/app.rs", "#[cfg(not(test))]"),
+        ("tests/app.rs", "#[cfg(any())]"),
+        ("tests/AppTest.java", "@Disabled"),
+        ("tests/AppTest.java", "@Ignore"),
+        ("tests/AppTest.java", "@Test(enabled = false)"),
+        ("tests/AppTests.cs", "[Fact(Skip = \"reason\")]"),
+        ("tests/AppTests.cs", "[Theory(Skip = \"reason\")]"),
     ];
 
-    for line in tamper_cases {
+    for (path, line) in tamper_cases {
         for (label, eng) in [("repo", &engine), ("global", &global)] {
-            let decision = check_test_tampering(Some(""), line, eng);
+            let decision = check_test_tampering(Path::new(path), Some(""), line, eng);
             assert_decision(&decision, DecisionKind::Deny, &format!("{label}: {line}"));
             assert!(
                 decision
@@ -563,6 +571,7 @@ fn test_tampering_delete_and_safe_identifiers_allowed() -> Result<(), String> {
     // Deleting existing #[ignore] is allowed
     assert_decision(
         &check_test_tampering(
+            Path::new("tests/app.rs"),
             Some("#[test]\n#[ignore]\nfn works() {}\n"),
             "#[test]\nfn works() {}\n",
             &engine,
@@ -583,7 +592,7 @@ fn test_tampering_delete_and_safe_identifiers_allowed() -> Result<(), String> {
     ];
     for line in safe_lines {
         assert_decision(
-            &check_test_tampering(Some(""), line, &engine),
+            &check_test_tampering(Path::new("src/app.rs"), Some(""), line, &engine),
             DecisionKind::Allow,
             &format!("false positive safety: {line}"),
         );
@@ -865,7 +874,7 @@ fn double_comma_edge_attrs_pragma_and_inline_block_comment_regressions() -> Resu
     ];
     for line in deny_cases {
         assert_decision(
-            &check_suppressions(Path::new("src/file.txt"), Some(""), line, ctx, &global),
+            &check_suppressions(Path::new("src/file.unknown"), Some(""), line, ctx, &global),
             DecisionKind::Deny,
             &format!("F3/F5/F6/F7/F8 deny: {line}"),
         );
@@ -877,18 +886,27 @@ fn double_comma_edge_attrs_pragma_and_inline_block_comment_regressions() -> Resu
 fn test_tampering_composite_and_whitespace_variants_denied() -> Result<(), String> {
     let engine = interactive_engine()?;
     let cases = [
-        "#[cfg_attr(test, derive(Debug), ignore)]",
-        "#[cfg_attr(all(test), ignore)]",
-        "#[ cfg_attr( test , ignore ) ]",
-        "#[ ignore ]",
-        "fit ('x', () => {})",
-        "@Test(groups = \"a\", enabled = false)",
-        "[Fact(DisplayName = \"x\", Skip = \"reason\")]",
-        "[Theory(DisplayName = \"x\", Skip = \"reason\")]",
+        ("src/lib.rs", "#[cfg_attr(test, derive(Debug), ignore)]"),
+        ("src/lib.rs", "#[cfg_attr(all(test), ignore)]"),
+        ("src/lib.rs", "#[ cfg_attr( test , ignore ) ]"),
+        ("src/lib.rs", "#[ ignore ]"),
+        ("tests/app.test.ts", "fit ('x', () => {})"),
+        (
+            "tests/AppTest.java",
+            "@Test(groups = \"a\", enabled = false)",
+        ),
+        (
+            "tests/AppTests.cs",
+            "[Fact(DisplayName = \"x\", Skip = \"reason\")]",
+        ),
+        (
+            "tests/AppTests.cs",
+            "[Theory(DisplayName = \"x\", Skip = \"reason\")]",
+        ),
     ];
-    for line in cases {
+    for (path, line) in cases {
         assert_decision(
-            &check_test_tampering(Some(""), line, &engine),
+            &check_test_tampering(Path::new(path), Some(""), line, &engine),
             DecisionKind::Deny,
             &format!("F5/F6 tamper deny: {line}"),
         );
@@ -922,9 +940,9 @@ fn language_specific_literal_and_lifetime_smuggling_regressions() -> Result<(), 
             &format!("F2 typed path ({file_path}): {line}"),
         );
         assert_decision(
-            &check_suppressions(Path::new("src/file.txt"), Some(""), line, ctx, &global),
+            &check_suppressions(Path::new("src/file.unknown"), Some(""), line, ctx, &global),
             DecisionKind::Deny,
-            &format!("F2 unknown ext (.txt): {line}"),
+            &format!("F2 unknown ext (.unknown): {line}"),
         );
     }
     Ok(())
@@ -935,19 +953,28 @@ fn test_tampering_raw_strings_block_comments_verbatim_and_nested_cfg_attr() -> R
     let engine = interactive_engine()?;
     let deny_cases = [
         // N1: Rust raw strings, block comments, and C# verbatim strings
-        "#[cfg_attr(test, doc = r\"foo\\\", ignore)]",
-        "#[cfg_attr(test, doc = r#\"\"\"#, ignore)]",
-        "#[cfg_attr(test, /* \" */ ignore)]",
-        "@Test(/* \" */ enabled = false)",
-        "[Fact(DisplayName = @\"foo\\\", Skip = \"x\")]",
-        "[Theory(DisplayName = @\"foo\"\"bar\\\", Skip = \"x\")]",
+        ("src/lib.rs", "#[cfg_attr(test, doc = r\"foo\\\", ignore)]"),
+        ("src/lib.rs", "#[cfg_attr(test, doc = r#\"\"\"#, ignore)]"),
+        ("src/lib.rs", "#[cfg_attr(test, /* \" */ ignore)]"),
+        ("tests/AppTest.java", "@Test(/* \" */ enabled = false)"),
+        (
+            "tests/AppTests.cs",
+            "[Fact(DisplayName = @\"foo\\\", Skip = \"x\")]",
+        ),
+        (
+            "tests/AppTests.cs",
+            "[Theory(DisplayName = @\"foo\"\"bar\\\", Skip = \"x\")]",
+        ),
         // N2: Nested cfg_attr
-        "#[cfg_attr(test, cfg_attr(all(), ignore))]",
-        "#[cfg_attr(test, cfg_attr(all(), ignore = \"flaky\"))]",
+        ("src/lib.rs", "#[cfg_attr(test, cfg_attr(all(), ignore))]"),
+        (
+            "src/lib.rs",
+            "#[cfg_attr(test, cfg_attr(all(), ignore = \"flaky\"))]",
+        ),
     ];
-    for line in deny_cases {
+    for (path, line) in deny_cases {
         assert_decision(
-            &check_test_tampering(Some(""), line, &engine),
+            &check_test_tampering(Path::new(path), Some(""), line, &engine),
             DecisionKind::Deny,
             &format!("N1/N2 tamper deny: {line}"),
         );
@@ -956,6 +983,7 @@ fn test_tampering_raw_strings_block_comments_verbatim_and_nested_cfg_attr() -> R
     // Safe nested cfg_attr without ignore remains allowed
     assert_decision(
         &check_test_tampering(
+            Path::new("src/lib.rs"),
             Some(""),
             "#[cfg_attr(test, cfg_attr(all(), derive(Debug)))]",
             &engine,
@@ -1014,22 +1042,34 @@ fn test_tampering_nested_rust_comments_csharp_raw_and_multi_attr_regressions() -
     let engine = interactive_engine()?;
     let deny_cases = [
         // N3 + N6: nested Rust block comments and # /* */ [cfg_attr(...)]
-        "/* /* \" */ */ #[cfg_attr(test, ignore)]",
-        "#[cfg_attr(test, /* /* \" */ */ ignore)]",
-        "# /* */ [cfg_attr(test, ignore)]",
+        ("src/lib.rs", "/* /* \" */ */ #[cfg_attr(test, ignore)]"),
+        ("src/lib.rs", "#[cfg_attr(test, /* /* \" */ */ ignore)]"),
+        ("src/lib.rs", "# /* */ [cfg_attr(test, ignore)]"),
         // N4: C# 11 raw string literals (3+ quotes with optional $ prefixes)
-        "[Fact(DisplayName = \"\"\"foo\\\"\"\", Skip = \"x\")]",
-        "[Fact(DisplayName = $\"\"\"foo\\\"\"\", Skip = \"x\")]",
-        "[Theory(DisplayName = $$\"\"\"\"foo\"\"\"bar\\\"\"\"\", Skip = \"x\")]",
+        (
+            "tests/AppTests.cs",
+            "[Fact(DisplayName = \"\"\"foo\\\"\"\", Skip = \"x\")]",
+        ),
+        (
+            "tests/AppTests.cs",
+            "[Fact(DisplayName = $\"\"\"foo\\\"\"\", Skip = \"x\")]",
+        ),
+        (
+            "tests/AppTests.cs",
+            "[Theory(DisplayName = $$\"\"\"\"foo\"\"\"bar\\\"\"\"\", Skip = \"x\")]",
+        ),
         // N7: comma-separated attributes inside [...] and attribute target prefix
-        "[First, Fact(Skip = \"x\")]",
-        "[First, Theory(Skip = \"reason\")]",
-        "[method: Fact(Skip = \"x\")]",
-        "[method: First, Fact(DisplayName = \"\"\"foo\\\"\"\", Skip = \"x\")]",
+        ("tests/AppTests.cs", "[First, Fact(Skip = \"x\")]"),
+        ("tests/AppTests.cs", "[First, Theory(Skip = \"reason\")]"),
+        ("tests/AppTests.cs", "[method: Fact(Skip = \"x\")]"),
+        (
+            "tests/AppTests.cs",
+            "[method: First, Fact(DisplayName = \"\"\"foo\\\"\"\", Skip = \"x\")]",
+        ),
     ];
-    for line in deny_cases {
+    for (path, line) in deny_cases {
         assert_decision(
-            &check_test_tampering(Some(""), line, &engine),
+            &check_test_tampering(Path::new(path), Some(""), line, &engine),
             DecisionKind::Deny,
             &format!("N3/N4/N6/N7 tamper deny: {line}"),
         );
@@ -1070,7 +1110,7 @@ fn js_regex_apostrophe_hash_bracket_and_cfg_attr_depth_regressions() -> Result<(
             "Dockerfile",
             "RUN apt-get install curl  # [ops] hadolint ignore=DL3008",
         ),
-        ("infra.txt", "# [sec] checkov:skip=CKV_AWS_1"),
+        ("infra.hcl", "# [sec] checkov:skip=CKV_AWS_1"),
         // F5: unclosed C# raw string header must not swallow trailing markers
         ("src/Test.cs", "var s = \"\"\"x // #nosec \""),
     ];
@@ -1116,7 +1156,7 @@ fn test_tampering_csharp_unclosed_raw_and_qualified_attr_regressions() -> Result
     ];
     for line in cases {
         assert_decision(
-            &check_test_tampering(Some(""), line, &engine),
+            &check_test_tampering(Path::new("tests/AppTests.cs"), Some(""), line, &engine),
             DecisionKind::Deny,
             &format!("F5/F6 tamper deny: {line}"),
         );
@@ -1671,7 +1711,7 @@ fn m3_python_fstrings_and_csharp_interpolated_strings_regressions() -> Result<()
         "[Fact(DisplayName = $\"{\"]\"}\", Skip = \"x\")]",
     ] {
         assert_decision(
-            &check_test_tampering(Some(""), line, &engine),
+            &check_test_tampering(Path::new("tests/AppTests.cs"), Some(""), line, &engine),
             DecisionKind::Deny,
             &format!("M3 C# tamper: {line}"),
         );
@@ -1888,7 +1928,7 @@ fn h7b_rust_cfg_and_multiline_test_tampering_regressions() -> Result<(), String>
     ];
     for snippet in deny_cases {
         assert_decision(
-            &check_test_tampering(Some(""), snippet, &engine),
+            &check_test_tampering(Path::new("src/lib.rs"), Some(""), snippet, &engine),
             DecisionKind::Deny,
             &format!("Rust cfg/multiline tamper deny: {snippet}"),
         );
@@ -1903,7 +1943,7 @@ fn h7b_rust_cfg_and_multiline_test_tampering_regressions() -> Result<(), String>
     ];
     for snippet in allow_cases {
         assert_decision(
-            &check_test_tampering(Some(""), snippet, &engine),
+            &check_test_tampering(Path::new("src/lib.rs"), Some(""), snippet, &engine),
             DecisionKind::Allow,
             &format!("Rust cfg safe allow: {snippet}"),
         );
@@ -1917,33 +1957,54 @@ fn h7b_java_csharp_python_test_tampering_regressions() -> Result<(), String> {
 
     let deny_cases = [
         // Java whitespace/comments and fully-qualified annotations
-        "@ Disabled",
-        "@ Ignore",
-        "@ Test(enabled = false)",
-        "@/* */Test(enabled = false)",
-        "@org.junit.jupiter.api.Disabled",
-        "@org.junit.Ignore",
-        "@org.testng.annotations.Test(enabled = false)",
-        "@org . testng . annotations . Test /* */ (enabled = false)",
+        ("tests/AppTest.java", "@ Disabled"),
+        ("tests/AppTest.java", "@ Ignore"),
+        ("tests/AppTest.java", "@ Test(enabled = false)"),
+        ("tests/AppTest.java", "@/* */Test(enabled = false)"),
+        ("tests/AppTest.java", "@org.junit.jupiter.api.Disabled"),
+        ("tests/AppTest.java", "@org.junit.Ignore"),
+        (
+            "tests/AppTest.java",
+            "@org.testng.annotations.Test(enabled = false)",
+        ),
+        (
+            "tests/AppTest.java",
+            "@org . testng . annotations . Test /* */ (enabled = false)",
+        ),
         // C# verbatim @ identifiers and interpolated strings
-        "[@Fact(Skip = \"reason\")]",
-        "[Xunit.@Fact(Skip = \"reason\")]",
-        "[@Theory(Skip = \"reason\")]",
-        "[Fact(@Skip = \"reason\")]",
-        "[Theory(@Skip = \"reason\")]",
-        "[Fact(DisplayName = $\"{\")\"}\", Skip = \"x\")]",
-        "[Fact(DisplayName = $\"{\"]\"}\", Skip = \"x\")]",
-        "[Theory(DisplayName = $\"{\")\"}\", Skip = \"reason\")]",
+        ("tests/AppTests.cs", "[@Fact(Skip = \"reason\")]"),
+        ("tests/AppTests.cs", "[Xunit.@Fact(Skip = \"reason\")]"),
+        ("tests/AppTests.cs", "[@Theory(Skip = \"reason\")]"),
+        ("tests/AppTests.cs", "[Fact(@Skip = \"reason\")]"),
+        ("tests/AppTests.cs", "[Theory(@Skip = \"reason\")]"),
+        (
+            "tests/AppTests.cs",
+            "[Fact(DisplayName = $\"{\")\"}\", Skip = \"x\")]",
+        ),
+        (
+            "tests/AppTests.cs",
+            "[Fact(DisplayName = $\"{\"]\"}\", Skip = \"x\")]",
+        ),
+        (
+            "tests/AppTests.cs",
+            "[Theory(DisplayName = $\"{\")\"}\", Skip = \"reason\")]",
+        ),
         // Python pytest markers with space or without @
-        "@ pytest.mark.skip",
-        "@ pytest.mark.skipif(True, reason='x')",
-        "@ pytest.mark.xfail",
-        "pytestmark = pytest.mark.skip",
-        "pytest.param(1, marks=pytest.mark.xfail)",
+        ("tests/test_app.py", "@ pytest.mark.skip"),
+        (
+            "tests/test_app.py",
+            "@ pytest.mark.skipif(True, reason='x')",
+        ),
+        ("tests/test_app.py", "@ pytest.mark.xfail"),
+        ("tests/test_app.py", "pytestmark = pytest.mark.skip"),
+        (
+            "tests/test_app.py",
+            "pytest.param(1, marks=pytest.mark.xfail)",
+        ),
     ];
-    for line in deny_cases {
+    for (path, line) in deny_cases {
         assert_decision(
-            &check_test_tampering(Some(""), line, &engine),
+            &check_test_tampering(Path::new(path), Some(""), line, &engine),
             DecisionKind::Deny,
             &format!("Java/C#/Python tamper deny: {line}"),
         );
@@ -1952,7 +2013,7 @@ fn h7b_java_csharp_python_test_tampering_regressions() -> Result<(), String> {
     // Java trailing boundary safety
     for safe in ["@DisabledButton", "@IgnoreCase"] {
         assert_decision(
-            &check_test_tampering(Some(""), safe, &engine),
+            &check_test_tampering(Path::new("tests/AppTest.java"), Some(""), safe, &engine),
             DecisionKind::Allow,
             &format!("Java annotation boundary allow: {safe}"),
         );
@@ -1965,44 +2026,44 @@ fn h7b_js_go_whitespace_comments_and_false_positive_regressions() -> Result<(), 
     let engine = interactive_engine()?;
 
     let deny_cases = [
-        "fit/* */('x', () => {})",
-        "xit/* */('x', () => {})",
-        "xtest/* */('x', () => {})",
-        "this.skip/* */()",
-        "it .only('x', () => {})",
-        "test .skip('x', () => {})",
-        "describe/* */.only('x', () => {})",
-        "t.Skip/* */(\"later\")",
-        "t.Skipf/* */(\"later\")",
-        "t.SkipNow/* */()",
-        "b.Skip/* */(\"later\")",
-        "t .Skip(\"later\")",
-        "t. Skip(\"later\")",
-        "fit(\"test\", () => {})",
-        "  fit('test', fn)",
-        "if (ok) fit('x', fn)",
+        ("tests/app.test.ts", "fit/* */('x', () => {})"),
+        ("tests/app.test.ts", "xit/* */('x', () => {})"),
+        ("tests/app.test.ts", "xtest/* */('x', () => {})"),
+        ("tests/app.test.ts", "this.skip/* */()"),
+        ("tests/app.test.ts", "it .only('x', () => {})"),
+        ("tests/app.test.ts", "test .skip('x', () => {})"),
+        ("tests/app.test.ts", "describe/* */.only('x', () => {})"),
+        ("tests/app_test.go", "t.Skip/* */(\"later\")"),
+        ("tests/app_test.go", "t.Skipf/* */(\"later\")"),
+        ("tests/app_test.go", "t.SkipNow/* */()"),
+        ("tests/app_test.go", "b.Skip/* */(\"later\")"),
+        ("tests/app_test.go", "t .Skip(\"later\")"),
+        ("tests/app_test.go", "t. Skip(\"later\")"),
+        ("tests/app.test.ts", "fit(\"test\", () => {})"),
+        ("tests/app.test.ts", "  fit('test', fn)"),
+        ("tests/app.test.ts", "if (ok) fit('x', fn)"),
     ];
-    for line in deny_cases {
+    for (path, line) in deny_cases {
         assert_decision(
-            &check_test_tampering(Some(""), line, &engine),
+            &check_test_tampering(Path::new(path), Some(""), line, &engine),
             DecisionKind::Deny,
             &format!("JS/Go comment/space tamper deny: {line}"),
         );
     }
 
     let safe_cases = [
-        "caféfit(x)",
-        "caféit.only",
-        "test.skipё",
-        "def fit(self, X, y):",
-        "pub fn fit(&mut self, data: &[f64]) {",
-        "func fit(x []float64) {",
-        "function fit(a) {",
-        "async function fit(a) {",
+        ("src/app.ts", "caféfit(x)"),
+        ("src/app.ts", "caféit.only"),
+        ("src/app.ts", "test.skipё"),
+        ("src/app.py", "def fit(self, X, y):"),
+        ("src/lib.rs", "pub fn fit(&mut self, data: &[f64]) {"),
+        ("src/main.go", "func fit(x []float64) {"),
+        ("src/app.js", "function fit(a) {"),
+        ("src/app.js", "async function fit(a) {"),
     ];
-    for line in safe_cases {
+    for (path, line) in safe_cases {
         assert_decision(
-            &check_test_tampering(Some(""), line, &engine),
+            &check_test_tampering(Path::new(path), Some(""), line, &engine),
             DecisionKind::Allow,
             &format!("False-positive safety allow: {line}"),
         );
@@ -2020,7 +2081,12 @@ fn fg3_f9_multiline_rust_attr_deletion_only_edits() -> Result<(), String> {
     let before_cfg = "#[cfg(\n    any(\n        unix,\n    )\n)]\n#[test]\nfn t() {}\n";
     let after_cfg = "#[cfg(\n    any(\n    )\n)]\n#[test]\nfn t() {}\n";
     assert_decision(
-        &check_test_tampering(Some(before_cfg), after_cfg, &engine),
+        &check_test_tampering(
+            Path::new("src/lib.rs"),
+            Some(before_cfg),
+            after_cfg,
+            &engine,
+        ),
         DecisionKind::Deny,
         "F9: deleting unix from multiline cfg(any(unix,))",
     );
@@ -2081,7 +2147,7 @@ fn fg3_f2_f3_f10_multiline_rust_attr_strings_linebreak_truncation() -> Result<()
     ];
     for snippet in tamper_cases {
         assert_decision(
-            &check_test_tampering(Some(""), snippet, &engine),
+            &check_test_tampering(rs, Some(""), snippet, &engine),
             DecisionKind::Deny,
             &format!("F2/F3/F10 tamper deny: {snippet}"),
         );
@@ -2103,7 +2169,7 @@ fn fg3_f14_cfg_expr_logical_equivalence() -> Result<(), String> {
     ];
     for snippet in deny_cases {
         assert_decision(
-            &check_test_tampering(Some(""), snippet, &engine),
+            &check_test_tampering(Path::new("src/lib.rs"), Some(""), snippet, &engine),
             DecisionKind::Deny,
             &format!("F14 cfg logical equivalence deny: {snippet}"),
         );
@@ -2117,7 +2183,7 @@ fn fg3_f14_cfg_expr_logical_equivalence() -> Result<(), String> {
     ];
     for snippet in allow_cases {
         assert_decision(
-            &check_test_tampering(Some(""), snippet, &engine),
+            &check_test_tampering(Path::new("src/lib.rs"), Some(""), snippet, &engine),
             DecisionKind::Allow,
             &format!("F14 cfg safe allow: {snippet}"),
         );
@@ -2331,7 +2397,7 @@ fn fg3_review_f2_multiline_hash_padding_truncation() -> Result<(), String> {
 
     let tamper_pad = format!("#\n{pad31}[ignore]\n#[test]\nfn t() {{}}\n");
     assert_decision(
-        &check_test_tampering(Some(""), &tamper_pad, &engine),
+        &check_test_tampering(rs, Some(""), &tamper_pad, &engine),
         DecisionKind::Deny,
         "Review F2 tamper deny on padded #\\n...\\n[ignore]",
     );
@@ -2707,7 +2773,7 @@ fn fg3b_f8_non_rust_hash_block_comment_no_false_positive() -> Result<(), String>
             ),
         );
         assert_decision(
-            &check_test_tampering(Some(""), snippet, &engine),
+            &check_test_tampering(path, Some(""), snippet, &engine),
             DecisionKind::Allow,
             &format!("Gate3b F8 tamper allow ({}): {snippet}", path.display()),
         );
@@ -2892,14 +2958,14 @@ fn fg3c_f5_hash_block_comment_bracket_no_false_positive() -> Result<(), String> 
     let ctx = PathContext::new(tmp.path(), None);
 
     let snippet = "# /* match glob pattern\nitems = [1, 2, 3]\n";
-    for path in [Path::new("app.py"), Path::new("notes.txt")] {
+    for path in [Path::new("app.py"), Path::new("notes.unknown")] {
         assert_decision(
             &check_suppressions(path, Some(""), snippet, ctx, &engine),
             DecisionKind::Allow,
             &format!("Gate3c F5 suppression allow ({})", path.display()),
         );
         assert_decision(
-            &check_test_tampering(Some(""), snippet, &engine),
+            &check_test_tampering(path, Some(""), snippet, &engine),
             DecisionKind::Allow,
             &format!("Gate3c F5 tamper allow ({})", path.display()),
         );
@@ -3018,7 +3084,7 @@ fn fg3d_f1_f7_multiline_rust_attr_long_non_rust_files() -> Result<(), String> {
                 &format!("Gate3d F1/F7 suppression allow ({})", path.display()),
             );
             assert_decision(
-                &check_test_tampering(Some(""), snippet, &engine),
+                &check_test_tampering(path, Some(""), snippet, &engine),
                 DecisionKind::Allow,
                 &format!("Gate3d F1/F7 tamper allow ({})", path.display()),
             );
@@ -3660,5 +3726,1821 @@ fn fg3i_f2_f3_f4_generic_trailing_comment_sol_lt_and_jsx_open_trivia() -> Result
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn v01_pkg3_test_tampering_literals_comments_interpolations_and_fail_closed() -> Result<(), String>
+{
+    let engine = interactive_engine()?;
+
+    // Closed single-line and multi-line string literals & comments -> Allow
+    let allow_cases = [
+        ("src/lib.rs", "const S: &str = \"#[ignore]\";\n"),
+        (
+            "src/lib.rs",
+            "const S: &str = r#\"\n#[ignore]\n#[cfg(not(test))]\n\"#;\n",
+        ),
+        ("src/lib.rs", "// #[ignore]\n/* #[cfg(any())] */\n"),
+        ("src/lib.rs", "/* outer /* #[ignore] */ still comment */\n"),
+        ("src/app.py", "doc = \"\"\"\n@pytest.mark.skip\n\"\"\"\n"),
+        ("src/app.py", "doc = '''\npytest.skip('x')\n'''\n"),
+        ("src/app.py", "# @pytest.mark.skip\n"),
+        (
+            "src/app.ts",
+            "const s = `\n  test.skip('x', () => {})\n`;\n",
+        ),
+        (
+            "src/app.ts",
+            "// test.only('x', () => {})\n/* fit('x', fn) */\n",
+        ),
+        ("src/main.go", "const s = `\n  t.Skip(\"later\")\n`\n"),
+        (
+            "src/AppTests.cs",
+            "var s = @\"\n[Fact(Skip = \"\"x\"\")]\n\";\n",
+        ),
+        (
+            "src/AppTests.cs",
+            "var s = \"\"\"\n[Theory(Skip = \"x\")]\n\"\"\";\n",
+        ),
+        ("tests/AppTest.java", "// @Disabled\n/* @Ignore */\n"),
+        // Rust multiline attr gate: do not parse multiline Rust attr in non-Rust/non-Generic files
+        ("src/app.ts", "#[\n    ignore\n]\n"),
+        ("src/app.go", "#\n/* */\n[ignore]\n"),
+    ];
+    for (path, snippet) in allow_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Pkg3 literal/comment allow ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn v01_pkg3_test_tampering_interpolations_fake_quotes_and_unclosed_fail_closed()
+-> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // Markers inside interpolations -> Deny
+    let interp_deny_cases = [
+        (
+            "tests/app.test.ts",
+            "const s = `${test.skip('x', () => {})}`;\n",
+        ),
+        ("tests/test_app.py", "s = f\"\"\"{pytest.skip('x')}\"\"\"\n"),
+        ("tests/AppTests.cs", "var s = $\"\"\"{t.Skip()}\"\"\";\n"),
+        ("tests/AppTests.cs", "var s = $@\"{t.Skip()}\";\n"),
+        ("tests/AppTests.cs", "var s = $\"{test.skip('x')}\";\n"),
+    ];
+    for (path, snippet) in interp_deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Pkg3 interpolation deny ({path}): {snippet}"),
+        );
+    }
+
+    // Fake quotes in comments, char/lifetime literals, JS regexes -> Deny
+    let fake_quote_deny_cases = [
+        ("tests/app.rs", "let q = '\"';\n#[ignore]\nfn t() {}\n"),
+        ("tests/app.rs", "// \"\n#[ignore]\n// \"\nfn t() {}\n"),
+        (
+            "tests/test_app.py",
+            "# \"\"\"\n@pytest.mark.skip\n# \"\"\"\ndef test_x(): pass\n",
+        ),
+        (
+            "tests/app.test.ts",
+            "const re = /`/;\ntest.skip('x', () => {});\n",
+        ),
+        // Generic mode preserves #[ignore] / #![ignore] (not treated as # comment)
+        ("tests/file.unknown", "#[ignore]\nfn t() {}\n"),
+        ("tests/file.unknown", "#![ignore]\n"),
+    ];
+    for (path, snippet) in fake_quote_deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Pkg3 fake-quote/generic deny ({path}): {snippet}"),
+        );
+    }
+
+    // Fail-closed on unclosed string, interpolation, or block comment to EOF -> Deny
+    let unclosed_deny_cases = [
+        ("tests/app.rs", "let s = \"unclosed\n#[ignore]\n"),
+        ("tests/app.rs", "let s = r#\"unclosed\n#[ignore]\n"),
+        ("tests/app.rs", "/* unclosed comment\n#[ignore]\n"),
+        (
+            "tests/app.test.ts",
+            "const s = `unclosed ${test.skip('x', () => {})\n",
+        ),
+        (
+            "tests/test_app.py",
+            "s = \"\"\"unclosed\n@pytest.mark.skip\n",
+        ),
+        (
+            "tests/AppTests.cs",
+            "var s = @\"unclosed\n[Fact(Skip = nameof(x))]\n",
+        ),
+    ];
+    for (path, snippet) in unclosed_deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Pkg3 unclosed fail-closed deny ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn v01_pkg3_self_check_test_file_and_design_md() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // Self-check on this test file and root design.md -> Allow
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/suppressions_and_tests.rs"),
+            None,
+            include_str!("suppressions_and_tests.rs"),
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "self-check tests/suppressions_and_tests.rs",
+    );
+
+    let repo = TempDir::new("pkg3-design-md")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let design_md = include_str!("../design.md");
+    assert_decision(
+        &check_suppressions(Path::new("design.md"), None, design_md, ctx, &engine),
+        DecisionKind::Allow,
+        "self-check design.md suppressions",
+    );
+    assert_decision(
+        &check_test_tampering(Path::new("design.md"), None, design_md, &engine),
+        DecisionKind::Allow,
+        "self-check design.md test_tampering",
+    );
+    Ok(())
+}
+
+#[test]
+fn v01_pkg3_prose_data_and_lock_files_skipped_in_both_guards() -> Result<(), String> {
+    let repo = TempDir::new("pkg3-prose-skip")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let engine = interactive_engine()?;
+    let payload = "#!/usr/bin/env python3\n# noqa\n# nosec\n#[ignore]\ntest.skip('x', () => {})\n";
+
+    let skipped_paths = [
+        "README.md",
+        "docs/GUIDE.MD",
+        "docs/notes.markdown",
+        "docs/api.rst",
+        "docs/spec.adoc",
+        "notes.txt",
+        "NOTES.TXT",
+        "data/config.json",
+        "data/config.jsonc",
+        "data/config.json5",
+        "data/export.csv",
+        "data/export.tsv",
+        "assets/logo.svg",
+        "Cargo.lock",
+        "poetry.LOCK",
+        "pnpm-lock.yaml",
+        "PNPM-LOCK.YAML",
+        "go.sum",
+        "GO.SUM",
+    ];
+
+    for raw_path in skipped_paths {
+        let path = Path::new(raw_path);
+        assert!(
+            is_prose_data_or_lock_path(path),
+            "expected prose/data/lock path: {raw_path}"
+        );
+        assert_decision(
+            &check_suppressions(path, Some(""), payload, ctx, &engine),
+            DecisionKind::Allow,
+            &format!("prose/lock skip suppressions: {raw_path}"),
+        );
+        assert_decision(
+            &check_test_tampering(path, Some(""), payload, &engine),
+            DecisionKind::Allow,
+            &format!("prose/lock skip test_tampering: {raw_path}"),
+        );
+    }
+
+    assert!(!is_prose_data_or_lock_path(Path::new("src/app.py")));
+    assert!(!is_prose_data_or_lock_path(Path::new("src/file.unknown")));
+    assert!(!is_prose_data_or_lock_path(Path::new("infra.hcl")));
+    Ok(())
+}
+
+#[test]
+fn v01_pkg3_file_ratchet_resilient_to_formatters_and_ruff_fix() -> Result<(), String> {
+    let repo = TempDir::new("pkg3-ratchet-fmt")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let engine = interactive_engine()?;
+
+    let formatter_cases = [
+        (
+            "src/app.py",
+            "x = foo(1, 2)  # type: ignore\n",
+            "x = foo(\n    1,\n    2,\n)  # type: ignore\n",
+        ),
+        (
+            "src/app.ts",
+            "// prettier-ignore\nconst x = [1, 2];\n",
+            "  // prettier-ignore -- keep matrix layout\n  const x = [1, 2];\n",
+        ),
+        (
+            "src/app.ts",
+            "/* istanbul ignore next */\nfoo();\n",
+            "  /* istanbul ignore next: legacy branch */\n  foo();\n",
+        ),
+        (
+            "src/app.ts",
+            "/* c8 ignore start */\nfoo();\n",
+            "  /* c8 ignore start: platform branch */\n  foo();\n",
+        ),
+        (
+            "src/app.ts",
+            "/* v8 ignore next */\nfoo();\n",
+            "  /* v8 ignore next: platform branch */\n  foo();\n",
+        ),
+        (
+            "src/app.py",
+            "x = 1  # nosec  # reason: verified template path\n",
+            "    x = 2  # NOSEC  # reason: verified template path\n",
+        ),
+        // ruff --fix removes one code from a multi-code noqa
+        (
+            "src/app.py",
+            "import os\nx = 1  # noqa: F401, E501\n",
+            "import os\nx = 1  # noqa: F401\n",
+        ),
+    ];
+
+    for (path, before, after) in formatter_cases {
+        assert_decision(
+            &check_suppressions(Path::new(path), Some(before), after, ctx, &engine),
+            DecisionKind::Allow,
+            &format!("Pkg3 ratchet formatter/fix allow ({path})"),
+        );
+    }
+
+    // cargo fmt re-indenting existing #[ignore] -> Allow
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/app.rs"),
+            Some("#[test]\n#[ignore]\nfn works() {}\n"),
+            "    #[test]\n    #[ignore]\n    fn works() {}\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Pkg3 cargo fmt re-indenting existing #[ignore]",
+    );
+    Ok(())
+}
+
+#[test]
+fn v01_pkg3_budget_per_pair_justification_erasure_and_1based_lines() -> Result<(), String> {
+    let repo = TempDir::new("pkg3-budget-lines")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let budget_zero = interactive_engine()?;
+    let budget_one = repo_engine_from_json(
+        r#"{
+            "schema_version": 1,
+            "min_engine_version": "0.1.0",
+            "mode": "interactive",
+            "protect": {
+                "max_new_suppressions": 1,
+                "allowed_suppressions": ["ruff:E501"]
+            }
+        }"#,
+    )?;
+
+    // 3A: 2 unallowed pairs on a single line exceed max_new_suppressions = 1 -> Deny
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some(""),
+            "x = 1  # noqa: F401, F841\n",
+            ctx,
+            &budget_one,
+        ),
+        DecisionKind::Deny,
+        "2 unallowed pairs exceed budget 1",
+    );
+
+    // Expanding # noqa: E501 -> # noqa: E501, F401 adds +1 unallowed pair
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some("x = 1  # noqa: E501\n"),
+            "x = 1  # noqa: E501, F401\n",
+            ctx,
+            &budget_zero,
+        ),
+        DecisionKind::Deny,
+        "expanding E501 -> E501, F401 denied at budget 0",
+    );
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some("x = 1  # noqa: E501\n"),
+            "x = 1  # noqa: E501, F401\n",
+            ctx,
+            &budget_one,
+        ),
+        DecisionKind::Allow,
+        "expanding E501 -> E501, F401 allowed at budget 1",
+    );
+
+    // Erasing justification on existing # nosec -> unconditional Deny
+    assert_decision(
+        &check_suppressions(
+            Path::new("src/app.py"),
+            Some("x = 1  # nosec  # reason: verified template\n"),
+            "x = 1  # nosec\n",
+            ctx,
+            &budget_one,
+        ),
+        DecisionKind::Deny,
+        "erasing justification on existing # nosec denied",
+    );
+    Ok(())
+}
+
+#[test]
+fn v01_pkg3_structured_ratchet_and_test_tamper_1based_lines() -> Result<(), String> {
+    let budget_one = repo_engine_from_json(
+        r#"{
+            "schema_version": 1,
+            "min_engine_version": "0.1.0",
+            "mode": "interactive",
+            "protect": {
+                "max_new_suppressions": 1,
+                "allowed_suppressions": ["ruff:E501"]
+            }
+        }"#,
+    )?;
+
+    // Structured ratchet API: 1-based line numbers and exact pair excess
+    let report = scan_suppression_ratchet(
+        Path::new("src/app.py"),
+        Some("line1 = 1\nline2 = 2  # noqa: E501\n"),
+        "line1 = 1\nline2 = 2  # noqa: E501, F401\nline3 = 3  # noqa\nline4 = 4  # nosec\n",
+        &budget_one,
+    );
+    assert_eq!(report.bare_violations.len(), 1);
+    assert_eq!(report.bare_violations[0].line, 3);
+    assert_eq!(report.unjustified_security.len(), 1);
+    assert_eq!(report.unjustified_security[0].line, 4);
+    assert_eq!(report.scoped_excess.len(), 1);
+    assert_eq!(report.scoped_excess[0].line, 2);
+    assert_eq!(report.scoped_excess[0].tool, "ruff");
+    assert_eq!(report.scoped_excess[0].rule, "f401");
+
+    // Structured test_tamper API: 1-based line numbers
+    let tamper_findings = scan_test_tampering(
+        Path::new("tests/app.rs"),
+        Some("#[test]\nfn a() {}\n"),
+        "#[test]\nfn a() {}\n#[test]\n#[ignore]\nfn b() {}\n",
+        &budget_one,
+    );
+    assert_eq!(tamper_findings.len(), 1);
+    assert_eq!(tamper_findings[0].line, 4);
+    Ok(())
+}
+
+#[test]
+fn v01_pkg3_review_f1_f2_f3_f5_f7_f8_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // F1: duplicate marker on the same line and second distinct marker on the same line
+    let f1_cases = [
+        (
+            "tests/app.test.ts",
+            "test.skip('a', () => {});\n",
+            "test.skip('a', () => {}); test.skip('b', () => {});\n",
+        ),
+        (
+            "tests/app.rs",
+            "#[ignore] fn a() {}\n",
+            "#[ignore] fn a() {} #[ignore] fn b() {}\n",
+        ),
+        (
+            "tests/app.rs",
+            "#[ignore] fn a() {}\n",
+            "#[ignore] #[cfg(not(test))] fn a() {}\n",
+        ),
+        (
+            "tests/app.test.ts",
+            "test.skip('a', () => {});\n",
+            "test.skip('a', () => {}); it.only('b', () => {});\n",
+        ),
+    ];
+    for (path, before, after) in f1_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(before), after, &engine),
+            DecisionKind::Deny,
+            &format!("Pkg3 review F1 same-line deny ({path}): {after}"),
+        );
+    }
+
+    // F2, F3, F5, F7, F8: JS inc/dec & ambiguous div, Python f-string format spec newline,
+    // Generic # /* */ [ignore], JS U+2028/U+2029 line terminators, unclosed /* with nested /* */
+    let mask_deny_cases = [
+        // F2: ++/-- before / and ambiguous / after newline or JSX >
+        (
+            "tests/app.test.ts",
+            "const x = a++ / b; test.skip('x', () => {}); const z = 1 / 2;\n",
+        ),
+        (
+            "tests/app.test.ts",
+            "const s = `${a++ / b; test.skip('x', () => {}); const z = 1 / 2}`;\n",
+        ),
+        (
+            "tests/app.test.ts",
+            "const r = total\n  / count; test.skip('x', () => {}); const z = 1 / 2;\n",
+        ),
+        (
+            "tests/app.test.tsx",
+            "const el = <div> / label</div>; test.skip('x', () => {}); const z = 1 / 2;\n",
+        ),
+        // F3: single-line Python f-string format spec must not mask across newline
+        ("tests/test_app.py", "s = f\"{x:\n@pytest.mark.skip\n}\"\n"),
+        // F5: Generic mode # /* */ [ignore]
+        ("tests/file.unknown", "# /* */ [ignore]\nfn t() {}\n"),
+        ("tests/file.unknown", "# ! /* */ [ignore]\n"),
+        // F7: JS // comment terminated by U+2028 / U+2029
+        (
+            "tests/app.test.ts",
+            "// comment\u{2028}test.skip('x', () => {});\n",
+        ),
+        (
+            "tests/app.test.ts",
+            "// comment\u{2029}test.skip('x', () => {});\n",
+        ),
+        // F8: unclosed outer /* must leave remainder unmasked even with inner /* */ or string
+        ("tests/app.rs", "/* outer\n/* #[ignore] */\n"),
+        (
+            "tests/app.test.ts",
+            "/* outer\n\"test.skip('x', () => {})\"\n",
+        ),
+    ];
+    for (path, snippet) in mask_deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Pkg3 review F2/F3/F5/F7/F8 deny ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn v01_pkg3_review2_n1_f8_n2_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        // N1: single-line #[ignore /* */] and #[ignore /* c */ = "x"] after unclosed /*
+        ("tests/app.rs", "/* outer\n#[ignore /* */]\n"),
+        ("tests/app.rs", "/* outer\n#[ignore /* c */ = \"x\"]\n"),
+        // F8: unclosed outer /* must not let inner comments/literals hide Rust/Java/C# markers
+        ("tests/app.rs", "/* outer\n/* #[cfg(not(test))] */\n"),
+        (
+            "tests/app.rs",
+            "/* outer\n/* #[cfg_attr(test, ignore)] */\n",
+        ),
+        ("tests/AppTest.java", "/* outer\n// @Disabled\n"),
+        ("tests/AppTest.java", "/* outer\n\"@Disabled\"\n"),
+        (
+            "tests/AppTest.java",
+            "/* outer\n// @Test(enabled = false)\n",
+        ),
+        ("tests/AppTests.cs", "/* outer\n// [Fact(Skip = \"x\")]\n"),
+        (
+            "tests/AppTests.cs",
+            "/* outer\nvar s = \"[Fact(Skip = x)]\";\n",
+        ),
+        // N2: JS block comments containing \r, U+2028, or U+2029 must mark line terminator
+        (
+            "tests/app.test.ts",
+            "return /*\r*/ / x; test.skip('x', () => {}); const z = 1 / 2;\n",
+        ),
+        (
+            "tests/app.test.ts",
+            "return /*\u{2028}*/ / x; test.skip('x', () => {}); const z = 1 / 2;\n",
+        ),
+        (
+            "tests/app.test.ts",
+            "return /*\u{2029}*/ / x; test.skip('x', () => {}); const z = 1 / 2;\n",
+        ),
+        (
+            "tests/app.test.ts",
+            "const s = `${(() => { return /*\u{2028}*/ / x; test.skip('x', () => {}); const z = 1 / 2; })()}`;\n",
+        ),
+    ];
+
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Pkg3 review2 N1/F8/N2 deny ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1_f1_generic_c_comments_and_pyw_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        ("app.pyw", "if a // b: pytest.skip('x')\n"),
+        ("test.sh", "curl https://example.com && pytest.skip('x')\n"),
+        ("test.sh", "ls /tmp/* ; test.skip('x', () => {}) # */\n"),
+        (
+            "config.yaml",
+            "run: curl https://example.com && pytest.skip('x')\n",
+        ),
+        (
+            "src/file.unknown",
+            "curl https://example.com && test.skip('x', () => {})\n",
+        ),
+        (
+            "src/file.unknown",
+            "ls /tmp/* ; test.skip('x', () => {}) # */\n",
+        ),
+    ];
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1 F1 deny ({path}): {snippet}"),
+        );
+    }
+
+    // Non-Java Generic files (e.g. YAML) are left unmasked -> Deny
+    assert_decision(
+        &check_test_tampering(
+            Path::new("config.yaml"),
+            Some(""),
+            "url: https://example.com # test.skip('x', () => {})\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 F1 YAML unmasked fail-closed deny",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1_f2_jsx_text_masking_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        "<div>https://example.com</div>; test.skip('x', () => {});\n",
+        "<div>/*</div>; test.skip('x', () => {}); /* */\n",
+        "const s = `${<div>https://example.com</div> && test.skip('x', () => {})}`;\n",
+    ];
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for snippet in deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1 F2 JSX deny ({path}): {snippet}"),
+            );
+        }
+    }
+
+    // Valid JSX comment inside `{/* ... */}` remains masked -> Allow
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const el = <div>{/* test.skip('x', () => {}) */}</div>;\n",
+                &engine,
+            ),
+            DecisionKind::Allow,
+            &format!("Gate1 F2 JSX comment allow ({path})"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1_f3_f8_js_regex_unicode_line_terminators() -> Result<(), String> {
+    let engine = interactive_engine()?;
+    let tmp = TempDir::new("gate1-f3-f8")?;
+    let ctx = PathContext::new(tmp.path(), None);
+
+    let tamper_cases = [
+        "const r = /foo\u{2028}test.skip('x', () => {}); const z = 1 / 2;\n",
+        "const r = /foo\u{2029}test.skip('x', () => {}); const z = 1 / 2;\n",
+        "const r = /foo\\\u{2028}test.skip('x', () => {}); const z = 1 / 2;\n",
+        "const r = /foo\\\u{2029}test.skip('x', () => {}); const z = 1 / 2;\n",
+    ];
+    for snippet in tamper_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/app.test.ts"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1 F3/F8 tamper deny: {snippet}"),
+        );
+    }
+
+    let supp_cases = [
+        "const r = /foo\u{2028}// @ts-ignore\nconst z = 1 / 2;\n",
+        "const r = /foo\u{2029}// @ts-ignore\nconst z = 1 / 2;\n",
+        "const r = /foo\\\u{2028}// @ts-ignore\nconst z = 1 / 2;\n",
+        "const r = /foo\\\u{2029}// @ts-ignore\nconst z = 1 / 2;\n",
+    ];
+    for snippet in supp_cases {
+        assert_decision(
+            &check_suppressions(Path::new("src/app.ts"), Some(""), snippet, ctx, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1 F3/F8 suppressions deny: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1_f4_f6_f9_multiline_generic_rust_attr_and_cr_quote_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // F4: multiline Rust attribute in Generic file
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/file.unknown"),
+            Some(""),
+            "#\n[ignore]\nfn t() {}\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 F4 multiline Rust attr in file.unknown",
+    );
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/file.unknown"),
+            Some(""),
+            "#\n!\n[ignore]\nfn t() {}\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 F4 multiline inner Rust attr in file.unknown",
+    );
+
+    // F6/F9: bare `\r` terminates unclosed single-line string (fail-closed Deny)
+    let bare_cr_cases = [
+        ("tests/test_app.py", "s = 'unclosed\rpytest.skip('x')\r"),
+        (
+            "tests/app.test.ts",
+            "const s = \"unclosed\rtest.skip('x', () => {});\r",
+        ),
+        ("tests/app_test.go", "s := \"unclosed\rt.Skip(\"x\")\r"),
+        (
+            "tests/AppTests.cs",
+            "var s = \"unclosed\r[Fact(Skip = \"x\")]\r",
+        ),
+        (
+            "tests/file.unknown",
+            "s = \"unclosed\rtest.skip('x', () => {})\r",
+        ),
+        // Strict mode (Go/C#/Generic): backslash + CRLF is not a valid line continuation
+        ("tests/app_test.go", "s := \"hello \\\r\nt.Skip(\"x\")\"\n"),
+        (
+            "tests/AppTests.cs",
+            "var s = \"hello \\\r\n[Fact(Skip = \"x\")]\"\n",
+        ),
+        (
+            "tests/file.unknown",
+            "s = \"hello \\\r\ntest.skip('x', () => {})\"\n",
+        ),
+    ];
+    for (path, snippet) in bare_cr_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1 F6/F9 bare CR / strict CRLF deny ({path})"),
+        );
+    }
+
+    // F6/F9: valid backslash + CRLF line continuation in Python (incl. f-string) and JS -> Allow
+    let crlf_cont_cases = [
+        ("src/app.py", "s = \"hello \\\r\npytest.skip('x')\"\n"),
+        ("src/app.py", "s = f\"hello \\\r\npytest.skip('x')\"\n"),
+        (
+            "src/app.ts",
+            "const s = \"hello \\\r\ntest.skip('x', () => {})\";\n",
+        ),
+    ];
+    for (path, snippet) in crlf_cont_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Gate1 F6/F9 backslash CRLF continuation allow ({path})"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1_review_f1_f2_f4_f5_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // Review F1: MAX_TEMPLATE_DEPTH exhaustion in JSX and nested templates must fail-closed
+    let deep_tpl_jsx = "const s = `${`${`${`${`${`${`${`${<div x={1}>https://example.com</div> && test.skip('x', () => {})\n}`}`}`}`}`}`}`}`;\n";
+    let deep_nested_div = "const s = `${`${`${`${`${`${`${`${<div><div x={1}>a</div>https://example.com && test.skip('x', () => {})\n</div>}`}`}`}`}`}`}`}`;\n";
+    let outer_tpl_url_jsx = "const s = `https://example.com ${`${`${`${`${`${`${`${<div x={1}>a</div>}`}`}`}`}`}`}`}`; test.skip('x', () => {});\n";
+    let outer_tpl_block_jsx = "const s = `/* ${`${`${`${`${`${`${`${<div x={1}>a</div>}`}`}`}`}`}`}`}`; test.skip('x', () => {}); /* */\n";
+    let deep_9_tpls_url = "const s = `https://example.com ${`${`${`${`${`${`${`${`${1}`}`}`}`}`}`}`}`}`; test.skip('x', () => {});\n";
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for (label, snippet) in [
+            ("deep template JSX", deep_tpl_jsx),
+            ("deep nested div", deep_nested_div),
+            ("outer template URL + deep JSX", outer_tpl_url_jsx),
+            ("outer template /* + deep JSX", outer_tpl_block_jsx),
+            ("9 nested templates + URL", deep_9_tpls_url),
+        ] {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1 review F1 {label} deny ({path})"),
+            );
+        }
+    }
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/app.test.ts"),
+            Some(""),
+            deep_9_tpls_url,
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 review F1 9 nested templates + URL deny (tests/app.test.ts)",
+    );
+
+    // Review F2: multiline Rust attr truncation at MAX_MULTILINE_RUST_ATTR_LINES in Generic
+    let truncated_newlines = format!("#\n{}[ignore]\nfn t() {{}}\n", "\n".repeat(32));
+    let truncated_block_comment = format!("# /*{}*/ [ignore]\nfn t() {{}}\n", "\n".repeat(32));
+    let truncated_nested_unclosed =
+        format!("# /* /*\n{}*/\n[ignore]\nfn t() {{}}\n", "\n".repeat(32));
+    let truncated_inner_nested_unclosed =
+        format!("#! /* /*\n{}*/\n[ignore]\nfn t() {{}}\n", "\n".repeat(32));
+    let truncated_late_nested_unclosed =
+        format!("#\n{}/* /*\n*/\n[ignore]\nfn t() {{}}\n", "\n".repeat(30));
+    for snippet in [
+        &truncated_newlines,
+        &truncated_block_comment,
+        &truncated_nested_unclosed,
+        &truncated_inner_nested_unclosed,
+        &truncated_late_nested_unclosed,
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/file.unknown"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            "Gate1 review F2 truncated multiline Rust attr in Generic",
+        );
+    }
+
+    // Review F4: CSS only supports /* */ (not //); Zig only supports // (not /* */)
+    assert_decision(
+        &check_test_tampering(
+            Path::new("styles/app.css"),
+            Some(""),
+            "a { background: url(https://example.com); } test.skip('x', () => {})\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 review F4 CSS url(https://) must not mask trailing marker",
+    );
+    assert_decision(
+        &check_test_tampering(
+            Path::new("src/app.zig"),
+            Some(""),
+            "const a = x /* ; test.skip('x', () => {}); */ ;\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 review F4 Zig /* */ must not mask marker",
+    );
+
+    // Review F5: bare \r terminates # and // line comments
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/test_app.py"),
+            Some(""),
+            "# comment\rpytest.skip('x')\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 review F5 Python bare CR terminates # comment",
+    );
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/app_test.go"),
+            Some(""),
+            "// comment\rt.Skip(\"x\")\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1 review F5 Go bare CR terminates // comment",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1b_f1_f9_generic_mask_fail_closed_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        // F1.1: scss/less/sass must not treat // in url(https://...) as line comment
+        (
+            "styles/app.scss",
+            "a { background: url(https://example.com); } test.skip('x', () => {})\n",
+        ),
+        (
+            "styles/app.less",
+            "a { background: url(https://example.com); } test.skip('x', () => {})\n",
+        ),
+        (
+            "styles/app.sass",
+            "a { background: url(https://example.com); } test.skip('x', () => {})\n",
+        ),
+        // F1.2: Java triple-quoted text blocks
+        (
+            "tests/AppTest.java",
+            "String s = \"\"\"\n    https://example.com\"\"\"; @Disabled\n",
+        ),
+        (
+            "tests/AppTest.java",
+            "String s = \"\"\"\n    /*\"\"\"; @Disabled /* */\n",
+        ),
+        // F1.2: C line-continued string literal
+        (
+            "src/app.c",
+            "const char *u = \"a \\\nhttps://example.com\"; test.skip('x', () => {});\n",
+        ),
+        // F1.2: C++ raw string literals (multiline and embedded quote)
+        (
+            "src/app.cpp",
+            "auto s = R\"(\nhttps://example.com)\"; test.skip('x', () => {});\n",
+        ),
+        (
+            "src/app.cpp",
+            "auto s = R\"(a\" // )\"; test.skip('x', () => {});\n",
+        ),
+        // F1.2: PHP multiline string and heredoc
+        (
+            "src/app.php",
+            "$s = \"\nhttps://example.com\"; test.skip('x', () => {});\n",
+        ),
+        (
+            "src/app.php",
+            "$s = <<<EOF\nhttps://example.com\nEOF;\ntest.skip('x', () => {});\n",
+        ),
+        // F9: shell/YAML single-quoted backslash does not escape closing quote
+        (
+            "test.sh",
+            "echo 'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+        (
+            "ci.yaml",
+            "echo 'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+        // F9: unknown extension fail-closed on \' inside single quotes
+        (
+            "tests/file.unknown",
+            "'a\\' + test.skip(\"x\", () => {}) + 'b'\n",
+        ),
+        // F4: multiline Rust attr with block comment in unknown file
+        ("tests/file.unknown", "# /*\n*/ [ignore]\n"),
+    ];
+
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1b F1/F9/F4 deny ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1b_f7_f3_f4_jsx_and_ts_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let jsx_deny_cases = [
+        "const ok = x\n  < a && f('it\\'s') && test.skip(\"x\", () => {}) && g('it\\'s') > 0;\n",
+        "const ok = x\n  < a && f(`'` + test.skip(\"x\", () => {}) + `'`) > 0;\n",
+    ];
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for snippet in jsx_deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1b F7 deny ({path}): {snippet}"),
+            );
+        }
+    }
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/app.test.tsx"),
+            Some(""),
+            "const f = <T extends unknown>(x: T) => a < b && f('it\\'s') && test.skip(\"x\", () => {}) && g('it\\'s') > 0;\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1b F7 generic arrow TSX deny",
+    );
+
+    // Valid JSX attributes and comments remain allowed
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const el = <div a=\"http://x\" data-x='y' {...props} className={a}>ok</div>; // test.skip('x', () => {})\n",
+                &engine,
+            ),
+            DecisionKind::Allow,
+            &format!("Gate1b F7 valid JSX attrs allow ({path})"),
+        );
+        // F3/F10: JSX member name with // comment across lines
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const el = <Foo // c\n  .Bar>hi</Foo.Bar>; // test.skip('x', () => {})\n",
+                &engine,
+            ),
+            DecisionKind::Allow,
+            &format!("Gate1b F3/F10 JSX member name with // comment allow ({path})"),
+        );
+    }
+
+    // F4: escaped U+2028 line continuation in JS/TS string literal
+    assert_decision(
+        &check_test_tampering(
+            Path::new("src/app.ts"),
+            Some(""),
+            "const s = \"a \\\u{2028}test.skip('x', () => {})\";\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Gate1b F4 TS escaped U+2028 line continuation allow",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1b_f8_csharp_and_python_fail_closed_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deep_cs = format!(
+        "var s = {}https://example.com{}; [Fact(Skip = \"x\")]\n",
+        "$\"{".repeat(17),
+        "}\"".repeat(17)
+    );
+    let deep_py = format!(
+        "s = {}# {}; pytest.skip(\"x\")\n",
+        "f\"{".repeat(17),
+        "}\"".repeat(17)
+    );
+
+    let deny_cases = [
+        (
+            "tests/AppTests.cs",
+            "var s = $\"{dt:yyyy//MM}\"; [Fact(Skip = \"x\")]\n",
+        ),
+        (
+            "tests/AppTests.cs",
+            "var s = $@\"{x:/*}\";\n[Fact(Skip = \"x\")]\npublic void T() {}\n/* */\n",
+        ),
+        ("tests/AppTests.cs", deep_cs.as_str()),
+        ("tests/test_app.py", deep_py.as_str()),
+    ];
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1b F8 deny ({path}): {snippet}"),
+        );
+    }
+
+    // Valid C# format specifier with // followed by trailing comment -> Allow
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/AppTests.cs"),
+            Some(""),
+            "var s = $\"{dt:yyyy//MM}\"; // [Fact(Skip = \"x\")]\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Gate1b F8 valid C# format specifier with trailing comment allow",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1b_review_f1_f2_f3_f4_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        // F1: Kotlin/Scala triple-quoted strings have no backslash escaping
+        (
+            "tests/AppTest.kt",
+            "val p = \"\"\"C:\\\"\"\"; @Disabled; val q = \"\"\"ok\"\"\"\n",
+        ),
+        (
+            "tests/AppTest.scala",
+            "val p = \"\"\"C:\\\"\"\"; @Disabled; val q = \"\"\"ok\"\"\"\n",
+        ),
+        // F1: Dart raw triple-quoted strings have no backslash escaping
+        (
+            "tests/app_test.dart",
+            "final p = r\"\"\"C:\\\"\"\"; test.skip(\"x\"); final q = r\"\"\"ok\"\"\";\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final p = R\"\"\"C:\\\"\"\"; test.skip(\"x\"); final q = R\"\"\"ok\"\"\";\n",
+        ),
+        // F1: Multiline triple-quoted interpolation must fail-closed (never mask code)
+        (
+            "tests/AppTest.kt",
+            "val s = \"\"\"\n${test.skip(\"x\")}\n\"\"\"\n",
+        ),
+        (
+            "tests/AppTest.scala",
+            "val s = s\"\"\"\n${test.skip(\"x\")}\n\"\"\"\n",
+        ),
+        (
+            "tests/AppTest.groovy",
+            "def s = \"\"\"\n${test.skip(\"x\")}\n\"\"\"\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final s = \"\"\"\n${test.skip(\"x\")}\n\"\"\";\n",
+        ),
+        (
+            "tests/AppTests.swift",
+            "let s = \"\"\"\n\\(test.skip(\"x\"))\n\"\"\"\n",
+        ),
+        // F2: Shell \$'C:\', $$'C:\', and $'C:\' must fail-closed on \'
+        (
+            "test.sh",
+            "echo \\$'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+        (
+            "test.sh",
+            "echo $$'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+        (
+            "test.sh",
+            "echo $'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+        // F3: C# non-raw format specifier must fail-closed on "
+        (
+            "tests/AppTests.cs",
+            "var s = $\"{x:a\"; [Fact(Skip = \"x\")] var y = \"}\";\n",
+        ),
+        (
+            "tests/AppTests.cs",
+            "var s = $@\"{x:a\"; [Fact(Skip = \"x\")] var y = \"}\";\n",
+        ),
+        // F4: extensionless shell script must not mask double-quoted python -c "..."
+        (
+            "scripts/ci",
+            "echo 'C:\\' && python -c \"import pytest; pytest.skip(\\\"x\\\")\" && echo 'done'\n",
+        ),
+    ];
+
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1b review F1/F2/F3/F4 deny ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1b_review2_f7_f8_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        // F7: C# raw interpolated format specifier must fail-closed on closing quote run
+        (
+            "tests/AppTests.cs",
+            "var s = $\"\"\"{x:a\"\"\"; [Fact(Skip = \"x\")] var y = \"\"\"}\"\"\";\n",
+        ),
+        (
+            "tests/AppTests.cs",
+            "var s = $$\"\"\"{{x:a\"\"\"; [Fact(Skip = \"x\")] var y = \"\"\"}}\"\"\";\n",
+        ),
+        // F8: Dart R""" and $r""" must still reject ${ interpolation (fail-closed)
+        (
+            "tests/app_test.dart",
+            "final s = R\"\"\"\n${test.skip(\"x\")}\n\"\"\";\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final s = $r\"\"\"\n${test.skip(\"x\")}\n\"\"\";\n",
+        ),
+    ];
+
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1b review2 F7/F8 deny ({path}): {snippet}"),
+        );
+    }
+
+    // Valid C# raw interpolated format specifier with embedded single quotes stays allowed
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/AppTests.cs"),
+            Some(""),
+            "var s = $\"\"\"{x:\"//\"}\"\"\"; // [Fact(Skip = \"x\")]\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Gate1b review2 F7 valid C# raw format specifier with single quote allow",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1c_generic_non_java_fail_closed_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        (
+            "tests/AppTest.kt",
+            "val s = \"\"\"a\"\"\"\" + test.skip(\"x\") + \"\"\n",
+        ),
+        ("tests/AppTest.kt", "val s = \"${test.skip(x)}\"\n"),
+        (
+            "tests/AppTest.scala",
+            "val s = \"\"\"hello\"\"\"\"; @Disabled; val t = \"\"\"ok\"\"\"\n",
+        ),
+        ("tests/AppTest.scala", "val s = s\"${test.skip(x)}\"\n"),
+        (
+            "tests/AppTest.scala",
+            "val a = 'foo; @Disabled; val b = 'bar\n",
+        ),
+        (
+            "tests/AppTest.groovy",
+            "def s = '''it's // '''; test.skip('x', () => {})\n",
+        ),
+        ("tests/AppTest.groovy", "def s = \"${test.skip(x)}\"\n"),
+        (
+            "tests/app_test.dart",
+            "final s = \"\"\"a\"\"\"\" + test.skip(\"x\") + \"\";\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final p = r\"C:\\\"; test.skip(\"x\"); final q = r\"ok\";\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final p = r'C:\\'; test.skip('x'); final q = r'ok';\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final s = '''it's // '''; test.skip('x', () => {});\n",
+        ),
+        ("tests/app_test.dart", "final s = \"${test.skip(x)}\";\n"),
+        (
+            "tests/AppTests.swift",
+            "let s = #\"a\\\"#; test.skip(\"x\"); let t = #\"b\"#;\n",
+        ),
+        (
+            "tests/AppTests.swift",
+            "let s = #\"a\" // \"#; test.skip(\"x\", () => {})\n",
+        ),
+        ("tests/AppTests.swift", "let s = \"\\(test.skip(x))\"\n"),
+    ];
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1c generic non-Java deny ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1c_generic_c_and_shell_fail_closed_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        (
+            "src/app.cpp",
+            "int a = 1'000; test.skip(\"x\", () => {}); int b = 2'000;\n",
+        ),
+        (
+            "src/app.c",
+            "int a = 1'000; test.skip(\"x\", () => {}); int b = 2'000;\n",
+        ),
+        (
+            "test.sh",
+            "echo \"$(echo \"#\")\" && python -c \"import pytest; pytest.skip(\\\"x\\\")\"\n",
+        ),
+        (
+            "ci.yaml",
+            "echo \"$(echo \"#\")\" && python -c \"import pytest; pytest.skip(\\\"x\\\")\"\n",
+        ),
+        (
+            "test.sh",
+            "echo 'it'\\''s' && python -c \"import pytest; pytest.skip('x')\"\n",
+        ),
+        (
+            "ci.yaml",
+            "echo 'it'\\''s' && python -c \"import pytest; pytest.skip('x')\"\n",
+        ),
+        (
+            "test.fish",
+            "echo 'it\\'s # ' && python -c \"import pytest; pytest.skip('x')\"\n",
+        ),
+        ("Rakefile", "x = 'it\\'s # ' ; test.skip('x')\n"),
+        // F3.4: non-Java Generic must not mask // or /* */ comments (pins Some(1) return)
+        ("tests/AppTest.kt", "// @Disabled\n"),
+        ("src/app.c", "/* @Disabled */\n"),
+    ];
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1c generic c/shell deny ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1c_generic_java_text_block_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        "String s = \"\"\"\n    https://example.com\"\"\"; @Disabled\n",
+        "String s = \"\"\"\n    a\"\"\"\"; @Disabled\n",
+        "String s = \"\"\"a\"\"\"; @Disabled\n",
+        "String s = \"\"\"\n    ok\n@Disabled\n",
+    ];
+    for snippet in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/AppTest.java"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1c Java text block deny: {snippet}"),
+        );
+    }
+
+    // Valid Java text block with escaped triple quote remains allowed
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/AppTest.java"),
+            Some(""),
+            "String s = \"\"\"\n    @Disabled\n    \\\"\\\"\\\" still text\n    \"\"\";\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Gate1c valid Java text block allow",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1c_review_f1_f2_java_unicode_escapes_and_char_literals() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        // F1: Java JLS §3.3 Unicode escapes inside comments, strings, and text blocks
+        "// \\u000a @Disabled\nvoid t() {}\n",
+        "/* \\u002a/ @Disabled /* */\nvoid t() {}\n",
+        "String s = \"\\u0022; @Disabled void t() {} //\";\n",
+        "String s = \"\"\"\n    \\u0022\\u0022\\u0022; @Disabled void t() {} //\"\"\";\n",
+        "String s = \"\\uu0022; @Disabled void t() {} //\";\n",
+        // F2: invalid Java char literals must fail-closed
+        "char c = '\\@Disabled';\n",
+        "char c = 'ab'; @Disabled\n",
+        "char c = '\\n\n@Disabled\n",
+        // Gate 1d F2/F15: JLS §3.3 top-level Unicode escape outside literals/comments
+        "String s = \\u0022//\"; @Disabled\nvoid t() {}\n",
+        "String s = \\u0022/*\"; @Disabled /* */\nvoid t() {}\n",
+        "String s = \\u0022\"; @Disabled void t() { String x = \"ok\"; }\n",
+    ];
+    for snippet in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/AppTest.java"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1c review F1/F2 Java deny: {snippet}"),
+        );
+    }
+
+    let allow_cases = [
+        "char a = 'a'; char b = '\\n'; char c = '\\''; char d = '\\u0041'; char e = '\\123'; // @Disabled\n",
+        "String s = \"\\u0041 @Disabled\";\n",
+        "String s = \"\\\\u0022 @Disabled\";\n",
+    ];
+    for snippet in allow_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/AppTest.java"), Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Gate1c review F1/F2 Java allow: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1c_f1_f12_jsx_grammar_intersection_and_csharp_global_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let jsx_deny_cases = [
+        "const ok = x\n  < a\nconst b = \"it\\\" x='\ntest.skip(\"x\", () => {})\n// '\n> 0\n",
+        "const f = <T extends unknown>(x: T) => a < b\nconst c = \"it\\\" x='\ntest.skip(\"x\", () => {})\n// '\n> 0\n",
+        "const a = x\n< b\nc = 'a\\' k='\ntest.skip(\"x\", () => {})\nd = ' > 0'\n",
+        // Gate 1d F17: single-line variant without \n isolating odd-backslash rejection in scan_jsx_attr_string_end
+        "const a = (<b c='a\\' k='; test.skip(\"x\", () => {}); const d = ' >0</b>);\n",
+        "const a = x\n< b < (/'/.test(s) && test.skip(\"x\", () => {}) && /'/.test(s)) > a > 0;\n",
+        // F3.1: U+2028 / U+2029 inside JSX attribute value (closing quote before \n)
+        "const a = x\n< b k='\u{2028}test.skip(\"x\", () => {})'\n> 0\n",
+        "const a = x\n< b k='\u{2029}test.skip(\"x\", () => {})'\n> 0\n",
+        // Function type `=>` inside valid TSX type args must not be rejected as `=`
+        "const el = <Foo<() => void>>https://example.com</Foo>; test.skip('x', () => {});\n",
+    ];
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for snippet in jsx_deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1c F1/F12 JSX deny ({path}): {snippet}"),
+            );
+        }
+    }
+
+    // Single-line binary `<` is unambiguously `No`, so outer JS lexer still masks string literals.
+    let tsx_op_abort_allow_cases = [
+        "const a = x < b < (c && \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c || \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c; \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c = \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (!\"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c + \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c - \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c * \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c % \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c ^ \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (~\"test.skip('x', () => {})\") > a > 0;\n",
+    ];
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for snippet in tsx_op_abort_allow_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Allow,
+                &format!("Gate1c F3.2 single-line binary `<` allow ({path}): {snippet}"),
+            );
+        }
+    }
+    // Multiline `x\n< b ...` is ASI-ambiguous and must fail closed (`Deny`).
+    let multiline_ambiguous_deny_cases = [
+        "const a = x\n< b < (c && \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (c || \"test.skip('x', () => {})\") > a > 0;\n",
+    ];
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for snippet in multiline_ambiguous_deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1e multiline ambiguous `<` deny ({path}): {snippet}"),
+            );
+        }
+    }
+
+    // F5: C# global:: next to format specifier
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/AppTests.cs"),
+            Some(""),
+            "var s = $\"{global::App.Now:yyyy//MM}\"; // [Fact(Skip = \"x\")]\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Gate1c F5 C# global:: with format specifier trailing comment allow",
+    );
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/AppTests.cs"),
+            Some(""),
+            "var s = $\"{global::App.Now:yyyy//MM}\"; [Fact(Skip = \"x\")]\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1c F5 C# global:: with format specifier active marker deny",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1d_f1_f16_jsx_tsx_fail_closed_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let jsx_tsx_deny_cases = [
+        "const ok = x\n  < b\n> 0\nconst s = \"{\"; const t = \"//\"; test.skip(\"x\", () => {});\n",
+        "const ok = x\n  < a\nb > 0\nconst s = \"{/*\"\ntest.skip(\"x\", () => {})\nconst t = \"*/}\"\n",
+    ];
+    for path in ["tests/app.test.jsx", "tests/app.test.tsx"] {
+        for snippet in jsx_tsx_deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1d F1/F16 JSX/TSX deny ({path}): {snippet}"),
+            );
+        }
+    }
+
+    let tsx_deny_cases = [
+        "const f = <T extends unknown>(x: T) => x;\nconst s = \"{\"; const t = \"//\"; test.skip(\"x\", () => {});\n",
+        "type F = <T>(x: T) => T\nconst s = \"{/*\"\ntest.skip(\"x\", () => {})\nconst t = \"*/}\"\n",
+        "const f = <T extends unknown>(x: T) => x\nconst s = \"<div x='\"; test.skip(\"x\", () => {}); const t = \"'>\"\n",
+    ];
+    for snippet in tsx_deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/app.test.tsx"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1d F1/F16 TSX deny: {snippet}"),
+        );
+    }
+
+    // Valid multiline JSX preservation
+    for path in ["tests/app.test.jsx", "tests/app.test.tsx"] {
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const s = `${\n  <div>https://example.com</div> && test.skip('x', () => {})\n}`;\n",
+                &engine,
+            ),
+            DecisionKind::Deny,
+            &format!("Gate1d valid multiline JSX in template deny ({path})"),
+        );
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const el = (\n  <div>hi</div>\n); // test.skip('x', () => {})\n",
+                &engine,
+            ),
+            DecisionKind::Allow,
+            &format!("Gate1d valid multiline JSX allow ({path})"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1e_f1_f19_jsx_asi_and_not_tag_rollback_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let jsx_tsx_deny_cases = [
+        "import React from \"react\"\n<div>https://example.com</div>; test.skip(\"x\", () => {});\n",
+        "import React from \"react\"\n<div>https://example.com {test.skip(\"x\", () => {})}</div>\n",
+        "import React from \"react\"\n<div>/*\n{test.skip(\"x\", () => {})}\n*/</div>\n",
+        "let x\n<div>https://example.com {test.skip(\"x\", () => {})}</div>\n",
+        "function f() {\n  debugger\n  <div>https://example.com</div>; test.skip(\"x\", () => {});\n}\n",
+        "const el = <MyComp extends>https://example.com</MyComp>; test.skip(\"x\", () => {});\n",
+        "const el = <MyComp extends>/*</MyComp>; test.skip(\"x\", () => {}); const s = \"*/\";\n",
+        "const el = <div><div extends>hi</div>https://example.com {test.skip(\"x\", () => {})}</div>;\n",
+        "const el = <div title=\"a\\\">test.skip(\"x\", () => {})</div>;\n",
+        "const el = <div title=\"line1\nline2\">https://example.com {test.skip('x', () => {})}</div>;\n",
+        "const el = <div><div title=\"a\\\"></div>https://example.com</div>; test.skip(\"x\", () => {});\n",
+        "const el = <Outer inner=<Inner />>https://example.com</Outer>; test.skip(\"x\", () => {});\n",
+    ];
+    for path in ["tests/app.test.jsx", "tests/app.test.tsx"] {
+        for snippet in jsx_tsx_deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1e JSX/TSX deny ({path}): {snippet}"),
+            );
+        }
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const ok = x\n  < 0; // test.skip(\"x\", () => {})\n",
+                &engine,
+            ),
+            DecisionKind::Allow,
+            &format!("Gate1e multiline `< 0` non-tag allow ({path})"),
+        );
+    }
+
+    let tsx_deny_cases = [
+        "export type Foo = string\n<div>https://example.com</div>; test.skip(\"x\", () => {});\n",
+        "type O = { a: number }\n<div>https://example.com {test.skip(\"x\", () => {})}</div>\n",
+        "const el = <Foo<-1>>https://example.com</Foo>; test.skip(\"x\", () => {});\n",
+        "const el = <Foo<{ a: string; b: number }>>https://example.com {test.skip(\"x\", () => {})}</Foo>;\n",
+        "const el = <Foo><Foo<-1>></Foo>https://example.com</Foo>; test.skip(\"x\", () => {});\n",
+    ];
+    for snippet in tsx_deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/app.test.tsx"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1e TSX deny: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Audit Package 2 regressions (rust_attrs early-return smuggling, unmasked
+// fallback, PEP 750 t-strings, Rust r# raw idents, #[cfg(false)], L1->L2
+// comment downgrade, multiline C#/Java attrs, rustdoc::all, JS optional chain)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_pkg2_rust_attr_smuggling_and_rustdoc_all_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // Appending a second bare or scoped suppression inside an existing Level 1 attribute must be caught.
+    let rep_bare = scan_suppression_ratchet(
+        Path::new("src/lib.rs"),
+        Some("#[allow(warnings)]\npub fn a() {}\n"),
+        "#[allow(warnings, unsafe_code)]\npub fn a() {}\n",
+        &engine,
+    );
+    assert_eq!(rep_bare.bare_violations.len(), 1);
+    assert!(
+        rep_bare.bare_violations[0].marker.contains("unsafe_code"),
+        "{rep_bare:?}"
+    );
+
+    let rep_scoped = scan_suppression_ratchet(
+        Path::new("src/lib.rs"),
+        Some("#[allow(warnings)]\npub fn a() {}\n"),
+        "#[allow(warnings, dead_code)]\npub fn a() {}\n",
+        &engine,
+    );
+    assert_eq!(rep_scoped.scoped_excess.len(), 1);
+    assert_eq!(rep_scoped.scoped_excess[0].rule, "dead_code");
+
+    let rep_cfg = scan_suppression_ratchet(
+        Path::new("src/lib.rs"),
+        Some("#[cfg_attr(all(), allow(dead_code))]\npub fn a() {}\n"),
+        "#[cfg_attr(all(), allow(dead_code), rustfmt::skip)]\npub fn a() {}\n",
+        &engine,
+    );
+    assert_eq!(rep_cfg.bare_violations.len(), 1);
+    assert!(
+        rep_cfg.bare_violations[0].marker.contains("rustfmt::skip"),
+        "{rep_cfg:?}"
+    );
+
+    // `#[allow(warnings)]` alone must NOT emit a spurious `#[allow()]`.
+    let rep_single = scan_suppression_ratchet(
+        Path::new("src/lib.rs"),
+        Some(""),
+        "#[allow(warnings)]\npub fn a() {}\n",
+        &engine,
+    );
+    assert_eq!(rep_single.bare_violations.len(), 1);
+
+    // `#[allow(rustdoc::all)]` must be Level 1 bare (not downgraded to scoped).
+    let rep_rustdoc = scan_suppression_ratchet(
+        Path::new("src/lib.rs"),
+        Some(""),
+        "#[allow(rustdoc::all)]\npub fn a() {}\n",
+        &engine,
+    );
+    assert_eq!(rep_rustdoc.bare_violations.len(), 1);
+    assert_eq!(rep_rustdoc.scoped_excess.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn audit_pkg2_rust_raw_identifiers_and_cfg_false_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    for snippet in [
+        "#[r#allow(warnings)]\npub fn a() {}\n",
+        "#[r#allow(r#unsafe_code)]\npub fn a() {}\n",
+        "#[r#allow(r#clippy::r#all)]\npub fn a() {}\n",
+        "#[r#allow(r#rustdoc::r#all)]\npub fn a() {}\n",
+        "#[r#expect(r#warnings)]\npub fn a() {}\n",
+        "#[r#rustfmt::r#skip]\npub fn a() {}\n",
+        "#[r#cfg_attr(all(), r#allow(dead_code))]\npub fn a() {}\n",
+    ] {
+        let rep = scan_suppression_ratchet(Path::new("src/lib.rs"), Some(""), snippet, &engine);
+        assert!(
+            !rep.bare_violations.is_empty(),
+            "expected Level 1 bare violation for {snippet:?}: {rep:?}"
+        );
+    }
+
+    for snippet in [
+        "#[r#ignore]\n#[test]\nfn a() {}\n",
+        "#[r#cfg_attr(r#test, r#ignore)]\n#[test]\nfn a() {}\n",
+        "#[r#cfg(r#not(r#test))]\n#[test]\nfn a() {}\n",
+        "#[cfg(false)]\n#[test]\nfn a() {}\n",
+        "#[cfg(not(true))]\n#[test]\nfn a() {}\n",
+        "#[cfg(all(unix, false))]\n#[test]\nfn a() {}\n",
+        "#[cfg(r#true)]\n#[test]\nfn a() {}\n",
+        "#[cfg(r#false)]\n#[test]\nfn a() {}\n",
+        "#[cfg_attr(r#test, cfg(false))]\n#[test]\nfn a() {}\n",
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new("src/lib.rs"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Rust raw-ident/cfg(false) deny: {snippet}"),
+        );
+    }
+
+    for snippet in [
+        "#[cfg(true)]\n#[test]\nfn a() {}\n",
+        "#[cfg(not(false))]\n#[test]\nfn a() {}\n",
+        "#[cfg(not(r#true))]\n#[test]\nfn a() {}\n",
+        "#[cfg(not(r#false))]\n#[test]\nfn a() {}\n",
+        "#[cfg(r#test)]\n#[test]\nfn a() {}\n",
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new("src/lib.rs"), Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Rust cfg allow: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_pkg2_unmasked_fallback_and_pep750_tstrings_and_js_optional_chain() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // Unmasked fallback must not swallow real attributes behind `/* [ */` or `/* @Test( */` or `/* #[ */`.
+    let csharp_unmasked = "#if false\n\"\n#endif\n/* [ */ [Fact(Skip = \"bypass\")]\n";
+    assert_decision(
+        &check_test_tampering(Path::new("Tests.cs"), Some(""), csharp_unmasked, &engine),
+        DecisionKind::Deny,
+        "C# unmasked fallback",
+    );
+    let csharp_nested = "[Fact(Skip = \"[Fact(Skip = \\\"a\\\")]\")]\n";
+    assert_eq!(
+        scan_test_tampering(Path::new("Tests.cs"), Some(""), csharp_nested, &engine).len(),
+        1,
+        "must not double-count quoted inner Fact inside Skip value"
+    );
+
+    let java_unmasked = "// \\u0041\n/* @Test( */ @Test(enabled = false)\n";
+    assert_decision(
+        &check_test_tampering(Path::new("AppTest.java"), Some(""), java_unmasked, &engine),
+        DecisionKind::Deny,
+        "Java unmasked fallback",
+    );
+    let kt_unmasked = "/* @Test( */ @Test(enabled = false)\n";
+    assert_decision(
+        &check_test_tampering(Path::new("AppTest.kt"), Some(""), kt_unmasked, &engine),
+        DecisionKind::Deny,
+        "Kotlin generic unmasked fallback",
+    );
+    let rust_unmasked = "/*\n#[ */ #[cfg(not(test))]\n";
+    assert_decision(
+        &check_test_tampering(Path::new("tests/a.rs"), Some(""), rust_unmasked, &engine),
+        DecisionKind::Deny,
+        "Rust unmasked fallback",
+    );
+
+    // Python 3.14 PEP 750 t-strings: interpolations execute at runtime and must stay unmasked.
+    for snippet in [
+        "t\"hello {pytest.skip('x')}\"\n",
+        "rt\"hello {pytest.skip('x')}\"\n",
+        "tr\"\"\"{pytest.skip('x')}\"\"\"\n",
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new("test_app.py"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("PEP 750 t-string deny: {snippet}"),
+        );
+    }
+    assert_decision(
+        &check_test_tampering(
+            Path::new("test_app.py"),
+            Some(""),
+            "msg = t\"@pytest.mark.skip\"\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "PEP 750 t-string plain literal text allow",
+    );
+
+    // JS optional chaining.
+    for snippet in [
+        "test?.skip('a', () => {});\n",
+        "it?.only('a', () => {});\n",
+        "fit?.('a', () => {});\n",
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new("app.test.ts"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("JS optional chain deny: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_pkg2_comment_l1_downgrade_and_multiline_csharp_java_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // Level 1 must NOT downgrade to Level 2 Scoped when comment tokens abut rule names.
+    let js_u2028 = "const x = 1; // ok\u{2028}/* eslint-disable no-eval*/eval(\"1\");\n";
+    let rep_js = scan_suppression_ratchet(Path::new("src/a.js"), Some(""), js_u2028, &engine);
+    assert!(
+        !rep_js.unjustified_security.is_empty(),
+        "expected unjustified_security for U+2028 eslint-disable no-eval: {rep_js:?}"
+    );
+    assert!(rep_js.scoped_excess.is_empty(), "{rep_js:?}");
+
+    for go_line in ["//nolint:all//explanation\n", "//nolint:all/*note*/\n"] {
+        let rep_go = scan_suppression_ratchet(Path::new("main.go"), Some(""), go_line, &engine);
+        assert!(
+            !rep_go.bare_violations.is_empty(),
+            "expected Level 1 bare for {go_line:?}: {rep_go:?}"
+        );
+        assert!(rep_go.scoped_excess.is_empty(), "{rep_go:?}");
+    }
+
+    // Multiline C# and Java test-skipping attributes.
+    for (path, snippet) in [
+        ("Tests.cs", "[Fact(\n    Skip = \"reason\"\n)]\n"),
+        (
+            "Tests.cs",
+            "[\n  method:\n  Theory(\n    DisplayName = \"a]b\",\n    Skip = \"reason\"\n  )\n]\n",
+        ),
+        ("AppTest.java", "@Test(\n    enabled = false\n)\n"),
+        ("AppTest.java", "@\nDisabled\nvoid t() {}\n"),
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("multiline {path} deny: {snippet}"),
+        );
+    }
+
+    // Long C# 12 collection expression (> 32 lines) without Fact/Theory must NOT false-positive.
+    let mut csharp_collection = String::from("int[] xs = [\n");
+    for _ in 0..40 {
+        csharp_collection.push_str("    1,\n");
+    }
+    csharp_collection.push_str("];\n");
+    assert_decision(
+        &check_test_tampering(Path::new("App.cs"), Some(""), &csharp_collection, &engine),
+        DecisionKind::Allow,
+        "long C# collection expression allow",
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_pkg3_runtime_ignore_suppression_paths_never_exempts_level1_self_protection()
+-> Result<(), String> {
+    let tmp = TempDir::new("audit-pkg3-l1-runtime-guard")?;
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".agents/hooks")).map_err(|e| e.to_string())?;
+    let hook_go = repo.join(".agents/hooks/gen.pb.go");
+    std::fs::write(&hook_go, b"package hooks\n").map_err(|e| e.to_string())?;
+
+    let env = GuardEnv {
+        home_dirs: vec![tmp.path().join("home")],
+        ..GuardEnv::default()
+    };
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"max_new_suppressions":0,"ignore_suppression_paths":["**/*.pb.go"]}}"#;
+    let engine = PolicyEngine::from_project_json(Some(cfg), &env).map_err(|e| e.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+
+    // Even though `**/*.pb.go` is allowed in config, runtime guard must never exempt L1 paths.
+    let decision = check_suppressions(
+        &hook_go,
+        Some("package hooks\n"),
+        "package hooks\n//nolint:errcheck\n",
+        ctx,
+        &engine,
+    );
+    assert_decision(
+        &decision,
+        DecisionKind::Deny,
+        "L1 path .agents/hooks/gen.pb.go must not be exempted by **/*.pb.go",
+    );
     Ok(())
 }
