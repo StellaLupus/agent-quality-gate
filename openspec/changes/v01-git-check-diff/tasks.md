@@ -31,7 +31,7 @@
 
 ## 6. Синхронизация корневого `design.md` и финальная проверка ворот
 
-- [ ] 6.1 Синхронизировать корневой `design.md` с архитектурой Change 2 (коды выхода `check-diff` `0 / 2 / 3`, схема JSON, `check-commit-msg` и ножницы `git commit -v`, `Selective Level 1` vs `Level 2` по всем харнесам и `/etc/codex/requirements.toml`, `bootstrap_init`, файловый храповик подавлений с бюджетом по парам `(tool, rule)` и `append-only` для `workspace.members`) и прогнать полный гейт репозитория. Проверка: `./scripts/check.sh && cargo deny --locked check all && (command -v cargo-machete >/dev/null 2>&1 && cargo machete || true) && make openspec-validate`.
+- [x] 6.1 Синхронизировать корневой `design.md` с архитектурой Change 2 (коды выхода `check-diff` `0 / 2 / 3`, схема JSON, `check-commit-msg` и ножницы `git commit -v`, `Selective Level 1` vs `Level 2` по всем харнесам и `/etc/codex/requirements.toml`, `bootstrap_init`, файловый храповик подавлений с бюджетом по парам `(tool, rule)` и `append-only` для `workspace.members`) и прогнать полный гейт репозитория. Проверка: `./scripts/check.sh && cargo deny --locked check all && (command -v cargo-machete >/dev/null 2>&1 && cargo machete || true) && make openspec-validate`.
 
 ## Workflow follow-up
 
