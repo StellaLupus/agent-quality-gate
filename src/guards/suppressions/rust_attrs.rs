@@ -1,7 +1,5 @@
 //! Rust attribute scanner (`#[allow(...)]`, `#![expect(...)]`, `#[cfg_attr(...)]`, `#[rustfmt::skip]`).
 
-use std::collections::HashMap;
-
 use crate::policy::SuppressionRules;
 
 use super::lexer::{
@@ -234,39 +232,16 @@ fn split_attr_call(text: &str) -> Option<(&str, &str, bool)> {
     Some((name, body, closed))
 }
 
-/// Reconstructs newly added or modified multi-line Rust attributes (`#[...]` / `#![...]`).
-///
-/// Bounded to [`MAX_MULTILINE_RUST_ATTR_LINES`] per attribute and relies purely on multiset
-/// diff against `before` so deletion-only edits that transform an attribute are still caught.
-pub(crate) fn extract_added_multiline_rust_attrs(
-    before: &str,
-    after: &str,
-) -> Vec<MultilineRustAttr> {
-    let mut before_counts: HashMap<MultilineRustAttr, usize> = HashMap::new();
-    for attr in collect_multiline_rust_attrs(before) {
-        *before_counts.entry(attr).or_insert(0) += 1;
-    }
-
-    let mut added_attrs = Vec::new();
-    for attr in collect_multiline_rust_attrs(after) {
-        if let Some(count) = before_counts.get_mut(&attr)
-            && *count > 0
-        {
-            *count -= 1;
-            continue;
-        }
-        added_attrs.push(attr);
-    }
-    added_attrs
-}
-
-fn collect_multiline_rust_attrs(text: &str) -> Vec<MultilineRustAttr> {
+/// Reconstructs all multi-line Rust attributes (`#[...]` / `#![...]`) along with their
+/// `1-based` starting line numbers. Bounded to [`MAX_MULTILINE_RUST_ATTR_LINES`] per attribute.
+pub(crate) fn collect_multiline_rust_attrs_with_lines(text: &str) -> Vec<(u32, MultilineRustAttr)> {
     let lines: Vec<&str> = text.lines().collect();
     let last_open_bracket_line = lines.iter().rposition(|l| l.contains('['));
     let last_block_close_line = lines.iter().rposition(|l| l.contains("*/"));
     let mut out = Vec::new();
 
     for (start_line, line) in lines.iter().enumerate() {
+        let line_no = u32::try_from(start_line + 1).unwrap_or(u32::MAX);
         let bytes = line.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -301,7 +276,7 @@ fn collect_multiline_rust_attrs(text: &str) -> Vec<MultilineRustAttr> {
                             open_col + 1,
                             is_inner,
                         ) {
-                            out.push(attr);
+                            out.push((line_no, attr));
                             break;
                         }
                         i = if open_line == start_line {
@@ -312,10 +287,13 @@ fn collect_multiline_rust_attrs(text: &str) -> Vec<MultilineRustAttr> {
                         continue;
                     }
                     AttrOpen::Truncated { is_inner } => {
-                        out.push(MultilineRustAttr {
-                            text: if is_inner { "#!" } else { "#" }.to_owned(),
-                            truncated: true,
-                        });
+                        out.push((
+                            line_no,
+                            MultilineRustAttr {
+                                text: if is_inner { "#!" } else { "#" }.to_owned(),
+                                truncated: true,
+                            },
+                        ));
                         break;
                     }
                     AttrOpen::None => {}

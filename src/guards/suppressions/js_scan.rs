@@ -3,9 +3,10 @@
 use super::comments::{CommentKind, CommentRegion, push_unique_region};
 use super::lexer::{
     BangKind, BraceKind, JsLiteralOpts, JsLiteralSkip, JsParenTracker, LexerMode,
-    MAX_TEMPLATE_DEPTH, is_js_ascii_whitespace, is_js_ws_char, is_preceding_js_expr_keyword,
-    skip_js_non_template_literal_with_state, skip_js_ws_and_block_comments, skip_quoted_escaped,
-    skip_until_byte, try_skip_block_comment_for_mode,
+    MAX_TEMPLATE_DEPTH, bytes_have_js_line_term, is_js_ascii_whitespace, is_js_ws_char,
+    is_preceding_js_expr_keyword, skip_js_non_template_literal_with_state,
+    skip_js_ws_and_block_comments, skip_quoted_escaped, skip_until_byte, try_observe_inc_dec,
+    try_skip_block_comment_for_mode,
 };
 
 const MAX_AMBIGUOUS_SLASH_BRANCHES: usize = 16;
@@ -1508,16 +1509,6 @@ fn step_jsx_text_brace<'a>(
     idx + 1
 }
 
-fn try_observe_inc_dec(bytes: &[u8], i: usize, tracker: &mut JsParenTracker) -> Option<usize> {
-    let b = bytes[i];
-    if matches!(b, b'+' | b'-') && bytes.get(i + 1) == Some(&b) {
-        tracker.observe_inc_dec(i + 2);
-        Some(i + 2)
-    } else {
-        None
-    }
-}
-
 fn skip_or_push_block_comment<'a>(
     line: &'a str,
     start: usize,
@@ -1531,7 +1522,7 @@ fn skip_or_push_block_comment<'a>(
 }
 
 fn block_comment_has_line_term(comment: &str) -> bool {
-    comment.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+    bytes_have_js_line_term(comment.as_bytes())
 }
 
 fn has_open_jsx_text(jsx_stack: &[JsxFrame<'_>]) -> bool {

@@ -480,7 +480,7 @@ fn scan_html_segment(
     out: &mut Vec<Directive>,
 ) {
     if find_word_span_ci(seg, "prettier-ignore").is_some() {
-        out.push(Directive::Level1Bare(seg.to_owned()));
+        out.push(Directive::Level1Bare("prettier-ignore".to_owned()));
     }
     scan_js_linter_directives(seg, jctx, rules, out);
 }
@@ -496,12 +496,17 @@ fn scan_js_and_go_segment(
             out.push(Directive::Level1Bare(ts_marker.to_owned()));
         }
     }
-    if find_word_span_ci(seg, "prettier-ignore").is_some()
-        || find_phrase_span_ci(seg, &["istanbul", "ignore"]).is_some()
-        || find_phrase_span_ci(seg, &["c8", "ignore"]).is_some()
-        || find_phrase_span_ci(seg, &["v8", "ignore"]).is_some()
-    {
-        out.push(Directive::Level1Bare(seg.to_owned()));
+    if find_word_span_ci(seg, "prettier-ignore").is_some() {
+        out.push(Directive::Level1Bare("prettier-ignore".to_owned()));
+    }
+    if find_phrase_span_ci(seg, &["istanbul", "ignore"]).is_some() {
+        out.push(Directive::Level1Bare("istanbul ignore".to_owned()));
+    }
+    if find_phrase_span_ci(seg, &["c8", "ignore"]).is_some() {
+        out.push(Directive::Level1Bare("c8 ignore".to_owned()));
+    }
+    if find_phrase_span_ci(seg, &["v8", "ignore"]).is_some() {
+        out.push(Directive::Level1Bare("v8 ignore".to_owned()));
     }
 
     if scan_js_linter_directives(seg, jctx, rules, out) {
@@ -1040,7 +1045,7 @@ fn sec_dir(
     marker_end: usize,
 ) -> Directive {
     Directive::Level1Security {
-        marker: marker.to_owned(),
+        marker: marker.to_ascii_lowercase(),
         justification_candidates: jctx.build_candidates(marker_start, marker_end),
     }
 }

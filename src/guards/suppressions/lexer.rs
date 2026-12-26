@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-pub(super) const MAX_TEMPLATE_DEPTH: usize = 16;
+pub(crate) const MAX_TEMPLATE_DEPTH: usize = 16;
 
 /// Language-specific literal/quoting rules for line-local scanning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +35,7 @@ pub(super) enum BangKind {
 /// Tracks JS/TS control parentheses, brace kinds, `++`/`--`, dot-qualified identifiers,
 /// and last significant token end for forward-accurate regex-start disambiguation.
 #[derive(Debug, Default, Clone)]
-pub(super) struct JsParenTracker {
+pub(crate) struct JsParenTracker {
     paren_stack: Vec<bool>,
     brace_stack: Vec<BraceKind>,
     last_control_paren_close: Option<usize>,
@@ -49,7 +49,7 @@ pub(super) struct JsParenTracker {
 }
 
 impl JsParenTracker {
-    pub(super) fn observe_byte(&mut self, bytes: &[u8], idx: usize) {
+    pub(crate) fn observe_byte(&mut self, bytes: &[u8], idx: usize) {
         let Some(&b) = bytes.get(idx) else {
             return;
         };
@@ -133,7 +133,7 @@ impl JsParenTracker {
         self.last_sig_end = Some(open_idx + 1);
     }
 
-    pub(super) fn observe_inc_dec(&mut self, end_idx: usize) {
+    pub(crate) fn observe_inc_dec(&mut self, end_idx: usize) {
         self.last_inc_dec_end = Some(end_idx);
         self.last_div_slash = None;
         self.current_word_after_dot = false;
@@ -141,7 +141,7 @@ impl JsParenTracker {
         self.last_sig_end = Some(end_idx);
     }
 
-    pub(super) fn observe_token_end(&mut self, end_idx: usize) {
+    pub(crate) fn observe_token_end(&mut self, end_idx: usize) {
         self.last_div_slash = None;
         self.current_word_after_dot = false;
         self.saw_line_term = false;
@@ -152,7 +152,7 @@ impl JsParenTracker {
         self.saw_line_term
     }
 
-    pub(super) fn mark_line_term(&mut self) {
+    pub(crate) fn mark_line_term(&mut self) {
         self.saw_line_term = true;
     }
 
@@ -189,7 +189,7 @@ impl JsParenTracker {
 
 /// Result of attempting to skip a non-template JS/TS/JSX literal at an index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum JsLiteralSkip {
+pub(crate) enum JsLiteralSkip {
     Skipped { next: usize, after_brace: bool },
     JsxApostrophe,
     None,
@@ -197,9 +197,9 @@ pub(super) enum JsLiteralSkip {
 
 /// Options controlling JS/TS/JSX literal scanning behavior.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct JsLiteralOpts {
-    pub(super) allow_jsx: bool,
-    pub(super) regex_after_brace: bool,
+pub(crate) struct JsLiteralOpts {
+    pub(crate) allow_jsx: bool,
+    pub(crate) regex_after_brace: bool,
 }
 
 /// Infers [`LexerMode`] from a file path's extension (case-insensitive).
@@ -645,8 +645,42 @@ fn skip_js_literal(bytes: &[u8], idx: usize, b: u8, allow_jsx: bool) -> Option<u
     }
 }
 
+/// Returns `true` if `bytes` contains an ECMAScript line terminator
+/// (`\n`, `\r`, `\u{2028}`, or `\u{2029}`).
+pub(crate) fn bytes_have_js_line_term(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\n' | b'\r') {
+            return true;
+        }
+        if bytes[i] == 0xE2
+            && bytes.get(i + 1) == Some(&0x80)
+            && matches!(bytes.get(i + 2), Some(0xA8 | 0xA9))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Observes a JS/TS `++` or `--` operator at `i` and returns the next byte index.
+pub(crate) fn try_observe_inc_dec(
+    bytes: &[u8],
+    i: usize,
+    tracker: &mut JsParenTracker,
+) -> Option<usize> {
+    let b = bytes[i];
+    if matches!(b, b'+' | b'-') && bytes.get(i + 1) == Some(&b) {
+        tracker.observe_inc_dec(i + 2);
+        Some(i + 2)
+    } else {
+        None
+    }
+}
+
 /// Skips a JS string or regex literal at `idx`.
-pub(super) fn skip_js_non_template_literal_with_state(
+pub(crate) fn skip_js_non_template_literal_with_state(
     bytes: &[u8],
     idx: usize,
     b: u8,
@@ -1024,7 +1058,16 @@ fn skip_js_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
     let mut in_class = false;
     while i < bytes.len() {
+        if matches!(bytes[i], b'\n' | b'\r') {
+            return None;
+        }
         if bytes[i] == b'\\' {
+            if bytes
+                .get(i + 1)
+                .is_some_and(|&b| matches!(b, b'\n' | b'\r'))
+            {
+                return None;
+            }
             i += 2;
             continue;
         }
@@ -1294,7 +1337,7 @@ pub(super) fn skip_until_byte(bytes: &[u8], mut i: usize, target: u8) -> Option<
     None
 }
 
-fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
     let next = *bytes.get(start + 1)?;
     if next == b'\\' {
         let max_end = bytes.len().min(start + 14);
@@ -1324,7 +1367,7 @@ fn skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
 
 /// Parses the opening delimiter of a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`).
 /// Returns `(index_after_open_quote, hash_count)` when valid.
-pub(super) fn rust_raw_string_open(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
+pub(crate) fn rust_raw_string_open(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
     if !matches!(bytes.get(idx), Some(b'r' | b'b' | b'c')) {
         return None;
     }
