@@ -5036,6 +5036,10 @@ fn gate1c_review_f1_f2_java_unicode_escapes_and_char_literals() -> Result<(), St
         "char c = '\\@Disabled';\n",
         "char c = 'ab'; @Disabled\n",
         "char c = '\\n\n@Disabled\n",
+        // Gate 1d F2/F15: JLS §3.3 top-level Unicode escape outside literals/comments
+        "String s = \\u0022//\"; @Disabled\nvoid t() {}\n",
+        "String s = \\u0022/*\"; @Disabled /* */\nvoid t() {}\n",
+        "String s = \\u0022\"; @Disabled void t() { String x = \"ok\"; }\n",
     ];
     for snippet in deny_cases {
         assert_decision(
@@ -5067,7 +5071,9 @@ fn gate1c_f1_f12_jsx_grammar_intersection_and_csharp_global_regressions() -> Res
     let jsx_deny_cases = [
         "const ok = x\n  < a\nconst b = \"it\\\" x='\ntest.skip(\"x\", () => {})\n// '\n> 0\n",
         "const f = <T extends unknown>(x: T) => a < b\nconst c = \"it\\\" x='\ntest.skip(\"x\", () => {})\n// '\n> 0\n",
-        "const a = x\n< b\nc = 'a\\\\' k='\ntest.skip(\"x\", () => {})\nd = ' > 0'\n",
+        "const a = x\n< b\nc = 'a\\' k='\ntest.skip(\"x\", () => {})\nd = ' > 0'\n",
+        // Gate 1d F17: single-line variant without \n isolating odd-backslash rejection in scan_jsx_attr_string_end
+        "const a = (<b c='a\\' k='; test.skip(\"x\", () => {}); const d = ' >0</b>);\n",
         "const a = x\n< b < (/'/.test(s) && test.skip(\"x\", () => {}) && /'/.test(s)) > a > 0;\n",
         // F3.1: U+2028 / U+2029 inside JSX attribute value (closing quote before \n)
         "const a = x\n< b k='\u{2028}test.skip(\"x\", () => {})'\n> 0\n",
@@ -5131,5 +5137,62 @@ fn gate1c_f1_f12_jsx_grammar_intersection_and_csharp_global_regressions() -> Res
         DecisionKind::Deny,
         "Gate1c F5 C# global:: with format specifier active marker deny",
     );
+    Ok(())
+}
+
+#[test]
+fn gate1d_f1_f16_jsx_tsx_fail_closed_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let jsx_tsx_deny_cases = [
+        "const ok = x\n  < b\n> 0\nconst s = \"{\"; const t = \"//\"; test.skip(\"x\", () => {});\n",
+        "const ok = x\n  < a\nb > 0\nconst s = \"{/*\"\ntest.skip(\"x\", () => {})\nconst t = \"*/}\"\n",
+    ];
+    for path in ["tests/app.test.jsx", "tests/app.test.tsx"] {
+        for snippet in jsx_tsx_deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1d F1/F16 JSX/TSX deny ({path}): {snippet}"),
+            );
+        }
+    }
+
+    let tsx_deny_cases = [
+        "const f = <T extends unknown>(x: T) => x;\nconst s = \"{\"; const t = \"//\"; test.skip(\"x\", () => {});\n",
+        "type F = <T>(x: T) => T\nconst s = \"{/*\"\ntest.skip(\"x\", () => {})\nconst t = \"*/}\"\n",
+        "const f = <T extends unknown>(x: T) => x\nconst s = \"<div x='\"; test.skip(\"x\", () => {}); const t = \"'>\"\n",
+    ];
+    for snippet in tsx_deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/app.test.tsx"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1d F1/F16 TSX deny: {snippet}"),
+        );
+    }
+
+    // Valid multiline JSX preservation
+    for path in ["tests/app.test.jsx", "tests/app.test.tsx"] {
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const s = `${\n  <div>https://example.com</div> && test.skip('x', () => {})\n}`;\n",
+                &engine,
+            ),
+            DecisionKind::Deny,
+            &format!("Gate1d valid multiline JSX in template deny ({path})"),
+        );
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const el = (\n  <div>hi</div>\n); // test.skip('x', () => {})\n",
+                &engine,
+            ),
+            DecisionKind::Allow,
+            &format!("Gate1d valid multiline JSX allow ({path})"),
+        );
+    }
     Ok(())
 }

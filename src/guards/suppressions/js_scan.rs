@@ -792,7 +792,18 @@ pub(crate) enum JsxOpenCtx {
     Ambiguous,
 }
 
-pub(crate) fn is_jsx_open_context(
+fn is_jsx_open_context(bytes: &[u8], idx: usize, tracker: &JsParenTracker) -> JsxOpenCtx {
+    let j = tracker.last_sig_end();
+    if j == 0 {
+        return JsxOpenCtx::Yes;
+    }
+    if tracker.saw_line_term() {
+        return JsxOpenCtx::Ambiguous;
+    }
+    classify_jsx_open_after_sig(bytes, idx, j, tracker)
+}
+
+pub(crate) fn is_jsx_open_context_multiline(
     bytes: &[u8],
     idx: usize,
     tracker: &JsParenTracker,
@@ -801,9 +812,15 @@ pub(crate) fn is_jsx_open_context(
     if j == 0 {
         return JsxOpenCtx::Yes;
     }
-    if tracker.saw_line_term() {
-        return JsxOpenCtx::Ambiguous;
-    }
+    classify_jsx_open_after_sig(bytes, idx, j, tracker)
+}
+
+fn classify_jsx_open_after_sig(
+    bytes: &[u8],
+    idx: usize,
+    j: usize,
+    tracker: &JsParenTracker,
+) -> JsxOpenCtx {
     let prev = bytes[j - 1];
     if prev == b'<' && j == idx && (j < 2 || bytes[j - 2] != b'<') {
         return JsxOpenCtx::No;

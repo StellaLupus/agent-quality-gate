@@ -16,7 +16,7 @@ use crate::guards::paths::{PathContext, resolve_path};
 use crate::policy::{PolicyEngine, SuppressionRules, build_glob_set};
 use crate::{Decision, DecisionKind};
 
-pub(crate) use js_scan::skip_jsx_trivia_multiline;
+pub(crate) use js_scan::{is_jsx_open_context_multiline, skip_jsx_trivia_multiline};
 pub use ratchet::{
     ScopedSuppressionFinding, SuppressionFinding, SuppressionRatchetReport,
     scan_suppression_ratchet,

@@ -2,11 +2,11 @@
 
 use crate::guards::suppressions::lexer::{
     JsLiteralOpts, JsLiteralSkip, JsParenTracker, JsxOpenCtx, LexerMode, MAX_TEMPLATE_DEPTH,
-    bytes_have_js_line_term, is_js_line_term_at, is_jsx_open_context, is_jsx_open_ident_start,
-    jsx_tag_names_match, scan_jsx_close_ident, skip_js_non_template_literal_with_state,
-    try_observe_inc_dec, try_skip_block_comment_for_mode,
+    bytes_have_js_line_term, is_js_line_term_at, is_jsx_open_ident_start, jsx_tag_names_match,
+    scan_jsx_close_ident, skip_js_non_template_literal_with_state, try_observe_inc_dec,
+    try_skip_block_comment_for_mode,
 };
-use crate::guards::suppressions::skip_jsx_trivia_multiline;
+use crate::guards::suppressions::{is_jsx_open_context_multiline, skip_jsx_trivia_multiline};
 
 use super::{
     SingleLineQuoteMode, apply_masks, find_single_line_escaped_quote_end, line_number_at,
@@ -28,7 +28,7 @@ struct JsxOpenTagMask<'a> {
 
 enum JsxTagScan<'a> {
     NotTag,
-    DepthExceeded,
+    FailClosed,
     Matched(JsxOpenTagMask<'a>),
 }
 
@@ -52,10 +52,73 @@ pub(super) fn js_line_end(bytes: &[u8], start: usize) -> usize {
     i
 }
 
+struct JsMaskSink<'a> {
+    out: &'a mut [u8],
+    pending_jsx_masks: Vec<(usize, usize)>,
+    jsx_root_open_line: Option<u32>,
+}
+
+impl<'a> JsMaskSink<'a> {
+    const fn new(out: &'a mut [u8]) -> Self {
+        Self {
+            out,
+            pending_jsx_masks: Vec::new(),
+            jsx_root_open_line: None,
+        }
+    }
+
+    fn push_range(&mut self, start: usize, end: usize, in_jsx: bool) {
+        if in_jsx {
+            self.pending_jsx_masks.push((start, end));
+        } else {
+            mask_range(self.out, start, end);
+        }
+    }
+
+    fn push_masks(&mut self, masks: &[(usize, usize)], in_jsx: bool) {
+        if in_jsx {
+            self.pending_jsx_masks.extend_from_slice(masks);
+        } else {
+            apply_masks(self.out, masks);
+        }
+    }
+
+    fn note_jsx_entered(&mut self, open_line: u32) {
+        if self.jsx_root_open_line.is_none() {
+            self.jsx_root_open_line = Some(open_line);
+        }
+    }
+
+    fn flush_if_closed(&mut self, jsx_stack_empty: bool) {
+        if jsx_stack_empty && self.jsx_root_open_line.is_some() {
+            apply_masks(self.out, &self.pending_jsx_masks);
+            self.pending_jsx_masks.clear();
+            self.jsx_root_open_line = None;
+        }
+    }
+
+    fn fail_closed(&mut self, line: u32) -> u32 {
+        self.pending_jsx_masks.clear();
+        self.jsx_root_open_line.map_or(line, |open| open.min(line))
+    }
+
+    fn finish_eof(&mut self, jsx_stack_empty: bool) -> Option<u32> {
+        if jsx_stack_empty {
+            return None;
+        }
+        self.pending_jsx_masks.clear();
+        if let Some(open_line) = self.jsx_root_open_line {
+            return Some(open_line);
+        }
+        Some(1)
+    }
+}
+
 pub(super) fn mask_js(text: &str, allow_jsx: bool, out: &mut [u8]) -> Option<u32> {
     let bytes = text.as_bytes();
     let mut tracker = JsParenTracker::default();
     let mut jsx_stack: Vec<JsxFrame<'_>> = Vec::new();
+    let mut sink = JsMaskSink::new(out);
     let opts = JsLiteralOpts {
         allow_jsx,
         regex_after_brace: false,
@@ -68,52 +131,55 @@ pub(super) fn mask_js(text: &str, allow_jsx: bool, out: &mut [u8]) -> Option<u32
             let Some(next) =
                 step_jsx_text_mask(text, i, 0, opts, &mut tracker, &mut jsx_stack, &mut masks)
             else {
-                return Some(line_number_at(bytes, i));
+                return Some(sink.fail_closed(line_number_at(bytes, i)));
             };
-            apply_masks(out, &masks);
+            sink.push_masks(&masks, true);
+            sink.flush_if_closed(jsx_stack.is_empty());
             i = next;
             continue;
         }
         let b = bytes[i];
+        let in_jsx = !jsx_stack.is_empty();
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             let end = js_line_end(bytes, i);
-            mask_range(out, i, end);
+            sink.push_range(i, end, in_jsx);
             i = end;
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            if let Some(end) = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs) {
-                if bytes_have_js_line_term(&bytes[i..end]) {
-                    tracker.mark_line_term();
-                }
-                mask_range(out, i, end);
-                i = end;
-            } else {
-                return Some(line_number_at(bytes, i));
+            let Some(end) = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs) else {
+                return Some(sink.fail_closed(line_number_at(bytes, i)));
+            };
+            if bytes_have_js_line_term(&bytes[i..end]) {
+                tracker.mark_line_term();
             }
+            sink.push_range(i, end, in_jsx);
+            i = end;
             continue;
         }
         if b == b'`' {
             let mut masks = Vec::new();
             let Some(end) = scan_js_template_mask(text, i, opts, 0, &mut masks) else {
-                return Some(line_number_at(bytes, i));
+                return Some(sink.fail_closed(line_number_at(bytes, i)));
             };
-            apply_masks(out, &masks);
+            sink.push_masks(&masks, in_jsx);
             tracker.observe_token_end(end);
             i = end;
             continue;
         }
         if opts.allow_jsx && b == b'<' {
-            match try_enter_jsx_open_top(text, i, opts, &mut tracker, &mut jsx_stack, out) {
+            match try_enter_jsx_open_top(text, i, opts, &mut tracker, &mut jsx_stack, &mut sink) {
                 TopJsxOpen::Entered(next) => {
                     i = next;
                     continue;
                 }
-                TopJsxOpen::DepthExceeded => return Some(line_number_at(bytes, i)),
+                TopJsxOpen::FailClosed => return Some(sink.fail_closed(line_number_at(bytes, i))),
                 TopJsxOpen::NotTag => {}
             }
         }
-        if let Some(end) = try_mask_js_non_template(bytes, i, b, &mut tracker, opts, out) {
+        if let Some(end) =
+            try_mask_js_non_template(bytes, i, b, &mut tracker, opts, &mut sink, in_jsx)
+        {
             i = end;
             continue;
         }
@@ -125,12 +191,12 @@ pub(super) fn mask_js(text: &str, allow_jsx: bool, out: &mut [u8]) -> Option<u32
         update_jsx_expr_braces(b, &mut jsx_stack);
         i += 1;
     }
-    None
+    sink.finish_eof(jsx_stack.is_empty())
 }
 
 enum TopJsxOpen {
     NotTag,
-    DepthExceeded,
+    FailClosed,
     Entered(usize),
 }
 
@@ -140,22 +206,27 @@ fn try_enter_jsx_open_top<'a>(
     opts: JsLiteralOpts,
     tracker: &mut JsParenTracker,
     jsx_stack: &mut Vec<JsxFrame<'a>>,
-    out: &mut [u8],
+    sink: &mut JsMaskSink<'_>,
 ) -> TopJsxOpen {
-    if is_jsx_open_context(text.as_bytes(), idx, tracker) == JsxOpenCtx::No {
-        return TopJsxOpen::NotTag;
+    match is_jsx_open_context_multiline(text.as_bytes(), idx, tracker) {
+        JsxOpenCtx::No => return TopJsxOpen::NotTag,
+        JsxOpenCtx::Ambiguous => return TopJsxOpen::FailClosed,
+        JsxOpenCtx::Yes => {}
     }
     let mut masks = Vec::new();
     match try_scan_jsx_open_tag_mask(text, idx, 0, opts, &mut masks) {
         JsxTagScan::Matched(tag) => {
-            apply_masks(out, &masks);
             if tag.enters_text {
+                if jsx_stack.is_empty() {
+                    sink.note_jsx_entered(line_number_at(text.as_bytes(), idx));
+                }
                 jsx_stack.push(JsxFrame::Text(tag.tag_name));
             }
+            sink.push_masks(&masks, !jsx_stack.is_empty());
             tracker.observe_token_end(tag.next_idx);
             TopJsxOpen::Entered(tag.next_idx)
         }
-        JsxTagScan::DepthExceeded => TopJsxOpen::DepthExceeded,
+        JsxTagScan::FailClosed => TopJsxOpen::FailClosed,
         JsxTagScan::NotTag => TopJsxOpen::NotTag,
     }
 }
@@ -166,7 +237,8 @@ fn try_mask_js_non_template(
     b: u8,
     tracker: &mut JsParenTracker,
     opts: JsLiteralOpts,
-    out: &mut [u8],
+    sink: &mut JsMaskSink<'_>,
+    in_jsx: bool,
 ) -> Option<usize> {
     if matches!(b, b'"' | b'\'') {
         if b == b'\''
@@ -180,7 +252,7 @@ fn try_mask_js_non_template(
         }
         if let Some(end) = find_single_line_escaped_quote_end(bytes, i, b, SingleLineQuoteMode::Js)
         {
-            mask_range(out, i, end);
+            sink.push_range(i, end, in_jsx);
             tracker.observe_token_end(end);
             return Some(end);
         }
@@ -191,7 +263,7 @@ fn try_mask_js_non_template(
         && let JsLiteralSkip::Skipped { next, .. } =
             skip_js_non_template_literal_with_state(bytes, i, b, Some(tracker), opts)
     {
-        mask_range(out, i, next);
+        sink.push_range(i, next, in_jsx);
         tracker.observe_token_end(next);
         return Some(next);
     }
@@ -312,17 +384,21 @@ fn step_js_brace_token<'a>(
         tracker.observe_token_end(end);
         return Some(BraceStep::Advance(end));
     }
-    if opts.allow_jsx && b == b'<' && is_jsx_open_context(bytes, i, tracker) != JsxOpenCtx::No {
-        match try_scan_jsx_open_tag_mask(text, i, depth + 1, opts, masks) {
-            JsxTagScan::Matched(tag) => {
-                if tag.enters_text {
-                    jsx_stack.push(JsxFrame::Text(tag.tag_name));
+    if opts.allow_jsx && b == b'<' {
+        match is_jsx_open_context_multiline(bytes, i, tracker) {
+            JsxOpenCtx::No => {}
+            JsxOpenCtx::Ambiguous => return None,
+            JsxOpenCtx::Yes => match try_scan_jsx_open_tag_mask(text, i, depth + 1, opts, masks) {
+                JsxTagScan::Matched(tag) => {
+                    if tag.enters_text {
+                        jsx_stack.push(JsxFrame::Text(tag.tag_name));
+                    }
+                    tracker.observe_token_end(tag.next_idx);
+                    return Some(BraceStep::Advance(tag.next_idx));
                 }
-                tracker.observe_token_end(tag.next_idx);
-                return Some(BraceStep::Advance(tag.next_idx));
-            }
-            JsxTagScan::DepthExceeded => return None,
-            JsxTagScan::NotTag => {}
+                JsxTagScan::FailClosed => return None,
+                JsxTagScan::NotTag => {}
+            },
         }
     }
     if matches!(b, b'"' | b'\'') {
@@ -383,7 +459,7 @@ fn step_jsx_text_mask<'a>(
             tracker.observe_token_end(tag.next_idx);
             Some(tag.next_idx)
         }
-        JsxTagScan::DepthExceeded => None,
+        JsxTagScan::FailClosed => None,
         JsxTagScan::NotTag => Some(idx + 1),
     }
 }
@@ -454,7 +530,7 @@ fn try_scan_jsx_open_tag_mask<'a>(
     masks: &mut Vec<(usize, usize)>,
 ) -> JsxTagScan<'a> {
     if depth > MAX_TEMPLATE_DEPTH {
-        return JsxTagScan::DepthExceeded;
+        return JsxTagScan::FailClosed;
     }
     let bytes = text.as_bytes();
     if bytes.get(idx) != Some(&b'<') {
@@ -482,12 +558,15 @@ fn try_scan_jsx_open_tag_mask<'a>(
     if bytes.get(i) == Some(&b'<') {
         match skip_tsx_type_args_mask(text, i, depth) {
             TsxTypeArgsScan::Matched(next) => i = next,
-            TsxTypeArgsScan::DepthExceeded => return JsxTagScan::DepthExceeded,
+            TsxTypeArgsScan::DepthExceeded => return JsxTagScan::FailClosed,
             TsxTypeArgsScan::NotArgs => return JsxTagScan::NotTag,
         }
     }
     match scan_jsx_open_tag_body_mask(text, i, depth, opts, &mut local_masks) {
         JsxBodyScan::Matched(next_idx, enters_text) => {
+            if enters_text && next_non_trivia_is_lparen(text, next_idx) != Some(false) {
+                return JsxTagScan::FailClosed;
+            }
             masks.extend(local_masks);
             JsxTagScan::Matched(JsxOpenTagMask {
                 next_idx,
@@ -495,9 +574,14 @@ fn try_scan_jsx_open_tag_mask<'a>(
                 tag_name,
             })
         }
-        JsxBodyScan::DepthExceeded => JsxTagScan::DepthExceeded,
+        JsxBodyScan::DepthExceeded => JsxTagScan::FailClosed,
         JsxBodyScan::NotTag => JsxTagScan::NotTag,
     }
+}
+
+fn next_non_trivia_is_lparen(text: &str, idx: usize) -> Option<bool> {
+    let after = skip_jsx_trivia_multiline(text, idx, None)?;
+    Some(text.as_bytes().get(after) == Some(&b'('))
 }
 
 fn scan_jsx_open_tag_body_mask(
@@ -542,6 +626,9 @@ fn scan_jsx_open_tag_body_mask(
             return JsxBodyScan::NotTag;
         };
         if bytes.get(after_name) != Some(&b'=') {
+            if &text[i..attr_end] == "extends" {
+                return JsxBodyScan::NotTag;
+            }
             i = after_name;
             continue;
         }

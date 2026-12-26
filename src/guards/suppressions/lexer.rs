@@ -3,8 +3,7 @@
 use std::path::Path;
 
 pub(crate) use super::js_scan::{
-    JsxOpenCtx, is_jsx_open_context, is_jsx_open_ident_start, jsx_tag_names_match,
-    scan_jsx_close_ident,
+    JsxOpenCtx, is_jsx_open_ident_start, jsx_tag_names_match, scan_jsx_close_ident,
 };
 
 pub(crate) const MAX_TEMPLATE_DEPTH: usize = 16;

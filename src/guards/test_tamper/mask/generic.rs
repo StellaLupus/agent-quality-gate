@@ -23,6 +23,9 @@ pub(super) fn mask_generic(bytes: &[u8], path: &Path, out: &mut [u8]) -> Option<
     }
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            return Some(line_number_at(bytes, i));
+        }
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
             let end = line_end(bytes, i);
             if has_java_unicode_escape(&bytes[i..end], true) {
