@@ -3763,9 +3763,7 @@ fn v01_pkg3_test_tampering_literals_comments_interpolations_and_fail_closed() ->
             "src/AppTests.cs",
             "var s = \"\"\"\n[Theory(Skip = \"x\")]\n\"\"\";\n",
         ),
-        ("src/file.unknown", "# @pytest.mark.skip\n"),
         ("tests/AppTest.java", "// @Disabled\n/* @Ignore */\n"),
-        ("src/app.c", "// test.skip('x')\n/* fit('x', fn) */\n"),
         // Rust multiline attr gate: do not parse multiline Rust attr in non-Rust/non-Generic files
         ("src/app.ts", "#[\n    ignore\n]\n"),
         ("src/app.go", "#\n/* */\n[ignore]\n"),
@@ -4288,7 +4286,7 @@ fn gate1_f1_generic_c_comments_and_pyw_regressions() -> Result<(), String> {
         );
     }
 
-    // In YAML, `#` still starts a comment after a URL
+    // Non-Java Generic files (e.g. YAML) are left unmasked -> Deny
     assert_decision(
         &check_test_tampering(
             Path::new("config.yaml"),
@@ -4296,8 +4294,8 @@ fn gate1_f1_generic_c_comments_and_pyw_regressions() -> Result<(), String> {
             "url: https://example.com # test.skip('x', () => {})\n",
             &engine,
         ),
-        DecisionKind::Allow,
-        "Gate1 F1 YAML # comment after URL allow",
+        DecisionKind::Deny,
+        "Gate1 F1 YAML unmasked fail-closed deny",
     );
     Ok(())
 }
@@ -4878,6 +4876,260 @@ fn gate1b_review2_f7_f8_regressions() -> Result<(), String> {
         ),
         DecisionKind::Allow,
         "Gate1b review2 F7 valid C# raw format specifier with single quote allow",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1c_generic_non_java_fail_closed_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        (
+            "tests/AppTest.kt",
+            "val s = \"\"\"a\"\"\"\" + test.skip(\"x\") + \"\"\n",
+        ),
+        ("tests/AppTest.kt", "val s = \"${test.skip(x)}\"\n"),
+        (
+            "tests/AppTest.scala",
+            "val s = \"\"\"hello\"\"\"\"; @Disabled; val t = \"\"\"ok\"\"\"\n",
+        ),
+        ("tests/AppTest.scala", "val s = s\"${test.skip(x)}\"\n"),
+        (
+            "tests/AppTest.scala",
+            "val a = 'foo; @Disabled; val b = 'bar\n",
+        ),
+        (
+            "tests/AppTest.groovy",
+            "def s = '''it's // '''; test.skip('x', () => {})\n",
+        ),
+        ("tests/AppTest.groovy", "def s = \"${test.skip(x)}\"\n"),
+        (
+            "tests/app_test.dart",
+            "final s = \"\"\"a\"\"\"\" + test.skip(\"x\") + \"\";\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final p = r\"C:\\\"; test.skip(\"x\"); final q = r\"ok\";\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final p = r'C:\\'; test.skip('x'); final q = r'ok';\n",
+        ),
+        (
+            "tests/app_test.dart",
+            "final s = '''it's // '''; test.skip('x', () => {});\n",
+        ),
+        ("tests/app_test.dart", "final s = \"${test.skip(x)}\";\n"),
+        (
+            "tests/AppTests.swift",
+            "let s = #\"a\\\"#; test.skip(\"x\"); let t = #\"b\"#;\n",
+        ),
+        (
+            "tests/AppTests.swift",
+            "let s = #\"a\" // \"#; test.skip(\"x\", () => {})\n",
+        ),
+        ("tests/AppTests.swift", "let s = \"\\(test.skip(x))\"\n"),
+    ];
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1c generic non-Java deny ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1c_generic_c_and_shell_fail_closed_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        (
+            "src/app.cpp",
+            "int a = 1'000; test.skip(\"x\", () => {}); int b = 2'000;\n",
+        ),
+        (
+            "src/app.c",
+            "int a = 1'000; test.skip(\"x\", () => {}); int b = 2'000;\n",
+        ),
+        (
+            "test.sh",
+            "echo \"$(echo \"#\")\" && python -c \"import pytest; pytest.skip(\\\"x\\\")\"\n",
+        ),
+        (
+            "ci.yaml",
+            "echo \"$(echo \"#\")\" && python -c \"import pytest; pytest.skip(\\\"x\\\")\"\n",
+        ),
+        (
+            "test.sh",
+            "echo 'it'\\''s' && python -c \"import pytest; pytest.skip('x')\"\n",
+        ),
+        (
+            "ci.yaml",
+            "echo 'it'\\''s' && python -c \"import pytest; pytest.skip('x')\"\n",
+        ),
+        (
+            "test.fish",
+            "echo 'it\\'s # ' && python -c \"import pytest; pytest.skip('x')\"\n",
+        ),
+        ("Rakefile", "x = 'it\\'s # ' ; test.skip('x')\n"),
+        // F3.4: non-Java Generic must not mask // or /* */ comments (pins Some(1) return)
+        ("tests/AppTest.kt", "// @Disabled\n"),
+        ("src/app.c", "/* @Disabled */\n"),
+    ];
+    for (path, snippet) in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1c generic c/shell deny ({path}): {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1c_generic_java_text_block_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        "String s = \"\"\"\n    https://example.com\"\"\"; @Disabled\n",
+        "String s = \"\"\"\n    a\"\"\"\"; @Disabled\n",
+        "String s = \"\"\"a\"\"\"; @Disabled\n",
+        "String s = \"\"\"\n    ok\n@Disabled\n",
+    ];
+    for snippet in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/AppTest.java"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1c Java text block deny: {snippet}"),
+        );
+    }
+
+    // Valid Java text block with escaped triple quote remains allowed
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/AppTest.java"),
+            Some(""),
+            "String s = \"\"\"\n    @Disabled\n    \\\"\\\"\\\" still text\n    \"\"\";\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Gate1c valid Java text block allow",
+    );
+    Ok(())
+}
+
+#[test]
+fn gate1c_review_f1_f2_java_unicode_escapes_and_char_literals() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let deny_cases = [
+        // F1: Java JLS §3.3 Unicode escapes inside comments, strings, and text blocks
+        "// \\u000a @Disabled\nvoid t() {}\n",
+        "/* \\u002a/ @Disabled /* */\nvoid t() {}\n",
+        "String s = \"\\u0022; @Disabled void t() {} //\";\n",
+        "String s = \"\"\"\n    \\u0022\\u0022\\u0022; @Disabled void t() {} //\"\"\";\n",
+        "String s = \"\\uu0022; @Disabled void t() {} //\";\n",
+        // F2: invalid Java char literals must fail-closed
+        "char c = '\\@Disabled';\n",
+        "char c = 'ab'; @Disabled\n",
+        "char c = '\\n\n@Disabled\n",
+    ];
+    for snippet in deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/AppTest.java"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1c review F1/F2 Java deny: {snippet}"),
+        );
+    }
+
+    let allow_cases = [
+        "char a = 'a'; char b = '\\n'; char c = '\\''; char d = '\\u0041'; char e = '\\123'; // @Disabled\n",
+        "String s = \"\\u0041 @Disabled\";\n",
+        "String s = \"\\\\u0022 @Disabled\";\n",
+    ];
+    for snippet in allow_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/AppTest.java"), Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Gate1c review F1/F2 Java allow: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1c_f1_f12_jsx_grammar_intersection_and_csharp_global_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let jsx_deny_cases = [
+        "const ok = x\n  < a\nconst b = \"it\\\" x='\ntest.skip(\"x\", () => {})\n// '\n> 0\n",
+        "const f = <T extends unknown>(x: T) => a < b\nconst c = \"it\\\" x='\ntest.skip(\"x\", () => {})\n// '\n> 0\n",
+        "const a = x\n< b\nc = 'a\\\\' k='\ntest.skip(\"x\", () => {})\nd = ' > 0'\n",
+        "const a = x\n< b < (/'/.test(s) && test.skip(\"x\", () => {}) && /'/.test(s)) > a > 0;\n",
+        // F3.1: U+2028 / U+2029 inside JSX attribute value (closing quote before \n)
+        "const a = x\n< b k='\u{2028}test.skip(\"x\", () => {})'\n> 0\n",
+        "const a = x\n< b k='\u{2029}test.skip(\"x\", () => {})'\n> 0\n",
+        // Function type `=>` inside valid TSX type args must not be rejected as `=`
+        "const el = <Foo<() => void>>https://example.com</Foo>; test.skip('x', () => {});\n",
+    ];
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for snippet in jsx_deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1c F1/F12 JSX deny ({path}): {snippet}"),
+            );
+        }
+    }
+
+    // F3.2: expression operators inside speculative < ... > must abort TSX type-arg parsing
+    // so the outer JS lexer still masks string literals (regression against unmasked skips)
+    let tsx_op_abort_allow_cases = [
+        "const a = x\n< b < (c && \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (c || \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (c; \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (c = \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (!\"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (c + \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (c - \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (c * \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (c % \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (c ^ \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (~\"test.skip('x', () => {})\") > a > 0;\n",
+    ];
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for snippet in tsx_op_abort_allow_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Allow,
+                &format!("Gate1c F3.2 TSX op abort allow ({path}): {snippet}"),
+            );
+        }
+    }
+
+    // F5: C# global:: next to format specifier
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/AppTests.cs"),
+            Some(""),
+            "var s = $\"{global::App.Now:yyyy//MM}\"; // [Fact(Skip = \"x\")]\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "Gate1c F5 C# global:: with format specifier trailing comment allow",
+    );
+    assert_decision(
+        &check_test_tampering(
+            Path::new("tests/AppTests.cs"),
+            Some(""),
+            "var s = $\"{global::App.Now:yyyy//MM}\"; [Fact(Skip = \"x\")]\n",
+            &engine,
+        ),
+        DecisionKind::Deny,
+        "Gate1c F5 C# global:: with format specifier active marker deny",
     );
     Ok(())
 }

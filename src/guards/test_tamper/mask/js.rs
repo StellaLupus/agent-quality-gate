@@ -4,7 +4,7 @@ use crate::guards::suppressions::lexer::{
     JsLiteralOpts, JsLiteralSkip, JsParenTracker, JsxOpenCtx, LexerMode, MAX_TEMPLATE_DEPTH,
     bytes_have_js_line_term, is_js_line_term_at, is_jsx_open_context, is_jsx_open_ident_start,
     jsx_tag_names_match, scan_jsx_close_ident, skip_js_non_template_literal_with_state,
-    skip_until_byte, try_observe_inc_dec, try_skip_block_comment_for_mode,
+    try_observe_inc_dec, try_skip_block_comment_for_mode,
 };
 use crate::guards::suppressions::skip_jsx_trivia_multiline;
 
@@ -480,7 +480,7 @@ fn try_scan_jsx_open_tag_mask<'a>(
         return JsxTagScan::NotTag;
     };
     if bytes.get(i) == Some(&b'<') {
-        match skip_tsx_type_args_mask(text, i, depth, &mut local_masks) {
+        match skip_tsx_type_args_mask(text, i, depth) {
             TsxTypeArgsScan::Matched(next) => i = next,
             TsxTypeArgsScan::DepthExceeded => return JsxTagScan::DepthExceeded,
             TsxTypeArgsScan::NotArgs => return JsxTagScan::NotTag,
@@ -581,7 +581,7 @@ fn scan_jsx_attr_value_mask(
     };
     match bytes.get(val_start) {
         Some(&q @ (b'"' | b'\'')) => {
-            let Some(next) = skip_until_byte(bytes, val_start + 1, q) else {
+            let Some(next) = scan_jsx_attr_string_end(bytes, val_start, q) else {
                 return JsxBodyScan::NotTag;
             };
             masks.push((val_start, next));
@@ -594,12 +594,27 @@ fn scan_jsx_attr_value_mask(
     }
 }
 
-fn skip_tsx_type_args_mask(
-    text: &str,
-    open_idx: usize,
-    depth: usize,
-    masks: &mut Vec<(usize, usize)>,
-) -> TsxTypeArgsScan {
+fn scan_jsx_attr_string_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+    let mut j = start + 1;
+    while j < bytes.len() {
+        if is_js_line_term_at(bytes, j) {
+            return None;
+        }
+        if bytes[j] == quote {
+            let mut backslashes = 0usize;
+            let mut k = j;
+            while k > start + 1 && bytes[k - 1] == b'\\' {
+                backslashes += 1;
+                k -= 1;
+            }
+            return backslashes.is_multiple_of(2).then_some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn skip_tsx_type_args_mask(text: &str, open_idx: usize, depth: usize) -> TsxTypeArgsScan {
     if depth > MAX_TEMPLATE_DEPTH {
         return TsxTypeArgsScan::DepthExceeded;
     }
@@ -612,25 +627,28 @@ fn skip_tsx_type_args_mask(
     };
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            let end = js_line_end(bytes, i);
-            masks.push((i, end));
-            i = end;
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let Some(end) = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs) else {
-                return TsxTypeArgsScan::NotArgs;
-            };
-            masks.push((i, end));
-            i = end;
-            continue;
+        if b == b'/' {
+            if bytes.get(i + 1) == Some(&b'/') {
+                i = js_line_end(bytes, i);
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'*') {
+                let Some(end) = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs) else {
+                    return TsxTypeArgsScan::NotArgs;
+                };
+                i = end;
+                continue;
+            }
+            return TsxTypeArgsScan::NotArgs;
         }
         if b == b'`' {
             if depth >= MAX_TEMPLATE_DEPTH {
                 return TsxTypeArgsScan::DepthExceeded;
             }
-            let Some(next) = scan_js_template_mask(text, i, str_opts, depth + 1, masks) else {
+            let mut ignored_masks = Vec::new();
+            let Some(next) =
+                scan_js_template_mask(text, i, str_opts, depth + 1, &mut ignored_masks)
+            else {
                 return TsxTypeArgsScan::DepthExceeded;
             };
             i = next;
@@ -642,13 +660,19 @@ fn skip_tsx_type_args_mask(
             else {
                 return TsxTypeArgsScan::NotArgs;
             };
-            masks.push((i, end));
             i = end;
+            continue;
+        }
+        if is_disallowed_tsx_type_arg_op(bytes, i) {
+            return TsxTypeArgsScan::NotArgs;
+        }
+        if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
             continue;
         }
         if b == b'<' {
             angle_depth += 1;
-        } else if b == b'>' && (i == 0 || bytes[i - 1] != b'=') {
+        } else if b == b'>' {
             angle_depth -= 1;
             if angle_depth == 0 {
                 return TsxTypeArgsScan::Matched(i + 1);
@@ -657,4 +681,18 @@ fn skip_tsx_type_args_mask(
         i += 1;
     }
     TsxTypeArgsScan::NotArgs
+}
+
+/// Rejects expression operators inside speculative `<...>` TSX type arguments.
+/// `-` and `+` are intentionally rejected (fail-closed) even though TS permits them
+/// in negative numeric literal types and mapped-type modifiers.
+fn is_disallowed_tsx_type_arg_op(bytes: &[u8], i: usize) -> bool {
+    let b = bytes[i];
+    if matches!(b, b';' | b'!' | b'+' | b'-' | b'*' | b'%' | b'^' | b'~') {
+        return true;
+    }
+    if b == b'=' {
+        return bytes.get(i + 1) != Some(&b'>');
+    }
+    (b == b'&' && bytes.get(i + 1) == Some(&b'&')) || (b == b'|' && bytes.get(i + 1) == Some(&b'|'))
 }

@@ -18,7 +18,8 @@ use crate::guards::suppressions::lexer::{LexerMode, is_js_line_term_at};
 /// Result of masking closed literals and comments in a source file.
 pub(super) struct MaskedSource {
     pub(super) text: String,
-    /// `1-based` line where an unclosed `/*` stopped masking, leaving the remainder unmasked.
+    /// `1-based` line where an unclosed/unsupported literal, interpolation, or block comment stopped
+    /// masking, or `1` when masking is disabled (non-Java `Generic` files).
     pub(super) unclosed_from_line: Option<u32>,
 }
 
@@ -44,9 +45,7 @@ pub(super) fn mask_literals_and_comments(text: &str, path: &Path, mode: LexerMod
         LexerMode::JsxTsx => js::mask_js(text, true, &mut out),
         LexerMode::Go => rust::mask_go(bytes, &mut out),
         LexerMode::CSharp => csharp::mask_csharp(bytes, &mut out),
-        LexerMode::Generic => {
-            generic::mask_generic(bytes, generic::generic_comment_style(path), &mut out)
-        }
+        LexerMode::Generic => generic::mask_generic(bytes, path, &mut out),
     };
     MaskedSource {
         text: String::from_utf8(out).unwrap_or_else(|_| text.to_owned()),
