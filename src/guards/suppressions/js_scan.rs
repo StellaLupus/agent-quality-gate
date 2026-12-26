@@ -1,6 +1,6 @@
 //! JS/TS/JSX comment and template-literal scanner (shared between `comments.rs` and `lexer.rs`).
 
-use super::comments::{CommentKind, CommentRegion, push_unique_region};
+use super::comments::{CommentKind, CommentRegion, sort_and_dedup_regions};
 use super::lexer::{
     BangKind, BraceKind, JsLiteralOpts, JsLiteralSkip, JsParenTracker, LexerMode,
     MAX_TEMPLATE_DEPTH, bytes_have_js_line_term, is_js_ascii_whitespace, is_js_line_term_at,
@@ -71,7 +71,7 @@ fn extract_js_comment_regions_with_opts(line: &str, opts: JsLiteralOpts) -> Vec<
     scan_js_comment_regions_from(line, 0, opts, &mut st, &mut branch_budget, &mut regions);
     st.flags.need_plain |= has_open_jsx_text(&st.jsx_stack);
     merge_js_fallback_regions(line, opts, st.flags, &mut regions);
-    regions.sort_by_key(|r| (r.start, r.end));
+    sort_and_dedup_regions(&mut regions);
     regions
 }
 
@@ -291,15 +291,12 @@ fn extract_raw_js_comments_from<'a>(
                 }
             }
             let end = cached_close.unwrap_or(line.len());
-            push_unique_region(
-                regions,
-                CommentRegion {
-                    kind: CommentKind::Block,
-                    raw: &line[i..end],
-                    start: i,
-                    end,
-                },
-            );
+            regions.push(CommentRegion {
+                kind: CommentKind::Block,
+                raw: &line[i..end],
+                start: i,
+                end,
+            });
             i += 2;
         } else {
             i += 1;
@@ -325,29 +322,19 @@ fn merge_js_fallback_regions<'a>(
     flags: JsFallbackFlags,
     regions: &mut Vec<CommentRegion<'a>>,
 ) {
-    let mut merged = false;
     if opts.allow_jsx && flags.need_plain {
         let plain_opts = JsLiteralOpts {
             allow_jsx: false,
             regex_after_brace: opts.regex_after_brace,
         };
-        for region in extract_js_comment_regions_with_opts(line, plain_opts) {
-            push_unique_region(regions, region);
-        }
-        merged = true;
+        regions.extend(extract_js_comment_regions_with_opts(line, plain_opts));
     }
     if opts.regex_after_brace && flags.need_div {
         let div_opts = JsLiteralOpts {
             allow_jsx: opts.allow_jsx,
             regex_after_brace: false,
         };
-        for region in extract_js_comment_regions_with_opts(line, div_opts) {
-            push_unique_region(regions, region);
-        }
-        merged = true;
-    }
-    if merged {
-        regions.sort_by_key(|r| (r.start, r.end));
+        regions.extend(extract_js_comment_regions_with_opts(line, div_opts));
     }
 }
 
@@ -372,15 +359,12 @@ pub(super) fn skip_js_template_literal(bytes: &[u8], start: usize) -> Option<usi
 }
 
 fn push_slash_slash<'a>(regions: &mut Vec<CommentRegion<'a>>, line: &'a str, start: usize) {
-    push_unique_region(
-        regions,
-        CommentRegion {
-            kind: CommentKind::SlashSlash,
-            raw: &line[start..],
-            start,
-            end: line.len(),
-        },
-    );
+    regions.push(CommentRegion {
+        kind: CommentKind::SlashSlash,
+        raw: &line[start..],
+        start,
+        end: line.len(),
+    });
 }
 
 fn push_block_comment<'a>(
@@ -390,15 +374,12 @@ fn push_block_comment<'a>(
 ) -> usize {
     let end = try_skip_block_comment_for_mode(line.as_bytes(), start, LexerMode::JsTs)
         .unwrap_or(line.len());
-    push_unique_region(
-        regions,
-        CommentRegion {
-            kind: CommentKind::Block,
-            raw: &line[start..end],
-            start,
-            end,
-        },
-    );
+    regions.push(CommentRegion {
+        kind: CommentKind::Block,
+        raw: &line[start..end],
+        start,
+        end,
+    });
     end
 }
 
@@ -934,15 +915,12 @@ fn skip_jsx_trivia<'a>(
             let maybe_end = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs);
             let end = maybe_end.unwrap_or(line.len());
             if let Some(out) = regions.as_deref_mut() {
-                push_unique_region(
-                    out,
-                    CommentRegion {
-                        kind: CommentKind::Block,
-                        raw: &line[i..end],
-                        start: i,
-                        end,
-                    },
-                );
+                out.push(CommentRegion {
+                    kind: CommentKind::Block,
+                    raw: &line[i..end],
+                    start: i,
+                    end,
+                });
             }
             if maybe_end.is_none() {
                 return JsxTrivia::EolComment;

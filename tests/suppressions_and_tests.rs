@@ -5264,3 +5264,250 @@ fn gate1e_f1_f19_jsx_asi_and_not_tag_rollback_regressions() -> Result<(), String
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Audit Package 2 regressions (rust_attrs early-return smuggling, unmasked
+// fallback, PEP 750 t-strings, Rust r# raw idents, #[cfg(false)], L1->L2
+// comment downgrade, multiline C#/Java attrs, rustdoc::all, JS optional chain)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_pkg2_rust_attr_smuggling_and_rustdoc_all_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // Appending a second bare or scoped suppression inside an existing Level 1 attribute must be caught.
+    let rep_bare = scan_suppression_ratchet(
+        Path::new("src/lib.rs"),
+        Some("#[allow(warnings)]\npub fn a() {}\n"),
+        "#[allow(warnings, unsafe_code)]\npub fn a() {}\n",
+        &engine,
+    );
+    assert_eq!(rep_bare.bare_violations.len(), 1);
+    assert!(
+        rep_bare.bare_violations[0].marker.contains("unsafe_code"),
+        "{rep_bare:?}"
+    );
+
+    let rep_scoped = scan_suppression_ratchet(
+        Path::new("src/lib.rs"),
+        Some("#[allow(warnings)]\npub fn a() {}\n"),
+        "#[allow(warnings, dead_code)]\npub fn a() {}\n",
+        &engine,
+    );
+    assert_eq!(rep_scoped.scoped_excess.len(), 1);
+    assert_eq!(rep_scoped.scoped_excess[0].rule, "dead_code");
+
+    let rep_cfg = scan_suppression_ratchet(
+        Path::new("src/lib.rs"),
+        Some("#[cfg_attr(all(), allow(dead_code))]\npub fn a() {}\n"),
+        "#[cfg_attr(all(), allow(dead_code), rustfmt::skip)]\npub fn a() {}\n",
+        &engine,
+    );
+    assert_eq!(rep_cfg.bare_violations.len(), 1);
+    assert!(
+        rep_cfg.bare_violations[0].marker.contains("rustfmt::skip"),
+        "{rep_cfg:?}"
+    );
+
+    // `#[allow(warnings)]` alone must NOT emit a spurious `#[allow()]`.
+    let rep_single = scan_suppression_ratchet(
+        Path::new("src/lib.rs"),
+        Some(""),
+        "#[allow(warnings)]\npub fn a() {}\n",
+        &engine,
+    );
+    assert_eq!(rep_single.bare_violations.len(), 1);
+
+    // `#[allow(rustdoc::all)]` must be Level 1 bare (not downgraded to scoped).
+    let rep_rustdoc = scan_suppression_ratchet(
+        Path::new("src/lib.rs"),
+        Some(""),
+        "#[allow(rustdoc::all)]\npub fn a() {}\n",
+        &engine,
+    );
+    assert_eq!(rep_rustdoc.bare_violations.len(), 1);
+    assert_eq!(rep_rustdoc.scoped_excess.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn audit_pkg2_rust_raw_identifiers_and_cfg_false_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    for snippet in [
+        "#[r#allow(warnings)]\npub fn a() {}\n",
+        "#[r#allow(r#unsafe_code)]\npub fn a() {}\n",
+        "#[r#allow(r#clippy::r#all)]\npub fn a() {}\n",
+        "#[r#allow(r#rustdoc::r#all)]\npub fn a() {}\n",
+        "#[r#expect(r#warnings)]\npub fn a() {}\n",
+        "#[r#rustfmt::r#skip]\npub fn a() {}\n",
+        "#[r#cfg_attr(all(), r#allow(dead_code))]\npub fn a() {}\n",
+    ] {
+        let rep = scan_suppression_ratchet(Path::new("src/lib.rs"), Some(""), snippet, &engine);
+        assert!(
+            !rep.bare_violations.is_empty(),
+            "expected Level 1 bare violation for {snippet:?}: {rep:?}"
+        );
+    }
+
+    for snippet in [
+        "#[r#ignore]\n#[test]\nfn a() {}\n",
+        "#[r#cfg_attr(r#test, r#ignore)]\n#[test]\nfn a() {}\n",
+        "#[r#cfg(r#not(r#test))]\n#[test]\nfn a() {}\n",
+        "#[cfg(false)]\n#[test]\nfn a() {}\n",
+        "#[cfg(not(true))]\n#[test]\nfn a() {}\n",
+        "#[cfg(all(unix, false))]\n#[test]\nfn a() {}\n",
+        "#[cfg(r#true)]\n#[test]\nfn a() {}\n",
+        "#[cfg(r#false)]\n#[test]\nfn a() {}\n",
+        "#[cfg_attr(r#test, cfg(false))]\n#[test]\nfn a() {}\n",
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new("src/lib.rs"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Rust raw-ident/cfg(false) deny: {snippet}"),
+        );
+    }
+
+    for snippet in [
+        "#[cfg(true)]\n#[test]\nfn a() {}\n",
+        "#[cfg(not(false))]\n#[test]\nfn a() {}\n",
+        "#[cfg(not(r#true))]\n#[test]\nfn a() {}\n",
+        "#[cfg(not(r#false))]\n#[test]\nfn a() {}\n",
+        "#[cfg(r#test)]\n#[test]\nfn a() {}\n",
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new("src/lib.rs"), Some(""), snippet, &engine),
+            DecisionKind::Allow,
+            &format!("Rust cfg allow: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_pkg2_unmasked_fallback_and_pep750_tstrings_and_js_optional_chain() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // Unmasked fallback must not swallow real attributes behind `/* [ */` or `/* @Test( */` or `/* #[ */`.
+    let csharp_unmasked = "#if false\n\"\n#endif\n/* [ */ [Fact(Skip = \"bypass\")]\n";
+    assert_decision(
+        &check_test_tampering(Path::new("Tests.cs"), Some(""), csharp_unmasked, &engine),
+        DecisionKind::Deny,
+        "C# unmasked fallback",
+    );
+    let csharp_nested = "[Fact(Skip = \"[Fact(Skip = \\\"a\\\")]\")]\n";
+    assert_eq!(
+        scan_test_tampering(Path::new("Tests.cs"), Some(""), csharp_nested, &engine).len(),
+        1,
+        "must not double-count quoted inner Fact inside Skip value"
+    );
+
+    let java_unmasked = "// \\u0041\n/* @Test( */ @Test(enabled = false)\n";
+    assert_decision(
+        &check_test_tampering(Path::new("AppTest.java"), Some(""), java_unmasked, &engine),
+        DecisionKind::Deny,
+        "Java unmasked fallback",
+    );
+    let kt_unmasked = "/* @Test( */ @Test(enabled = false)\n";
+    assert_decision(
+        &check_test_tampering(Path::new("AppTest.kt"), Some(""), kt_unmasked, &engine),
+        DecisionKind::Deny,
+        "Kotlin generic unmasked fallback",
+    );
+    let rust_unmasked = "/*\n#[ */ #[cfg(not(test))]\n";
+    assert_decision(
+        &check_test_tampering(Path::new("tests/a.rs"), Some(""), rust_unmasked, &engine),
+        DecisionKind::Deny,
+        "Rust unmasked fallback",
+    );
+
+    // Python 3.14 PEP 750 t-strings: interpolations execute at runtime and must stay unmasked.
+    for snippet in [
+        "t\"hello {pytest.skip('x')}\"\n",
+        "rt\"hello {pytest.skip('x')}\"\n",
+        "tr\"\"\"{pytest.skip('x')}\"\"\"\n",
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new("test_app.py"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("PEP 750 t-string deny: {snippet}"),
+        );
+    }
+    assert_decision(
+        &check_test_tampering(
+            Path::new("test_app.py"),
+            Some(""),
+            "msg = t\"@pytest.mark.skip\"\n",
+            &engine,
+        ),
+        DecisionKind::Allow,
+        "PEP 750 t-string plain literal text allow",
+    );
+
+    // JS optional chaining.
+    for snippet in [
+        "test?.skip('a', () => {});\n",
+        "it?.only('a', () => {});\n",
+        "fit?.('a', () => {});\n",
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new("app.test.ts"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("JS optional chain deny: {snippet}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_pkg2_comment_l1_downgrade_and_multiline_csharp_java_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    // Level 1 must NOT downgrade to Level 2 Scoped when comment tokens abut rule names.
+    let js_u2028 = "const x = 1; // ok\u{2028}/* eslint-disable no-eval*/eval(\"1\");\n";
+    let rep_js = scan_suppression_ratchet(Path::new("src/a.js"), Some(""), js_u2028, &engine);
+    assert!(
+        !rep_js.unjustified_security.is_empty(),
+        "expected unjustified_security for U+2028 eslint-disable no-eval: {rep_js:?}"
+    );
+    assert!(rep_js.scoped_excess.is_empty(), "{rep_js:?}");
+
+    for go_line in ["//nolint:all//explanation\n", "//nolint:all/*note*/\n"] {
+        let rep_go = scan_suppression_ratchet(Path::new("main.go"), Some(""), go_line, &engine);
+        assert!(
+            !rep_go.bare_violations.is_empty(),
+            "expected Level 1 bare for {go_line:?}: {rep_go:?}"
+        );
+        assert!(rep_go.scoped_excess.is_empty(), "{rep_go:?}");
+    }
+
+    // Multiline C# and Java test-skipping attributes.
+    for (path, snippet) in [
+        ("Tests.cs", "[Fact(\n    Skip = \"reason\"\n)]\n"),
+        (
+            "Tests.cs",
+            "[\n  method:\n  Theory(\n    DisplayName = \"a]b\",\n    Skip = \"reason\"\n  )\n]\n",
+        ),
+        ("AppTest.java", "@Test(\n    enabled = false\n)\n"),
+        ("AppTest.java", "@\nDisabled\nvoid t() {}\n"),
+    ] {
+        assert_decision(
+            &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("multiline {path} deny: {snippet}"),
+        );
+    }
+
+    // Long C# 12 collection expression (> 32 lines) without Fact/Theory must NOT false-positive.
+    let mut csharp_collection = String::from("int[] xs = [\n");
+    for _ in 0..40 {
+        csharp_collection.push_str("    1,\n");
+    }
+    csharp_collection.push_str("];\n");
+    assert_decision(
+        &check_test_tampering(Path::new("App.cs"), Some(""), &csharp_collection, &engine),
+        DecisionKind::Allow,
+        "long C# collection expression allow",
+    );
+    Ok(())
+}

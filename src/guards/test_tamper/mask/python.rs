@@ -1,4 +1,4 @@
-//! Python literal/comment masker (including f-string interpolations) for `test_tamper`.
+//! Python literal/comment masker (including `f`/`t`-string interpolations) for `test_tamper`.
 
 use crate::guards::suppressions::lexer::MAX_TEMPLATE_DEPTH;
 
@@ -37,7 +37,7 @@ fn python_string_prefix(bytes: &[u8], quote_idx: usize) -> (bool, bool) {
     let mut is_raw = false;
     while start > min_start {
         let ch = bytes[start - 1];
-        if matches!(ch, b'f' | b'F') {
+        if matches!(ch, b'f' | b'F' | b't' | b'T') {
             is_f = true;
             start -= 1;
         } else if matches!(ch, b'r' | b'R') {

@@ -1,6 +1,7 @@
 //! Test-tampering guard detecting newly added test-skip and test-focus markers.
 
 mod mask;
+mod multiline;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -8,8 +9,9 @@ use std::path::Path;
 use crate::Decision;
 use crate::guards::suppressions::lexer::{
     LexerMode, extract_bracket_body, extract_paren_body, extract_rust_bracket, lexer_mode_for_path,
-    skip_ws_and_block_comments, split_top_level_args, strip_ws_and_block_comments,
-    try_skip_block_comment_for_mode, try_skip_literal,
+    skip_ws_and_block_comments, split_top_level_args, strip_rust_raw_idents,
+    strip_ws_and_block_comments, strip_ws_comments_and_raw_idents, try_skip_block_comment_for_mode,
+    try_skip_literal,
 };
 use crate::guards::suppressions::{
     collect_multiline_rust_attrs_with_lines, is_prose_data_or_lock_path, rust_attr_head_name,
@@ -18,6 +20,7 @@ use crate::policy::PolicyEngine;
 
 pub(crate) use mask::is_java_path;
 use mask::{MaskedSource, mask_literals_and_comments};
+use multiline::{collect_multiline_csharp_attrs, collect_multiline_java_annotations};
 
 const MAX_CFG_ATTR_DEPTH: usize = 16;
 const FN_DECL_KEYWORDS: &[&str] = &["def", "fn", "func", "function", "async", "sub", "fun"];
@@ -47,13 +50,14 @@ pub fn scan_test_tampering(
     let masked_before = mask_literals_and_comments(before.unwrap_or(""), path, mode);
     let masked_after = mask_literals_and_comments(after, path, mode);
 
+    let is_java = is_java_path(path);
     let mut before_counts: HashMap<String, usize> = HashMap::new();
-    for (_, marker) in collect_tamper_markers(&masked_before, mode, markers) {
+    for (_, marker) in collect_tamper_markers(&masked_before, mode, is_java, markers) {
         *before_counts.entry(marker).or_insert(0) += 1;
     }
 
     let mut findings = Vec::new();
-    for (line, marker) in collect_tamper_markers(&masked_after, mode, markers) {
+    for (line, marker) in collect_tamper_markers(&masked_after, mode, is_java, markers) {
         if let Some(count) = before_counts.get_mut(&marker)
             && *count > 0
         {
@@ -87,6 +91,7 @@ pub fn check_test_tampering(
 fn collect_tamper_markers(
     masked: &MaskedSource,
     mode: LexerMode,
+    is_java: bool,
     markers: &[String],
 ) -> Vec<(u32, String)> {
     let mut found = Vec::new();
@@ -101,25 +106,102 @@ fn collect_tamper_markers(
     }
 
     if matches!(mode, LexerMode::Rust | LexerMode::Generic) {
-        for (line_no, attr) in collect_multiline_rust_attrs_with_lines(&masked.text) {
-            let skip_comments_and_literals = masked
-                .unclosed_from_line
-                .is_none_or(|start| line_no < start);
-            let attr_matches =
-                collect_line_tampering_markers(&attr.text, markers, skip_comments_and_literals);
-            if !attr_matches.is_empty() {
-                for matched in attr_matches {
-                    found.push((line_no, matched.to_owned()));
-                }
-            } else if attr.truncated && is_truncated_tamper_attr(&attr.text) {
-                found.push((
-                    line_no,
-                    "truncated multiline Rust test attribute".to_owned(),
-                ));
-            }
-        }
+        collect_multiline_rust_tamper_markers(masked, markers, &mut found);
+    }
+    if mode == LexerMode::CSharp {
+        collect_multiline_csharp_tamper_markers(masked, markers, &mut found);
+    }
+    if mode == LexerMode::Generic && is_java {
+        collect_multiline_java_tamper_markers(masked, markers, &mut found);
     }
     found
+}
+
+fn collect_multiline_rust_tamper_markers(
+    masked: &MaskedSource,
+    markers: &[String],
+    found: &mut Vec<(u32, String)>,
+) {
+    for (line_no, attr) in collect_multiline_rust_attrs_with_lines(&masked.text) {
+        let skip_comments_and_literals = masked
+            .unclosed_from_line
+            .is_none_or(|start| line_no < start);
+        let attr_matches =
+            collect_line_tampering_markers(&attr.text, markers, skip_comments_and_literals);
+        if !attr_matches.is_empty() {
+            for matched in attr_matches {
+                found.push((line_no, matched.to_owned()));
+            }
+        } else if attr.truncated && is_truncated_tamper_attr(&attr.text) {
+            found.push((
+                line_no,
+                "truncated multiline Rust test attribute".to_owned(),
+            ));
+        }
+    }
+}
+
+fn collect_multiline_csharp_tamper_markers(
+    masked: &MaskedSource,
+    markers: &[String],
+    found: &mut Vec<(u32, String)>,
+) {
+    for attr in collect_multiline_csharp_attrs(&masked.text, masked.unclosed_from_line) {
+        let skip_comments_and_literals = masked
+            .unclosed_from_line
+            .is_none_or(|start| attr.end_line < start);
+        let mut matched_any = false;
+        for (marker, name) in [("[Fact(Skip =", "Fact"), ("[Theory(Skip =", "Theory")] {
+            if markers.iter().any(|m| m == marker) {
+                let count = count_csharp_attr_skip(&attr.text, name, skip_comments_and_literals);
+                for _ in 0..count {
+                    found.push((attr.start_line, marker.to_owned()));
+                    matched_any = true;
+                }
+            }
+        }
+        if !matched_any
+            && attr.truncated
+            && (attr.text.contains("Fact") || attr.text.contains("Theory"))
+        {
+            found.push((
+                attr.start_line,
+                "truncated multiline C# test attribute".to_owned(),
+            ));
+        }
+    }
+}
+
+fn collect_multiline_java_tamper_markers(
+    masked: &MaskedSource,
+    markers: &[String],
+    found: &mut Vec<(u32, String)>,
+) {
+    for attr in collect_multiline_java_annotations(&masked.text, masked.unclosed_from_line) {
+        let skip_comments_and_literals = masked
+            .unclosed_from_line
+            .is_none_or(|start| attr.end_line < start);
+        let mut matched_any = false;
+        for marker in ["@Disabled", "@Ignore"] {
+            if attr.text == marker && markers.iter().any(|m| m == marker) {
+                found.push((attr.start_line, marker.to_owned()));
+                matched_any = true;
+            }
+        }
+        if !matched_any && markers.iter().any(|m| m == "@Test(enabled = false)") {
+            let count = count_java_test_disabled(&attr.text, skip_comments_and_literals);
+            for _ in 0..count {
+                found.push((attr.start_line, "@Test(enabled = false)".to_owned()));
+                matched_any = true;
+            }
+        }
+        if !matched_any && attr.truncated {
+            found.push((
+                attr.start_line,
+                "truncated multiline Java @Test annotation".to_owned(),
+            ));
+        }
+    }
 }
 
 fn is_truncated_tamper_attr(attr_text: &str) -> bool {
@@ -148,7 +230,7 @@ fn collect_line_tampering_markers<'a>(
     let views = LineScanViews {
         line,
         rust_compact: line.chars().filter(|ch| !ch.is_whitespace()).collect(),
-        rust_stripped: strip_ws_and_block_comments(line, LexerMode::Rust),
+        rust_stripped: strip_ws_comments_and_raw_idents(line),
         skip_comments_and_literals,
     };
     let mut out = Vec::new();
@@ -261,15 +343,42 @@ fn count_rust_attr_inners(
         if bytes[i] == b'#'
             && let Some((inner, next_pos)) = extract_rust_bracket(line, i)
         {
-            if predicate(inner) {
+            let matched = predicate(inner);
+            if matched {
                 count += 1;
             }
-            i = next_pos;
+            if skip_comments_and_literals
+                || (matched && !inner_has_unmasked_break(inner, LexerMode::Rust, b'['))
+            {
+                i = next_pos;
+            } else {
+                i += 1;
+            }
             continue;
         }
         i += 1;
     }
     count
+}
+
+fn inner_has_unmasked_break(inner: &str, mode: LexerMode, extra_delim: u8) -> bool {
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next) = try_skip_block_comment_for_mode(bytes, i, mode) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = try_skip_literal(bytes, i, mode) {
+            i = next;
+            continue;
+        }
+        if (bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) || bytes[i] == extra_delim {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn cfg_attr_args_tamper(args: &str, depth: usize) -> bool {
@@ -280,7 +389,7 @@ fn cfg_attr_args_tamper(args: &str, depth: usize) -> bool {
         .into_iter()
         .skip(1)
     {
-        let normalized = strip_ws_and_block_comments(raw_arg, LexerMode::Rust);
+        let normalized = strip_ws_comments_and_raw_idents(raw_arg);
         if normalized == "ignore" || normalized.starts_with("ignore=") {
             return true;
         }
@@ -314,6 +423,12 @@ fn cfg_expr_disables_tests(expr: &str, depth: usize) -> bool {
     if depth >= MAX_CFG_ATTR_DEPTH {
         return true;
     }
+    // `r#true` and `r#false` are ordinary unset cfg identifiers (not boolean literals), so both
+    // evaluate to `false` in `rustc` and disable tests.
+    let raw_norm = strip_ws_and_block_comments(expr, LexerMode::Rust);
+    if matches!(raw_norm.as_str(), "false" | "r#false" | "r#true") {
+        return true;
+    }
     if let Some(inner) = extract_named_call_args(expr, "not", LexerMode::Rust) {
         let non_empty: Vec<&str> = split_top_level_args(inner, LexerMode::Rust)
             .into_iter()
@@ -340,7 +455,8 @@ fn cfg_expr_true_in_test(expr: &str, depth: usize) -> bool {
     if depth >= MAX_CFG_ATTR_DEPTH {
         return true;
     }
-    if strip_ws_and_block_comments(expr, LexerMode::Rust) == "test" {
+    let raw_norm = strip_ws_and_block_comments(expr, LexerMode::Rust);
+    if raw_norm == "true" || strip_rust_raw_idents(&raw_norm) == "test" {
         return true;
     }
     if let Some(inner) = extract_named_call_args(expr, "all", LexerMode::Rust) {
@@ -420,17 +536,25 @@ fn count_java_test_disabled(line: &str, skip_comments_and_literals: bool) -> usi
         {
             let after_name = skip_ws_and_block_comments(bytes, end_name, LexerMode::Generic);
             if bytes.get(after_name) == Some(&b'(') {
-                let (args, consumed, _) =
+                let (args, consumed, closed) =
                     extract_paren_body(&line[after_name + 1..], LexerMode::Generic);
-                if split_top_level_args(args, LexerMode::Generic)
+                let matched = split_top_level_args(args, LexerMode::Generic)
                     .into_iter()
                     .any(|arg| {
                         strip_ws_and_block_comments(arg, LexerMode::Generic) == "enabled=false"
-                    })
-                {
+                    });
+                if matched {
                     count += 1;
                 }
-                i = after_name + 1 + consumed;
+                if skip_comments_and_literals
+                    || (matched
+                        && closed
+                        && !inner_has_unmasked_break(args, LexerMode::Generic, b'@'))
+                {
+                    i = after_name + 1 + consumed;
+                } else {
+                    i = end_name;
+                }
                 continue;
             }
         }
@@ -478,6 +602,9 @@ fn scan_java_ident_end(line: &str, start: usize) -> usize {
 }
 
 fn count_csharp_attr_skip(line: &str, attr_name: &str, skip_comments_and_literals: bool) -> usize {
+    if !line.contains(attr_name) && !line.contains("/*") {
+        return 0;
+    }
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut count = 0;
@@ -498,8 +625,15 @@ fn count_csharp_attr_skip(line: &str, attr_name: &str, skip_comments_and_literal
         }
         if bytes[i] == b'[' {
             let (inner, next_pos) = extract_bracket_body(line, i, LexerMode::CSharp);
-            count += count_csharp_attr_list_skip(inner, attr_name);
-            i = next_pos;
+            let added = count_csharp_attr_list_skip(inner, attr_name);
+            count += added;
+            if skip_comments_and_literals
+                || (added > 0 && !inner_has_unmasked_break(inner, LexerMode::CSharp, b'['))
+            {
+                i = next_pos;
+            } else {
+                i += 1;
+            }
             continue;
         }
         i += 1;
@@ -578,7 +712,13 @@ fn strip_csharp_target_prefix(text: &str) -> &str {
 
 fn extract_named_call_args<'a>(text: &'a str, name: &str, mode: LexerMode) -> Option<&'a str> {
     let bytes = text.as_bytes();
-    let start = skip_ws_and_block_comments(bytes, 0, mode);
+    let mut start = skip_ws_and_block_comments(bytes, 0, mode);
+    if mode == LexerMode::Rust
+        && bytes.get(start) == Some(&b'r')
+        && bytes.get(start + 1) == Some(&b'#')
+    {
+        start += 2;
+    }
     if !bytes[start..].starts_with(name.as_bytes()) {
         return None;
     }
@@ -636,7 +776,10 @@ fn count_call_marker(line: &str, stem: &str, forbid_dot_colon: bool) -> usize {
             has_ident_leading_boundary(line, start)
         };
         if leading_ok && let Some(end) = find_dotted_match_end(line, start, &segments) {
-            let paren_idx = skip_ws_and_block_comments(bytes, end, LexerMode::Generic);
+            let mut paren_idx = skip_ws_and_block_comments(bytes, end, LexerMode::Generic);
+            if bytes.get(paren_idx) == Some(&b'?') && bytes.get(paren_idx + 1) == Some(&b'.') {
+                paren_idx = skip_ws_and_block_comments(bytes, paren_idx + 2, LexerMode::Generic);
+            }
             if bytes.get(paren_idx) == Some(&b'(') {
                 count += 1;
             }
@@ -675,6 +818,9 @@ fn find_dotted_match_end(line: &str, start: usize, segments: &[&str]) -> Option<
     let mut pos = start + first.len();
     for seg in &segments[1..] {
         pos = skip_ws_and_block_comments(bytes, pos, LexerMode::Generic);
+        if bytes.get(pos) == Some(&b'?') {
+            pos = skip_ws_and_block_comments(bytes, pos + 1, LexerMode::Generic);
+        }
         if bytes.get(pos) != Some(&b'.') {
             return None;
         }

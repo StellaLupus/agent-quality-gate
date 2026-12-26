@@ -510,7 +510,7 @@ fn python_fstring_prefix(bytes: &[u8], quote_idx: usize) -> Option<bool> {
     let mut has_r = false;
     while start > min_start {
         let ch = bytes[start - 1];
-        if matches!(ch, b'f' | b'F') {
+        if matches!(ch, b'f' | b'F' | b't' | b'T') {
             has_f = true;
             start -= 1;
         } else if matches!(ch, b'r' | b'R') {
@@ -1392,7 +1392,11 @@ pub(crate) fn rust_raw_string_open(bytes: &[u8], idx: usize) -> Option<(usize, u
     (bytes.get(i) == Some(&b'"')).then_some((i + 1, hashes))
 }
 
-fn skip_rust_raw_string_body(bytes: &[u8], content_start: usize, hashes: usize) -> Option<usize> {
+pub(crate) fn skip_rust_raw_string_body(
+    bytes: &[u8],
+    content_start: usize,
+    hashes: usize,
+) -> Option<usize> {
     let mut i = content_start;
     while i < bytes.len() {
         if bytes[i] == b'"' {
@@ -1403,10 +1407,57 @@ fn skip_rust_raw_string_body(bytes: &[u8], content_start: usize, hashes: usize) 
             if matched == hashes {
                 return Some(i + 1 + hashes);
             }
+            i += 1 + matched;
+            continue;
         }
         i += 1;
     }
     None
+}
+
+/// Strips Rust `r#` raw-identifier prefixes outside literals while preserving raw string
+/// openers (`r#"..."#`) and non-boundary occurrences (`ar#foo`).
+pub(crate) fn strip_rust_raw_idents(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next) = try_skip_literal(bytes, i, LexerMode::Rust) {
+            if let Some(slice) = text.get(i..next) {
+                out.push_str(slice);
+            }
+            i = next;
+            continue;
+        }
+        let prev_is_ident =
+            prev_utf8_char(bytes, i).is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let next_is_ident_start = text
+            .get(i + 2..)
+            .and_then(|s| s.chars().next())
+            .is_some_and(|c| c.is_alphabetic() || c == '_');
+        if bytes[i] == b'r'
+            && bytes.get(i + 1) == Some(&b'#')
+            && !prev_is_ident
+            && next_is_ident_start
+        {
+            i += 2;
+            continue;
+        }
+        let width = utf8_char_width(bytes[i]);
+        let end = (i + width).min(bytes.len());
+        if let Some(slice) = text.get(i..end) {
+            out.push_str(slice);
+        }
+        i = end;
+    }
+    out
+}
+
+/// Removes ASCII whitespace, nested Rust block comments, and `r#` raw-identifier prefixes
+/// outside literals. Callers inspecting `cfg` boolean literals (`true`/`false`) MUST use
+/// [`strip_ws_and_block_comments`] directly so `r#true` is not collapsed to `true`.
+pub(crate) fn strip_ws_comments_and_raw_idents(text: &str) -> String {
+    strip_rust_raw_idents(&strip_ws_and_block_comments(text, LexerMode::Rust))
 }
 
 const fn utf8_char_width(first_byte: u8) -> usize {
