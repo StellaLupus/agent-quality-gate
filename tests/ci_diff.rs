@@ -127,6 +127,9 @@ fn git_cmd_sets_isolation_flags_and_preserves_git_index_file() -> Result<(), Str
     let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
     assert!(envs.contains(&(OsStr::new("GIT_NO_LAZY_FETCH"), Some(OsStr::new("1")))));
     assert!(envs.contains(&(OsStr::new("GIT_LITERAL_PATHSPECS"), Some(OsStr::new("1")))));
+    assert!(envs.contains(&(OsStr::new("GIT_GLOB_PATHSPECS"), None)));
+    assert!(envs.contains(&(OsStr::new("GIT_NOGLOB_PATHSPECS"), None)));
+    assert!(envs.contains(&(OsStr::new("GIT_ICASE_PATHSPECS"), None)));
     assert!(envs.contains(&(OsStr::new("GIT_EXTERNAL_DIFF"), None)));
     assert!(envs.contains(&(OsStr::new("GIT_DIFF_OPTS"), None)));
     assert!(
@@ -2420,6 +2423,424 @@ fn e2e_symlink_dotdot_through_existing_symlink_cannot_bypass_working_tree() -> R
         out2.status.code(),
         Some(2),
         "working-tree link -> d/a/../passwd via d/a -> /etc/ssl must HardFail (exit 2)"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for Final Gate 2 findings (F1, F2/F9, F3, F4, F5, F6, F8, F10)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f1_mixed_manifests_inside_l1_dir_preserve_b1_on_edit_and_delete() -> Result<(), String> {
+    let tmp = TempDir::new("f1-l1-manifest-edit")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    write_repo_file(
+        repo,
+        ".opencode/plugins/p/package.json",
+        br#"{"name":"p","version":"1.0.0","dependencies":{"a":"1.0.0"}}"#,
+    )?;
+    run_git(repo, &["add", ".opencode/plugins/p/package.json"])?;
+    run_git(repo, &["commit", "-m", "add opencode plugin package.json"])?;
+
+    // 1. Editing unprotected field in `.opencode/plugins/p/package.json` (L1) -> B1
+    write_repo_file(
+        repo,
+        ".opencode/plugins/p/package.json",
+        br#"{"name":"p-renamed","version":"1.0.0","dependencies":{"a":"2.0.0"}}"#,
+    )?;
+    run_git(repo, &["add", ".opencode/plugins/p/package.json"])?;
+    let report1 = check_diff(repo, &DiffMode::Staged, &empty_env());
+    assert_eq!(report1.exit_status(), ExitStatus::ReviewRequired);
+    assert!(
+        !report1.self_protection_changes.is_empty(),
+        "expected self_protection_changes (B1) for .opencode/plugins/p/package.json: {report1:?}"
+    );
+
+    // 2. Deleting `.opencode/plugins/p/package.json` (L1) -> B1 only (no duplicate B2)
+    run_git(repo, &["reset", "--hard", "HEAD"])?;
+    run_git(repo, &["rm", ".opencode/plugins/p/package.json"])?;
+    let report2 = check_diff(repo, &DiffMode::Staged, &empty_env());
+    assert_eq!(report2.exit_status(), ExitStatus::ReviewRequired);
+    assert!(
+        !report2.self_protection_changes.is_empty(),
+        "expected self_protection_changes (B1) on deletion: {report2:?}"
+    );
+    assert!(
+        report2.protected_changes.is_empty(),
+        "L1 mixed manifest deletion must not duplicate into B2 protected_changes: {report2:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn f1_mixed_manifests_inside_l2_and_extra_globs_preserve_b2() -> Result<(), String> {
+    // 1. Editing unprotected field in `.github/actions/a/package.json` (L2) -> B2
+    let tmp1 = TempDir::new("f1-l2-manifest-edit")?;
+    let repo1 = tmp1.path();
+    init_repo_with_config(repo1)?;
+    write_repo_file(
+        repo1,
+        ".github/actions/a/package.json",
+        br#"{"name":"act","version":"1.0.0"}"#,
+    )?;
+    run_git(repo1, &["add", ".github/actions/a/package.json"])?;
+    run_git(repo1, &["commit", "-m", "add action package.json"])?;
+    write_repo_file(
+        repo1,
+        ".github/actions/a/package.json",
+        br#"{"name":"act-v2","version":"1.0.0"}"#,
+    )?;
+    run_git(repo1, &["add", ".github/actions/a/package.json"])?;
+    let report1 = check_diff(repo1, &DiffMode::Staged, &empty_env());
+    assert_eq!(report1.exit_status(), ExitStatus::ReviewRequired);
+    assert!(
+        !report1.protected_changes.is_empty(),
+        "expected protected_changes (B2) for .github/actions/a/package.json: {report1:?}"
+    );
+
+    // 2. Editing unprotected field in `Cargo.toml` when `protect.extra_globs` matches `**/Cargo.toml` -> B2
+    let tmp2 = TempDir::new("f1-extra-globs-cargo")?;
+    let repo2 = tmp2.path();
+    init_repo(repo2)?;
+    write_repo_file(
+        repo2,
+        ".quality-gate.json",
+        br#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"strict","protect":{"extra_globs":["**/Cargo.toml"]}}"#,
+    )?;
+    write_repo_file(
+        repo2,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )?;
+    run_git(repo2, &["add", "."])?;
+    run_git(repo2, &["commit", "-m", "init with extra_globs Cargo.toml"])?;
+    write_repo_file(
+        repo2,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+    )?;
+    run_git(repo2, &["add", "Cargo.toml"])?;
+    let report2 = check_diff(repo2, &DiffMode::Staged, &empty_env());
+    assert_eq!(report2.exit_status(), ExitStatus::ReviewRequired);
+    assert!(
+        !report2.protected_changes.is_empty(),
+        "expected protected_changes (B2) for extra_globs Cargo.toml: {report2:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn f2_f9_java_non_java_generic_rename_resets_before_in_both_directions() -> Result<(), String> {
+    // Direction 1: `.java` (masked string literal "@Disabled") -> `.kt` (unmasked real `@Disabled`)
+    let tmp1 = TempDir::new("f2-java-to-kt")?;
+    let repo1 = tmp1.path();
+    init_repo_with_config(repo1)?;
+    let java_src = b"class T {\n    int a = 1;\n    int b = 2;\n    int c = 3;\n    int d = 4;\n    int e = 5;\n    String s = \"@Disabled\";\n}\n";
+    write_repo_file(repo1, "src/Test.java", java_src)?;
+    run_git(repo1, &["add", "src/Test.java"])?;
+    run_git(repo1, &["commit", "-m", "add Test.java"])?;
+
+    run_git(repo1, &["mv", "src/Test.java", "src/Test.kt"])?;
+    let kt_src = b"class T {\n    int a = 1;\n    int b = 2;\n    int c = 3;\n    int d = 4;\n    int e = 5;\n    @Disabled\n    fun test() {}\n}\n";
+    write_repo_file(repo1, "src/Test.kt", kt_src)?;
+    run_git(repo1, &["add", "src/Test.kt"])?;
+    let report1 = check_diff(repo1, &DiffMode::Staged, &empty_env());
+    assert_eq!(
+        report1.exit_status(),
+        ExitStatus::HardFail,
+        "renaming .java -> .kt with real @Disabled must HardFail: {report1:?}"
+    );
+
+    // Direction 2: `.c` (`#define X 1 \\\n// @Disabled\n`) -> `.java` (real `@Disabled`)
+    let tmp2 = TempDir::new("f2-c-to-java")?;
+    let repo2 = tmp2.path();
+    init_repo_with_config(repo2)?;
+    let c_src = b"#define X 1 \\\n// @Disabled\nint a = 1;\nint b = 2;\nint c = 3;\nint d = 4;\nint e = 5;\n";
+    write_repo_file(repo2, "src/old.c", c_src)?;
+    run_git(repo2, &["add", "src/old.c"])?;
+    run_git(repo2, &["commit", "-m", "add old.c"])?;
+
+    run_git(repo2, &["mv", "src/old.c", "src/New.java"])?;
+    let new_java_src = b"class New {\n    int a = 1;\n    int b = 2;\n    int c = 3;\n    int d = 4;\n    int e = 5;\n    @Disabled\n    void t() {}\n}\n";
+    write_repo_file(repo2, "src/New.java", new_java_src)?;
+    run_git(repo2, &["add", "src/New.java"])?;
+    let report2 = check_diff(repo2, &DiffMode::Staged, &empty_env());
+    assert_eq!(
+        report2.exit_status(),
+        ExitStatus::HardFail,
+        "renaming .c -> .java with real @Disabled must HardFail: {report2:?}"
+    );
+    Ok(())
+}
+
+fn run_git_stdin(repo: &Path, args: &[&str], input: &[u8]) -> Result<String, String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("spawn git {args:?} failed: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input)
+            .map_err(|err| format!("write stdin for git {args:?} failed: {err}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|err| format!("wait git {args:?} failed: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    String::from_utf8(out.stdout)
+        .map(|s| s.trim().to_owned())
+        .map_err(|err| err.to_string())
+}
+
+#[test]
+fn f8_nonstandard_git_mode_100664_fails_closed() -> Result<(), String> {
+    let tmp = TempDir::new("f8-mode-100664")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    let base_sha = run_git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+
+    let evil_oid = run_git_stdin(repo, &["hash-object", "-w", "--stdin"], b"x = 1  # noqa\n")?;
+    let oid_bytes: Vec<u8> = (0..evil_oid.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&evil_oid[i..i + 2], 16))
+        .collect::<Result<Vec<u8>, _>>()
+        .map_err(|err| format!("hex decode failed: {err}"))?;
+    let mut raw_tree = Vec::new();
+    raw_tree.extend_from_slice(b"100664 evil.py\0");
+    raw_tree.extend_from_slice(&oid_bytes);
+    let src_tree = run_git_stdin(
+        repo,
+        &["hash-object", "-t", "tree", "-w", "--stdin", "--literally"],
+        &raw_tree,
+    )?;
+
+    let cfg_oid = run_git(repo, &["rev-parse", "HEAD:.quality-gate.json"])?
+        .trim()
+        .to_owned();
+    let root_tree_input =
+        format!("100644 blob {cfg_oid}\t.quality-gate.json\n040000 tree {src_tree}\tsrc\n");
+    let root_tree = run_git_stdin(repo, &["mktree"], root_tree_input.as_bytes())?;
+
+    let commit_sha = run_git(
+        repo,
+        &[
+            "commit-tree",
+            &root_tree,
+            "-p",
+            &base_sha,
+            "-m",
+            "add 100664 evil.py",
+        ],
+    )?
+    .trim()
+    .to_owned();
+    run_git(repo, &["checkout", "-b", "feature", &commit_sha])?;
+
+    let report = check_diff(repo, &DiffMode::Base("main".to_owned()), &empty_env());
+    assert_eq!(
+        report.exit_status(),
+        ExitStatus::HardFail,
+        "100664 tree entry must fail closed (HardFail): {report:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn f3_ignore_submodules_config_cannot_hide_gitlink_change() -> Result<(), String> {
+    let tmp = TempDir::new("f3-ignore-submodules")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    run_git(repo, &["config", "diff.ignoreSubmodules", "all"])?;
+
+    let head_sha = run_git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+    run_git(
+        repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head_sha},libs/sub"),
+        ],
+    )?;
+
+    let report = check_diff(repo, &DiffMode::Staged, &empty_env());
+    assert_eq!(
+        report.exit_status(),
+        ExitStatus::ReviewRequired,
+        "gitlink change must be detected even with diff.ignoreSubmodules=all: {report:?}"
+    );
+    assert!(
+        report
+            .protected_changes
+            .iter()
+            .any(|f| f.rule == "submodule_gitlink"),
+        "expected submodule_gitlink finding: {report:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn f4_rename_config_to_evil_py_reports_both_config_deleted_and_bare_suppression()
+-> Result<(), String> {
+    let tmp = TempDir::new("f4-mv-config-to-py")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    let pretty_config = "{\n  \"schema_version\": 1,\n  \"min_engine_version\": \"0.1.0\",\n  \"mode\": \"strict\",\n  \"protect\": {\n    \"extra_globs\": [],\n    \"test_tamper_guard\": \"strict\",\n    \"max_new_suppressions\": 0\n  }\n}\n";
+    write_repo_file(repo, ".quality-gate.json", pretty_config.as_bytes())?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-m", "init with pretty config"])?;
+
+    // Rename `.quality-gate.json` to `src/evil.py` while preserving >90% identical lines so `-M` emits `R`
+    fs::create_dir_all(repo.join("src")).map_err(|err| err.to_string())?;
+    run_git(repo, &["mv", ".quality-gate.json", "src/evil.py"])?;
+    let content = format!("CFG = '''\n{pretty_config}'''\nx = 1  # noqa\n");
+    write_repo_file(repo, "src/evil.py", content.as_bytes())?;
+    run_git(repo, &["add", "src/evil.py"])?;
+
+    let report = check_diff(repo, &DiffMode::Staged, &empty_env());
+    assert_eq!(report.exit_status(), ExitStatus::HardFail);
+    assert!(
+        report
+            .hard_violations
+            .iter()
+            .any(|f| f.rule == "config_deleted"),
+        "expected config_deleted in hard_violations: {report:?}"
+    );
+    assert!(
+        report
+            .hard_violations
+            .iter()
+            .any(|f| f.rule == "bare_suppression" && f.path.as_deref() == Some("src/evil.py")),
+        "expected bare_suppression on src/evil.py in hard_violations: {report:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn f5_symlink_reentering_finished_noncyclic_dir_is_clean_while_cycle_fails() -> Result<(), String> {
+    // Non-cyclic: `d -> real`, `real/x -> ../d/y`, `link -> d/x` -> Clean (exit 0)
+    let tmp1 = TempDir::new("f5-sym-noncyclic")?;
+    let repo1 = tmp1.path();
+    init_repo_with_config(repo1)?;
+    write_repo_file(repo1, "real/y", b"ok\n")?;
+    run_git(repo1, &["add", "real/y"])?;
+    stage_git_symlink(repo1, "d", b"real")?;
+    stage_git_symlink(repo1, "real/x", b"../d/y")?;
+    run_git(repo1, &["commit", "-m", "setup non-cyclic dir symlink"])?;
+
+    stage_git_symlink(repo1, "link", b"d/x")?;
+    let report1 = check_diff(repo1, &DiffMode::Staged, &empty_env());
+    assert_eq!(
+        report1.exit_status(),
+        ExitStatus::Clean,
+        "non-cyclic re-entry of finished dir symlink must be Clean: {report1:?}"
+    );
+
+    // True cycle: `a -> b`, `b -> a` -> HardFail (`symlink_cycle`)
+    let tmp2 = TempDir::new("f5-sym-cycle")?;
+    let repo2 = tmp2.path();
+    init_repo_with_config(repo2)?;
+    stage_git_symlink(repo2, "a", b"b")?;
+    stage_git_symlink(repo2, "b", b"a")?;
+    let report2 = check_diff(repo2, &DiffMode::Staged, &empty_env());
+    assert_eq!(
+        report2.exit_status(),
+        ExitStatus::HardFail,
+        "true symlink cycle must HardFail: {report2:?}"
+    );
+    assert!(
+        report2
+            .hard_violations
+            .iter()
+            .any(|f| f.rule == "symlink_cycle"),
+        "expected symlink_cycle rule: {report2:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn f6_commit_msg_reads_comment_char_from_target_repo_when_called_from_other_cwd()
+-> Result<(), String> {
+    let target_tmp = TempDir::new("f6-target-repo")?;
+    let other_tmp = TempDir::new("f6-other-cwd")?;
+    let target_repo = target_tmp.path();
+    init_repo(target_repo)?;
+    run_git(target_repo, &["config", "core.commentChar", ";"])?;
+
+    let msg_path = target_repo.join(".git/COMMIT_EDITMSG");
+    let msg = "normal commit\n; ------------------------ >8 ------------------------\n; diff below\ndiff --git a/a.py b/a.py\n+[ci skip]\n";
+    fs::write(&msg_path, msg).map_err(|err| err.to_string())?;
+
+    let res = check_commit_msg_file(&msg_path, Some(other_tmp.path()));
+    assert!(
+        res.is_ok(),
+        "commit_msg must read core.commentChar=';' from target repo even when cwd is elsewhere: {res:?}"
+    );
+
+    // Non-regular file (directory) must fail closed without attempting to open/hang.
+    let dir_err = check_commit_msg_file(other_tmp.path(), None);
+    assert!(
+        dir_err.is_err(),
+        "directory passed to check_commit_msg_file must fail closed"
+    );
+
+    #[cfg(unix)]
+    {
+        let fifo_path = other_tmp.path().join("msg.fifo");
+        let status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .map_err(|err| format!("mkfifo failed: {err}"))?;
+        if status.success() {
+            let fifo_err = check_commit_msg_file(&fifo_path, None);
+            assert!(
+                fifo_err.is_err(),
+                "FIFO passed to check_commit_msg_file must fail closed without hanging"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn f10_corrupt_non_utf8_base_manifest_fails_closed() -> Result<(), String> {
+    let tmp = TempDir::new("f10-non-utf8-base-manifest")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    write_repo_file(repo, "Cargo.toml", b"[package]\nname = \"\xff\xfe\"\n")?;
+    run_git(repo, &["add", "Cargo.toml"])?;
+    run_git(repo, &["commit", "-m", "corrupt Cargo.toml in base"])?;
+
+    write_repo_file(
+        repo,
+        "Cargo.toml",
+        b"[package]\nname = \"clean\"\nversion = \"0.1.0\"\n",
+    )?;
+    run_git(repo, &["add", "Cargo.toml"])?;
+    let report = check_diff(repo, &DiffMode::Staged, &empty_env());
+    assert_eq!(
+        report.exit_status(),
+        ExitStatus::HardFail,
+        "corrupt non-UTF-8 base manifest must fail closed (HardFail): {report:?}"
+    );
+    assert!(
+        report
+            .hard_violations
+            .iter()
+            .any(|f| f.rule == "invalid_encoding"),
+        "expected invalid_encoding for corrupt base manifest: {report:?}"
     );
     Ok(())
 }

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -96,6 +96,9 @@ pub fn git_cmd(repo_root: &Path) -> Command {
         .args(["-c", "log.showSignature=false"])
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_LITERAL_PATHSPECS", "1")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
         .env_remove("GIT_EXTERNAL_DIFF")
         .env_remove("GIT_DIFF_OPTS");
     cmd
@@ -259,9 +262,12 @@ fn check_packed_refs_absent(repo_root: &Path, symref: &str) -> Result<(), String
                 .to_owned(),
         );
     }
-    let content = fs::read_to_string(&packed_path)
-        .map_err(|err| format!("failed to read packed-refs as UTF-8 (fail-closed): {err}"))?;
-    for line in content.lines() {
+    let file = File::open(&packed_path)
+        .map_err(|err| format!("failed to open packed-refs (fail-closed): {err}"))?;
+    let reader = BufReader::new(file);
+    for line_res in reader.lines() {
+        let line = line_res
+            .map_err(|err| format!("failed to read packed-refs as UTF-8 (fail-closed): {err}"))?;
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
             continue;
@@ -327,6 +333,7 @@ pub fn diff_raw_entries(
         "--no-ext-diff",
         "--no-textconv",
         "--no-relative",
+        "--ignore-submodules=none",
         "-M",
     ];
     args.extend_from_slice(extra_args);

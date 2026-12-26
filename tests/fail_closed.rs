@@ -466,10 +466,11 @@ fn check_diff_and_check_commit_msg_suppress_client_hint_and_enforce_strict_cli()
     }
 
     // Conflicting flags, invalid format, and `--` separator must exit 2 with stderr.
-    let invalid_diff_cases: [&[&str]; 5] = [
+    let invalid_diff_cases: [&[&str]; 6] = [
         &["check-diff", "--staged", "--base", "main"],
         &["check-diff", "--format", "xml"],
         &["check-diff", "--"],
+        &["check-diff", "--base", "--format=json", "--unknown"],
         &["check-commit-msg"],
         &["check-commit-msg", "--", "msg.txt"],
     ];

@@ -83,6 +83,11 @@ pub(super) fn evaluate_symlink(
     }
 }
 
+enum PendingItem {
+    Segment(String),
+    ExitLink(String),
+}
+
 fn walk_symlink_chain(
     repo_root: &Path,
     link_path: &str,
@@ -96,15 +101,23 @@ fn walk_symlink_chain(
 
     let mut resolved = parent_segments(link_path);
     let mut pending = VecDeque::new();
+    pending.push_front(PendingItem::ExitLink(link_path.to_owned()));
     prepend_target_segments(&mut pending, initial_target);
 
-    let mut visited_links = HashSet::new();
-    visited_links.insert(link_path.to_owned());
+    let mut active_links = HashSet::new();
+    active_links.insert(link_path.to_owned());
     let mut depth: usize = 1;
     let mut hit_l1 = false;
     let mut hit_l2 = false;
 
-    while let Some(seg) = pending.pop_front() {
+    while let Some(item) = pending.pop_front() {
+        let seg = match item {
+            PendingItem::ExitLink(done) => {
+                active_links.remove(&done);
+                continue;
+            }
+            PendingItem::Segment(seg) => seg,
+        };
         if seg == ".." {
             if resolved.pop().is_none() {
                 return Err((
@@ -122,7 +135,7 @@ fn walk_symlink_chain(
             .map_err(|err| ("symlink_error", err))?
         {
             record_tier(&cur_path, engine, &mut hit_l1, &mut hit_l2)?;
-            if !visited_links.insert(cur_path.clone()) {
+            if !active_links.insert(cur_path.clone()) {
                 return Err((
                     "symlink_cycle",
                     format!("symlink '{link_path}' forms a cycle via '{cur_path}' (fail-closed)"),
@@ -140,6 +153,7 @@ fn walk_symlink_chain(
             let next_target = validate_raw_symlink_target(&cur_path, &next_bytes)
                 .map_err(|msg| ("invalid_symlink", msg))?;
             resolved.pop();
+            pending.push_front(PendingItem::ExitLink(cur_path));
             prepend_target_segments(&mut pending, next_target);
         }
     }
@@ -182,12 +196,12 @@ fn parent_segments(rel_path: &str) -> Vec<String> {
         .collect()
 }
 
-fn prepend_target_segments(pending: &mut VecDeque<String>, target: &str) {
+fn prepend_target_segments(pending: &mut VecDeque<PendingItem>, target: &str) {
     for seg in target.split('/').rev() {
         if seg.is_empty() || seg == "." {
             continue;
         }
-        pending.push_front(seg.to_owned());
+        pending.push_front(PendingItem::Segment(seg.to_owned()));
     }
 }
 

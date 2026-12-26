@@ -1,8 +1,8 @@
 //! Offline commit-message guard (`check-commit-msg <file>`, design §7 / `7A`).
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::policy::EmbeddedPolicies;
 
@@ -43,6 +43,32 @@ pub fn check_commit_msg_file(path: &Path, cwd: Option<&Path>) -> Result<(), Stri
 }
 
 fn read_commit_msg_bounded(path: &Path) -> Result<String, String> {
+    let link_meta = fs::symlink_metadata(path).map_err(|err| {
+        format!(
+            "failed to stat commit message '{}' (fail-closed): {err}",
+            path.display()
+        )
+    })?;
+    let is_regular = if link_meta.file_type().is_symlink() {
+        fs::metadata(path)
+            .map_err(|err| {
+                format!(
+                    "failed to stat commit message target '{}' (fail-closed): {err}",
+                    path.display()
+                )
+            })?
+            .file_type()
+            .is_file()
+    } else {
+        link_meta.file_type().is_file()
+    };
+    if !is_regular {
+        return Err(format!(
+            "commit message '{}' must be a regular file (fail-closed)",
+            path.display()
+        ));
+    }
+
     let file = File::open(path).map_err(|err| {
         format!(
             "failed to open commit message '{}' (fail-closed): {err}",
@@ -73,20 +99,40 @@ fn read_commit_msg_bounded(path: &Path) -> Result<String, String> {
 }
 
 fn resolve_comment_prefix(path: &Path, cwd: Option<&Path>) -> String {
-    let dir = cwd.or_else(|| {
-        path.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-    });
-    let Some(git_dir) = dir else {
-        return "#".to_owned();
-    };
-    if let Some(prefix) = read_git_config_prefix(git_dir, "core.commentString") {
-        return prefix;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if parent.is_absolute() {
+            candidates.push(parent.to_path_buf());
+        } else if let Some(c) = cwd {
+            candidates.push(c.join(parent));
+        } else {
+            candidates.push(parent.to_path_buf());
+        }
     }
-    if let Some(prefix) = read_git_config_prefix(git_dir, "core.commentChar") {
-        return prefix;
+    if let Some(c) = cwd {
+        candidates.push(c.to_path_buf());
+    }
+
+    for dir in candidates {
+        if !is_git_context_dir(&dir) {
+            continue;
+        }
+        if let Some(prefix) = read_git_config_prefix(&dir, "core.commentString") {
+            return prefix;
+        }
+        if let Some(prefix) = read_git_config_prefix(&dir, "core.commentChar") {
+            return prefix;
+        }
+        return "#".to_owned();
     }
     "#".to_owned()
+}
+
+fn is_git_context_dir(dir: &Path) -> bool {
+    git_cmd(dir)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 fn read_git_config_prefix(dir: &Path, key: &str) -> Option<String> {

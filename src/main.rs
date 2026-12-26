@@ -345,6 +345,10 @@ fn detect_json_format_hint(args: &[OsString]) -> bool {
             idx += 1;
             continue;
         };
+        if arg == "--base" {
+            idx += 2;
+            continue;
+        }
         if arg == "--format" {
             if let Some(val) = args.get(idx + 1).and_then(|v| v.to_str()) {
                 found_json = val == "json";

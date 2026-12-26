@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use crate::guards::paths::{RepoPathTier, classify_mixed_manifest, classify_repo_rel_path};
+use crate::guards::paths::{
+    RepoPathTier, classify_mixed_manifest, classify_repo_rel_path_with_manifests,
+};
 use crate::guards::suppressions::is_prose_data_or_lock_path;
 use crate::policy::{PolicyEngine, build_glob_set};
 
@@ -161,13 +163,10 @@ pub(super) fn is_ignored_suppression_path(rel_path: &str, patterns: &[String]) -
     build_glob_set(patterns).is_ok_and(|set| set.is_match(rel_path))
 }
 
-/// Classifies a non-manifest repo-relative path into its protection tier.
+/// Classifies a repo-relative path into its protection tier without the mixed-manifest fallback.
 pub(super) fn classify_non_manifest_path(
     path: &str,
     engine: &PolicyEngine,
 ) -> Result<RepoPathTier, String> {
-    if classify_mixed_manifest(path).is_some() {
-        return Ok(RepoPathTier::Clean);
-    }
-    classify_repo_rel_path(path, false, engine).map_err(|err| err.to_string())
+    classify_repo_rel_path_with_manifests(path, false, false, engine).map_err(|err| err.to_string())
 }

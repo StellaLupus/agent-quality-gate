@@ -16,6 +16,7 @@ use crate::guards::suppressions::{
 };
 use crate::policy::PolicyEngine;
 
+pub(crate) use mask::is_java_path;
 use mask::{MaskedSource, mask_literals_and_comments};
 
 const MAX_CFG_ATTR_DEPTH: usize = 16;

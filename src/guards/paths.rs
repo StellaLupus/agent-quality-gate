@@ -134,6 +134,27 @@ pub fn classify_repo_rel_path(
     check_ancestors: bool,
     engine: &PolicyEngine,
 ) -> Result<RepoPathTier, PolicyError> {
+    classify_repo_rel_path_with_manifests(rel_path, check_ancestors, true, engine)
+}
+
+/// Classifies a repository-relative path against Level 1 self-protection globs, Level 2
+/// protected globs, `protect.extra_globs`, and optionally mixed-manifest filenames
+/// (`include_mixed_manifests`).
+///
+/// When `include_mixed_manifests` is `false`, Level 1 self-protection, Level 2 protected
+/// globs, and `protect.extra_globs` are still enforced (so mixed manifests located inside
+/// L1/L2 directories or explicitly matched by `protect.extra_globs` keep their path tier),
+/// and only the final `classify_mixed_manifest` fallback is omitted.
+///
+/// # Errors
+///
+/// Returns [`PolicyError`] if `protect.extra_globs` fails to compile.
+pub fn classify_repo_rel_path_with_manifests(
+    rel_path: &str,
+    check_ancestors: bool,
+    include_mixed_manifests: bool,
+    engine: &PolicyEngine,
+) -> Result<RepoPathTier, PolicyError> {
     let normalized = normalize_separators(rel_path);
     let mut trimmed = normalized.as_str();
     while let Some(rest) = trimmed.strip_prefix("./") {
@@ -164,7 +185,7 @@ pub fn classify_repo_rel_path(
             || extra_globs
                 .as_ref()
                 .is_some_and(|set| set.is_match(trimmed))
-            || classify_mixed_manifest(trimmed).is_some())
+            || (include_mixed_manifests && classify_mixed_manifest(trimmed).is_some()))
     {
         return Ok(RepoPathTier::Protected);
     }

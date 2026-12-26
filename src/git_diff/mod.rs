@@ -3,6 +3,9 @@
 pub mod batch;
 mod classify;
 pub mod commit_msg;
+mod config_eval;
+mod content;
+mod entry;
 mod eval;
 pub mod plumbing;
 pub mod policy_load;

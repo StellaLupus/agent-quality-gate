@@ -15,6 +15,8 @@ use std::path::Path;
 
 use crate::guards::suppressions::lexer::{LexerMode, is_js_line_term_at};
 
+pub(crate) use generic::is_java_path;
+
 /// Result of masking closed literals and comments in a source file.
 pub(super) struct MaskedSource {
     pub(super) text: String,
