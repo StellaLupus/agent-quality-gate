@@ -5091,27 +5091,40 @@ fn gate1c_f1_f12_jsx_grammar_intersection_and_csharp_global_regressions() -> Res
         }
     }
 
-    // F3.2: expression operators inside speculative < ... > must abort TSX type-arg parsing
-    // so the outer JS lexer still masks string literals (regression against unmasked skips)
+    // Single-line binary `<` is unambiguously `No`, so outer JS lexer still masks string literals.
     let tsx_op_abort_allow_cases = [
-        "const a = x\n< b < (c && \"test.skip('x', () => {})\") > a > 0;\n",
-        "const a = x\n< b < (c || \"test.skip('x', () => {})\") > a > 0;\n",
-        "const a = x\n< b < (c; \"test.skip('x', () => {})\") > a > 0;\n",
-        "const a = x\n< b < (c = \"test.skip('x', () => {})\") > a > 0;\n",
-        "const a = x\n< b < (!\"test.skip('x', () => {})\") > a > 0;\n",
-        "const a = x\n< b < (c + \"test.skip('x', () => {})\") > a > 0;\n",
-        "const a = x\n< b < (c - \"test.skip('x', () => {})\") > a > 0;\n",
-        "const a = x\n< b < (c * \"test.skip('x', () => {})\") > a > 0;\n",
-        "const a = x\n< b < (c % \"test.skip('x', () => {})\") > a > 0;\n",
-        "const a = x\n< b < (c ^ \"test.skip('x', () => {})\") > a > 0;\n",
-        "const a = x\n< b < (~\"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c && \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c || \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c; \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c = \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (!\"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c + \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c - \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c * \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c % \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (c ^ \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x < b < (~\"test.skip('x', () => {})\") > a > 0;\n",
     ];
     for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
         for snippet in tsx_op_abort_allow_cases {
             assert_decision(
                 &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
                 DecisionKind::Allow,
-                &format!("Gate1c F3.2 TSX op abort allow ({path}): {snippet}"),
+                &format!("Gate1c F3.2 single-line binary `<` allow ({path}): {snippet}"),
+            );
+        }
+    }
+    // Multiline `x\n< b ...` is ASI-ambiguous and must fail closed (`Deny`).
+    let multiline_ambiguous_deny_cases = [
+        "const a = x\n< b < (c && \"test.skip('x', () => {})\") > a > 0;\n",
+        "const a = x\n< b < (c || \"test.skip('x', () => {})\") > a > 0;\n",
+    ];
+    for path in ["tests/app.test.tsx", "tests/app.test.jsx"] {
+        for snippet in multiline_ambiguous_deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1e multiline ambiguous `<` deny ({path}): {snippet}"),
             );
         }
     }
@@ -5192,6 +5205,61 @@ fn gate1d_f1_f16_jsx_tsx_fail_closed_regressions() -> Result<(), String> {
             ),
             DecisionKind::Allow,
             &format!("Gate1d valid multiline JSX allow ({path})"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate1e_f1_f19_jsx_asi_and_not_tag_rollback_regressions() -> Result<(), String> {
+    let engine = interactive_engine()?;
+
+    let jsx_tsx_deny_cases = [
+        "import React from \"react\"\n<div>https://example.com</div>; test.skip(\"x\", () => {});\n",
+        "import React from \"react\"\n<div>https://example.com {test.skip(\"x\", () => {})}</div>\n",
+        "import React from \"react\"\n<div>/*\n{test.skip(\"x\", () => {})}\n*/</div>\n",
+        "let x\n<div>https://example.com {test.skip(\"x\", () => {})}</div>\n",
+        "function f() {\n  debugger\n  <div>https://example.com</div>; test.skip(\"x\", () => {});\n}\n",
+        "const el = <MyComp extends>https://example.com</MyComp>; test.skip(\"x\", () => {});\n",
+        "const el = <MyComp extends>/*</MyComp>; test.skip(\"x\", () => {}); const s = \"*/\";\n",
+        "const el = <div><div extends>hi</div>https://example.com {test.skip(\"x\", () => {})}</div>;\n",
+        "const el = <div title=\"a\\\">test.skip(\"x\", () => {})</div>;\n",
+        "const el = <div title=\"line1\nline2\">https://example.com {test.skip('x', () => {})}</div>;\n",
+        "const el = <div><div title=\"a\\\"></div>https://example.com</div>; test.skip(\"x\", () => {});\n",
+        "const el = <Outer inner=<Inner />>https://example.com</Outer>; test.skip(\"x\", () => {});\n",
+    ];
+    for path in ["tests/app.test.jsx", "tests/app.test.tsx"] {
+        for snippet in jsx_tsx_deny_cases {
+            assert_decision(
+                &check_test_tampering(Path::new(path), Some(""), snippet, &engine),
+                DecisionKind::Deny,
+                &format!("Gate1e JSX/TSX deny ({path}): {snippet}"),
+            );
+        }
+        assert_decision(
+            &check_test_tampering(
+                Path::new(path),
+                Some(""),
+                "const ok = x\n  < 0; // test.skip(\"x\", () => {})\n",
+                &engine,
+            ),
+            DecisionKind::Allow,
+            &format!("Gate1e multiline `< 0` non-tag allow ({path})"),
+        );
+    }
+
+    let tsx_deny_cases = [
+        "export type Foo = string\n<div>https://example.com</div>; test.skip(\"x\", () => {});\n",
+        "type O = { a: number }\n<div>https://example.com {test.skip(\"x\", () => {})}</div>\n",
+        "const el = <Foo<-1>>https://example.com</Foo>; test.skip(\"x\", () => {});\n",
+        "const el = <Foo<{ a: string; b: number }>>https://example.com {test.skip(\"x\", () => {})}</Foo>;\n",
+        "const el = <Foo><Foo<-1>></Foo>https://example.com</Foo>; test.skip(\"x\", () => {});\n",
+    ];
+    for snippet in tsx_deny_cases {
+        assert_decision(
+            &check_test_tampering(Path::new("tests/app.test.tsx"), Some(""), snippet, &engine),
+            DecisionKind::Deny,
+            &format!("Gate1e TSX deny: {snippet}"),
         );
     }
     Ok(())

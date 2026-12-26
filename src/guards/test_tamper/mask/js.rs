@@ -33,14 +33,12 @@ enum JsxTagScan<'a> {
 }
 
 enum JsxBodyScan {
-    NotTag,
-    DepthExceeded,
+    FailClosed,
     Matched(usize, bool),
 }
 
 enum TsxTypeArgsScan {
-    NotArgs,
-    DepthExceeded,
+    FailClosed,
     Matched(usize),
 }
 
@@ -200,6 +198,13 @@ enum TopJsxOpen {
     Entered(usize),
 }
 
+fn can_start_jsx_tag_or_fail_closed(text: &str, idx: usize) -> bool {
+    let Some(next) = skip_jsx_trivia_multiline(text, idx + 1, None) else {
+        return true;
+    };
+    text.as_bytes().get(next) == Some(&b'>') || is_jsx_open_ident_start(text, next)
+}
+
 fn try_enter_jsx_open_top<'a>(
     text: &'a str,
     idx: usize,
@@ -210,7 +215,13 @@ fn try_enter_jsx_open_top<'a>(
 ) -> TopJsxOpen {
     match is_jsx_open_context_multiline(text.as_bytes(), idx, tracker) {
         JsxOpenCtx::No => return TopJsxOpen::NotTag,
-        JsxOpenCtx::Ambiguous => return TopJsxOpen::FailClosed,
+        JsxOpenCtx::Ambiguous => {
+            return if can_start_jsx_tag_or_fail_closed(text, idx) {
+                TopJsxOpen::FailClosed
+            } else {
+                TopJsxOpen::NotTag
+            };
+        }
         JsxOpenCtx::Yes => {}
     }
     let mut masks = Vec::new();
@@ -387,7 +398,11 @@ fn step_js_brace_token<'a>(
     if opts.allow_jsx && b == b'<' {
         match is_jsx_open_context_multiline(bytes, i, tracker) {
             JsxOpenCtx::No => {}
-            JsxOpenCtx::Ambiguous => return None,
+            JsxOpenCtx::Ambiguous => {
+                if can_start_jsx_tag_or_fail_closed(text, i) {
+                    return None;
+                }
+            }
             JsxOpenCtx::Yes => match try_scan_jsx_open_tag_mask(text, i, depth + 1, opts, masks) {
                 JsxTagScan::Matched(tag) => {
                     if tag.enters_text {
@@ -459,8 +474,7 @@ fn step_jsx_text_mask<'a>(
             tracker.observe_token_end(tag.next_idx);
             Some(tag.next_idx)
         }
-        JsxTagScan::FailClosed => None,
-        JsxTagScan::NotTag => Some(idx + 1),
+        JsxTagScan::FailClosed | JsxTagScan::NotTag => None,
     }
 }
 
@@ -538,7 +552,7 @@ fn try_scan_jsx_open_tag_mask<'a>(
     }
     let mut local_masks = Vec::new();
     let Some(name_start) = skip_jsx_trivia_multiline(text, idx + 1, Some(&mut local_masks)) else {
-        return JsxTagScan::NotTag;
+        return JsxTagScan::FailClosed;
     };
     if bytes.get(name_start) == Some(&b'>') {
         masks.extend(local_masks);
@@ -553,13 +567,12 @@ fn try_scan_jsx_open_tag_mask<'a>(
     }
     let Some((tag_name, mut i)) = scan_jsx_member_name_mask(text, name_start, &mut local_masks)
     else {
-        return JsxTagScan::NotTag;
+        return JsxTagScan::FailClosed;
     };
     if bytes.get(i) == Some(&b'<') {
         match skip_tsx_type_args_mask(text, i, depth) {
             TsxTypeArgsScan::Matched(next) => i = next,
-            TsxTypeArgsScan::DepthExceeded => return JsxTagScan::FailClosed,
-            TsxTypeArgsScan::NotArgs => return JsxTagScan::NotTag,
+            TsxTypeArgsScan::FailClosed => return JsxTagScan::FailClosed,
         }
     }
     match scan_jsx_open_tag_body_mask(text, i, depth, opts, &mut local_masks) {
@@ -574,8 +587,7 @@ fn try_scan_jsx_open_tag_mask<'a>(
                 tag_name,
             })
         }
-        JsxBodyScan::DepthExceeded => JsxTagScan::FailClosed,
-        JsxBodyScan::NotTag => JsxTagScan::NotTag,
+        JsxBodyScan::FailClosed => JsxTagScan::FailClosed,
     }
 }
 
@@ -594,11 +606,11 @@ fn scan_jsx_open_tag_body_mask(
     let bytes = text.as_bytes();
     loop {
         let Some(next) = skip_jsx_trivia_multiline(text, i, Some(masks)) else {
-            return JsxBodyScan::NotTag;
+            return JsxBodyScan::FailClosed;
         };
         i = next;
         let Some(&b) = bytes.get(i) else {
-            return JsxBodyScan::NotTag;
+            return JsxBodyScan::FailClosed;
         };
         if b == b'>' {
             return JsxBodyScan::Matched(i + 1, true);
@@ -612,29 +624,26 @@ fn scan_jsx_open_tag_body_mask(
                     i = after_brace;
                     continue;
                 }
-                other => return other,
+                JsxBodyScan::FailClosed => return JsxBodyScan::FailClosed,
             }
         }
         if !is_jsx_open_ident_start(text, i) {
-            return JsxBodyScan::NotTag;
+            return JsxBodyScan::FailClosed;
         }
         let attr_end = scan_jsx_close_ident(text, i);
         if attr_end == i {
-            return JsxBodyScan::NotTag;
+            return JsxBodyScan::FailClosed;
         }
         let Some(after_name) = skip_jsx_trivia_multiline(text, attr_end, Some(masks)) else {
-            return JsxBodyScan::NotTag;
+            return JsxBodyScan::FailClosed;
         };
         if bytes.get(after_name) != Some(&b'=') {
-            if &text[i..attr_end] == "extends" {
-                return JsxBodyScan::NotTag;
-            }
             i = after_name;
             continue;
         }
         match scan_jsx_attr_value_mask(text, after_name + 1, depth, opts, masks) {
             JsxBodyScan::Matched(after_val, _) => i = after_val,
-            other => return other,
+            JsxBodyScan::FailClosed => return JsxBodyScan::FailClosed,
         }
     }
 }
@@ -647,10 +656,10 @@ fn scan_jsx_attr_brace_mask(
     masks: &mut Vec<(usize, usize)>,
 ) -> JsxBodyScan {
     if depth >= MAX_TEMPLATE_DEPTH {
-        return JsxBodyScan::DepthExceeded;
+        return JsxBodyScan::FailClosed;
     }
     let Some(close_idx) = scan_js_brace_expr_mask(text, start, opts, depth + 1, masks) else {
-        return JsxBodyScan::DepthExceeded;
+        return JsxBodyScan::FailClosed;
     };
     JsxBodyScan::Matched(close_idx + 1, false)
 }
@@ -664,20 +673,19 @@ fn scan_jsx_attr_value_mask(
 ) -> JsxBodyScan {
     let bytes = text.as_bytes();
     let Some(val_start) = skip_jsx_trivia_multiline(text, start, Some(masks)) else {
-        return JsxBodyScan::NotTag;
+        return JsxBodyScan::FailClosed;
     };
     match bytes.get(val_start) {
         Some(&q @ (b'"' | b'\'')) => {
             let Some(next) = scan_jsx_attr_string_end(bytes, val_start, q) else {
-                return JsxBodyScan::NotTag;
+                return JsxBodyScan::FailClosed;
             };
             masks.push((val_start, next));
             JsxBodyScan::Matched(next, false)
         }
         Some(&b'{') => scan_jsx_attr_brace_mask(text, val_start + 1, depth, opts, masks),
-        // Intentionally fail-closed on unbraced nested JSX elements (`<...>`):
-        // returning `NotTag` avoids committing partial attribute masks without full element matching.
-        _ => JsxBodyScan::NotTag,
+        // Fail closed on unbraced nested JSX elements (`<...>`) or unexpected attribute tokens.
+        _ => JsxBodyScan::FailClosed,
     }
 }
 
@@ -703,7 +711,7 @@ fn scan_jsx_attr_string_end(bytes: &[u8], start: usize, quote: u8) -> Option<usi
 
 fn skip_tsx_type_args_mask(text: &str, open_idx: usize, depth: usize) -> TsxTypeArgsScan {
     if depth > MAX_TEMPLATE_DEPTH {
-        return TsxTypeArgsScan::DepthExceeded;
+        return TsxTypeArgsScan::FailClosed;
     }
     let bytes = text.as_bytes();
     let mut angle_depth: usize = 1;
@@ -721,22 +729,22 @@ fn skip_tsx_type_args_mask(text: &str, open_idx: usize, depth: usize) -> TsxType
             }
             if bytes.get(i + 1) == Some(&b'*') {
                 let Some(end) = try_skip_block_comment_for_mode(bytes, i, LexerMode::JsTs) else {
-                    return TsxTypeArgsScan::NotArgs;
+                    return TsxTypeArgsScan::FailClosed;
                 };
                 i = end;
                 continue;
             }
-            return TsxTypeArgsScan::NotArgs;
+            return TsxTypeArgsScan::FailClosed;
         }
         if b == b'`' {
             if depth >= MAX_TEMPLATE_DEPTH {
-                return TsxTypeArgsScan::DepthExceeded;
+                return TsxTypeArgsScan::FailClosed;
             }
             let mut ignored_masks = Vec::new();
             let Some(next) =
                 scan_js_template_mask(text, i, str_opts, depth + 1, &mut ignored_masks)
             else {
-                return TsxTypeArgsScan::DepthExceeded;
+                return TsxTypeArgsScan::FailClosed;
             };
             i = next;
             continue;
@@ -745,13 +753,13 @@ fn skip_tsx_type_args_mask(text: &str, open_idx: usize, depth: usize) -> TsxType
             let Some(end) =
                 find_single_line_escaped_quote_end(bytes, i, b, SingleLineQuoteMode::Js)
             else {
-                return TsxTypeArgsScan::NotArgs;
+                return TsxTypeArgsScan::FailClosed;
             };
             i = end;
             continue;
         }
         if is_disallowed_tsx_type_arg_op(bytes, i) {
-            return TsxTypeArgsScan::NotArgs;
+            return TsxTypeArgsScan::FailClosed;
         }
         if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
             i += 2;
@@ -767,7 +775,7 @@ fn skip_tsx_type_args_mask(text: &str, open_idx: usize, depth: usize) -> TsxType
         }
         i += 1;
     }
-    TsxTypeArgsScan::NotArgs
+    TsxTypeArgsScan::FailClosed
 }
 
 /// Rejects expression operators inside speculative `<...>` TSX type arguments.

@@ -812,7 +812,16 @@ pub(crate) fn is_jsx_open_context_multiline(
     if j == 0 {
         return JsxOpenCtx::Yes;
     }
-    classify_jsx_open_after_sig(bytes, idx, j, tracker)
+    let ctx = classify_jsx_open_after_sig(bytes, idx, j, tracker);
+    if tracker.saw_line_term() {
+        if ctx == JsxOpenCtx::Yes {
+            JsxOpenCtx::Yes
+        } else {
+            JsxOpenCtx::Ambiguous
+        }
+    } else {
+        ctx
+    }
 }
 
 fn classify_jsx_open_after_sig(
