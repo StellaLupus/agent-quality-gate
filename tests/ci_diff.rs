@@ -2844,3 +2844,420 @@ fn f10_corrupt_non_utf8_base_manifest_fails_closed() -> Result<(), String> {
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Audit Package 1 regressions (MERGE_HEAD config, symlink ancestor/bounds,
+// worktree FIFO & Pass-2 skip, outside-git, SHA-256 repo)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn merge_head_evaluates_valid_config_upgrade_as_review_required() -> Result<(), String> {
+    let tmp = TempDir::new("audit-merge-config-valid")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    run_git(repo, &["checkout", "-b", "incoming"])?;
+    write_repo_file(
+        repo,
+        ".quality-gate.json",
+        br#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"strict","protect":{"max_new_suppressions":1}}"#,
+    )?;
+    run_git(repo, &["add", ".quality-gate.json"])?;
+    run_git(repo, &["commit", "-m", "upgrade config"])?;
+    run_git(repo, &["checkout", "main"])?;
+    write_repo_file(repo, "src/main_only.py", b"x = 1\n")?;
+    run_git(repo, &["add", "src/main_only.py"])?;
+    run_git(repo, &["commit", "-m", "main diverge"])?;
+    run_git(repo, &["merge", "--no-commit", "--no-ff", "incoming"])?;
+
+    for mode in [DiffMode::Staged, DiffMode::WorkingTree] {
+        let rep = check_diff(repo, &mode, &empty_env());
+        assert_eq!(
+            rep.exit_status(),
+            ExitStatus::ReviewRequired,
+            "{mode:?}: {rep:?}"
+        );
+        assert!(
+            rep.self_protection_changes
+                .iter()
+                .any(|f| f.rule == "self_protection_config"),
+            "{mode:?}: {rep:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn merge_head_rejects_downgraded_and_symlinked_config() -> Result<(), String> {
+    let tmp2 = TempDir::new("audit-merge-config-evil")?;
+    let repo2 = tmp2.path();
+    init_repo(repo2)?;
+    write_repo_file(
+        repo2,
+        ".quality-gate.json",
+        br#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"strict"}"#,
+    )?;
+    run_git(repo2, &["add", ".quality-gate.json"])?;
+    run_git(repo2, &["commit", "-m", "base 0.1.0"])?;
+
+    run_git(repo2, &["checkout", "-b", "evil-downgrade"])?;
+    write_repo_file(
+        repo2,
+        ".quality-gate.json",
+        br#"{"schema_version":1,"min_engine_version":"0.0.1","mode":"strict"}"#,
+    )?;
+    run_git(repo2, &["add", ".quality-gate.json"])?;
+    run_git(repo2, &["commit", "-m", "downgrade"])?;
+
+    run_git(repo2, &["checkout", "main"])?;
+    run_git(repo2, &["checkout", "-b", "evil-symlink"])?;
+    run_git(repo2, &["rm", "--cached", ".quality-gate.json"])?;
+    fs::remove_file(repo2.join(".quality-gate.json")).map_err(|e| e.to_string())?;
+    stage_git_symlink(repo2, ".quality-gate.json", b"other.json")?;
+    run_git(repo2, &["commit", "-m", "symlink config"])?;
+
+    run_git(repo2, &["checkout", "-f", "main"])?;
+    write_repo_file(repo2, "src/m.py", b"y = 2\n")?;
+    run_git(repo2, &["add", "src/m.py"])?;
+    run_git(repo2, &["commit", "-m", "main diverge"])?;
+
+    run_git(
+        repo2,
+        &["merge", "--no-commit", "--no-ff", "evil-downgrade"],
+    )?;
+    for mode in [DiffMode::Staged, DiffMode::WorkingTree] {
+        let rep = check_diff(repo2, &mode, &empty_env());
+        assert_eq!(rep.exit_status(), ExitStatus::HardFail, "{mode:?}: {rep:?}");
+        assert!(
+            rep.hard_violations
+                .iter()
+                .any(|f| f.rule == "config_invalid"),
+            "{mode:?}: {rep:?}"
+        );
+    }
+    run_git(repo2, &["merge", "--abort"])?;
+
+    run_git(repo2, &["merge", "--no-commit", "--no-ff", "evil-symlink"])?;
+    for mode in [DiffMode::Staged, DiffMode::WorkingTree] {
+        let rep = check_diff(repo2, &mode, &empty_env());
+        assert_eq!(rep.exit_status(), ExitStatus::HardFail, "{mode:?}: {rep:?}");
+        assert!(
+            rep.hard_violations
+                .iter()
+                .any(|f| f.rule == "config_invalid_mode"),
+            "{mode:?}: {rep:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn base_mode_depth3_ignore_suppression_path_not_poisoned_by_sibling_symlink() -> Result<(), String>
+{
+    let tmp = TempDir::new("audit-depth3-sibling-symlink")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    write_repo_file(
+        repo,
+        ".quality-gate.json",
+        br#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"strict","protect":{"ignore_suppression_paths":["gen/**/*.py"]}}"#,
+    )?;
+    write_repo_file(repo, "gen/sub/ok.py", b"x = 1\n")?;
+    run_git(repo, &["add", "."])?;
+    stage_git_symlink(repo, "gen/a_link", b"../README.md")?;
+    run_git(repo, &["commit", "-m", "base with sibling symlink"])?;
+
+    run_git(repo, &["checkout", "-b", "feat"])?;
+    write_repo_file(repo, "gen/sub/ok.py", b"x = 1  # noqa: F401\n")?;
+    run_git(repo, &["add", "gen/sub/ok.py"])?;
+    run_git(repo, &["commit", "-m", "add ignored scoped suppression"])?;
+
+    let rep = check_diff(repo, &DiffMode::Base("main".to_owned()), &empty_env());
+    assert_eq!(
+        rep.exit_status(),
+        ExitStatus::Clean,
+        "unrelated sibling symlink must not disable ignore_suppression_paths: {rep:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn symlink_target_byte_limit_and_segment_step_limit_fail_closed() -> Result<(), String> {
+    let tmp = TempDir::new("audit-symlink-dos-bounds")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+
+    // 1. Overlength initial target (> 4096 bytes) -> invalid_symlink.
+    let overlong = vec![b'a'; 4097];
+    stage_git_symlink(repo, "big_link", &overlong)?;
+    let overlong_report = check_diff(repo, &DiffMode::Staged, &empty_env());
+    assert_eq!(overlong_report.exit_status(), ExitStatus::HardFail);
+    assert!(
+        overlong_report
+            .hard_violations
+            .iter()
+            .any(|f| f.rule == "invalid_symlink" && f.path.as_deref() == Some("big_link")),
+        "expected invalid_symlink: {overlong_report:?}"
+    );
+    run_git(repo, &["rm", "--cached", "big_link"])?;
+
+    // 2. Intermediate symlink with > 4096 bytes -> invalid_symlink.
+    stage_git_symlink(repo, "mid_link", &overlong)?;
+    run_git(repo, &["commit", "-m", "commit mid_link"])?;
+    stage_git_symlink(repo, "outer_link", b"mid_link")?;
+    let mid_report = check_diff(repo, &DiffMode::Staged, &empty_env());
+    assert_eq!(mid_report.exit_status(), ExitStatus::HardFail);
+    assert!(
+        mid_report
+            .hard_violations
+            .iter()
+            .any(|f| f.rule == "invalid_symlink" && f.path.as_deref() == Some("outer_link")),
+        "expected invalid_symlink for oversized intermediate hop: {mid_report:?}"
+    );
+    run_git(repo, &["rm", "--cached", "outer_link"])?;
+
+    // 3. > 256 path segments within 4096 bytes -> symlink_chain_limit.
+    let mut many_segs = String::new();
+    for _ in 0..300 {
+        many_segs.push_str("a/");
+    }
+    many_segs.push('f');
+    stage_git_symlink(repo, "many_segs_link", many_segs.as_bytes())?;
+    let many_report = check_diff(repo, &DiffMode::Staged, &empty_env());
+    assert_eq!(many_report.exit_status(), ExitStatus::HardFail);
+    assert!(
+        many_report
+            .hard_violations
+            .iter()
+            .any(|f| f.rule == "symlink_chain_limit" && f.path.as_deref() == Some("many_segs_link")),
+        "expected symlink_chain_limit: {many_report:?}"
+    );
+    run_git(repo, &["rm", "--cached", "many_segs_link"])?;
+
+    // 4. > 256 segments using `a/../` oscillation -> symlink_chain_limit.
+    let mut bounce = String::new();
+    for _ in 0..150 {
+        bounce.push_str("a/../");
+    }
+    bounce.push_str("src/app.py");
+    stage_git_symlink(repo, "bounce_link", bounce.as_bytes())?;
+    let bounce_report = check_diff(repo, &DiffMode::Staged, &empty_env());
+    assert_eq!(bounce_report.exit_status(), ExitStatus::HardFail);
+    assert!(
+        bounce_report
+            .hard_violations
+            .iter()
+            .any(|f| f.rule == "symlink_chain_limit" && f.path.as_deref() == Some("bounce_link")),
+        "expected symlink_chain_limit for bounce segments: {bounce_report:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_catches_fifo_replacing_newly_staged_or_staged_deleted_file() -> Result<(), String> {
+    let mkfifo = |path: &Path| -> Result<bool, String> {
+        let status = Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .map_err(|err| format!("mkfifo failed: {err}"))?;
+        Ok(status.success())
+    };
+
+    // 1. Newly staged clean file replaced by FIFO -> HardFail (worktree_error).
+    let tmp = TempDir::new("audit-wt-fifo-staged")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    write_repo_file(repo, "src/new_file.py", b"x = 1\n")?;
+    run_git(repo, &["add", "src/new_file.py"])?;
+    fs::remove_file(repo.join("src/new_file.py")).map_err(|e| e.to_string())?;
+    // Control: plain deletion of newly staged clean file remains Clean.
+    let clean_rm = check_diff(repo, &DiffMode::WorkingTree, &empty_env());
+    assert_eq!(clean_rm.exit_status(), ExitStatus::Clean, "{clean_rm:?}");
+
+    if mkfifo(&repo.join("src/new_file.py"))? {
+        let rep = check_diff(repo, &DiffMode::WorkingTree, &empty_env());
+        assert_eq!(rep.exit_status(), ExitStatus::HardFail, "{rep:?}");
+        assert!(
+            rep.hard_violations
+                .iter()
+                .any(|f| f.rule == "worktree_error" && f.path.as_deref() == Some("src/new_file.py")),
+            "expected worktree_error on FIFO: {rep:?}"
+        );
+    }
+
+    // 2. Staged deletion of tracked file + FIFO created at old path -> HardFail (worktree_error).
+    let tmp2 = TempDir::new("audit-wt-fifo-deleted")?;
+    let repo2 = tmp2.path();
+    init_repo_with_config(repo2)?;
+    run_git(repo2, &["rm", "src/app.py"])?;
+    fs::create_dir_all(repo2.join("src")).map_err(|e| e.to_string())?;
+    assert!(mkfifo(&repo2.join("src/app.py"))?);
+    let rep = check_diff(repo2, &DiffMode::WorkingTree, &empty_env());
+    assert_eq!(rep.exit_status(), ExitStatus::HardFail, "{rep:?}");
+    assert!(
+        rep.hard_violations
+            .iter()
+            .any(|f| f.rule == "worktree_error" && f.path.as_deref() == Some("src/app.py")),
+        "expected worktree_error on FIFO at staged-deleted path: {rep:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_pass2_checks_live_disk_symlink_ancestor_for_staged_ignored_paths() -> Result<(), String>
+{
+    let tmp = TempDir::new("audit-wt-symlink-ancestor")?;
+    let repo = tmp.path();
+    init_repo(repo)?;
+    write_repo_file(
+        repo,
+        ".quality-gate.json",
+        br#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"strict","protect":{"ignore_suppression_paths":["gen/**/*.py"]}}"#,
+    )?;
+    write_repo_file(repo, ".gitignore", b"real_src/\n")?;
+    write_repo_file(repo, "gen/ok.py", b"x = 1\n")?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-m", "initial"])?;
+
+    // Stage modified `gen/ok.py` and newly added `gen/new.py` with scoped suppressions.
+    let content = b"x = 1  # noqa: F401\n";
+    write_repo_file(repo, "gen/ok.py", content)?;
+    write_repo_file(repo, "gen/new.py", content)?;
+    run_git(repo, &["add", "gen/ok.py", "gen/new.py"])?;
+
+    // Replace `gen/` on disk with symlink `gen -> real_src` holding identical bytes.
+    write_repo_file(repo, "real_src/ok.py", content)?;
+    write_repo_file(repo, "real_src/new.py", content)?;
+    fs::remove_dir_all(repo.join("gen")).map_err(|e| e.to_string())?;
+    symlink("real_src", repo.join("gen")).map_err(|e| e.to_string())?;
+
+    // `--staged` inspects Index only (no live disk leak) -> Clean.
+    let staged = check_diff(repo, &DiffMode::Staged, &empty_env());
+    assert_eq!(staged.exit_status(), ExitStatus::Clean, "{staged:?}");
+
+    // `working-tree` must see live-disk symlink ancestor `gen` and reject both files.
+    let wt = check_diff(repo, &DiffMode::WorkingTree, &empty_env());
+    assert_eq!(wt.exit_status(), ExitStatus::HardFail, "{wt:?}");
+    assert!(
+        wt.hard_violations
+            .iter()
+            .any(|f| f.rule == "suppression_budget_exceeded"
+                && f.path.as_deref() == Some("gen/ok.py")),
+        "expected suppression_budget_exceeded for gen/ok.py: {wt:?}"
+    );
+    assert!(
+        wt.hard_violations
+            .iter()
+            .any(|f| f.rule == "suppression_budget_exceeded"
+                && f.path.as_deref() == Some("gen/new.py")),
+        "expected suppression_budget_exceeded for gen/new.py: {wt:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_outside_git_repo_fails_closed_in_text_and_json() -> Result<(), String> {
+    let tmp = TempDir::new("audit-outside-git")?;
+    let ceiling = tmp
+        .path()
+        .parent()
+        .ok_or_else(|| "temp dir missing parent".to_owned())?;
+    let ceiling_str = ceiling
+        .to_str()
+        .ok_or_else(|| "non-UTF8 ceiling path".to_owned())?;
+
+    let text_out = run_qg_bin(
+        tmp.path(),
+        &["check-diff"],
+        &[("GIT_CEILING_DIRECTORIES", ceiling_str)],
+        &[],
+    )?;
+    assert_eq!(text_out.status.code(), Some(2));
+    assert_eq!(text_out.stdout, b"");
+    let stderr = String::from_utf8_lossy(&text_out.stderr);
+    assert!(
+        stderr.contains("[hard_fail]") && stderr.contains("(git_error)"),
+        "expected git_error in text stderr: {stderr}"
+    );
+
+    let json_out = run_qg_bin(
+        tmp.path(),
+        &["check-diff", "--format", "json"],
+        &[("GIT_CEILING_DIRECTORIES", ceiling_str)],
+        &[],
+    )?;
+    assert_eq!(json_out.status.code(), Some(2));
+    let val = parse_json_stdout(&json_out)?;
+    assert_eq!(val["status"], "hard_fail");
+    assert_eq!(val["exit_code"], 2);
+    assert_eq!(val["bootstrap_init"], false);
+    assert_finding_schema(&val["hard_violations"][0])?;
+    assert_eq!(val["hard_violations"][0]["rule"], "git_error");
+    assert!(val["hard_violations"][0]["path"].is_null());
+    Ok(())
+}
+
+#[test]
+fn sha256_repo_unborn_head_staged_base_and_merge_head_work() -> Result<(), String> {
+    let tmp = TempDir::new("audit-sha256-repo")?;
+    let repo = tmp.path();
+    run_git(repo, &["init", "--object-format=sha256", "-b", "main"])?;
+    run_git(repo, &["config", "user.name", "Test User"])?;
+    run_git(repo, &["config", "user.email", "test@example.com"])?;
+    run_git(repo, &["config", "commit.gpgsign", "false"])?;
+
+    write_repo_file(repo, ".quality-gate.json", DEFAULT_CONFIG.as_bytes())?;
+    write_repo_file(repo, "src/app.py", b"x = 1\n")?;
+    run_git(repo, &["add", "."])?;
+
+    for mode in [DiffMode::Staged, DiffMode::WorkingTree] {
+        let rep = check_diff(repo, &mode, &empty_env());
+        assert_eq!(
+            rep.exit_status(),
+            ExitStatus::ReviewRequired,
+            "{mode:?}: {rep:?}"
+        );
+        assert!(rep.bootstrap_init);
+        assert!(
+            rep.self_protection_changes
+                .iter()
+                .any(|f| f.rule == "bootstrap_init")
+        );
+    }
+
+    run_git(repo, &["commit", "-m", "initial sha256"])?;
+    let head_sha = run_git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+    assert_eq!(head_sha.len(), 64, "expected 64-hex SHA-256 commit OID");
+
+    assert_eq!(
+        check_diff(repo, &DiffMode::Staged, &empty_env()).exit_status(),
+        ExitStatus::Clean
+    );
+    assert_eq!(
+        check_diff(repo, &DiffMode::Base("main".to_owned()), &empty_env()).exit_status(),
+        ExitStatus::Clean
+    );
+
+    run_git(repo, &["checkout", "-b", "feat"])?;
+    write_repo_file(repo, "src/app.py", b"x = 1  # noqa\n")?;
+    run_git(repo, &["add", "src/app.py"])?;
+    let staged_bad = check_diff(repo, &DiffMode::Staged, &empty_env());
+    assert_eq!(staged_bad.exit_status(), ExitStatus::HardFail);
+    assert!(
+        staged_bad
+            .hard_violations
+            .iter()
+            .any(|f| f.rule == "bare_suppression")
+    );
+    run_git(repo, &["commit", "-m", "bad suppression"])?;
+    let base_bad = check_diff(repo, &DiffMode::Base("main".to_owned()), &empty_env());
+    assert_eq!(base_bad.exit_status(), ExitStatus::HardFail);
+    assert!(
+        base_bad
+            .hard_violations
+            .iter()
+            .any(|f| f.rule == "bare_suppression")
+    );
+    Ok(())
+}

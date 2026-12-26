@@ -9,7 +9,8 @@ use std::process::ExitCode;
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Arg, ArgAction, Command as ClapCommand};
 use quality_guard::git_diff::{
-    DiffMode, DiffReport, check_commit_msg_file, check_diff, format_json_report, format_text_report,
+    DiffMode, DiffReport, check_commit_msg_file, check_diff, format_json_report,
+    format_text_report, run_diff_fail_closed,
 };
 use quality_guard::policy::GuardEnv;
 use quality_guard::{Client, Decision, evaluate_hook_payload, format_agy_json, run_fail_closed};
@@ -217,7 +218,7 @@ fn dispatch(raw_args: &[OsString], fallback_client: Option<Client>, json_hint: b
 }
 
 fn run_check_diff_command(mode: &DiffMode, json_format: bool) -> ExitCode {
-    let report = match catch_unwind(AssertUnwindSafe(|| {
+    let report = run_diff_fail_closed(|| {
         let cwd = match std::env::current_dir() {
             Ok(dir) => dir,
             Err(err) => {
@@ -229,12 +230,7 @@ fn run_check_diff_command(mode: &DiffMode, json_format: bool) -> ExitCode {
         };
         let env = GuardEnv::from_process_env();
         check_diff(&cwd, mode, &env)
-    })) {
-        Ok(report) => report,
-        Err(_) => {
-            DiffReport::hard_error("internal_panic", "internal panic intercepted (fail-closed)")
-        }
-    };
+    });
     emit_diff_report(&report, json_format)
 }
 

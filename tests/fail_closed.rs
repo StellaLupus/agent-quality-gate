@@ -2,6 +2,9 @@ use std::ffi::OsStr;
 use std::io::{ErrorKind, Write};
 use std::process::{Command, Output, Stdio};
 
+use quality_guard::git_diff::{
+    ExitStatus, format_json_report, format_text_report, run_diff_fail_closed,
+};
 use quality_guard::{
     Client, ClientCapabilities, Decision, DecisionKind, format_agy_json, run_fail_closed,
 };
@@ -445,6 +448,83 @@ fn non_utf8_argv_fails_closed_in_client_protocol() -> TestResult {
     assert!(
         reason.contains("non-UTF-8"),
         "expected non-UTF-8 deny reason, got: {reason}"
+    );
+
+    // 2A: non-UTF-8 argv on check-diff / check-commit-msg with `--client agy` must NOT emit agy JSON.
+    let diff_agy = run_bin_os(
+        &[
+            OsStr::new("check-diff"),
+            OsStr::new("--client"),
+            OsStr::new("agy"),
+            bad,
+        ],
+        b"",
+    )?;
+    assert_stderr_deny(&diff_agy, 2, "check-diff --client agy non-utf8")?;
+    assert!(
+        String::from_utf8_lossy(&diff_agy.stderr).contains("non-UTF-8"),
+        "expected non-UTF-8 in stderr"
+    );
+
+    let msg_agy = run_bin_os(
+        &[
+            OsStr::new("check-commit-msg"),
+            OsStr::new("--client"),
+            OsStr::new("agy"),
+            bad,
+        ],
+        b"",
+    )?;
+    assert_stderr_deny(&msg_agy, 2, "check-commit-msg --client agy non-utf8")?;
+
+    let diff_json = run_bin_os(
+        &[
+            OsStr::new("check-diff"),
+            OsStr::new("--format"),
+            OsStr::new("json"),
+            bad,
+        ],
+        b"",
+    )?;
+    assert_eq!(diff_json.status.code(), Some(2));
+    assert_eq!(diff_json.stderr, b"");
+    let parsed: serde_json::Value = serde_json::from_slice(&diff_json.stdout)?;
+    assert_eq!(parsed["status"], "hard_fail");
+    assert_eq!(parsed["exit_code"], 2);
+    assert_eq!(parsed["hard_violations"][0]["rule"], "cli_error");
+    assert!(
+        parsed["hard_violations"][0]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("non-UTF-8"))
+    );
+    Ok(())
+}
+
+#[test]
+fn run_diff_fail_closed_converts_panic_into_json_and_text_internal_panic_report() -> TestResult {
+    let report = run_diff_fail_closed(|| std::panic::resume_unwind(Box::new("synthetic panic")));
+    assert_eq!(report.exit_status(), ExitStatus::HardFail);
+    assert_eq!(report.exit_code, 2);
+    assert_eq!(report.status, "hard_fail");
+    assert!(!report.bootstrap_init);
+    assert_eq!(report.hard_violations.len(), 1);
+    assert_eq!(report.hard_violations[0].path, None);
+    assert_eq!(report.hard_violations[0].line, None);
+    assert_eq!(report.hard_violations[0].rule, "internal_panic");
+
+    let json = format_json_report(&report)?;
+    assert!(json.ends_with('\n'));
+    let val: serde_json::Value = serde_json::from_str(&json)?;
+    assert_eq!(val["status"], "hard_fail");
+    assert_eq!(val["exit_code"], 2);
+    assert_eq!(val["hard_violations"][0]["rule"], "internal_panic");
+    assert_eq!(val["self_protection_changes"], serde_json::json!([]));
+    assert_eq!(val["protected_changes"], serde_json::json!([]));
+
+    let text = format_text_report(&report);
+    assert!(
+        text.contains("[hard_fail] <global> (internal_panic):"),
+        "expected text internal_panic line, got: {text}"
     );
     Ok(())
 }

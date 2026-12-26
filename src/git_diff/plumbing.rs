@@ -577,16 +577,7 @@ pub fn scan_base_commits_for_ci_skip(
 /// Returns an error if `MERGE_HEAD` is a symlink, directory, empty, non-UTF-8,
 /// or contains invalid/unresolvable commit SHAs.
 pub fn load_merge_heads(repo_root: &Path) -> Result<Option<Vec<String>>, String> {
-    let raw_path = run_git_bytes(repo_root, &["rev-parse", "--git-path", "MERGE_HEAD"])?;
-    let rel_str = String::from_utf8(raw_path)
-        .map_err(|err| format!("git --git-path MERGE_HEAD returned invalid UTF-8: {err}"))?;
-    let trimmed = rel_str.trim_end_matches(['\r', '\n']);
-    let path_candidate = Path::new(trimmed);
-    let full_path = if path_candidate.is_absolute() {
-        path_candidate.to_path_buf()
-    } else {
-        repo_root.join(path_candidate)
-    };
+    let full_path = resolve_git_path(repo_root, "MERGE_HEAD")?;
 
     let meta = match fs::symlink_metadata(&full_path) {
         Ok(m) => m,

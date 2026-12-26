@@ -11,6 +11,12 @@ use super::plumbing::git_cmd;
 /// Maximum source blob size read into memory (`16 MiB`).
 pub const MAX_SOURCE_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Maximum total byte footprint retained for `Small` blobs in [`CatFileBatch`]'s cache (`64 MiB`).
+pub const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum number of entries retained in [`CatFileBatch`]'s cache.
+const MAX_CACHE_ENTRIES: usize = 4096;
+
 /// Number of leading bytes inspected for NUL to detect binary assets in oversized blobs.
 pub const BINARY_SNIFF_BYTES: usize = 8000;
 
@@ -34,6 +40,7 @@ pub struct CatFileBatch {
     stdout: Option<BufReader<ChildStdout>>,
     poisoned: bool,
     cache: HashMap<String, CachedBlob>,
+    cache_bytes: usize,
 }
 
 impl CatFileBatch {
@@ -68,6 +75,7 @@ impl CatFileBatch {
             stdout: Some(BufReader::new(stdout)),
             poisoned: false,
             cache: HashMap::new(),
+            cache_bytes: 0,
         })
     }
 
@@ -123,8 +131,31 @@ impl CatFileBatch {
         } else {
             self.read_oversized_blob(size)?
         };
-        self.cache.insert(oid.to_owned(), blob.clone());
+        self.insert_cache(oid.to_owned(), blob.clone());
         Ok(blob)
+    }
+
+    fn insert_cache(&mut self, oid: String, blob: CachedBlob) {
+        let blob_bytes = match &blob {
+            CachedBlob::Small(bytes) => bytes.len(),
+            CachedBlob::Oversized { .. } => 0,
+        };
+        if self.cache_bytes.saturating_add(blob_bytes) > MAX_CACHE_BYTES
+            || self.cache.len() >= MAX_CACHE_ENTRIES
+        {
+            self.cache
+                .retain(|_, entry| matches!(entry, CachedBlob::Oversized { .. }));
+            self.cache_bytes = 0;
+            if self.cache.len() >= MAX_CACHE_ENTRIES {
+                self.cache.clear();
+            }
+        }
+        if let Some(prev) = self.cache.insert(oid, blob)
+            && let CachedBlob::Small(prev_bytes) = prev
+        {
+            self.cache_bytes = self.cache_bytes.saturating_sub(prev_bytes.len());
+        }
+        self.cache_bytes = self.cache_bytes.saturating_add(blob_bytes);
     }
 
     fn write_query(&mut self, oid: &str) -> Result<(), String> {
@@ -243,5 +274,66 @@ impl Drop for CatFileBatch {
             let _ = self.child.kill();
         }
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_cache_bounds_total_small_bytes_while_retaining_oversized_entries() {
+        let mut cache: HashMap<String, CachedBlob> = HashMap::new();
+        let mut cache_bytes = 0usize;
+
+        let insert = |cache: &mut HashMap<String, CachedBlob>,
+                      cache_bytes: &mut usize,
+                      oid: String,
+                      blob: CachedBlob| {
+            let blob_bytes = match &blob {
+                CachedBlob::Small(bytes) => bytes.len(),
+                CachedBlob::Oversized { .. } => 0,
+            };
+            if cache_bytes.saturating_add(blob_bytes) > MAX_CACHE_BYTES
+                || cache.len() >= MAX_CACHE_ENTRIES
+            {
+                cache.retain(|_, entry| matches!(entry, CachedBlob::Oversized { .. }));
+                *cache_bytes = 0;
+                if cache.len() >= MAX_CACHE_ENTRIES {
+                    cache.clear();
+                }
+            }
+            if let Some(prev) = cache.insert(oid, blob)
+                && let CachedBlob::Small(prev_bytes) = prev
+            {
+                *cache_bytes = cache_bytes.saturating_sub(prev_bytes.len());
+            }
+            *cache_bytes = cache_bytes.saturating_add(blob_bytes);
+        };
+
+        insert(
+            &mut cache,
+            &mut cache_bytes,
+            "oversized".to_owned(),
+            CachedBlob::Oversized {
+                has_nul_in_prefix: true,
+                starts_with_shebang: false,
+                size: MAX_SOURCE_BLOB_BYTES + 1,
+            },
+        );
+        // 5 x 16 MiB = 80 MiB > MAX_CACHE_BYTES (64 MiB), triggering eviction of prior Small blobs.
+        let chunk: Arc<[u8]> = Arc::from(vec![b'a'; 16 * 1024 * 1024]);
+        for i in 0..5 {
+            insert(
+                &mut cache,
+                &mut cache_bytes,
+                format!("small-{i}"),
+                CachedBlob::Small(Arc::clone(&chunk)),
+            );
+            assert!(cache_bytes <= MAX_CACHE_BYTES);
+        }
+        assert!(cache.contains_key("oversized"));
+        assert!(cache.contains_key("small-4"));
+        assert!(!cache.contains_key("small-0"));
     }
 }

@@ -8,10 +8,11 @@ mod content;
 mod entry;
 mod eval;
 pub mod plumbing;
-pub mod policy_load;
+mod policy_load;
 pub mod report;
 mod symlink;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use serde::Serialize;
@@ -109,13 +110,25 @@ impl DiffReport {
         mut self_protection_changes: Vec<Finding>,
         mut protected_changes: Vec<Finding>,
     ) -> Self {
+        if bootstrap_init && self_protection_changes.is_empty() {
+            self_protection_changes.push(Finding::new(
+                Some(policy_load::CONFIG_REL_PATH.to_owned()),
+                None,
+                "bootstrap_init",
+                "initial .quality-gate.json onboarding requires review (bootstrap_init)",
+            ));
+        }
+
         normalize_findings(&mut hard_violations);
         normalize_findings(&mut self_protection_changes);
         normalize_findings(&mut protected_changes);
 
         let status = if !hard_violations.is_empty() {
             ExitStatus::HardFail
-        } else if !self_protection_changes.is_empty() || !protected_changes.is_empty() {
+        } else if bootstrap_init
+            || !self_protection_changes.is_empty()
+            || !protected_changes.is_empty()
+        {
             ExitStatus::ReviewRequired
         } else {
             ExitStatus::Clean
@@ -158,10 +171,42 @@ fn normalize_findings(findings: &mut Vec<Finding>) {
     findings.dedup();
 }
 
+/// Runs a diff evaluation inside `catch_unwind`, converting any panic into a
+/// fail-closed `HardFail` [`DiffReport`] with rule `"internal_panic"`.
+#[must_use]
+pub fn run_diff_fail_closed<F>(operation: F) -> DiffReport
+where
+    F: FnOnce() -> DiffReport,
+{
+    catch_unwind(AssertUnwindSafe(operation)).unwrap_or_else(|_| {
+        DiffReport::hard_error("internal_panic", "internal panic intercepted (fail-closed)")
+    })
+}
+
 /// Evaluates Git repository changes strictly offline and fail-closed.
 ///
 /// Does not require `$HOME` (`env.home_dirs` may be empty).
 #[must_use]
 pub fn check_diff(cwd: &Path, mode: &DiffMode, env: &GuardEnv) -> DiffReport {
-    eval::run_check_diff(cwd, mode, env)
+    run_diff_fail_closed(|| eval::run_check_diff(cwd, mode, env))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_buckets_enforces_bootstrap_init_non_clean_invariant() {
+        let report = DiffReport::from_buckets(true, Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(report.exit_status(), ExitStatus::ReviewRequired);
+        assert_eq!(report.exit_code, 3);
+        assert_eq!(report.status, "review_required");
+        assert!(report.bootstrap_init);
+        assert_eq!(report.self_protection_changes.len(), 1);
+        assert_eq!(report.self_protection_changes[0].rule, "bootstrap_init");
+        assert_eq!(
+            report.self_protection_changes[0].path.as_deref(),
+            Some(".quality-gate.json")
+        );
+    }
 }

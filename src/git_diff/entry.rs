@@ -25,8 +25,8 @@ use super::eval::{EvalCtx, ReportBuckets};
 use super::plumbing::{DiffStatus, RawDiffEntry, is_zero_oid, ls_tree_entries};
 use super::policy_load::{CONFIG_REL_PATH, is_regular_git_mode};
 use super::symlink::{
-    TreeSource, evaluate_symlink, is_gitlink_mode, is_symlink_mode, read_link_raw_bytes,
-    read_symlink_blob,
+    SymlinkTargetError, TreeSource, evaluate_symlink, is_gitlink_mode, is_symlink_mode,
+    read_link_raw_bytes, read_symlink_blob,
 };
 
 pub(super) fn evaluate_git_entry(
@@ -36,6 +36,9 @@ pub(super) fn evaluate_git_entry(
     buckets: &mut ReportBuckets,
 ) {
     let path = entry.effective_path();
+    if reject_unsupported_status(entry, path, buckets) {
+        return;
+    }
     if path == CONFIG_REL_PATH || entry.old_path == CONFIG_REL_PATH {
         if entry.old_path != CONFIG_REL_PATH {
             classify_single_path(&entry.old_path, &ctx.loaded.engine, buckets);
@@ -81,7 +84,7 @@ pub(super) fn evaluate_git_entry(
     evaluate_entry_after_blob(ctx, entry, &after_blob, batch, buckets);
 }
 
-fn validate_git_entry_status_and_mode(
+fn reject_unsupported_status(
     entry: &RawDiffEntry,
     path: &str,
     buckets: &mut ReportBuckets,
@@ -96,6 +99,17 @@ fn validate_git_entry_status_and_mode(
                 entry.status
             ),
         ));
+        return true;
+    }
+    false
+}
+
+fn validate_git_entry_status_and_mode(
+    entry: &RawDiffEntry,
+    path: &str,
+    buckets: &mut ReportBuckets,
+) -> bool {
+    if reject_unsupported_status(entry, path, buckets) {
         return false;
     }
     if !is_regular_git_mode(&entry.new_mode) {
@@ -161,9 +175,17 @@ fn handle_git_symlink_entry(
             &ctx.loaded.engine,
             buckets,
         ),
-        Err(err) => buckets
-            .hard
-            .push(Finding::new(Some(path.to_owned()), None, "git_error", err)),
+        Err(SymlinkTargetError::Invalid(err)) => buckets.hard.push(Finding::new(
+            Some(path.to_owned()),
+            None,
+            "invalid_symlink",
+            err,
+        )),
+        Err(SymlinkTargetError::Io(err)) => {
+            buckets
+                .hard
+                .push(Finding::new(Some(path.to_owned()), None, "git_error", err));
+        }
     }
 }
 
@@ -174,6 +196,9 @@ pub(super) fn evaluate_worktree_entry(
     buckets: &mut ReportBuckets,
 ) {
     let path = entry.effective_path();
+    if reject_unsupported_status(entry, path, buckets) {
+        return;
+    }
     if path == CONFIG_REL_PATH || entry.old_path == CONFIG_REL_PATH {
         if entry.old_path != CONFIG_REL_PATH {
             classify_single_path(&entry.old_path, &ctx.loaded.engine, buckets);
@@ -191,19 +216,6 @@ pub(super) fn evaluate_worktree_entry(
 
     if entry.status == DiffStatus::Deleted {
         handle_worktree_deleted_entry(ctx, entry, path, buckets);
-        return;
-    }
-
-    if matches!(entry.status, DiffStatus::Unmerged | DiffStatus::Other(_)) {
-        buckets.hard.push(Finding::new(
-            Some(path.to_owned()),
-            None,
-            "git_error",
-            format!(
-                "unsupported git diff status '{:?}' for '{path}' (fail-closed)",
-                entry.status
-            ),
-        ));
         return;
     }
 
@@ -256,7 +268,15 @@ fn handle_worktree_deleted_entry(
 ) {
     classify_entry_paths(entry, &ctx.loaded.engine, buckets);
     record_deleted_manifest(path, &ctx.loaded.engine, buckets);
-    match fs::symlink_metadata(ctx.repo_root.join(path)) {
+    check_deleted_worktree_path_not_special(ctx.repo_root, path, buckets);
+}
+
+pub(super) fn check_deleted_worktree_path_not_special(
+    repo_root: &Path,
+    path: &str,
+    buckets: &mut ReportBuckets,
+) {
+    match fs::symlink_metadata(repo_root.join(path)) {
         Ok(meta)
             if !meta.file_type().is_file()
                 && !meta.file_type().is_symlink()
@@ -294,18 +314,34 @@ fn handle_worktree_symlink_entry(
         classify_single_path(&entry.old_path, &ctx.loaded.engine, buckets);
         record_deleted_manifest(&entry.old_path, &ctx.loaded.engine, buckets);
     }
-    match read_link_raw_bytes(full) {
+    evaluate_worktree_symlink_path(ctx, path, full, batch, buckets);
+}
+
+fn evaluate_worktree_symlink_path(
+    ctx: &EvalCtx<'_>,
+    rel_path: &str,
+    full: &Path,
+    batch: &mut CatFileBatch,
+    buckets: &mut ReportBuckets,
+) {
+    match read_link_raw_bytes(full, rel_path) {
         Ok(target_bytes) => evaluate_symlink(
             ctx.repo_root,
-            path,
+            rel_path,
             &target_bytes,
             TreeSource::WorkingTree,
             batch,
             &ctx.loaded.engine,
             buckets,
         ),
-        Err(err) => buckets.hard.push(Finding::new(
-            Some(path.to_owned()),
+        Err(SymlinkTargetError::Invalid(err)) => buckets.hard.push(Finding::new(
+            Some(rel_path.to_owned()),
+            None,
+            "invalid_symlink",
+            err,
+        )),
+        Err(SymlinkTargetError::Io(err)) => buckets.hard.push(Finding::new(
+            Some(rel_path.to_owned()),
             None,
             "worktree_error",
             err,
@@ -466,23 +502,7 @@ pub(super) fn evaluate_untracked_file(
         }
     };
     if meta.file_type().is_symlink() {
-        match read_link_raw_bytes(&full) {
-            Ok(target_bytes) => evaluate_symlink(
-                ctx.repo_root,
-                rel_path,
-                &target_bytes,
-                TreeSource::WorkingTree,
-                batch,
-                &ctx.loaded.engine,
-                buckets,
-            ),
-            Err(err) => buckets.hard.push(Finding::new(
-                Some(rel_path.to_owned()),
-                None,
-                "worktree_error",
-                err,
-            )),
-        }
+        evaluate_worktree_symlink_path(ctx, rel_path, &full, batch, buckets);
         return;
     }
     if !meta.file_type().is_file() {
@@ -646,5 +666,31 @@ mod tests {
                 .iter()
                 .any(|f| f.rule == "git_error" && f.path.as_deref() == Some("src/unknown.py"))
         );
+    }
+
+    #[test]
+    fn reject_unsupported_status_catches_unmerged_gitlink_before_b2() {
+        let mut buckets = ReportBuckets::default();
+        let entry_unmerged_gitlink = RawDiffEntry {
+            old_mode: "160000".to_owned(),
+            new_mode: "160000".to_owned(),
+            old_oid: "a".repeat(40),
+            new_oid: "b".repeat(40),
+            status: DiffStatus::Unmerged,
+            old_path: "deps/sub".to_owned(),
+            new_path: None,
+        };
+        assert!(reject_unsupported_status(
+            &entry_unmerged_gitlink,
+            "deps/sub",
+            &mut buckets
+        ));
+        assert!(
+            buckets
+                .hard
+                .iter()
+                .any(|f| f.rule == "git_error" && f.path.as_deref() == Some("deps/sub"))
+        );
+        assert_eq!(buckets.protected.len(), 0);
     }
 }

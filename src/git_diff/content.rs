@@ -5,8 +5,7 @@ use std::io::{ErrorKind, Read as _};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::DecisionKind;
-use crate::guards::manifests::check_manifest_diff_optional;
+use crate::guards::manifests::{ManifestDiffOutcome, classify_manifest_diff_optional};
 use crate::guards::suppressions::{ScopedSuppressionFinding, scan_suppression_ratchet};
 use crate::guards::test_tamper::scan_test_tampering;
 use crate::policy::PolicyEngine;
@@ -15,7 +14,7 @@ use super::Finding;
 use super::batch::{BINARY_SNIFF_BYTES, CachedBlob, MAX_SOURCE_BLOB_BYTES};
 use super::classify::{is_ignored_suppression_path, should_skip_body_read};
 use super::eval::{EvalCtx, ReportBuckets};
-use super::symlink::{TreeSource, has_symlink_ancestor};
+use super::symlink::{TreeSource, has_symlink_ancestor_cached};
 
 pub(super) fn read_worktree_file(
     repo_root: &Path,
@@ -186,38 +185,23 @@ pub(super) fn evaluate_manifest_text(
     engine: &PolicyEngine,
     buckets: &mut ReportBuckets,
 ) {
-    let decision = check_manifest_diff_optional(Path::new(path), before, Some(after), engine);
-    match decision.kind() {
-        DecisionKind::Allow => {}
-        DecisionKind::Ask | DecisionKind::ForceAsk => {
+    match classify_manifest_diff_optional(Path::new(path), before, Some(after), engine) {
+        ManifestDiffOutcome::Clean => {}
+        ManifestDiffOutcome::ProtectedChange(reason) => {
             buckets.protected.push(Finding::new(
                 Some(path.to_owned()),
                 None,
                 "mixed_manifest",
-                decision
-                    .reason()
-                    .unwrap_or("mixed manifest modification requires review"),
+                reason,
             ));
         }
-        DecisionKind::Deny => {
-            let reason = decision
-                .reason()
-                .unwrap_or("mixed manifest validation failed");
-            if reason.ends_with("requires approval") {
-                buckets.protected.push(Finding::new(
-                    Some(path.to_owned()),
-                    None,
-                    "mixed_manifest",
-                    reason,
-                ));
-            } else {
-                buckets.hard.push(Finding::new(
-                    Some(path.to_owned()),
-                    None,
-                    "mixed_manifest_error",
-                    reason,
-                ));
-            }
+        ManifestDiffOutcome::ParseError(err) => {
+            buckets.hard.push(Finding::new(
+                Some(path.to_owned()),
+                None,
+                "mixed_manifest_error",
+                err.to_string(),
+            ));
         }
     }
 }
@@ -289,14 +273,44 @@ fn record_scoped_excess_if_applicable(
         return;
     };
     if is_ignored_suppression_path(path, &project.protect.ignore_suppression_paths) {
-        match has_symlink_ancestor(ctx.repo_root, path, ctx.source) {
-            Ok(false) => return,
-            Ok(true) => {}
+        let mut symlink_ancestor_found = false;
+        match has_symlink_ancestor_cached(
+            ctx.repo_root,
+            path,
+            ctx.source,
+            &mut buckets.ancestor_cache,
+        ) {
+            Ok(true) => symlink_ancestor_found = true,
+            Ok(false) => {}
             Err(err) => {
                 buckets
                     .hard
                     .push(Finding::new(Some(path.to_owned()), None, "git_error", err));
+                symlink_ancestor_found = true;
             }
+        }
+        if !symlink_ancestor_found && ctx.check_worktree_symlink_ancestors {
+            match has_symlink_ancestor_cached(
+                ctx.repo_root,
+                path,
+                TreeSource::WorkingTree,
+                &mut buckets.ancestor_cache,
+            ) {
+                Ok(true) => symlink_ancestor_found = true,
+                Ok(false) => {}
+                Err(err) => {
+                    buckets.hard.push(Finding::new(
+                        Some(path.to_owned()),
+                        None,
+                        "worktree_error",
+                        err,
+                    ));
+                    symlink_ancestor_found = true;
+                }
+            }
+        }
+        if !symlink_ancestor_found {
+            return;
         }
     }
 

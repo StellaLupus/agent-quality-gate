@@ -1,6 +1,6 @@
 //! Symbolic link (`120000`) validation, chain resolution, and ancestor checks for `git_diff`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
@@ -16,6 +16,40 @@ use super::plumbing::{ls_files_stage_entry, ls_tree_entries};
 
 /// Maximum symlink indirection depth before failing closed.
 pub(super) const MAX_SYMLINK_DEPTH: usize = 16;
+
+/// Maximum permitted raw symlink target byte length (`4 KiB`, matching Linux `PATH_MAX`).
+pub(super) const MAX_SYMLINK_TARGET_BYTES: usize = 4096;
+
+/// Maximum total path-segment resolution steps (including `..`) per symlink evaluation.
+pub(super) const MAX_SYMLINK_STEPS: usize = 256;
+
+/// Typed error returned when reading a symlink target from Git or the working tree.
+pub(super) enum SymlinkTargetError {
+    /// Target violates symlink validity/size constraints (`invalid_symlink`).
+    Invalid(String),
+    /// Git/filesystem I/O error (`git_error` / `worktree_error` / `symlink_error`).
+    Io(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AncestorSourceKey {
+    Commit,
+    Index,
+    WorkingTree,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixProbe {
+    Symlink,
+    Continue,
+    Stop,
+}
+
+/// Per-run memoization cache for ancestor symlink probes across `Commit`, `Index`, and `WorkingTree`.
+#[derive(Default)]
+pub(super) struct SymlinkAncestorCache {
+    probes: HashMap<(AncestorSourceKey, String), PrefixProbe>,
+}
 
 /// Source tree used to inspect symlink targets and ancestor directories without leaking live disk.
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +122,68 @@ enum PendingItem {
     ExitLink(String),
 }
 
+struct SymlinkWalkState {
+    resolved: Vec<String>,
+    pending: VecDeque<PendingItem>,
+    active_links: HashSet<String>,
+    depth: usize,
+    steps: usize,
+    hit_l1: bool,
+    hit_l2: bool,
+}
+
+impl SymlinkWalkState {
+    fn new(link_path: &str, initial_target: &str) -> Self {
+        let mut pending = VecDeque::new();
+        pending.push_front(PendingItem::ExitLink(link_path.to_owned()));
+        prepend_target_segments(&mut pending, initial_target);
+
+        let mut active_links = HashSet::new();
+        active_links.insert(link_path.to_owned());
+
+        Self {
+            resolved: parent_segments(link_path),
+            pending,
+            active_links,
+            depth: 1,
+            steps: 0,
+            hit_l1: false,
+            hit_l2: false,
+        }
+    }
+
+    fn expand_hop(
+        &mut self,
+        link_path: &str,
+        cur_path: String,
+        next_bytes: &[u8],
+        engine: &PolicyEngine,
+    ) -> Result<(), (&'static str, String)> {
+        record_tier(&cur_path, engine, &mut self.hit_l1, &mut self.hit_l2)?;
+        if !self.active_links.insert(cur_path.clone()) {
+            return Err((
+                "symlink_cycle",
+                format!("symlink '{link_path}' forms a cycle via '{cur_path}' (fail-closed)"),
+            ));
+        }
+        self.depth += 1;
+        if self.depth > MAX_SYMLINK_DEPTH {
+            return Err((
+                "symlink_chain_limit",
+                format!(
+                    "symlink '{link_path}' exceeds maximum indirection depth ({MAX_SYMLINK_DEPTH}) (fail-closed)"
+                ),
+            ));
+        }
+        let next_target = validate_raw_symlink_target(&cur_path, next_bytes)
+            .map_err(|msg| ("invalid_symlink", msg))?;
+        self.resolved.pop();
+        self.pending.push_front(PendingItem::ExitLink(cur_path));
+        prepend_target_segments(&mut self.pending, next_target);
+        Ok(())
+    }
+}
+
 fn walk_symlink_chain(
     repo_root: &Path,
     link_path: &str,
@@ -98,28 +194,27 @@ fn walk_symlink_chain(
 ) -> Result<(bool, bool), (&'static str, String)> {
     let initial_target = validate_raw_symlink_target(link_path, initial_target_bytes)
         .map_err(|msg| ("invalid_symlink", msg))?;
+    let mut state = SymlinkWalkState::new(link_path, initial_target);
 
-    let mut resolved = parent_segments(link_path);
-    let mut pending = VecDeque::new();
-    pending.push_front(PendingItem::ExitLink(link_path.to_owned()));
-    prepend_target_segments(&mut pending, initial_target);
-
-    let mut active_links = HashSet::new();
-    active_links.insert(link_path.to_owned());
-    let mut depth: usize = 1;
-    let mut hit_l1 = false;
-    let mut hit_l2 = false;
-
-    while let Some(item) = pending.pop_front() {
+    while let Some(item) = state.pending.pop_front() {
         let seg = match item {
             PendingItem::ExitLink(done) => {
-                active_links.remove(&done);
+                state.active_links.remove(&done);
                 continue;
             }
             PendingItem::Segment(seg) => seg,
         };
+        state.steps += 1;
+        if state.steps > MAX_SYMLINK_STEPS {
+            return Err((
+                "symlink_chain_limit",
+                format!(
+                    "symlink '{link_path}' exceeds maximum segment resolution steps ({MAX_SYMLINK_STEPS}) (fail-closed)"
+                ),
+            ));
+        }
         if seg == ".." {
-            if resolved.pop().is_none() {
+            if state.resolved.pop().is_none() {
                 return Err((
                     "invalid_symlink",
                     format!("symlink '{link_path}' target escapes repository root (fail-closed)"),
@@ -128,46 +223,28 @@ fn walk_symlink_chain(
             continue;
         }
 
-        resolved.push(seg);
-        let cur_path = resolved.join("/");
+        state.resolved.push(seg);
+        let cur_path = state.resolved.join("/");
 
-        if let Some(next_bytes) = lookup_symlink_target(repo_root, &cur_path, source, batch)
-            .map_err(|err| ("symlink_error", err))?
-        {
-            record_tier(&cur_path, engine, &mut hit_l1, &mut hit_l2)?;
-            if !active_links.insert(cur_path.clone()) {
-                return Err((
-                    "symlink_cycle",
-                    format!("symlink '{link_path}' forms a cycle via '{cur_path}' (fail-closed)"),
-                ));
-            }
-            depth += 1;
-            if depth > MAX_SYMLINK_DEPTH {
-                return Err((
-                    "symlink_chain_limit",
-                    format!(
-                        "symlink '{link_path}' exceeds maximum indirection depth ({MAX_SYMLINK_DEPTH}) (fail-closed)"
-                    ),
-                ));
-            }
-            let next_target = validate_raw_symlink_target(&cur_path, &next_bytes)
-                .map_err(|msg| ("invalid_symlink", msg))?;
-            resolved.pop();
-            pending.push_front(PendingItem::ExitLink(cur_path));
-            prepend_target_segments(&mut pending, next_target);
+        if let Some(next_bytes) = lookup_symlink_target(repo_root, &cur_path, source, batch)? {
+            state.expand_hop(link_path, cur_path, &next_bytes, engine)?;
         }
     }
 
-    if resolved.iter().any(|s| s.eq_ignore_ascii_case(".git")) {
+    if state
+        .resolved
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(".git"))
+    {
         return Err((
             "invalid_symlink",
             format!("symlink '{link_path}' resolves inside '.git' (fail-closed)"),
         ));
     }
 
-    let final_path = resolved.join("/");
-    record_tier(&final_path, engine, &mut hit_l1, &mut hit_l2)?;
-    Ok((hit_l1, hit_l2))
+    let final_path = state.resolved.join("/");
+    record_tier(&final_path, engine, &mut state.hit_l1, &mut state.hit_l2)?;
+    Ok((state.hit_l1, state.hit_l2))
 }
 
 fn record_tier(
@@ -206,57 +283,94 @@ fn prepend_target_segments(pending: &mut VecDeque<PendingItem>, target: &str) {
 }
 
 /// Returns `true` if any strict parent directory of `rel_path` is a symlink (`120000`)
-/// in `source`. Never reads the live disk when `source` is `Commit` or `Index`.
-pub(super) fn has_symlink_ancestor(
+/// in `source`, reusing per-run probe results in `cache`. Never reads live disk for `Commit`/`Index`.
+pub(super) fn has_symlink_ancestor_cached(
     repo_root: &Path,
     rel_path: &str,
     source: TreeSource<'_>,
+    cache: &mut SymlinkAncestorCache,
 ) -> Result<bool, String> {
     let prefixes = ancestor_prefixes(rel_path);
     if prefixes.is_empty() {
         return Ok(false);
     }
 
+    let source_key = match source {
+        TreeSource::Commit(_) => AncestorSourceKey::Commit,
+        TreeSource::Index => AncestorSourceKey::Index,
+        TreeSource::WorkingTree => AncestorSourceKey::WorkingTree,
+    };
+
+    for prefix in prefixes {
+        let key = (source_key, prefix.clone());
+        let probe = if let Some(&cached) = cache.probes.get(&key) {
+            cached
+        } else {
+            let fresh = probe_ancestor_prefix(repo_root, &prefix, source)?;
+            cache.probes.insert(key, fresh);
+            fresh
+        };
+        match probe {
+            PrefixProbe::Symlink => return Ok(true),
+            PrefixProbe::Continue => {}
+            PrefixProbe::Stop => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+fn probe_ancestor_prefix(
+    repo_root: &Path,
+    prefix: &str,
+    source: TreeSource<'_>,
+) -> Result<PrefixProbe, String> {
     match source {
         TreeSource::Commit(commit) => {
-            let refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
-            let entries = ls_tree_entries(repo_root, commit, &refs)?;
-            Ok(entries.values().any(|e| is_symlink_mode(&e.mode)))
-        }
-        TreeSource::Index => {
-            for prefix in &prefixes {
-                if let Some((mode, _)) = ls_files_stage_entry(repo_root, prefix)?
-                    && is_symlink_mode(&mode)
-                {
-                    return Ok(true);
-                }
+            let entries = ls_tree_entries(repo_root, commit, &[prefix])?;
+            match entries.get(prefix) {
+                Some(entry) if is_symlink_mode(&entry.mode) => Ok(PrefixProbe::Symlink),
+                Some(entry) if entry.object_type == "tree" => Ok(PrefixProbe::Continue),
+                _ => Ok(PrefixProbe::Stop),
             }
-            Ok(false)
         }
+        TreeSource::Index => match ls_files_stage_entry(repo_root, prefix)? {
+            Some((mode, _)) if is_symlink_mode(&mode) => Ok(PrefixProbe::Symlink),
+            Some(_) => Ok(PrefixProbe::Stop),
+            None => Ok(PrefixProbe::Continue),
+        },
         TreeSource::WorkingTree => {
-            for prefix in &prefixes {
-                let full = repo_root.join(prefix);
-                match fs::symlink_metadata(&full) {
-                    Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
-                    Ok(_) => {}
-                    Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => {
-                        return Err(format!(
-                            "failed to stat ancestor '{prefix}' in working tree (fail-closed): {err}"
-                        ));
-                    }
-                }
+            let full = repo_root.join(prefix);
+            match fs::symlink_metadata(&full) {
+                Ok(meta) if meta.file_type().is_symlink() => Ok(PrefixProbe::Symlink),
+                Ok(meta) if meta.file_type().is_dir() => Ok(PrefixProbe::Continue),
+                Ok(_) => Ok(PrefixProbe::Stop),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(PrefixProbe::Stop),
+                Err(err) => Err(format!(
+                    "failed to stat ancestor '{prefix}' in working tree (fail-closed): {err}"
+                )),
             }
-            Ok(false)
         }
     }
 }
 
 /// Reads a working-tree symlink target as raw bytes without following the link.
-pub(super) fn read_link_raw_bytes(full_path: &Path) -> Result<Vec<u8>, String> {
-    let target = fs::read_link(full_path)
-        .map_err(|err| format!("failed to read symlink '{}': {err}", full_path.display()))?;
-    Ok(os_str_to_bytes(target.as_os_str()))
+pub(super) fn read_link_raw_bytes(
+    full_path: &Path,
+    rel_path: &str,
+) -> Result<Vec<u8>, SymlinkTargetError> {
+    let target = fs::read_link(full_path).map_err(|err| {
+        SymlinkTargetError::Io(format!(
+            "failed to read symlink '{}': {err}",
+            full_path.display()
+        ))
+    })?;
+    let bytes = os_str_to_bytes(target.as_os_str());
+    if bytes.len() > MAX_SYMLINK_TARGET_BYTES {
+        return Err(SymlinkTargetError::Invalid(format!(
+            "symlink '{rel_path}' target exceeds maximum allowed length ({MAX_SYMLINK_TARGET_BYTES} bytes) (fail-closed)"
+        )));
+    }
+    Ok(bytes)
 }
 
 fn classify_symlink_own_path(path: &str, engine: &PolicyEngine, buckets: &mut ReportBuckets) {
@@ -290,6 +404,11 @@ fn validate_raw_symlink_target<'a>(
     if target_bytes.is_empty() {
         return Err(format!(
             "symlink '{link_path}' has an empty target (fail-closed)"
+        ));
+    }
+    if target_bytes.len() > MAX_SYMLINK_TARGET_BYTES {
+        return Err(format!(
+            "symlink '{link_path}' target exceeds maximum allowed length ({MAX_SYMLINK_TARGET_BYTES} bytes) (fail-closed)"
         ));
     }
     if target_bytes.contains(&0) {
@@ -333,29 +452,40 @@ fn lookup_symlink_target(
     rel_path: &str,
     source: TreeSource<'_>,
     batch: &mut CatFileBatch,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Vec<u8>>, (&'static str, String)> {
     if rel_path.is_empty() {
         return Ok(None);
     }
+    let map_target_err = |err: SymlinkTargetError| match err {
+        SymlinkTargetError::Invalid(msg) => ("invalid_symlink", msg),
+        SymlinkTargetError::Io(msg) => ("symlink_error", msg),
+    };
     match source {
         TreeSource::Commit(commit) => {
-            let entries = ls_tree_entries(repo_root, commit, &[rel_path])?;
+            let entries = ls_tree_entries(repo_root, commit, &[rel_path])
+                .map_err(|err| ("symlink_error", err))?;
             let Some(entry) = entries.get(rel_path) else {
                 return Ok(None);
             };
             if !is_symlink_mode(&entry.mode) {
                 return Ok(None);
             }
-            read_symlink_blob(&entry.oid, rel_path, batch).map(Some)
+            read_symlink_blob(&entry.oid, rel_path, batch)
+                .map(Some)
+                .map_err(map_target_err)
         }
         TreeSource::Index => {
-            let Some((mode, oid)) = ls_files_stage_entry(repo_root, rel_path)? else {
+            let Some((mode, oid)) =
+                ls_files_stage_entry(repo_root, rel_path).map_err(|err| ("symlink_error", err))?
+            else {
                 return Ok(None);
             };
             if !is_symlink_mode(&mode) {
                 return Ok(None);
             }
-            read_symlink_blob(&oid, rel_path, batch).map(Some)
+            read_symlink_blob(&oid, rel_path, batch)
+                .map(Some)
+                .map_err(map_target_err)
         }
         TreeSource::WorkingTree => {
             let full = repo_root.join(rel_path);
@@ -363,15 +493,20 @@ fn lookup_symlink_target(
                 Ok(m) => m,
                 Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
                 Err(err) => {
-                    return Err(format!(
-                        "failed to stat symlink target '{rel_path}' in working tree (fail-closed): {err}"
+                    return Err((
+                        "symlink_error",
+                        format!(
+                            "failed to stat symlink target '{rel_path}' in working tree (fail-closed): {err}"
+                        ),
                     ));
                 }
             };
             if !meta.file_type().is_symlink() {
                 return Ok(None);
             }
-            read_link_raw_bytes(&full).map(Some)
+            read_link_raw_bytes(&full, rel_path)
+                .map(Some)
+                .map_err(map_target_err)
         }
     }
 }
@@ -380,12 +515,19 @@ pub(super) fn read_symlink_blob(
     oid: &str,
     path: &str,
     batch: &mut CatFileBatch,
-) -> Result<Vec<u8>, String> {
-    match batch.get_blob(oid)? {
-        CachedBlob::Small(bytes) => Ok(bytes.to_vec()),
-        CachedBlob::Oversized { .. } => Err(format!(
+) -> Result<Vec<u8>, SymlinkTargetError> {
+    match batch.get_blob(oid).map_err(SymlinkTargetError::Io)? {
+        CachedBlob::Small(bytes) => {
+            if bytes.len() > MAX_SYMLINK_TARGET_BYTES {
+                return Err(SymlinkTargetError::Invalid(format!(
+                    "symlink '{path}' target exceeds maximum allowed length ({MAX_SYMLINK_TARGET_BYTES} bytes) (fail-closed)"
+                )));
+            }
+            Ok(bytes.to_vec())
+        }
+        CachedBlob::Oversized { .. } => Err(SymlinkTargetError::Invalid(format!(
             "symlink '{path}' target exceeds maximum allowed size (fail-closed)"
-        )),
+        ))),
     }
 }
 
@@ -495,6 +637,70 @@ mod tests {
                 &format!("120000,{},{path}", oid.trim()),
             ],
         )?;
+        Ok(())
+    }
+
+    fn has_symlink_ancestor(
+        repo_root: &Path,
+        rel_path: &str,
+        source: TreeSource<'_>,
+    ) -> Result<bool, String> {
+        let mut cache = SymlinkAncestorCache::default();
+        has_symlink_ancestor_cached(repo_root, rel_path, source, &mut cache)
+    }
+
+    #[test]
+    fn has_symlink_ancestor_depth3_ignores_sibling_symlinks_and_detects_nested_symlink()
+    -> Result<(), String> {
+        let repo = TestRepo::new("ancestor-depth3")?;
+        let root = &repo.0;
+
+        fs::create_dir_all(root.join("gen/sub/deep")).map_err(|err| err.to_string())?;
+        fs::write(root.join("gen/sub/deep/ok.py"), b"x = 1\n").map_err(|err| err.to_string())?;
+        run_git(root, &["add", "gen/sub/deep/ok.py"])?;
+        stage_symlink(root, "gen/a_link", b"../src/app.py")?;
+        stage_symlink(root, "gen/sub/b_link", b"../../src/app.py")?;
+        run_git(
+            root,
+            &["commit", "-m", "depth3 real dirs with sibling symlinks"],
+        )?;
+        let commit = run_git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
+
+        let mut cache = SymlinkAncestorCache::default();
+        assert!(!has_symlink_ancestor_cached(
+            root,
+            "gen/sub/deep/ok.py",
+            TreeSource::Commit(&commit),
+            &mut cache
+        )?);
+        assert!(!has_symlink_ancestor_cached(
+            root,
+            "gen/sub/deep/ok.py",
+            TreeSource::Index,
+            &mut cache
+        )?);
+        assert!(!has_symlink_ancestor_cached(
+            root,
+            "gen/sub/deep/ok.py",
+            TreeSource::WorkingTree,
+            &mut cache
+        )?);
+
+        // Replace `gen/sub` with a symlink in index & commit -> `Ok(true)`.
+        run_git(root, &["rm", "-rf", "--cached", "gen/sub"])?;
+        stage_symlink(root, "gen/sub", b"../real_src")?;
+        assert!(has_symlink_ancestor(
+            root,
+            "gen/sub/deep/ok.py",
+            TreeSource::Index
+        )?);
+        run_git(root, &["commit", "-m", "nested symlink gen/sub"])?;
+        let sym_commit = run_git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
+        assert!(has_symlink_ancestor(
+            root,
+            "gen/sub/deep/ok.py",
+            TreeSource::Commit(&sym_commit)
+        )?);
         Ok(())
     }
 
