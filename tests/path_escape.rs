@@ -695,20 +695,20 @@ fn unix_hardlink_aliases_via_nested_symlink_l1_escalation_are_denied() -> Result
     let repo1 = tmp.path().join("repo-l1");
     fs::create_dir_all(&outside1).map_err(|err| err.to_string())?;
     fs::create_dir_all(&repo1).map_err(|err| err.to_string())?;
-    let secret = outside1.join("secret.txt");
+    let hooks = outside1.join("hooks.json");
     let settings = outside1.join("settings.json");
-    fs::write(&secret, "secret\n").map_err(|err| err.to_string())?;
+    fs::write(&hooks, "{}\n").map_err(|err| err.to_string())?;
     fs::write(&settings, "{}\n").map_err(|err| err.to_string())?;
     std::os::unix::fs::symlink(&outside1, repo1.join(".codex")).map_err(|err| err.to_string())?;
     std::os::unix::fs::symlink(".", outside1.join(".agents")).map_err(|err| err.to_string())?;
     std::os::unix::fs::symlink(".", outside1.join(".claude")).map_err(|err| err.to_string())?;
-    let alias_secret = repo1.join("alias_secret.txt");
+    let alias_hooks = repo1.join("alias_hooks.txt");
     let alias_settings = repo1.join("alias_settings.txt");
-    fs::hard_link(&secret, &alias_secret).map_err(|err| err.to_string())?;
+    fs::hard_link(&hooks, &alias_hooks).map_err(|err| err.to_string())?;
     fs::hard_link(&settings, &alias_settings).map_err(|err| err.to_string())?;
     let ctx1 = PathContext::new(&repo1, None);
     assert_eq!(
-        check_path(&alias_secret, PathOp::Write, ctx1, &interactive).kind(),
+        check_path(&alias_hooks, PathOp::Write, ctx1, &interactive).kind(),
         DecisionKind::Deny,
         "hardlink via .codex -> outside + .agents -> . must be denied"
     );
@@ -723,14 +723,14 @@ fn unix_hardlink_aliases_via_nested_symlink_l1_escalation_are_denied() -> Result
     let repo_sub = tmp.path().join("repo-l1-sub");
     fs::create_dir_all(outside_sub.join("sub")).map_err(|err| err.to_string())?;
     fs::create_dir_all(&repo_sub).map_err(|err| err.to_string())?;
-    let sub_secret = outside_sub.join("secret.txt");
-    fs::write(&sub_secret, "secret\n").map_err(|err| err.to_string())?;
+    let sub_hooks = outside_sub.join("hooks.json");
+    fs::write(&sub_hooks, "{}\n").map_err(|err| err.to_string())?;
     std::os::unix::fs::symlink(&outside_sub, repo_sub.join(".codex"))
         .map_err(|err| err.to_string())?;
     std::os::unix::fs::symlink("..", outside_sub.join("sub/.agents"))
         .map_err(|err| err.to_string())?;
     let alias_sub = repo_sub.join("alias_sub.txt");
-    fs::hard_link(&sub_secret, &alias_sub).map_err(|err| err.to_string())?;
+    fs::hard_link(&sub_hooks, &alias_sub).map_err(|err| err.to_string())?;
     let ctx_sub = PathContext::new(&repo_sub, None);
     assert_eq!(
         check_path(&alias_sub, PathOp::Write, ctx_sub, &interactive).kind(),
@@ -1159,6 +1159,52 @@ fn unix_external_gitdir_hook_symlink_hardlink_is_denied() -> Result<(), String> 
         check_path(&hook_alias, PathOp::Write, ctx, &interactive).kind(),
         DecisionKind::Deny,
         "hardlink alias to target of file symlink inside <ext_gitdir>/hooks/pre-commit must be denied"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_home_out_of_scope_5000_subdirs_allows_symlink_and_hardlink_checks() -> Result<(), String> {
+    let tmp = TempDir::new("home-5000-out-of-scope")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let claude_projects = home.join(".claude/projects");
+    fs::create_dir_all(&claude_projects).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("src")).map_err(|err| err.to_string())?;
+
+    for idx in 0..5050 {
+        fs::create_dir(claude_projects.join(format!("p{idx:04}")))
+            .map_err(|err| err.to_string())?;
+    }
+
+    let plain = repo.join("src/plain.rs");
+    let plain_alias = repo.join("src/plain_alias.rs");
+    fs::write(&plain, "pub fn ok() {}\n").map_err(|err| err.to_string())?;
+    fs::hard_link(&plain, &plain_alias).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    // Normal repo file (nlink == 1 -> symlink traversal check).
+    assert_eq!(
+        check_path(
+            Path::new("src/new_file.rs"),
+            PathOp::Write,
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Allow,
+        ">5000 out-of-scope dirs under ~/.claude/projects must not break symlink check"
+    );
+
+    // Repo file with nlink > 1 -> triggers global home hardlink traversal check.
+    assert_eq!(
+        check_path(&plain_alias, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        ">5000 out-of-scope dirs under ~/.claude/projects must not break hardlink check"
     );
     Ok(())
 }

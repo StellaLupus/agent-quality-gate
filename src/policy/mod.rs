@@ -16,7 +16,7 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 pub use config::{
     Forge, GuardMode, Profile, ProjectConfig, ProofOfDoneConfig, ProtectConfig, StackEntry,
-    TestTamperGuard,
+    TestTamperGuard, validate_candidate_project_config,
 };
 pub use embedded::{
     EmbeddedPolicies, HardInvariants, MixedManifests, ProtectedGlobs, SuppressionRules,
@@ -97,6 +97,38 @@ impl PolicyEngine {
             embedded,
             project: None,
             scope: Scope::Global,
+            effective_mode,
+            env: env.clone(),
+        })
+    }
+
+    /// Constructs a strict repository baseline (`Scope::Repo`, `GuardMode::Strict`,
+    /// default empty `ProtectConfig` / `ProofOfDoneConfig`) without reading a config file.
+    ///
+    /// Used during `bootstrap_init` when `.quality-gate.json` is being introduced for
+    /// the first time so uncommitted relaxations cannot weaken evaluation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError`] if embedded policies fail to load or `QUALITY_GUARD_MODE`
+    /// is invalid.
+    pub fn strict_repo_baseline(env: &GuardEnv) -> Result<Self, PolicyError> {
+        let embedded = EmbeddedPolicies::load()?;
+        let effective_mode = env.resolve_mode(GuardMode::Strict)?;
+        let project = ProjectConfig {
+            schema_version: 1,
+            min_engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+            forge: None,
+            profile: None,
+            stacks: Vec::new(),
+            mode: GuardMode::Strict,
+            protect: ProtectConfig::default(),
+            proof_of_done: ProofOfDoneConfig::default(),
+        };
+        Ok(Self {
+            embedded,
+            project: Some(project),
+            scope: Scope::Repo,
             effective_mode,
             env: env.clone(),
         })

@@ -21,10 +21,13 @@ use crate::policy::{PolicyEngine, PolicyError};
 #[cfg(unix)]
 use super::ancestors::{dir_protection_signature, is_ancestor_of_any_pattern};
 #[cfg(unix)]
-use super::resolve::{path_to_normalized_string, resolve_best_effort, strip_path_prefix};
-use super::{PathContext, ResolvedPath};
+use super::resolve::{path_to_normalized_string, resolve_best_effort};
 #[cfg(unix)]
-use super::{classify_mixed_manifest, extract_home_scan_prefixes, strictest};
+use super::{
+    MAX_HOME_REGULAR_DIR_VISITS, MAX_HOME_SYMLINK_DIR_VISITS, classify_mixed_manifest,
+    extract_home_scan_prefixes, strictest,
+};
+use super::{PathContext, ResolvedPath};
 
 /// Checks whether an existing target file has Unix hardlink aliases (`nlink > 1`)
 /// pointing to any Level 1 self-protected file, global self-protection file,
@@ -135,6 +138,20 @@ fn collect_target_file_ids(resolved: &ResolvedPath) -> Result<HashSet<FileId>, P
 }
 
 #[cfg(unix)]
+struct HomeHardlinkCtx<'a> {
+    targets: &'a HashSet<FileId>,
+    home_set: &'a GlobSet,
+    home_globs: &'a [String],
+}
+
+#[cfg(unix)]
+struct HomeHardlinkScanState {
+    visited_dirs: HashSet<FileId>,
+    regular_dir_visits: usize,
+    symlink_dir_visits: usize,
+}
+
+#[cfg(unix)]
 fn check_global_hardlinks(
     targets: &HashSet<FileId>,
     engine: &PolicyEngine,
@@ -157,14 +174,25 @@ fn check_global_hardlinks(
         ));
     }
 
-    let prefixes = extract_home_scan_prefixes(&embedded.hard_invariants.global_home_globs);
+    let home_set = embedded.global_home_globs_set();
+    let home_globs = &embedded.hard_invariants.global_home_globs;
+    let prefixes = extract_home_scan_prefixes(home_globs);
+    let scan_ctx = HomeHardlinkCtx {
+        targets,
+        home_set,
+        home_globs,
+    };
+
     for home in &env.home_dirs {
         let scan_home = resolve_best_effort(home)?;
         for prefix in &prefixes {
-            let mut visited_dirs = HashSet::new();
+            let mut state = HomeHardlinkScanState {
+                visited_dirs: HashSet::new(),
+                regular_dir_visits: 0,
+                symlink_dir_visits: 0,
+            };
             let candidate = scan_home.join(prefix);
-            let verdict =
-                scan_home_prefix(&scan_home, &candidate, targets, engine, &mut visited_dirs)?;
+            let verdict = scan_home_prefix(&scan_ctx, &candidate, prefix, &mut state)?;
             if verdict.kind() == DecisionKind::Deny {
                 return Ok(verdict);
             }
@@ -175,11 +203,10 @@ fn check_global_hardlinks(
 
 #[cfg(unix)]
 fn scan_home_prefix(
-    home: &Path,
+    scan_ctx: &HomeHardlinkCtx<'_>,
     candidate: &Path,
-    targets: &HashSet<FileId>,
-    engine: &PolicyEngine,
-    visited_dirs: &mut HashSet<FileId>,
+    virtual_rel: &str,
+    state: &mut HomeHardlinkScanState,
 ) -> Result<Decision, PolicyError> {
     let link_meta = match fs::symlink_metadata(candidate) {
         Ok(m) => m,
@@ -193,7 +220,7 @@ fn scan_home_prefix(
     };
 
     if link_meta.file_type().is_symlink() {
-        let link_verdict = check_home_file_match(home, candidate, &link_meta, targets, engine);
+        let link_verdict = check_home_file_match(virtual_rel, &link_meta, scan_ctx);
         if link_verdict.kind() == DecisionKind::Deny {
             return Ok(link_verdict);
         }
@@ -208,38 +235,48 @@ fn scan_home_prefix(
             }
         };
         if !target_meta.file_type().is_dir() {
-            return Ok(check_home_file_match(
-                home,
-                candidate,
-                &target_meta,
-                targets,
-                engine,
-            ));
+            return Ok(check_home_file_match(virtual_rel, &target_meta, scan_ctx));
         }
-        return scan_home_directory(home, candidate, &target_meta, targets, engine, visited_dirs);
+        return scan_home_directory(scan_ctx, candidate, virtual_rel, &target_meta, true, state);
     }
 
     if !link_meta.file_type().is_dir() {
-        return Ok(check_home_file_match(
-            home, candidate, &link_meta, targets, engine,
-        ));
+        return Ok(check_home_file_match(virtual_rel, &link_meta, scan_ctx));
     }
 
-    scan_home_directory(home, candidate, &link_meta, targets, engine, visited_dirs)
+    scan_home_directory(scan_ctx, candidate, virtual_rel, &link_meta, false, state)
 }
 
 #[cfg(unix)]
 fn scan_home_directory(
-    home: &Path,
+    scan_ctx: &HomeHardlinkCtx<'_>,
     dir: &Path,
+    virtual_rel: &str,
     dir_meta: &fs::Metadata,
-    targets: &HashSet<FileId>,
-    engine: &PolicyEngine,
-    visited_dirs: &mut HashSet<FileId>,
+    is_symlink: bool,
+    state: &mut HomeHardlinkScanState,
 ) -> Result<Decision, PolicyError> {
-    if !visited_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
+    if !state.visited_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
         return Ok(Decision::allow());
     }
+    if is_symlink {
+        state.symlink_dir_visits = state.symlink_dir_visits.saturating_add(1);
+        if state.symlink_dir_visits > MAX_HOME_SYMLINK_DIR_VISITS {
+            return Err(PolicyError::new(format!(
+                "home symlink directory traversal limit exceeded at '{}' during hardlink check (fail-closed)",
+                dir.display()
+            )));
+        }
+    } else {
+        state.regular_dir_visits = state.regular_dir_visits.saturating_add(1);
+        if state.regular_dir_visits > MAX_HOME_REGULAR_DIR_VISITS {
+            return Err(PolicyError::new(format!(
+                "home directory traversal limit exceeded at '{}' during hardlink check (fail-closed)",
+                dir.display()
+            )));
+        }
+    }
+
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Decision::allow()),
@@ -257,7 +294,14 @@ fn scan_home_directory(
                 dir.display()
             ))
         })?;
-        let verdict = scan_home_prefix(home, &entry.path(), targets, engine, visited_dirs)?;
+        let name = path_to_normalized_string(Path::new(&entry.file_name()));
+        let child_rel = format!("{virtual_rel}/{name}");
+        let in_scope = scan_ctx.home_set.is_match(&child_rel)
+            || is_ancestor_of_any_pattern(&child_rel, scan_ctx.home_globs);
+        if !in_scope {
+            continue;
+        }
+        let verdict = scan_home_prefix(scan_ctx, &entry.path(), &child_rel, state)?;
         if verdict.kind() == DecisionKind::Deny {
             return Ok(verdict);
         }
@@ -267,22 +311,17 @@ fn scan_home_directory(
 
 #[cfg(unix)]
 fn check_home_file_match(
-    home: &Path,
-    candidate: &Path,
+    virtual_rel: &str,
     meta: &fs::Metadata,
-    targets: &HashSet<FileId>,
-    engine: &PolicyEngine,
+    scan_ctx: &HomeHardlinkCtx<'_>,
 ) -> Decision {
     if meta.nlink() > 1
-        && targets.contains(&(meta.dev(), meta.ino()))
-        && let Some(rel) = strip_path_prefix(candidate, home)
+        && scan_ctx.targets.contains(&(meta.dev(), meta.ino()))
+        && scan_ctx.home_set.is_match(virtual_rel)
     {
-        let rel_str = path_to_normalized_string(&rel);
-        if engine.embedded().global_home_globs_set().is_match(&rel_str) {
-            return Decision::deny(format!(
-                "hardlink alias to Level 1 global protected file '~/{rel_str}'"
-            ));
-        }
+        return Decision::deny(format!(
+            "hardlink alias to Level 1 global protected file '~/{virtual_rel}'"
+        ));
     }
     Decision::allow()
 }

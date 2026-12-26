@@ -28,8 +28,8 @@ use resolve::{
 };
 
 const MAX_GITDIR_FILE_BYTES: u64 = 64 * 1024;
-const MAX_HOME_SYMLINK_DIR_VISITS: usize = 64;
-const MAX_HOME_REGULAR_DIR_VISITS: usize = 4096;
+pub(super) const MAX_HOME_SYMLINK_DIR_VISITS: usize = 64;
+pub(super) const MAX_HOME_REGULAR_DIR_VISITS: usize = 4096;
 
 #[cfg(unix)]
 type HomeDirKey = (u64, u64);
@@ -106,6 +106,78 @@ pub fn classify_mixed_manifest(path: &str) -> Option<MixedManifestKind> {
     } else {
         None
     }
+}
+
+/// Structural protection tier for a repository-relative path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoPathTier {
+    /// Not matched by Level 1 self-protection or Level 2 protected rules.
+    Clean,
+    /// Matched by Level 1 project self-protection (`Class B1`).
+    SelfProtection,
+    /// Matched by Level 2 protected globs, `protect.extra_globs`, or mixed manifests (`Class B2`).
+    Protected,
+}
+
+/// Classifies a repository-relative path purely against policy globs and mixed-manifest
+/// rules without accessing the filesystem or `$HOME`.
+///
+/// Normalizes `\` to `/`, strips leading `./` prefixes and trailing `/` separators.
+/// When `check_ancestors` is `true`, also classifies directory paths that are strict
+/// ancestors of Level 1 or Level 2 protected patterns.
+///
+/// # Errors
+///
+/// Returns [`PolicyError`] if `protect.extra_globs` fails to compile.
+pub fn classify_repo_rel_path(
+    rel_path: &str,
+    check_ancestors: bool,
+    engine: &PolicyEngine,
+) -> Result<RepoPathTier, PolicyError> {
+    let normalized = normalize_separators(rel_path);
+    let mut trimmed = normalized.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed = trimmed.trim_end_matches('/');
+    if trimmed == "." {
+        trimmed = "";
+    }
+
+    let embedded = engine.embedded();
+    if !trimmed.is_empty() && embedded.project_self_protection_set().is_match(trimmed) {
+        return Ok(RepoPathTier::SelfProtection);
+    }
+    if check_ancestors
+        && is_ancestor_of_any_pattern(trimmed, &embedded.hard_invariants.project_globs)
+    {
+        return Ok(RepoPathTier::SelfProtection);
+    }
+
+    if !engine.is_level2_active() {
+        return Ok(RepoPathTier::Clean);
+    }
+
+    let extra_globs = compile_extra_globs(engine)?;
+    if !trimmed.is_empty()
+        && (embedded.protected_globs_set().is_match(trimmed)
+            || extra_globs
+                .as_ref()
+                .is_some_and(|set| set.is_match(trimmed))
+            || classify_mixed_manifest(trimmed).is_some())
+    {
+        return Ok(RepoPathTier::Protected);
+    }
+    if check_ancestors
+        && (is_ancestor_of_any_pattern(trimmed, &embedded.protected_globs.globs)
+            || engine
+                .project()
+                .is_some_and(|p| is_ancestor_of_any_pattern(trimmed, &p.protect.extra_globs)))
+    {
+        return Ok(RepoPathTier::Protected);
+    }
+
+    Ok(RepoPathTier::Clean)
 }
 
 /// Evaluates a filesystem path operation against Level 1 self-protection, Level 2 protected

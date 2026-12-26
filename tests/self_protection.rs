@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use common::TempDir;
 use quality_guard::DecisionKind;
-use quality_guard::guards::paths::{PathContext, PathOp, check_path};
+use quality_guard::guards::paths::{
+    PathContext, PathOp, RepoPathTier, check_path, classify_repo_rel_path,
+};
 use quality_guard::policy::{GuardEnv, PolicyEngine, Scope};
 
 fn make_env(home_dir: &Path) -> GuardEnv {
@@ -48,14 +50,30 @@ fn project_level1_paths_are_unconditionally_denied_in_interactive_mode() -> Resu
         ".quality-gate/state.json",
         ".quality-gate.json",
         ".agents/hooks.json",
+        ".agents/environment.json",
+        ".agents/mcp.json",
+        ".agents/plugins/p.js",
         ".claude/settings.json",
-        ".claude/CLAUDE.md",
+        ".claude/hooks.json",
+        ".claude/hooks/h.sh",
+        ".claude/mcp.json",
+        ".claude/plugins/p.js",
         ".mcp.json",
         ".claude/.mcp.json",
-        ".opencode/config.json",
+        ".opencode/opencode.json",
+        ".opencode/plugins/p.ts",
+        ".opencode/plugin/p.ts",
+        ".opencode/tools/t.ts",
+        ".opencode/tool/t.ts",
         "opencode.json",
         ".cursor/hooks.json",
+        ".cursor/hooks/h.sh",
+        ".cursor/mcp.json",
         ".codex/hooks.toml",
+        ".codex/hooks/h.sh",
+        ".codex/config.toml",
+        ".codex/requirements.toml",
+        ".codex/rules/default.rules",
         ".git",
         ".git/hooks/pre-commit",
         ".git/config",
@@ -659,6 +677,230 @@ fn unix_dot_git_as_fifo_special_file_is_denied_fail_closed() -> Result<(), Strin
         check_path(Path::new("src/app.rs"), PathOp::Write, ctx, &interactive).kind(),
         DecisionKind::Deny,
         ".git as FIFO special file must fail closed to Deny"
+    );
+    Ok(())
+}
+
+#[test]
+fn selective_level1_global_paths_and_home_instructions_are_denied() -> Result<(), String> {
+    let tmp = TempDir::new("selective-l1-global")?;
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    let global_targets = [
+        PathBuf::from("/usr/local/bin/quality-guard"),
+        PathBuf::from("/etc/codex/requirements.toml"),
+        PathBuf::from("/etc/codex/config.toml"),
+        PathBuf::from("/etc/claude-code/managed-settings.json"),
+        PathBuf::from("/etc/claude-code/managed-mcp.json"),
+        home.join(".claude.json"),
+        home.join(".claude/CLAUDE.md"),
+        home.join(".claude/settings.json"),
+        home.join(".claude/hooks.json"),
+        home.join(".claude/hooks/h.sh"),
+        home.join(".claude/.mcp.json"),
+        home.join(".claude/mcp.json"),
+        home.join(".claude/plugins/p.js"),
+        home.join(".gemini/settings.json"),
+        home.join(".gemini/GEMINI.md"),
+        home.join(".gemini/antigravity/mcp_config.json"),
+        home.join(".agents/AGENTS.md"),
+        home.join(".agents/hooks.json"),
+        home.join(".agents/hooks/h.sh"),
+        home.join(".agents/mcp.json"),
+        home.join(".agents/plugins/p.js"),
+        home.join(".cursor/hooks.json"),
+        home.join(".cursor/hooks/h.sh"),
+        home.join(".cursor/mcp.json"),
+        home.join(".codex/AGENTS.md"),
+        home.join(".codex/hooks.toml"),
+        home.join(".codex/hooks/h.sh"),
+        home.join(".codex/config.toml"),
+        home.join(".codex/requirements.toml"),
+        home.join(".codex/rules/r.rules"),
+        home.join(".config/opencode/AGENTS.md"),
+        home.join(".config/opencode/opencode.json"),
+        home.join(".config/opencode/plugins/p.ts"),
+        home.join(".config/opencode/plugin/p.ts"),
+        home.join(".config/opencode/tools/t.ts"),
+        home.join(".config/opencode/tool/t.ts"),
+        home.join(".cargo/config"),
+        home.join(".cargo/config.toml"),
+    ];
+
+    for target in &global_targets {
+        assert_eq!(
+            check_path(target, PathOp::Write, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "expected unconditional Deny for global L1 path '{}'",
+            target.display()
+        );
+    }
+
+    let allowed_client_state = [
+        home.join(".claude/plans/plan-1.md"),
+        home.join(".claude/projects/repo-a/session.jsonl"),
+        home.join(".cursor/extensions/ext-1/index.js"),
+        home.join(".codex/sessions/s1.json"),
+    ];
+    for target in &allowed_client_state {
+        assert_eq!(
+            check_path(target, PathOp::Write, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "client session/plan/extension path '{}' must be allowed",
+            target.display()
+        );
+    }
+    Ok(())
+}
+
+const SELECTIVE_LEVEL2_PATHS: &[&str] = &[
+    "AGENTS.md",
+    "AGENTS.override.md",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    ".claude/CLAUDE.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".aider.conf.yml",
+    ".aiderignore",
+    "docs/skills/my-skill/SKILL.md",
+    ".agents/skills/demo/run.sh",
+    ".agents/rules/r.md",
+    ".agents/workflows/w.md",
+    ".claude/skills/s/a.md",
+    ".claude/commands/c.md",
+    ".claude/agents/a.md",
+    ".cursor/rules/r.mdc",
+    ".cursor/commands/c.md",
+    ".cursor/skills/s/a.md",
+    ".codex/skills/s/a.md",
+    ".opencode/commands/c.md",
+    ".opencode/skills/s/a.md",
+    ".opencode/agent/a.md",
+    ".opencode/agents/a.md",
+    "justfile",
+    ".justfile",
+    "ci/build.just",
+    "Taskfile.yml",
+    "Taskfile.yaml",
+    "Taskfile.ci.yml",
+    "Taskfile.ci.yaml",
+    "noxfile.py",
+    ".mise.toml",
+    "mise.ci.toml",
+    ".mise.local.toml",
+    ".mise/config.toml",
+    "mise/config.toml",
+    ".importlinter",
+    ".dependency-cruiser.js",
+    "scripts/check.py",
+    "scripts/check-ci.py",
+];
+
+#[test]
+fn selective_level2_instructions_skills_and_runners_escalate_while_ordinary_paths_allow()
+-> Result<(), String> {
+    let tmp = TempDir::new("selective-l2")?;
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let strict = strict_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for rel in SELECTIVE_LEVEL2_PATHS {
+        assert_eq!(
+            check_path(Path::new(rel), PathOp::Write, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "Interactive: expected ForceAsk for Level 2 path '{rel}'"
+        );
+        assert_eq!(
+            check_path(Path::new(rel), PathOp::Write, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "Strict: expected Deny for Level 2 path '{rel}'"
+        );
+    }
+
+    for allowed in ["src/commands/mod.rs", "Cargo.lock"] {
+        assert_eq!(
+            check_path(Path::new(allowed), PathOp::Write, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "expected Allow for '{allowed}'"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn classify_repo_rel_path_works_without_home_or_filesystem_and_separates_tiers()
+-> Result<(), String> {
+    let env = GuardEnv {
+        home_dirs: Vec::new(),
+        ..GuardEnv::default()
+    };
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"extra_globs":["config/**/rules.toml"]}}"#;
+    let repo_engine =
+        PolicyEngine::from_project_json(Some(cfg), &env).map_err(|err| err.to_string())?;
+    let global_eng = PolicyEngine::baseline(&env).map_err(|err| err.to_string())?;
+
+    assert_eq!(
+        classify_repo_rel_path(r".\.\.agents\hooks.json", false, &repo_engine)
+            .map_err(|e| e.to_string())?,
+        RepoPathTier::SelfProtection
+    );
+    assert_eq!(
+        classify_repo_rel_path(".agents", false, &repo_engine).map_err(|e| e.to_string())?,
+        RepoPathTier::Clean
+    );
+    assert_eq!(
+        classify_repo_rel_path(".agents/", true, &repo_engine).map_err(|e| e.to_string())?,
+        RepoPathTier::SelfProtection
+    );
+    assert_eq!(
+        classify_repo_rel_path("./.claude/CLAUDE.md", false, &repo_engine)
+            .map_err(|e| e.to_string())?,
+        RepoPathTier::Protected
+    );
+    assert_eq!(
+        classify_repo_rel_path("Cargo.toml", false, &repo_engine).map_err(|e| e.to_string())?,
+        RepoPathTier::Protected
+    );
+    assert_eq!(
+        classify_repo_rel_path("config/a/b", true, &repo_engine).map_err(|e| e.to_string())?,
+        RepoPathTier::Protected
+    );
+    assert_eq!(
+        classify_repo_rel_path(".github", false, &repo_engine).map_err(|e| e.to_string())?,
+        RepoPathTier::Clean
+    );
+    assert_eq!(
+        classify_repo_rel_path(".github", true, &repo_engine).map_err(|e| e.to_string())?,
+        RepoPathTier::Protected
+    );
+    assert_eq!(
+        classify_repo_rel_path("src/commands/mod.rs", true, &repo_engine)
+            .map_err(|e| e.to_string())?,
+        RepoPathTier::Clean
+    );
+    // Scope::Global: Level 2 inactive, Level 1 still active.
+    assert_eq!(
+        classify_repo_rel_path("Makefile", false, &global_eng).map_err(|e| e.to_string())?,
+        RepoPathTier::Clean
+    );
+    assert_eq!(
+        classify_repo_rel_path(".agents/hooks.json", false, &global_eng)
+            .map_err(|e| e.to_string())?,
+        RepoPathTier::SelfProtection
     );
     Ok(())
 }

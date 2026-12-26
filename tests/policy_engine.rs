@@ -8,6 +8,7 @@ use common::TempDir;
 use quality_guard::DecisionKind;
 use quality_guard::policy::{
     EmbeddedPolicies, Forge, GuardEnv, GuardMode, PolicyEngine, Profile, Scope, TestTamperGuard,
+    validate_candidate_project_config,
 };
 
 fn minimal_config_json(mode: Option<&str>) -> String {
@@ -699,5 +700,144 @@ fn env_mode_handles_non_truthy_extra_truthy_and_non_utf8_autonomous_vars() -> Re
             .iter()
             .any(|d| d == "allow")
     );
+    Ok(())
+}
+
+#[test]
+fn embedded_globs_have_no_braces_and_preserve_bare_home_directories() -> Result<(), String> {
+    let embedded = EmbeddedPolicies::load().map_err(|err| err.to_string())?;
+
+    for (label, list) in [
+        (
+            "hard_invariants.global_home_globs",
+            &embedded.hard_invariants.global_home_globs,
+        ),
+        (
+            "hard_invariants.project_globs",
+            &embedded.hard_invariants.project_globs,
+        ),
+        ("protected_globs.globs", &embedded.protected_globs.globs),
+    ] {
+        for pattern in list {
+            assert!(
+                !pattern.contains('{') && !pattern.contains('}'),
+                "{label} must contain only flat globs without braces, found '{pattern}'"
+            );
+        }
+    }
+
+    for bare_dir in [
+        ".cache/agent-quality-gate",
+        ".local/share/agent-quality-gate",
+        ".local/state/agent-quality-gate",
+        ".gemini/config",
+    ] {
+        assert!(
+            embedded
+                .hard_invariants
+                .global_home_globs
+                .iter()
+                .any(|g| g == bare_dir),
+            "bare home directory '{bare_dir}' must be preserved in global_home_globs"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_repo_baseline_is_repo_strict_with_default_empty_protect() -> Result<(), String> {
+    let env = GuardEnv::default();
+    let engine = PolicyEngine::strict_repo_baseline(&env).map_err(|err| err.to_string())?;
+
+    assert_eq!(engine.scope(), Scope::Repo);
+    assert_eq!(engine.effective_mode(), GuardMode::Strict);
+    assert!(engine.is_level2_active());
+
+    let cfg = engine
+        .project()
+        .ok_or_else(|| "strict_repo_baseline must carry a ProjectConfig".to_owned())?;
+    assert_eq!(cfg.schema_version, 1);
+    assert_eq!(cfg.min_engine_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(cfg.mode, GuardMode::Strict);
+    assert_eq!(cfg.protect.extra_globs.len(), 0);
+    assert_eq!(cfg.protect.extra_mixed_manifests.len(), 0);
+    assert_eq!(cfg.protect.max_new_suppressions, 0);
+    assert_eq!(cfg.protect.ignore_suppression_paths.len(), 0);
+    assert_eq!(cfg.protect.allowed_suppressions.len(), 0);
+
+    let bad_env = GuardEnv {
+        quality_guard_mode: Some("invalid".to_owned()),
+        ..GuardEnv::default()
+    };
+    assert_denied(
+        PolicyEngine::strict_repo_baseline(&bad_env),
+        "strict_repo_baseline with invalid QUALITY_GUARD_MODE",
+    );
+    Ok(())
+}
+
+#[test]
+fn validate_candidate_project_config_allows_upgrade_and_blocks_downgrade_or_weakening()
+-> Result<(), String> {
+    let embedded = EmbeddedPolicies::load().map_err(|err| err.to_string())?;
+
+    let future_ver = r#"{"schema_version":1,"min_engine_version":"99.0.0"}"#;
+    let parsed_none = validate_candidate_project_config(future_ver, None, &embedded)
+        .map_err(|err| err.to_string())?;
+    assert_eq!(parsed_none.min_engine_version, "99.0.0");
+
+    let parsed_up = validate_candidate_project_config(future_ver, Some("0.1.0"), &embedded)
+        .map_err(|err| err.to_string())?;
+    assert_eq!(parsed_up.min_engine_version, "99.0.0");
+
+    let same_ver = r#"{"schema_version":1,"min_engine_version":"0.2.0"}"#;
+    let parsed_same = validate_candidate_project_config(same_ver, Some("0.2.0"), &embedded)
+        .map_err(|err| err.to_string())?;
+    assert_eq!(parsed_same.min_engine_version, "0.2.0");
+
+    // Non-L1 pattern under `.agents/skills/` is allowed in ignore_suppression_paths.
+    let skills_ignore = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"ignore_suppression_paths":[".agents/skills/**/*.md"]}}"#;
+    let parsed_skills = validate_candidate_project_config(skills_ignore, Some("0.1.0"), &embedded)
+        .map_err(|err| err.to_string())?;
+    assert_eq!(
+        parsed_skills.protect.ignore_suppression_paths,
+        vec![".agents/skills/**/*.md"]
+    );
+
+    let downgrade = r#"{"schema_version":1,"min_engine_version":"0.1.0"}"#;
+    assert_denied(
+        validate_candidate_project_config(downgrade, Some("0.2.0"), &embedded),
+        "min_engine_version downgrade",
+    );
+
+    let bad_cases = [
+        ("invalid JSON", r#"{"schema_version":1,"#),
+        (
+            "duplicate keys",
+            r#"{"schema_version":1,"schema_version":1,"min_engine_version":"0.1.0"}"#,
+        ),
+        (
+            "schema_version != 1",
+            r#"{"schema_version":2,"min_engine_version":"0.1.0"}"#,
+        ),
+        (
+            "invalid semver",
+            r#"{"schema_version":1,"min_engine_version":"latest"}"#,
+        ),
+        (
+            "weakening L1 ignore_suppression_paths",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"ignore_suppression_paths":[".agents/**"]}}"#,
+        ),
+        (
+            "weakening L1 allowed_suppressions",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"allowed_suppressions":["ruff:S101"]}}"#,
+        ),
+    ];
+    for (label, raw) in bad_cases {
+        assert_denied(
+            validate_candidate_project_config(raw, Some("0.1.0"), &embedded),
+            label,
+        );
+    }
     Ok(())
 }

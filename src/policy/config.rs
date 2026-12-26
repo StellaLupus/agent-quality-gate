@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use super::PolicyError;
 use super::embedded::{EmbeddedPolicies, build_glob_set};
+use super::json_strict::parse_json_no_duplicates;
 
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
@@ -13,18 +14,33 @@ const LEVEL1_SAMPLE_PATHS: &[&str] = &[
     ".quality-gate",
     ".quality-gate/config.json",
     ".quality-gate.json",
-    ".agents",
     ".agents/hooks.json",
+    ".agents/hooks/pre.sh",
+    ".agents/environment.json",
+    ".agents/mcp.json",
+    ".agents/plugins/p.js",
     ".claude/settings.json",
-    ".claude/CLAUDE.md",
-    ".mcp.json",
+    ".claude/hooks.json",
+    ".claude/hooks/h.sh",
     ".claude/.mcp.json",
-    ".opencode",
-    ".opencode/config.json",
+    ".claude/mcp.json",
+    ".claude/plugins/p.js",
+    ".mcp.json",
+    ".opencode/opencode.json",
+    ".opencode/plugins/p.ts",
+    ".opencode/plugin/p.ts",
+    ".opencode/tools/t.ts",
+    ".opencode/tool/t.ts",
     "opencode.json",
     "opencode.jsonc",
     ".cursor/hooks.json",
+    ".cursor/hooks/h.sh",
+    ".cursor/mcp.json",
     ".codex/hooks.json",
+    ".codex/hooks/h.sh",
+    ".codex/config.toml",
+    ".codex/requirements.toml",
+    ".codex/rules/r.rules",
     ".git",
     ".git/hooks",
     ".git/hooks/pre-commit",
@@ -40,7 +56,9 @@ const LEVEL1_SAMPLE_PATHS: &[&str] = &[
     ".gitattributes",
     ".gitmodules",
     "sub/.git/config",
+    "sub/.agents/hooks.json",
     "sub/.claude/settings.json",
+    "sub/.opencode/opencode.json",
     "sub/.cursor/hooks.json",
     "sub/.codex/hooks.json",
 ];
@@ -159,7 +177,64 @@ pub fn validate_project_config(
     }
 
     validate_min_engine_version(&config.min_engine_version, current_version)?;
+    validate_project_config_body(config, embedded)
+}
 
+/// Parses and validates a candidate `.quality-gate.json` without comparing
+/// `min_engine_version` against the currently running binary version.
+///
+/// When `base_min_version` is `Some`, verifies that `after.min_engine_version`
+/// is a valid `SemVer` `>= base_min_version` (preventing version downgrades while
+/// allowing upgrades to versions newer than the running engine).
+///
+/// # Errors
+///
+/// Returns [`PolicyError`] if the JSON is malformed or has duplicate keys,
+/// `schema_version != 1`, `min_engine_version` is invalid or downgraded, or any
+/// `protect` setting violates v0.1 / Level 1 invariants.
+pub fn validate_candidate_project_config(
+    after_raw: &str,
+    base_min_version: Option<&str>,
+    embedded: &EmbeddedPolicies,
+) -> Result<ProjectConfig, PolicyError> {
+    let config: ProjectConfig = parse_json_no_duplicates(after_raw)
+        .map_err(|err| PolicyError::new(format!("invalid .quality-gate.json: {err}")))?;
+
+    if config.schema_version != SUPPORTED_SCHEMA_VERSION {
+        return Err(PolicyError::new(format!(
+            "unsupported .quality-gate.json schema_version {} (expected {SUPPORTED_SCHEMA_VERSION})",
+            config.schema_version
+        )));
+    }
+
+    let after_ver = Version::parse(&config.min_engine_version).map_err(|err| {
+        PolicyError::new(format!(
+            "invalid min_engine_version '{}': expected strict SemVer ({err})",
+            config.min_engine_version
+        ))
+    })?;
+
+    if let Some(base_raw) = base_min_version {
+        let base_ver = Version::parse(base_raw).map_err(|err| {
+            PolicyError::new(format!(
+                "invalid base min_engine_version '{base_raw}': expected strict SemVer ({err})"
+            ))
+        })?;
+        if after_ver < base_ver {
+            return Err(PolicyError::new(format!(
+                "candidate .quality-gate.json downgrades min_engine_version from {base_ver} to {after_ver}"
+            )));
+        }
+    }
+
+    validate_project_config_body(&config, embedded)?;
+    Ok(config)
+}
+
+fn validate_project_config_body(
+    config: &ProjectConfig,
+    embedded: &EmbeddedPolicies,
+) -> Result<(), PolicyError> {
     if !config.protect.extra_mixed_manifests.is_empty() {
         return Err(PolicyError::new(
             "protect.extra_mixed_manifests is not supported in v0.1 and must be empty",
