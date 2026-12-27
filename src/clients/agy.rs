@@ -89,6 +89,11 @@ fn handle_pre_tool_use(
 
 fn extract_tool_call(obj: &Map<String, Value>) -> Result<(&str, &Map<String, Value>), String> {
     if let Some(call_val) = obj.get("toolCall") {
+        if obj.contains_key("toolName") || obj.contains_key("toolInput") {
+            return Err(
+                "conflicting 'toolCall' and 'toolName'/'toolInput' fields (fail-closed)".to_owned(),
+            );
+        }
         let Some(call) = call_val.as_object() else {
             return Err("field 'toolCall' must be a JSON object (fail-closed)".to_owned());
         };

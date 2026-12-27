@@ -50,15 +50,8 @@ fn stop_retry_filename(key: &str) -> String {
     format!("{hashed}.json")
 }
 
-#[cfg(unix)]
 fn path_bytes(path: &Path) -> &[u8] {
-    use std::os::unix::ffi::OsStrExt as _;
-    path.as_os_str().as_bytes()
-}
-
-#[cfg(not(unix))]
-fn path_bytes(path: &Path) -> &[u8] {
-    path.to_str().map_or(b"", str::as_bytes)
+    path.as_os_str().as_encoded_bytes()
 }
 
 /// Atomically writes a [`Receipt`] for `repo_root` under `<state_home>/.local/state/agent-quality-gate/receipts/`.

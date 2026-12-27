@@ -30,6 +30,7 @@ struct PatchFile {
     paths: Vec<PatchPathEntry>,
     added_lines: Vec<String>,
     in_hunk: bool,
+    prev_was_triple_minus: bool,
     old_rem: usize,
     new_rem: usize,
 }
@@ -95,8 +96,14 @@ fn parse_patch_files(patch_text: &str) -> Result<Vec<PatchFile>, String> {
         }
 
         if in_apply_patch {
-            consume_apply_patch_body_line(line, &mut files, &mut in_apply_patch)?;
+            consume_apply_patch_body_line(line, &mut files)?;
             continue;
+        }
+
+        if is_binary_patch_marker(line) {
+            return Err(
+                "binary patches cannot be inspected and are denied (fail-closed)".to_owned(),
+            );
         }
 
         if try_parse_git_diff_header(line, &mut files)?
@@ -169,25 +176,46 @@ fn consume_unified_hunk_line(line: &str, files: &mut [PatchFile]) -> Result<(), 
     Ok(())
 }
 
-fn consume_apply_patch_body_line(
-    line: &str,
-    files: &mut Vec<PatchFile>,
-    in_apply_patch: &mut bool,
-) -> Result<(), String> {
-    if line.starts_with("diff --git ") {
-        *in_apply_patch = false;
-        let _ = try_parse_git_diff_header(line, files)?;
-        return Ok(());
+fn is_binary_patch_marker(line: &str) -> bool {
+    line == "GIT binary patch" || line.starts_with("Binary files ")
+}
+
+fn consume_apply_patch_body_line(line: &str, files: &mut [PatchFile]) -> Result<(), String> {
+    if line.starts_with("diff --git ")
+        || line.starts_with("rename from ")
+        || line.starts_with("rename to ")
+        || line.starts_with("copy from ")
+        || line.starts_with("copy to ")
+    {
+        return Err(
+            "mixed git diff header inside ApplyPatch section is denied (fail-closed)".to_owned(),
+        );
+    }
+    let Some(curr) = files.last_mut() else {
+        return Err("internal patch parser state error (fail-closed)".to_owned());
+    };
+    if !curr.in_hunk && is_binary_patch_marker(line) {
+        return Err("binary patches cannot be inspected and are denied (fail-closed)".to_owned());
+    }
+    if !curr.in_hunk && line.starts_with("--- ") {
+        return Err(
+            "mixed unified diff header '--- ' inside ApplyPatch section is denied (fail-closed)"
+                .to_owned(),
+        );
+    }
+    if curr.in_hunk && curr.prev_was_triple_minus && line.starts_with("+++ ") {
+        return Err(
+            "mixed unified diff header pair '--- '/'+++ ' inside ApplyPatch hunk is denied (fail-closed)"
+                .to_owned(),
+        );
     }
     if line.starts_with("@@") {
-        if let Some(curr) = files.last_mut() {
-            curr.in_hunk = true;
-        }
+        curr.in_hunk = true;
+        curr.prev_was_triple_minus = false;
         return Ok(());
     }
-    if let Some(added) = line.strip_prefix('+')
-        && let Some(curr) = files.last_mut()
-    {
+    curr.prev_was_triple_minus = line.starts_with("--- ");
+    if let Some(added) = line.strip_prefix('+') {
         curr.in_hunk = true;
         curr.added_lines.push(added.to_owned());
     }
@@ -198,6 +226,11 @@ fn start_unified_hunk(line: &str, files: &mut [PatchFile]) -> Result<(), String>
     let Some(curr) = files.last_mut() else {
         return Err("patch contains '@@' hunk before any file header (fail-closed)".to_owned());
     };
+    if curr.kind == SectionKind::ApplyPatch {
+        return Err(
+            "patch contains '@@' hunk after closed ApplyPatch section (fail-closed)".to_owned(),
+        );
+    }
     let (old_count, new_count) = parse_unified_hunk_counts(line)?;
     curr.in_hunk = true;
     curr.old_rem = old_count;
@@ -346,16 +379,15 @@ fn try_parse_git_diff_header(line: &str, files: &mut Vec<PatchFile>) -> Result<b
 
 fn try_parse_unified_header(line: &str, files: &mut Vec<PatchFile>) -> Result<bool, String> {
     if let Some(rest) = line.strip_prefix("--- ") {
-        let path_part = strip_unified_timestamp(rest);
+        let (_, paths) = extract_unified_header_paths(rest)?;
         let need_new = files
             .last()
             .is_none_or(|f| f.in_hunk || f.kind == SectionKind::ApplyPatch);
         if need_new {
             files.push(PatchFile::default());
         }
-        if path_part != "/dev/null" {
-            let path = validate_header_path(path_part)?;
-            if let Some(curr) = files.last_mut() {
+        if let Some(curr) = files.last_mut() {
+            for path in paths {
                 curr.paths.push(PatchPathEntry {
                     raw: path,
                     op: PathOp::Write,
@@ -366,20 +398,34 @@ fn try_parse_unified_header(line: &str, files: &mut Vec<PatchFile>) -> Result<bo
         return Ok(true);
     }
     if let Some(rest) = line.strip_prefix("+++ ") {
-        let path_part = strip_unified_timestamp(rest);
-        if path_part == "/dev/null" {
-            if let Some(curr) = files.last_mut() {
-                for existing in &mut curr.paths {
-                    existing.op = PathOp::DestructiveOrMove;
-                }
+        let (is_dev_null, paths) = extract_unified_header_paths(rest)?;
+        if is_dev_null && let Some(curr) = files.last_mut() {
+            for existing in &mut curr.paths {
+                existing.op = PathOp::DestructiveOrMove;
             }
-            return Ok(true);
         }
-        let path = validate_header_path(path_part)?;
-        push_or_attach_path(files, path, PathOp::Write, true);
+        for path in paths {
+            push_or_attach_path(files, path, PathOp::Write, true);
+        }
         return Ok(true);
     }
     Ok(false)
+}
+
+fn extract_unified_header_paths(rest: &str) -> Result<(bool, Vec<String>), String> {
+    let pre_tab = strip_unified_timestamp(rest);
+    let first_ws = pre_tab.split_whitespace().next().unwrap_or("");
+    let is_dev_null = pre_tab == "/dev/null" || first_ws == "/dev/null";
+    if pre_tab == "/dev/null" {
+        return Ok((true, Vec::new()));
+    }
+    // Intentionally matches `guards::shell::git::extract_single_header_paths` (fail-closed):
+    // keeps `pre_tab` (for filenames with spaces) and also checks `first_ws` (for space-separated timestamps).
+    let mut paths = vec![validate_header_path(pre_tab)?];
+    if !first_ws.is_empty() && first_ws != pre_tab && first_ws != "/dev/null" {
+        paths.push(validate_header_path(first_ws)?);
+    }
+    Ok((is_dev_null, paths))
 }
 
 fn split_diff_git_paths(rest: &str) -> Result<(String, String), String> {
@@ -451,6 +497,7 @@ fn single_path_file(
         }],
         added_lines: Vec::new(),
         in_hunk: false,
+        prev_was_triple_minus: false,
         old_rem: 0,
         new_rem: 0,
     }

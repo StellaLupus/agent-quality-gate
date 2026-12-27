@@ -119,7 +119,9 @@ fn strip_server_prefix<'a>(name: &'a str, server_hint: Option<&str>) -> &'a str 
     if let Some(rest) = name.strip_prefix("mnemosyne_") {
         return rest;
     }
-    if let Some(srv) = server_hint {
+    if let Some(srv) = server_hint
+        && !srv.is_empty()
+    {
         let prefix = format!("{srv}_");
         if let Some(rest) = name.strip_prefix(&prefix) {
             return rest;

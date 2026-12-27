@@ -185,6 +185,11 @@ fn matches_check_cmd_rejects_redirects_mutations_force_ask_and_dynamic() -> Resu
         "enable -f /tmp/evil.so true && ./scripts/check.sh",
         r#"./scripts/check.sh && date -us "2020-01-01""#,
         r#"./scripts/check.sh && date -s"2020-01-01""#,
+        // Gate 1 regressions: F3 (GNU date --s/--se abbreviations), F8 ($"..." and \x in double quotes).
+        r#"./scripts/check.sh && date --s="2020-01-01""#,
+        r#"./scripts/check.sh && date --se="2020-01-01""#,
+        r#"$"./scripts/check.sh""#,
+        r#""./scripts/\check.sh""#,
     ];
     for cmd in rejected {
         assert!(

@@ -4,7 +4,10 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::guards::paths::{PathContext, PathOp, check_path, path_starts_with_ci, resolve_path};
+use crate::guards::paths::{
+    PathContext, PathOp, ResolvedPath, check_path, normalize_separators, path_starts_with_ci,
+    resolve_path,
+};
 use crate::guards::shell::check_shell_command;
 use crate::policy::{GuardEnv, GuardMode, PolicyEngine, Scope};
 use crate::{Client, Decision, DecisionKind, escape_json_string};
@@ -245,6 +248,11 @@ fn handle_config_change(
     }
 }
 
+const CLAUDE_MANAGED_POLICY_PATHS: &[&str] = &[
+    "/etc/claude-code/managed-settings.json",
+    "/etc/claude-code/managed-mcp.json",
+];
+
 fn eval_policy_settings_change(
     file_path: Option<&str>,
     ctx: PathContext<'_>,
@@ -260,13 +268,8 @@ fn eval_policy_settings_change(
             "cannot verify policy_settings path without home directories (fail-closed)",
         );
     }
-    let path = Path::new(raw);
-    if !is_strictly_external_path(path, ctx, engine) {
-        return fail_closed_response(
-            Client::Claude,
-            "ConfigChange",
-            &format!("policy_settings path '{raw}' points inside repo or home directory (denied)"),
-        );
+    if let Err(reason) = verify_policy_settings_path(raw, ctx, engine) {
+        return fail_closed_response(Client::Claude, "ConfigChange", &reason);
     }
     claude_allow_response("ConfigChange", Some(raw.to_owned()))
 }
@@ -301,46 +304,185 @@ fn eval_skills_change(
     }
 }
 
-fn is_strictly_external_path(path: &Path, ctx: PathContext<'_>, engine: &PolicyEngine) -> bool {
-    let Ok(resolved) = resolve_path(path, ctx) else {
-        return false;
-    };
-    if !resolved_is_external(&resolved, ctx, engine) {
-        return false;
-    }
-    #[cfg(unix)]
-    if path.to_str().is_some_and(|s| s.contains('\\')) {
-        let Ok(literal) = resolve_path_literal(path, ctx) else {
-            return false;
-        };
-        if !resolved_is_external(&literal, ctx, engine) {
-            return false;
-        }
-    }
-    true
-}
-
-fn resolved_is_external(
-    resolved: &crate::guards::paths::ResolvedPath,
+fn verify_policy_settings_path(
+    raw: &str,
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
-) -> bool {
+) -> Result<(), String> {
+    let path = Path::new(raw);
+    let resolved = resolve_path(path, ctx).map_err(|err| err.to_string())?;
+    verify_resolved_is_external(raw, &resolved, ctx, engine)?;
+
+    #[cfg(unix)]
+    let literal_opt = if raw.contains('\\') {
+        let literal = resolve_path_literal(path, ctx).map_err(|err| err.to_string())?;
+        verify_resolved_is_external(raw, &literal, ctx, engine)?;
+        Some(literal)
+    } else {
+        None
+    };
+
+    if is_claude_managed_policy_path(&resolved, ctx)? {
+        #[cfg(unix)]
+        if let Some(ref literal) = literal_opt
+            && !is_claude_managed_policy_path(literal, ctx)?
+        {
+            return check_policy_settings_path_guard(path, ctx, engine);
+        }
+        return verify_managed_not_hardlinked(raw, &resolved);
+    }
+
+    check_policy_settings_path_guard(path, ctx, engine)
+}
+
+fn check_policy_settings_path_guard(
+    path: &Path,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Result<(), String> {
+    let verdict = check_path(path, PathOp::Write, ctx, engine);
+    if verdict.kind() == DecisionKind::Allow {
+        Ok(())
+    } else {
+        Err(verdict
+            .reason()
+            .unwrap_or("policy_settings path denied by Level 1 policy (fail-closed)")
+            .to_owned())
+    }
+}
+
+fn verify_resolved_is_external(
+    raw: &str,
+    resolved: &ResolvedPath,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Result<(), String> {
     if resolved.repo_rel_lexical.is_some() || resolved.repo_rel_canonical.is_some() {
-        return false;
+        return Err(format!(
+            "policy_settings path '{raw}' points inside repository (denied)"
+        ));
     }
     for home in &engine.env().home_dirs {
-        let Ok(home_res) = resolve_path(home, ctx) else {
-            return false;
-        };
-        for cand in [&resolved.lexical, &resolved.canonical] {
-            if path_starts_with_ci(cand, &home_res.lexical)
-                || path_starts_with_ci(cand, &home_res.canonical)
-            {
-                return false;
+        if home.as_os_str().is_empty() || !home.is_absolute() {
+            return Err(format!(
+                "invalid home directory '{}' for policy_settings check (fail-closed)",
+                home.display()
+            ));
+        }
+        let home_res = resolve_path(home, ctx).map_err(|err| err.to_string())?;
+        if resolved_starts_with_any(resolved, &home_res) {
+            return Err(format!(
+                "policy_settings path '{raw}' points inside home directory (denied)"
+            ));
+        }
+    }
+    verify_source_roots_external(raw, resolved, ctx, engine)?;
+    let self_set = engine.embedded().project_self_protection_set();
+    for cand in [&resolved.lexical, &resolved.canonical] {
+        let norm = normalize_separators(&cand.to_string_lossy());
+        let trimmed = norm.trim_start_matches('/');
+        if !trimmed.is_empty() && self_set.is_match(trimmed) {
+            return Err(format!(
+                "policy_settings path '{raw}' matches Level 1 self-protection glob (denied)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_source_roots_external(
+    raw: &str,
+    resolved: &ResolvedPath,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Result<(), String> {
+    for root in &engine.env().source_roots {
+        if !is_valid_absolute_root(root) {
+            return Err(format!(
+                "invalid QUALITY_GUARD_SOURCE_ROOT '{}' for policy_settings check (fail-closed)",
+                root.display()
+            ));
+        }
+        let root_res = resolve_path(root, ctx).map_err(|err| err.to_string())?;
+        if resolved_starts_with_any(resolved, &root_res) {
+            return Err(format!(
+                "policy_settings path '{raw}' points inside source root (denied)"
+            ));
+        }
+    }
+    if let Some(compiled) = option_env!("CARGO_MANIFEST_DIR")
+        && !compiled.trim().is_empty()
+    {
+        let root_res = resolve_path(Path::new(compiled), ctx).map_err(|err| err.to_string())?;
+        if resolved_starts_with_any(resolved, &root_res) {
+            return Err(format!(
+                "policy_settings path '{raw}' points inside compiled source root (denied)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_absolute_root(root: &Path) -> bool {
+    if root.as_os_str().is_empty() || !root.is_absolute() {
+        return false;
+    }
+    root.to_str()
+        .is_some_and(|text| !text.trim().is_empty() && !text.contains('\0'))
+}
+
+fn resolved_starts_with_any(target: &ResolvedPath, base: &ResolvedPath) -> bool {
+    for cand in [&target.lexical, &target.canonical] {
+        if path_starts_with_ci(cand, &base.lexical) || path_starts_with_ci(cand, &base.canonical) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_claude_managed_policy_path(
+    resolved: &ResolvedPath,
+    ctx: PathContext<'_>,
+) -> Result<bool, String> {
+    for managed in CLAUDE_MANAGED_POLICY_PATHS {
+        let managed_res = resolve_path(Path::new(managed), ctx).map_err(|err| err.to_string())?;
+        if resolved.lexical == managed_res.lexical && resolved.canonical == managed_res.canonical {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn verify_managed_not_hardlinked(raw: &str, resolved: &ResolvedPath) -> Result<(), String> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt as _;
+
+    for cand in [&resolved.canonical, &resolved.lexical] {
+        for meta_res in [std::fs::symlink_metadata(cand), std::fs::metadata(cand)] {
+            match meta_res {
+                Ok(meta) => {
+                    if !meta.file_type().is_dir() && meta.nlink() > 1 {
+                        return Err(format!(
+                            "managed policy_settings path '{raw}' is a hardlink alias (denied)"
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed to inspect policy_settings path '{raw}' (fail-closed): {err}"
+                    ));
+                }
             }
         }
     }
-    true
+    Ok(())
+}
+
+#[cfg(not(unix))]
+const fn verify_managed_not_hardlinked(_raw: &str, _resolved: &ResolvedPath) -> Result<(), String> {
+    Ok(())
 }
 
 fn handle_deferred_event(event: &str, scope: Scope) -> HookResponse {

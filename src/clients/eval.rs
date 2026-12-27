@@ -617,7 +617,7 @@ fn is_any_mixed_manifest(resolved: &ResolvedPath) -> bool {
 }
 
 fn read_optional_before(path: &Path, require_utf8: bool) -> Result<Option<String>, String> {
-    let meta = match fs::metadata(path) {
+    let link_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -627,19 +627,19 @@ fn read_optional_before(path: &Path, require_utf8: bool) -> Result<Option<String
             ));
         }
     };
-    if !meta.file_type().is_file() {
+    if !link_meta.file_type().is_file() {
         return Err(format!(
             "target '{}' is not a regular file (fail-closed)",
             path.display()
         ));
     }
-    if meta.len() > MAX_FILE_BYTES as u64 {
+    if link_meta.len() > MAX_FILE_BYTES as u64 {
         return Err(format!(
             "existing file '{}' exceeds 16 MiB limit (fail-closed)",
             path.display()
         ));
     }
-    let bytes = read_bounded_bytes(path)?;
+    let bytes = read_bounded_bytes(path, &link_meta)?;
     match String::from_utf8(bytes) {
         Ok(text) => Ok(Some(text)),
         Err(err) if require_utf8 => Err(format!(
@@ -660,13 +660,43 @@ fn read_required_before(path: &Path) -> Result<String, String> {
     }
 }
 
-fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
+fn read_bounded_bytes(path: &Path, link_meta: &fs::Metadata) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|err| {
         format!(
             "failed to open existing file '{}' (fail-closed): {err}",
             path.display()
         )
     })?;
+    let fd_meta = file.metadata().map_err(|err| {
+        format!(
+            "failed to inspect open file '{}' (fail-closed): {err}",
+            path.display()
+        )
+    })?;
+    if !fd_meta.file_type().is_file() {
+        return Err(format!(
+            "target '{}' is not a regular file (fail-closed)",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (fd_meta.dev(), fd_meta.ino()) != (link_meta.dev(), link_meta.ino()) {
+            return Err(format!(
+                "target '{}' changed concurrently during open (fail-closed)",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = link_meta;
+    if fd_meta.len() > MAX_FILE_BYTES as u64 {
+        return Err(format!(
+            "existing file '{}' exceeds 16 MiB limit (fail-closed)",
+            path.display()
+        ));
+    }
     let mut buf = Vec::new();
     file.take((MAX_FILE_BYTES as u64).saturating_add(1))
         .read_to_end(&mut buf)

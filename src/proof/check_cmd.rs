@@ -175,11 +175,15 @@ fn is_allowed_fd_dup(redir: &IoRedirect) -> bool {
 fn eval_static_word(raw: &str, options: &ParserOptions) -> Option<String> {
     let pieces = word::parse(raw, options).ok()?;
     let mut out = String::new();
-    collect_static_pieces(&pieces, &mut out)?;
+    collect_static_pieces(&pieces, false, &mut out)?;
     Some(out)
 }
 
-fn collect_static_pieces(pieces: &[WordPieceWithSource], out: &mut String) -> Option<()> {
+fn collect_static_pieces(
+    pieces: &[WordPieceWithSource],
+    in_double_quotes: bool,
+    out: &mut String,
+) -> Option<()> {
     for (idx, piece_with_src) in pieces.iter().enumerate() {
         match &piece_with_src.piece {
             WordPiece::Text(text) => {
@@ -194,11 +198,20 @@ fn collect_static_pieces(pieces: &[WordPieceWithSource], out: &mut String) -> Op
             }
             WordPiece::SingleQuotedText(text) => out.push_str(text),
             WordPiece::EscapeSequence(seq) => {
-                out.push_str(seq.strip_prefix('\\').unwrap_or(seq));
+                if let Some(escaped) = seq.strip_prefix('\\') {
+                    if escaped == "\n" {
+                        // Bash line continuation (`\<newline>`) expands to nothing.
+                    } else if !in_double_quotes || matches!(escaped, "$" | "`" | "\"" | "\\") {
+                        out.push_str(escaped);
+                    } else {
+                        out.push_str(seq);
+                    }
+                } else {
+                    out.push_str(seq);
+                }
             }
-            WordPiece::DoubleQuotedSequence(inner)
-            | WordPiece::GettextDoubleQuotedSequence(inner) => {
-                collect_static_pieces(inner, out)?;
+            WordPiece::DoubleQuotedSequence(inner) => {
+                collect_static_pieces(inner, true, out)?;
             }
             _ => return None,
         }
@@ -331,7 +344,7 @@ fn is_allowed_readonly_date(args: &[String]) -> bool {
         if !arg.starts_with('-') || arg == "-" {
             continue;
         }
-        if arg == "--set" || arg.starts_with("--set=") {
+        if arg.starts_with("--s") {
             return false;
         }
         if !arg.starts_with("--") && arg[1..].contains('s') {

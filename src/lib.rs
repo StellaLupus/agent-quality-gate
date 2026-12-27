@@ -27,25 +27,6 @@ pub fn format_agy_json(decision: &Decision) -> String {
     }
 }
 
-/// Evaluates raw stdin bytes from a hook invocation using fail-closed rules.
-#[must_use]
-pub fn evaluate_hook_payload(input: &[u8]) -> Decision {
-    if input.is_empty() {
-        return Decision::deny("empty hook input (fail-closed)");
-    }
-    let Ok(text) = std::str::from_utf8(input) else {
-        return Decision::deny("hook input is not valid UTF-8 (fail-closed)");
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Decision::deny("empty hook input (fail-closed)");
-    }
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return Decision::deny("invalid JSON hook input: expected object (fail-closed)");
-    }
-    Decision::deny("hook policy engine is not yet implemented (fail-closed)")
-}
-
 /// Runs a hook operation inside `catch_unwind`, converting any panic into a `Deny` decision.
 pub fn run_fail_closed<F>(operation: F) -> Decision
 where

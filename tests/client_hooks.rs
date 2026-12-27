@@ -1728,3 +1728,367 @@ fn apply_patch_end_patch_resets_mode_and_parallel_edits_enforce_16mib_tail() -> 
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for Gate 1 review findings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gate1_patch_polyglot_and_trailing_hunk() -> TestResult {
+    let env = HookEnv::new("gate1-patch-poly", "interactive")?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::write(env.repo.join("notes.md"), "old\n")?;
+    fs::write(env.repo.join("src/app.py"), "x = 1\n")?;
+
+    // F10: Polyglot ApplyPatch + unified diff (with/without *** Begin Patch and inside hunk)
+    let polyglots = [
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: notes.md\n",
+            "--- a/.quality-gate.json\n",
+            "+++ b/.quality-gate.json\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-x\n",
+            "+y\n",
+            "*** End Patch\n",
+        ),
+        concat!(
+            "*** Update File: notes.md\n",
+            "--- a/.quality-gate.json\n",
+            "+++ b/.quality-gate.json\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-x\n",
+            "+y\n",
+        ),
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: notes.md\n",
+            "@@\n",
+            "--- a/.quality-gate.json\n",
+            "+++ b/.quality-gate.json\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-x\n",
+            "+y\n",
+            "*** End Patch\n",
+        ),
+    ];
+    for patch in polyglots {
+        let out = env.run_json(
+            &["hook", "--client", "opencode"],
+            &json!({"tool": "apply_patch", "args": {"patchText": patch}}),
+        )?;
+        assert_opencode_deny(&out)?;
+    }
+
+    // F6: @@ after closed *** End Patch must fail closed
+    let hunk_after_end = "*** Begin Patch\n*** Update File: notes.md\n@@\n-old\n+new\n*** End Patch\n@@ -1,1 +1,1 @@\n-a\n+b\n";
+    let out = env.run_json(
+        &["hook", "--client", "opencode"],
+        &json!({"tool": "apply_patch", "args": {"patchText": hunk_after_end}}),
+    )?;
+    assert_opencode_deny(&out)?;
+
+    // Single +++ line after -x = 1 remains valid added content (clean -> Allow, # noqa -> suppression Deny)
+    let single_triple_plus_clean =
+        "*** Begin Patch\n*** Update File: src/app.py\n@@\n-x = 1\n+++ x = 1\n*** End Patch\n";
+    let out = env.run_json(
+        &["hook", "--client", "opencode"],
+        &json!({"tool": "apply_patch", "args": {"patchText": single_triple_plus_clean}}),
+    )?;
+    assert_opencode_allow(&out);
+
+    let single_triple_plus_noqa = "*** Begin Patch\n*** Update File: src/app.py\n@@\n-x = 1\n+++ x = 1  # noqa\n*** End Patch\n";
+    let out = env.run_json(
+        &["hook", "--client", "opencode"],
+        &json!({"tool": "apply_patch", "args": {"patchText": single_triple_plus_noqa}}),
+    )?;
+    let stderr = assert_opencode_deny(&out)?;
+    assert!(
+        !stderr.contains("mixed unified"),
+        "single +++ line must be denied by suppression guard, not polyglot rule: {stderr}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn gate1_patch_space_timestamps_and_binary() -> TestResult {
+    let env = HookEnv::new("gate1-patch-ts", "interactive")?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::write(env.repo.join("src/app.py"), "x = 1\n")?;
+
+    // F1/F11: Space-separated timestamps in ---/+++ headers and F12: binary git patches
+    let denied_diffs = [
+        concat!(
+            "--- a/.quality-gate.json 2026-01-01 00:00:00 +0000\n",
+            "+++ b/.quality-gate.json 2026-01-01 00:00:00 +0000\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-x\n",
+            "+y\n",
+        ),
+        concat!(
+            "--- a/src/app.py 2026-01-01\n",
+            "+++ b/src/app.py 2026-01-01\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-x = 1\n",
+            "+x = 1  # noqa\n",
+        ),
+        concat!(
+            "--- a/src/my app.py\n",
+            "+++ b/src/my app.py\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-x = 1\n",
+            "+x = 1  # noqa\n",
+        ),
+        concat!(
+            "diff --git a/src/app.py b/src/app.py\n",
+            "GIT binary patch\n",
+            "literal 4\n",
+            "LcmZQzU|<0R002M$\n",
+        ),
+        concat!(
+            "diff --git a/src/app.py b/src/app.py\n",
+            "Binary files a/src/app.py and b/src/app.py differ\n",
+        ),
+    ];
+    for diff in denied_diffs {
+        let out = env.run_json(
+            &["hook", "--client", "opencode"],
+            &json!({"tool": "patch", "args": {"diff": diff}}),
+        )?;
+        assert_opencode_deny(&out)?;
+    }
+
+    // Filenames with spaces still work cleanly when no guard triggers
+    let space_name_clean = concat!(
+        "--- a/src/my app.py\n",
+        "+++ b/src/my app.py\n",
+        "@@ -1,1 +1,1 @@\n",
+        "-x = 1\n",
+        "+x = 2\n",
+    );
+    let out = env.run_json(
+        &["hook", "--client", "opencode"],
+        &json!({"tool": "patch", "args": {"diff": space_name_clean}}),
+    )?;
+    assert_opencode_allow(&out);
+
+    Ok(())
+}
+
+fn run_claude_with_source_root(
+    env: &HookEnv,
+    source_root: &Path,
+    payload: &Value,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let bytes = serde_json::to_vec(payload)?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quality-guard"));
+    cmd.args(["hook", "--client", "claude"])
+        .current_dir(&env.repo)
+        .env("HOME", &env.home)
+        .env("QUALITY_GUARD_SOURCE_ROOT", source_root)
+        .env_remove("QUALITY_GUARD_MODE")
+        .env_remove("CI")
+        .env_remove("LLM_LOOP_RUN")
+        .env_remove("AGY_AUTONOMOUS")
+        .env_remove("AGY_STOP_CHECK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&bytes);
+    }
+    Ok(child.wait_with_output()?)
+}
+
+#[test]
+fn gate1_policy_settings_source_roots_self_protection_relative_home_and_hardlink() -> TestResult {
+    let env = HookEnv::new("gate1-policy-settings", "interactive")?;
+    let fake_src_root = env.tmp.path().join("fake_source_root");
+    let other_dir = env.tmp.path().join("other");
+    fs::create_dir_all(&fake_src_root)?;
+    fs::create_dir_all(&other_dir)?;
+
+    // F2: policy_settings inside QUALITY_GUARD_SOURCE_ROOT -> exit 2
+    let src_root_file = fake_src_root.join("src/lib.rs");
+    let out = run_claude_with_source_root(
+        &env,
+        &fake_src_root,
+        &json!({
+            "hook_event_name": "ConfigChange",
+            "source": "policy_settings",
+            "file_path": src_root_file.to_string_lossy()
+        }),
+    )?;
+    assert_claude_deny(&out)?;
+
+    // F2: policy_settings targeting .../other/.quality-gate.json -> exit 2
+    let other_qg = other_dir.join(".quality-gate.json");
+    let out = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({
+            "hook_event_name": "ConfigChange",
+            "source": "policy_settings",
+            "file_path": other_qg.to_string_lossy()
+        }),
+    )?;
+    assert_claude_deny(&out)?;
+
+    // F13: policy_settings with relative HOME -> exit 2
+    let managed_payload = serde_json::to_vec(&json!({
+        "hook_event_name": "ConfigChange",
+        "source": "policy_settings",
+        "file_path": "/etc/claude-code/managed-settings.json"
+    }))?;
+    let out = HookEnv::run_hook(
+        &["hook", "--client", "claude"],
+        &managed_payload,
+        &env.repo,
+        Some(Path::new("relative/home")),
+    )?;
+    assert_claude_deny(&out)?;
+
+    // F2: Unix hardlink alias to repo/.quality-gate.json -> exit 2
+    #[cfg(unix)]
+    {
+        let hardlink_alias = other_dir.join("policy-alias.json");
+        fs::hard_link(env.repo.join(".quality-gate.json"), &hardlink_alias)?;
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "ConfigChange",
+                "source": "policy_settings",
+                "file_path": hardlink_alias.to_string_lossy()
+            }),
+        )?;
+        assert_claude_deny(&out)?;
+    }
+
+    // System managed-settings.json and managed-mcp.json still allowed -> exit 0
+    for managed in [
+        "/etc/claude-code/managed-settings.json",
+        "/etc/claude-code/managed-mcp.json",
+    ] {
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "ConfigChange",
+                "source": "policy_settings",
+                "file_path": managed
+            }),
+        )?;
+        assert_claude_allow(&out);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn gate1_policy_settings_symlink_home_codex_and_relative_source_root() -> TestResult {
+    let env = HookEnv::new("gate1-policy-ext", "interactive")?;
+
+    // F3: Relative QUALITY_GUARD_SOURCE_ROOT -> exit 2
+    let out = run_claude_with_source_root(
+        &env,
+        Path::new("relative/source_root"),
+        &json!({
+            "hook_event_name": "ConfigChange",
+            "source": "policy_settings",
+            "file_path": "/etc/claude-code/managed-settings.json"
+        }),
+    )?;
+    assert_claude_deny(&out)?;
+
+    // F1: Non-Claude global_absolute_paths entry (/etc/codex/config.toml) -> exit 2
+    let out = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({
+            "hook_event_name": "ConfigChange",
+            "source": "policy_settings",
+            "file_path": "/etc/codex/config.toml"
+        }),
+    )?;
+    assert_claude_deny(&out)?;
+
+    // F1: Symlinked $HOME/.claude -> /tmp/.../ext-claude -> exit 2
+    #[cfg(unix)]
+    {
+        let ext_claude = env.tmp.path().join("ext-claude");
+        fs::create_dir_all(&ext_claude)?;
+        let ext_settings = ext_claude.join("settings.json");
+        fs::write(&ext_settings, "{}")?;
+        symlink(&ext_claude, env.home.join(".claude"))?;
+
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "ConfigChange",
+                "source": "policy_settings",
+                "file_path": ext_settings.to_string_lossy()
+            }),
+        )?;
+        assert_claude_deny(&out)?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn gate1_agy_conflicting_tool_call_and_empty_mcp_server_prefix() -> TestResult {
+    let env = HookEnv::new("gate1-agy-mcp", "interactive")?;
+
+    // F14: Conflicting toolCall + toolName/toolInput in agy envelope -> Deny
+    let out = env.run_json(
+        &["hook", "--client", "agy"],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "read_file", "args": {"Path": "src/lib.rs"}},
+            "toolName": "write_file",
+            "toolInput": {"Path": ".quality-gate.json", "Content": "{}"}
+        }),
+    )?;
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
+
+    // F7: Empty ServerName must not strip leading '_' from "_get_file"
+    let out = env.run_json(
+        &["hook", "--client", "agy"],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "",
+                    "ToolName": "_get_file",
+                    "Arguments": {"path": ".quality-gate.json"}
+                }
+            }
+        }),
+    )?;
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn gate1_eval_fifo_target_fails_closed_without_hanging() -> TestResult {
+    let env = HookEnv::new("gate1-fifo", "interactive")?;
+    let fifo_path = env.repo.join("pipe.txt");
+    let status = Command::new("mkfifo").arg(&fifo_path).status()?;
+    assert!(status.success());
+
+    let out = env.run_json(
+        &["hook", "--client", "agy"],
+        &json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": "pipe.txt", "Content": "hello\n"}
+            }
+        }),
+    )?;
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
+
+    Ok(())
+}
