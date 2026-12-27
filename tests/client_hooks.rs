@@ -2228,3 +2228,149 @@ fn gate1b_policy_settings_managed_path_l1_intersections() -> TestResult {
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for Gate 1c review findings (F18)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gate1c_patch_index_normal_diff_and_post_end_patch_fail_closed() -> TestResult {
+    let env = HookEnv::new("gate1c-patch-f18", "interactive")?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::write(env.repo.join("notes.md"), "old\n")?;
+    fs::write(env.repo.join("src/app.py"), "x = 1\n")?;
+    fs::write(env.repo.join("src/ok.rs"), "pub fn ok() {}\n")?;
+
+    let denied_patches = [
+        // F18.1: Index: targeting protected .quality-gate.json with nonexistent ---/+++
+        concat!(
+            "Index: .quality-gate.json\n",
+            "===================================================================\n",
+            "--- a/nonexistent_old\n",
+            "+++ b/nonexistent_new\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old\n",
+            "+new\n",
+        ),
+        // F18.1b: tab-delimited Index:\t targeting protected .quality-gate.json
+        concat!(
+            "Index:\t.quality-gate.json\n",
+            "--- a/nonexistent_old\n",
+            "+++ b/nonexistent_new\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old\n",
+            "+new\n",
+        ),
+        // F18.2: non-empty content after *** End Patch (Index + normal diff)
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: notes.md\n",
+            "@@\n",
+            "-old\n",
+            "+new\n",
+            "*** End Patch\n",
+            "Index: .quality-gate.json\n",
+            "1c1\n",
+            "< old\n",
+            "---\n",
+            "> new\n",
+        ),
+        // F18.3: valid unified diff on notes.md followed by Index + normal diff on src/app.py
+        concat!(
+            "--- a/notes.md\n",
+            "+++ b/notes.md\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old\n",
+            "+new\n",
+            "Index: src/app.py\n",
+            "1c1\n",
+            "< x\n",
+            "---\n",
+            "> x  # noqa\n",
+        ),
+        // F18.4: mixing unified diff then ApplyPatch
+        concat!(
+            "--- a/notes.md\n",
+            "+++ b/notes.md\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old\n",
+            "+new\n",
+            "*** Begin Patch\n",
+            "*** Update File: notes.md\n",
+            "@@\n",
+            "-new\n",
+            "+newer\n",
+            "*** End Patch\n",
+        ),
+    ];
+
+    for patch in denied_patches {
+        let out = env.run_json(
+            &["hook", "--client", "opencode"],
+            &json!({"tool": "apply_patch", "args": {"patchText": patch}}),
+        )?;
+        assert_opencode_deny(&out)?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn gate1c_patch_legitimate_git_index_and_apply_patch_allowed() -> TestResult {
+    let env = HookEnv::new("gate1c-patch-ok", "interactive")?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::write(env.repo.join("src/ok.rs"), "pub fn ok() {}\n")?;
+
+    // Legitimate git unified diff with metadata lines -> Allow
+    let legit_git_diff = concat!(
+        "diff --git a/src/ok.rs b/src/ok_renamed.rs\n",
+        "similarity index 90%\n",
+        "rename from src/ok.rs\n",
+        "rename to src/ok_renamed.rs\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/src/ok.rs\n",
+        "+++ b/src/ok_renamed.rs\n",
+        "@@ -1,1 +1,1 @@\n",
+        "-pub fn ok() {}\n",
+        "+pub fn ok_renamed() {}\n",
+        "\\ No newline at end of file\n",
+        "diff --git a/src/added.rs b/src/added.rs\n",
+        "new file mode 100644\n",
+        "index 0000000..3333333\n",
+        "--- /dev/null\n",
+        "+++ b/src/added.rs\n",
+        "@@ -0,0 +1,1 @@\n",
+        "+pub fn added() {}\n",
+    );
+    let out = env.run_json(
+        &["hook", "--client", "opencode"],
+        &json!({"tool": "patch", "args": {"diff": legit_git_diff}}),
+    )?;
+    assert_opencode_allow(&out);
+
+    // Legitimate Index: + SVN/CVS separator + unified diff on src/ok.rs -> Allow
+    let legit_index_diff = concat!(
+        "Index: src/ok.rs\n",
+        "===================================================================\n",
+        "--- a/src/ok.rs\n",
+        "+++ b/src/ok.rs\n",
+        "@@ -1,1 +1,1 @@\n",
+        "-pub fn ok() {}\n",
+        "+pub fn ok2() {}\n",
+    );
+    let out = env.run_json(
+        &["hook", "--client", "opencode"],
+        &json!({"tool": "patch", "args": {"diff": legit_index_diff}}),
+    )?;
+    assert_opencode_allow(&out);
+
+    // Legitimate ApplyPatch -> Allow
+    let legit_apply = "*** Begin Patch\n*** Update File: src/ok.rs\n@@\n-pub fn ok() {}\n+pub fn ok3() {}\n*** End Patch\n";
+    let out = env.run_json(
+        &["hook", "--client", "opencode"],
+        &json!({"tool": "apply_patch", "args": {"patchText": legit_apply}}),
+    )?;
+    assert_opencode_allow(&out);
+
+    Ok(())
+}

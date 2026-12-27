@@ -80,66 +80,90 @@ pub(crate) fn eval_patch(
     (first_target, verdict)
 }
 
+#[derive(Debug, Default)]
+struct PatchParserState {
+    in_apply_patch: bool,
+    seen_apply_patch: bool,
+    ended_apply_patch: bool,
+}
+
 fn parse_patch_files(patch_text: &str) -> Result<Vec<PatchFile>, String> {
     let mut files: Vec<PatchFile> = Vec::new();
-    let mut in_apply_patch = false;
+    let mut state = PatchParserState::default();
     for raw_line in patch_text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-
-        if in_active_unified_hunk(&files) {
-            consume_unified_hunk_line(line, &mut files)?;
-            continue;
-        }
-
-        if try_parse_apply_patch_header(line, &mut files, &mut in_apply_patch)? {
-            continue;
-        }
-
-        if in_apply_patch {
-            consume_apply_patch_body_line(line, &mut files)?;
-            continue;
-        }
-
-        if line.starts_with("***") {
-            return Err(format!(
-                "unrecognized '***' patch header or context diff line: '{line}' (fail-closed)"
-            ));
-        }
-
-        if is_binary_patch_marker(line) {
-            return Err(
-                "binary patches cannot be inspected and are denied (fail-closed)".to_owned(),
-            );
-        }
-
-        if try_parse_git_diff_header(line, &mut files)?
-            || try_parse_unified_header(line, &mut files)?
-        {
-            continue;
-        }
-
-        if line.starts_with("@@") {
-            start_unified_hunk(line, &mut files)?;
-            continue;
-        }
-
-        if let Some(added) = line.strip_prefix('+') {
-            let Some(curr) = files.last_mut() else {
-                return Err(
-                    "patch contains '+' hunk line before any file header (fail-closed)".to_owned(),
-                );
-            };
-            if curr.kind == SectionKind::ApplyPatch {
-                return Err(
-                    "patch contains '+' hunk line after closed ApplyPatch section (fail-closed)"
-                        .to_owned(),
-                );
-            }
-            curr.in_hunk = true;
-            curr.added_lines.push(added.to_owned());
-        }
+        parse_patch_line(line, &mut files, &mut state)?;
     }
     Ok(files)
+}
+
+fn parse_patch_line(
+    line: &str,
+    files: &mut Vec<PatchFile>,
+    state: &mut PatchParserState,
+) -> Result<(), String> {
+    if state.ended_apply_patch {
+        if line.is_empty() {
+            return Ok(());
+        }
+        return Err("unexpected content after '*** End Patch' (fail-closed)".to_owned());
+    }
+
+    if in_active_unified_hunk(files) {
+        return consume_unified_hunk_line(line, files);
+    }
+
+    if try_parse_apply_patch_header(line, files, state)? {
+        return Ok(());
+    }
+
+    if state.in_apply_patch {
+        return consume_apply_patch_body_line(line, files);
+    }
+
+    if state.seen_apply_patch {
+        if line.is_empty() {
+            return Ok(());
+        }
+        return Err("unrecognized or unsupported patch syntax (fail-closed)".to_owned());
+    }
+
+    if line.starts_with("***") {
+        return Err(format!(
+            "unrecognized '***' patch header or context diff line: '{line}' (fail-closed)"
+        ));
+    }
+
+    if is_binary_patch_marker(line) {
+        return Err("binary patches cannot be inspected and are denied (fail-closed)".to_owned());
+    }
+
+    if try_parse_git_diff_header(line, files)? || try_parse_unified_header(line, files)? {
+        return Ok(());
+    }
+
+    if line.starts_with("@@") {
+        return start_unified_hunk(line, files);
+    }
+
+    if is_allowed_unified_meta_line(line) {
+        return Ok(());
+    }
+
+    Err("unrecognized or unsupported patch syntax (fail-closed)".to_owned())
+}
+
+fn is_allowed_unified_meta_line(line: &str) -> bool {
+    line.is_empty()
+        || line == "\\ No newline at end of file"
+        || line.starts_with("index ")
+        || line.starts_with("old mode ")
+        || line.starts_with("new mode ")
+        || line.starts_with("deleted file mode ")
+        || line.starts_with("new file mode ")
+        || line.starts_with("similarity index ")
+        || line.starts_with("dissimilarity index ")
+        || (line.len() >= 3 && line.bytes().all(|b| b == b'='))
 }
 
 fn in_active_unified_hunk(files: &[PatchFile]) -> bool {
@@ -172,7 +196,7 @@ fn consume_unified_hunk_line(line: &str, files: &mut [PatchFile]) -> Result<(), 
     } else if line.starts_with(' ') || line.is_empty() {
         curr.old_rem = curr.old_rem.saturating_sub(1);
         curr.new_rem = curr.new_rem.saturating_sub(1);
-    } else if line.starts_with('\\') {
+    } else if line == "\\ No newline at end of file" {
         // "\ No newline at end of file" does not consume hunk line counts.
     } else {
         return Err(format!(
@@ -290,16 +314,37 @@ fn parse_range_count(token: &str, line: &str) -> Result<usize, String> {
 fn try_parse_apply_patch_header(
     line: &str,
     files: &mut Vec<PatchFile>,
-    in_apply_patch: &mut bool,
+    state: &mut PatchParserState,
 ) -> Result<bool, String> {
+    let is_apply_header = matches!(
+        line,
+        "*** Begin Patch" | "*** End of File" | "*** End Patch"
+    ) || line.starts_with("*** Add File:")
+        || line.starts_with("*** Update File:")
+        || line.starts_with("*** Delete File:")
+        || line.starts_with("*** Move to:");
+    if !is_apply_header {
+        return Ok(false);
+    }
+    if files.iter().any(|f| f.kind == SectionKind::Unified) {
+        return Err(
+            "mixing ApplyPatch and unified diff formats is denied (fail-closed)".to_owned(),
+        );
+    }
+    state.seen_apply_patch = true;
+
     if line == "*** Begin Patch" || line == "*** End of File" {
         return Ok(true);
     }
     if line == "*** End Patch" {
-        *in_apply_patch = false;
+        state.in_apply_patch = false;
+        state.ended_apply_patch = true;
         return Ok(true);
     }
-    if let Some(rest) = line.strip_prefix("*** Add File:") {
+    if let Some(rest) = line
+        .strip_prefix("*** Add File:")
+        .or_else(|| line.strip_prefix("*** Update File:"))
+    {
         let path = validate_header_path(rest.trim())?;
         files.push(single_path_file(
             SectionKind::ApplyPatch,
@@ -307,18 +352,7 @@ fn try_parse_apply_patch_header(
             PathOp::Write,
             false,
         ));
-        *in_apply_patch = true;
-        return Ok(true);
-    }
-    if let Some(rest) = line.strip_prefix("*** Update File:") {
-        let path = validate_header_path(rest.trim())?;
-        files.push(single_path_file(
-            SectionKind::ApplyPatch,
-            path,
-            PathOp::Write,
-            false,
-        ));
-        *in_apply_patch = true;
+        state.in_apply_patch = true;
         return Ok(true);
     }
     if let Some(rest) = line.strip_prefix("*** Delete File:") {
@@ -329,7 +363,7 @@ fn try_parse_apply_patch_header(
             PathOp::DestructiveOrMove,
             false,
         ));
-        *in_apply_patch = true;
+        state.in_apply_patch = true;
         return Ok(true);
     }
     if let Some(rest) = line.strip_prefix("*** Move to:") {
@@ -390,6 +424,16 @@ fn try_parse_git_diff_header(line: &str, files: &mut Vec<PatchFile>) -> Result<b
 }
 
 fn try_parse_unified_header(line: &str, files: &mut Vec<PatchFile>) -> Result<bool, String> {
+    if let Some(rest) = strip_unified_header_prefix(line, "Index:") {
+        let (is_dev_null, paths) = extract_unified_header_paths(rest)?;
+        if is_dev_null || paths.is_empty() {
+            return Err("invalid 'Index:' path in patch header (fail-closed)".to_owned());
+        }
+        for path in paths {
+            push_or_attach_path(files, path, PathOp::Write, true);
+        }
+        return Ok(true);
+    }
     if let Some(rest) = strip_unified_header_prefix(line, "---") {
         let (_, paths) = extract_unified_header_paths(rest)?;
         let need_new = files

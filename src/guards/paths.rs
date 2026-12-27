@@ -205,7 +205,6 @@ pub fn classify_repo_rel_path_with_manifests(
 struct PathCheckOptions {
     include_global_absolute: bool,
     include_current_repo_source_roots: bool,
-    include_level2: bool,
 }
 
 /// Evaluates a filesystem path operation against Level 1 self-protection, Level 2 protected
@@ -225,15 +224,15 @@ pub fn check_path(
         PathCheckOptions {
             include_global_absolute: true,
             include_current_repo_source_roots: false,
-            include_level2: true,
         },
     )
 }
 
 /// Evaluates a filesystem path against all Level 1 self-protection checks (including
 /// `current_exe`, home globs and symlinked home prefixes, all `source_roots` including the
-/// current repository, git metadata directories, project self-protection globs, and Unix
-/// hardlinks), excluding `global_absolute_paths`.
+/// current repository, git metadata directories, project self-protection globs, destructive
+/// ancestor checks, and Unix hardlinks), excluding direct matches of `global_absolute_paths`
+/// (hardlink-alias checks against them are preserved).
 #[must_use]
 pub(crate) fn check_path_level1_excluding_global_absolute(
     target: &Path,
@@ -249,7 +248,6 @@ pub(crate) fn check_path_level1_excluding_global_absolute(
         PathCheckOptions {
             include_global_absolute: false,
             include_current_repo_source_roots: true,
-            include_level2: false,
         },
     )
 }
@@ -271,7 +269,6 @@ pub(crate) fn check_path_strict_source_roots(
         PathCheckOptions {
             include_global_absolute: true,
             include_current_repo_source_roots: true,
-            include_level2: true,
         },
     )
 }
@@ -309,11 +306,7 @@ fn check_path_inner(
 
     let git_dirs = discover_git_dirs(ctx.repo_root)?;
     let source_roots = collect_source_roots(ctx, engine, opts.include_current_repo_source_roots)?;
-    let extra_globs = if opts.include_level2 {
-        compile_extra_globs(engine)?
-    } else {
-        None
-    };
+    let extra_globs = compile_extra_globs(engine)?;
 
     let check_ctx = ResolvedCheckCtx {
         path_ctx: ctx,
@@ -357,16 +350,12 @@ fn check_resolved_path(
         return Ok(level1);
     }
 
-    let mut verdict = if check_ctx.opts.include_level2 {
-        check_level2(resolved, check_ctx.extra_globs, check_ctx.engine)
-    } else {
-        Decision::allow()
-    };
+    let mut verdict = check_level2(resolved, check_ctx.extra_globs, check_ctx.engine);
     if verdict.kind() == DecisionKind::Deny {
         return Ok(verdict);
     }
 
-    if check_ctx.opts.include_level2 && op == PathOp::DestructiveOrMove {
+    if op == PathOp::DestructiveOrMove {
         let ancestor_verdict = check_destructive_ancestors(
             resolved,
             check_ctx.path_ctx.repo_root,
@@ -1200,5 +1189,44 @@ pub fn strictest(a: Decision, b: Decision) -> Decision {
         b
     } else {
         a
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::GuardEnv;
+
+    #[test]
+    fn level1_excluding_global_absolute_denies_destructive_ancestor_of_repo()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = std::env::temp_dir().join(format!("qg-paths-f19-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let parent_dir = tmp.join("workspace");
+        let repo_root = parent_dir.join("repo");
+        let home_dir = tmp.join("home");
+        fs::create_dir_all(&repo_root)?;
+        fs::create_dir_all(&home_dir)?;
+
+        let env = GuardEnv {
+            home_dirs: vec![home_dir],
+            ..GuardEnv::default()
+        };
+        let engine = PolicyEngine::strict_repo_baseline(&env)?;
+        let ctx = PathContext::new(&repo_root, None);
+
+        let decision = check_path_level1_excluding_global_absolute(
+            &parent_dir,
+            PathOp::DestructiveOrMove,
+            ctx,
+            &engine,
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Deny,
+            "destructive op on ancestor of repo_root must be denied: {decision:?}"
+        );
+        Ok(())
     }
 }
