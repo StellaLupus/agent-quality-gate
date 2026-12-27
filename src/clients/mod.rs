@@ -5,7 +5,7 @@ mod agy;
 mod claude;
 mod envelope;
 mod eval;
-mod mcp;
+pub(crate) mod mcp;
 mod opencode;
 mod patch;
 

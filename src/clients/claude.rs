@@ -10,6 +10,10 @@ use crate::guards::paths::{
 };
 use crate::guards::shell::check_shell_command;
 use crate::policy::{GuardEnv, GuardMode, PolicyEngine, Scope};
+use crate::proof::{
+    MAX_STOP_RETRIES, StopRetryState, check_diff_stop_gate, is_worktree_dirty, load_stop_retries,
+    record_claude_post_tool_use, reset_stop_retries, save_stop_retries, verify_claude_receipt,
+};
 use crate::{Client, Decision, DecisionKind, escape_json_string};
 
 #[cfg(unix)]
@@ -44,6 +48,13 @@ pub(crate) fn handle_claude(
         );
     };
 
+    match event {
+        "PostToolUse" => return handle_post_tool_use(&obj, scope, process_cwd, env),
+        "Stop" => return handle_stop(&obj, scope, process_cwd, env),
+        "TaskCompleted" => return handle_task_completed(&obj, scope, process_cwd, env),
+        _ => {}
+    }
+
     let effective_cwd = match extract_effective_cwd(&obj, process_cwd) {
         Ok(cwd) => cwd,
         Err(msg) => return fail_closed_response(Client::Claude, event, &msg),
@@ -52,7 +63,6 @@ pub(crate) fn handle_claude(
     match event {
         "PreToolUse" => handle_pre_tool_use(&obj, scope, &effective_cwd, env),
         "ConfigChange" => handle_config_change(&obj, scope, &effective_cwd, env),
-        "PostToolUse" | "Stop" | "TaskCompleted" => handle_deferred_event(event, scope),
         other => fail_closed_response(
             Client::Claude,
             other,
@@ -454,15 +464,105 @@ fn verify_managed_not_symlink_or_hardlinked(
     Ok(())
 }
 
-fn handle_deferred_event(event: &str, scope: Scope) -> HookResponse {
-    if scope == Scope::Global {
-        return claude_allow_response(event, None);
+fn handle_post_tool_use(
+    obj: &Map<String, Value>,
+    scope: Scope,
+    process_cwd: &Path,
+    env: &GuardEnv,
+) -> HookResponse {
+    if scope == Scope::Repo
+        && let Ok(effective_cwd) = extract_effective_cwd(obj, process_cwd)
+        && let Ok((repo_root, engine)) = load_context(Scope::Repo, &effective_cwd, env)
+    {
+        record_claude_post_tool_use(obj, &repo_root, &effective_cwd, &engine);
     }
-    fail_closed_response(
-        Client::Claude,
-        event,
-        &format!("claude {event} verification is not yet implemented (fail-closed)"),
-    )
+    claude_allow_response("PostToolUse", None)
+}
+
+fn handle_stop(
+    obj: &Map<String, Value>,
+    scope: Scope,
+    process_cwd: &Path,
+    env: &GuardEnv,
+) -> HookResponse {
+    if scope == Scope::Global {
+        return claude_allow_response("Stop", None);
+    }
+
+    let session_id = obj
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let retry_key = format!("claude-{session_id}");
+    let stop_hook_active = obj.get("stop_hook_active").and_then(Value::as_bool);
+
+    let current_count = if stop_hook_active == Some(false) {
+        let _ = reset_stop_retries(env, &retry_key);
+        0
+    } else {
+        if env.state_home.is_none() {
+            return claude_allow_response("Stop", None);
+        }
+        match load_stop_retries(env, &retry_key) {
+            Ok(Some(st)) if st.count >= MAX_STOP_RETRIES => {
+                return claude_allow_response("Stop", None);
+            }
+            Ok(Some(st)) => st.count,
+            Ok(None) => 0,
+            Err(_) => return claude_allow_response("Stop", None),
+        }
+    };
+
+    match evaluate_claude_stop_or_task(obj, process_cwd, env) {
+        Ok(()) => claude_allow_response("Stop", None),
+        Err(reason) => {
+            let next = StopRetryState {
+                count: current_count.saturating_add(1),
+            };
+            let persisted = matches!(save_stop_retries(env, &retry_key, &next), Ok(true));
+            if !persisted && stop_hook_active != Some(false) {
+                return claude_allow_response("Stop", None);
+            }
+            fail_closed_response(Client::Claude, "Stop", &reason)
+        }
+    }
+}
+
+fn handle_task_completed(
+    obj: &Map<String, Value>,
+    scope: Scope,
+    process_cwd: &Path,
+    env: &GuardEnv,
+) -> HookResponse {
+    if scope == Scope::Global {
+        return claude_allow_response("TaskCompleted", None);
+    }
+    match evaluate_claude_stop_or_task(obj, process_cwd, env) {
+        Ok(()) => claude_allow_response("TaskCompleted", None),
+        Err(reason) => fail_closed_response(Client::Claude, "TaskCompleted", &reason),
+    }
+}
+
+fn evaluate_claude_stop_or_task(
+    obj: &Map<String, Value>,
+    process_cwd: &Path,
+    env: &GuardEnv,
+) -> Result<(), String> {
+    let effective_cwd = extract_effective_cwd(obj, process_cwd)?;
+    let (repo_root, engine) = load_context(Scope::Repo, &effective_cwd, env)?;
+    check_diff_stop_gate(&repo_root, &engine)?;
+
+    let require_fresh = engine
+        .project()
+        .is_some_and(|p| p.proof_of_done.require_fresh_check);
+    if !require_fresh {
+        return Ok(());
+    }
+    if !is_worktree_dirty(&repo_root)? {
+        return Ok(());
+    }
+    verify_claude_receipt(&repo_root, engine.env())
 }
 
 fn claude_allow_response(event: &str, target: Option<String>) -> HookResponse {
@@ -477,5 +577,112 @@ fn claude_allow_response(event: &str, target: Option<String>) -> HookResponse {
             decision: "allow".to_owned(),
             reason: None,
         },
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(label: &str) -> Result<TempDirGuard, String> {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "aqg-claude-unit-{label}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(TempDirGuard(dir))
+    }
+
+    #[test]
+    fn verify_managed_not_symlink_or_hardlinked_handles_all_cases() -> Result<(), String> {
+        let guard = temp_dir("managed-check")?;
+        let root = &guard.0;
+        let real_dir = root.join("private/etc/claude-code");
+        fs::create_dir_all(&real_dir).map_err(|e| e.to_string())?;
+        let etc_link = root.join("etc");
+        symlink(root.join("private/etc"), &etc_link).map_err(|e| e.to_string())?;
+
+        // 1. Regular file -> Ok.
+        let reg = real_dir.join("managed-settings.json");
+        fs::write(&reg, "{}\n").map_err(|e| e.to_string())?;
+        let resolved_reg = ResolvedPath {
+            lexical: reg.clone(),
+            canonical: reg.clone(),
+            repo_rel_lexical: None,
+            repo_rel_canonical: None,
+        };
+        assert!(verify_managed_not_symlink_or_hardlinked("reg", &resolved_reg).is_ok());
+
+        // 2. File under symlink directory (/etc -> /private/etc) -> Ok.
+        let via_symdir = etc_link.join("claude-code/managed-settings.json");
+        let resolved_symdir = ResolvedPath {
+            lexical: via_symdir,
+            canonical: reg.clone(),
+            repo_rel_lexical: None,
+            repo_rel_canonical: None,
+        };
+        assert!(verify_managed_not_symlink_or_hardlinked("symdir", &resolved_symdir).is_ok());
+
+        // 3. Live symlink file -> Err.
+        let live_link = real_dir.join("live-link.json");
+        symlink(&reg, &live_link).map_err(|e| e.to_string())?;
+        let resolved_live = ResolvedPath {
+            lexical: live_link,
+            canonical: reg.clone(),
+            repo_rel_lexical: None,
+            repo_rel_canonical: None,
+        };
+        assert!(verify_managed_not_symlink_or_hardlinked("live", &resolved_live).is_err());
+
+        // 4. Dangling symlink file -> Err.
+        let dangling_link = real_dir.join("dangling-link.json");
+        let missing_target = real_dir.join("does-not-exist.json");
+        symlink(&missing_target, &dangling_link).map_err(|e| e.to_string())?;
+        let resolved_dangling = ResolvedPath {
+            lexical: dangling_link,
+            canonical: missing_target.clone(),
+            repo_rel_lexical: None,
+            repo_rel_canonical: None,
+        };
+        assert!(verify_managed_not_symlink_or_hardlinked("dangling", &resolved_dangling).is_err());
+
+        // 5. Hardlink (nlink > 1) -> Err.
+        let hard_a = real_dir.join("hard-a.json");
+        let hard_b = real_dir.join("hard-b.json");
+        fs::write(&hard_a, "{}\n").map_err(|e| e.to_string())?;
+        fs::hard_link(&hard_a, &hard_b).map_err(|e| e.to_string())?;
+        let resolved_hard = ResolvedPath {
+            lexical: hard_b.clone(),
+            canonical: hard_b,
+            repo_rel_lexical: None,
+            repo_rel_canonical: None,
+        };
+        assert!(verify_managed_not_symlink_or_hardlinked("hard", &resolved_hard).is_err());
+
+        // 6. NotFound -> Ok.
+        let resolved_missing = ResolvedPath {
+            lexical: missing_target.clone(),
+            canonical: missing_target,
+            repo_rel_lexical: None,
+            repo_rel_canonical: None,
+        };
+        assert!(verify_managed_not_symlink_or_hardlinked("missing", &resolved_missing).is_ok());
+
+        Ok(())
     }
 }

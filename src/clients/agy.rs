@@ -7,6 +7,11 @@ use serde_json::{Map, Value};
 use crate::guards::paths::PathContext;
 use crate::guards::shell::check_shell_command;
 use crate::policy::{GuardEnv, PolicyEngine, Scope};
+use crate::proof::{
+    DEFAULT_STOP_CHECK_TIMEOUT, MAX_STOP_RETRIES, StopRetryState, check_diff_stop_gate,
+    is_worktree_dirty, load_stop_retries, reset_stop_retries, run_check_command_with_timeout,
+    save_stop_retries, select_check_command, verify_agy_transcript,
+};
 use crate::{Client, Decision, escape_json_string, format_agy_json};
 
 use super::envelope::{
@@ -37,6 +42,13 @@ pub(crate) fn handle_agy(
         );
     };
 
+    if event == "Stop" {
+        return handle_stop(&obj, scope, process_cwd, env);
+    }
+    if event == "PostToolUse" && scope == Scope::Global {
+        return agy_empty_ok("PostToolUse");
+    }
+
     let effective_cwd = match extract_effective_cwd(&obj, process_cwd) {
         Ok(cwd) => cwd,
         Err(msg) => return fail_closed_response(Client::Agy, event, &msg),
@@ -45,7 +57,6 @@ pub(crate) fn handle_agy(
     match event {
         "PreToolUse" => handle_pre_tool_use(&obj, scope, &effective_cwd, env),
         "PostToolUse" => agy_empty_ok("PostToolUse"),
-        "Stop" => handle_stop_stub(scope),
         other => fail_closed_response(
             Client::Agy,
             other,
@@ -198,11 +209,130 @@ fn eval_agy_run_command(
     )
 }
 
-fn handle_stop_stub(scope: Scope) -> HookResponse {
-    if scope == Scope::Global {
+fn handle_stop(
+    obj: &Map<String, Value>,
+    scope: Scope,
+    process_cwd: &Path,
+    env: &GuardEnv,
+) -> HookResponse {
+    if scope == Scope::Global || should_skip_agy_stop(obj) {
         return agy_empty_ok("Stop");
     }
-    let reason = "stop hook verification is not yet implemented (fail-closed)";
+
+    let conv_id = obj
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let retry_key = format!("agy-{conv_id}");
+    let continuation_active = obj.get("continuationActive").and_then(Value::as_bool);
+    let execution_num = obj.get("executionNum").and_then(Value::as_u64);
+    let should_reset = continuation_active == Some(false)
+        || (!obj.contains_key("continuationActive") && execution_num == Some(0));
+
+    let current_count = if should_reset {
+        let _ = reset_stop_retries(env, &retry_key);
+        0
+    } else {
+        if env.state_home.is_none() {
+            return agy_empty_ok("Stop");
+        }
+        match load_stop_retries(env, &retry_key) {
+            Ok(Some(st)) if st.count >= MAX_STOP_RETRIES => return agy_empty_ok("Stop"),
+            Ok(Some(st)) => st.count,
+            Ok(None) => 0,
+            Err(_) => return agy_empty_ok("Stop"),
+        }
+    };
+
+    match evaluate_agy_stop(obj, process_cwd, env) {
+        Ok(()) => agy_empty_ok("Stop"),
+        Err(reason) => {
+            agy_continue_and_increment(env, &retry_key, current_count, continuation_active, &reason)
+        }
+    }
+}
+
+fn should_skip_agy_stop(obj: &Map<String, Value>) -> bool {
+    let conv_id = obj.get("conversationId").and_then(Value::as_str);
+    if let Some(root_id) = obj
+        .get("rootConversationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && Some(root_id) != conv_id
+    {
+        return true;
+    }
+    if obj.get("terminationReason").and_then(Value::as_str) != Some("NO_TOOL_CALL") {
+        return true;
+    }
+    if obj.get("fullyIdle").and_then(Value::as_bool) != Some(true) {
+        return true;
+    }
+    if obj
+        .get("executionNum")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n >= u64::from(MAX_STOP_RETRIES))
+    {
+        return true;
+    }
+    false
+}
+
+fn evaluate_agy_stop(
+    obj: &Map<String, Value>,
+    process_cwd: &Path,
+    env: &GuardEnv,
+) -> Result<(), String> {
+    let effective_cwd = extract_effective_cwd(obj, process_cwd)?;
+    let (repo_root, engine) = load_context(Scope::Repo, &effective_cwd, env)?;
+    check_diff_stop_gate(&repo_root, &engine)?;
+
+    let Some(project) = engine.project() else {
+        return Ok(());
+    };
+    if !project.proof_of_done.require_fresh_check {
+        return Ok(());
+    }
+    if !is_worktree_dirty(&repo_root)? {
+        return Ok(());
+    }
+
+    let run_direct = engine
+        .env()
+        .is_agy_stop_check_enabled()
+        .map_err(|err| err.to_string())?
+        || project.proof_of_done.run_check_in_stop_hook;
+    if run_direct {
+        let cmd = select_check_command(&project.proof_of_done.check_cmd_patterns);
+        return run_check_command_with_timeout(&repo_root, cmd, DEFAULT_STOP_CHECK_TIMEOUT);
+    }
+
+    let transcript_raw = obj
+        .get("transcriptPath")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            "dirty worktree requires fresh check verification, but 'transcriptPath' is missing (fail-closed)"
+                .to_owned()
+        })?;
+    let transcript_valid = validate_path_str(transcript_raw, "transcriptPath")?;
+    verify_agy_transcript(Path::new(transcript_valid), &repo_root, &engine)
+}
+
+fn agy_continue_and_increment(
+    env: &GuardEnv,
+    retry_key: &str,
+    current_count: u32,
+    continuation_active: Option<bool>,
+    reason: &str,
+) -> HookResponse {
+    let next = StopRetryState {
+        count: current_count.saturating_add(1),
+    };
+    let persisted = matches!(save_stop_retries(env, retry_key, &next), Ok(true));
+    if !persisted && continuation_active != Some(false) {
+        return agy_empty_ok("Stop");
+    }
     let escaped = escape_json_string(reason);
     HookResponse {
         exit_code: 0,

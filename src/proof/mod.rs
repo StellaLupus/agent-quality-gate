@@ -1,7 +1,10 @@
 //! Sandbox-safe Proof-of-Done primitives: AST command matching, worktree SHA-256,
-//! atomic receipts, and stop-retry counters.
+//! atomic receipts, stop-retry counters, transcript verification, and direct check execution.
 
 mod check_cmd;
+mod exec;
+mod stop;
+mod transcript;
 mod worktree;
 
 use std::path::Path;
@@ -13,11 +16,19 @@ use crate::audit::state_dir;
 use crate::policy::GuardEnv;
 
 pub use check_cmd::{DEFAULT_CHECK_CMD_PATTERNS, matches_check_cmd};
+pub use exec::{DEFAULT_STOP_CHECK_TIMEOUT, run_check_command_with_timeout, select_check_command};
+pub use stop::{
+    check_diff_stop_gate, is_worktree_dirty, record_claude_post_tool_use, verify_claude_receipt,
+};
+pub use transcript::verify_agy_transcript;
 pub use worktree::compute_worktree_sha256;
 
 const RECEIPTS_SUBDIR: &str = "receipts";
 const STOP_RETRIES_SUBDIR: &str = "stop_retries";
 const MAX_STATE_JSON_BYTES: u64 = 64 * 1024;
+
+/// Maximum number of forced stop-hook continuations/blocks per turn before allowing exit.
+pub const MAX_STOP_RETRIES: u32 = 3;
 
 /// Receipt proving a valid check command passed on a specific repository worktree state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
