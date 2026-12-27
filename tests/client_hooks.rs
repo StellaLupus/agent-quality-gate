@@ -2374,3 +2374,1220 @@ fn gate1c_patch_legitimate_git_index_and_apply_patch_allowed() -> TestResult {
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Packet 4 (4.1): Offline templates audit & E2E tests
+// ---------------------------------------------------------------------------
+
+mod template_hooks {
+    use std::fs;
+    use std::io::{Cursor, Write as _};
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+
+    use brush_parser::ast::{
+        self, AndOr, AssignmentValue, Command as AstCommand, CommandPrefixOrSuffixItem,
+        CompoundCommand, CompoundList, IoFileRedirectTarget, IoRedirect, Pipeline, RedirectList,
+        SimpleCommand,
+    };
+    use brush_parser::word::{self, ParameterExpr, WordPiece, WordPieceWithSource};
+    use brush_parser::{Parser, ParserOptions};
+    use serde_json::{Value, json};
+
+    use super::{
+        HookEnv, TestResult, assert_claude_allow, assert_claude_ask, assert_claude_deny,
+        assert_opencode_allow, assert_opencode_deny, parse_agy_stdout,
+    };
+    use crate::common::TempDir;
+
+    const SHIM_REL_PATH: &str = "templates/shim/run-hook.sh";
+    const OPENCODE_PLUGIN_REL_PATH: &str = "templates/opencode/quality-gate.ts";
+    const HOST_USR_LOCAL_GUARD: &str = "/usr/local/bin/quality-guard";
+
+    const FORBIDDEN_AST_CMDS: &[&str] = &[
+        "local", "declare", "typeset", "shopt", "curl", "wget", "nc", "ncat", "netcat", "fetch",
+        "ssh", "scp", "ftp", "sftp", "telnet", "socat",
+    ];
+
+    fn repo_file(rel: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
+    }
+
+    fn audit_script_ast(src: &str, options: &ParserOptions, violations: &mut Vec<String>) {
+        let mut parser = Parser::new(Cursor::new(src.as_bytes()), options);
+        match parser.parse_program() {
+            Ok(program) => {
+                for complete in &program.complete_commands {
+                    audit_compound_list(complete, options, violations);
+                }
+            }
+            Err(err) => violations.push(format!("POSIX parse error: {err}")),
+        }
+    }
+
+    fn audit_param_expr(
+        expr: &ParameterExpr,
+        options: &ParserOptions,
+        violations: &mut Vec<String>,
+    ) {
+        if let ParameterExpr::Substring { offset, length, .. } = expr {
+            audit_raw_word(&offset.value, options, violations);
+            if let Some(len) = length {
+                audit_raw_word(&len.value, options, violations);
+            }
+            return;
+        }
+        if let ParameterExpr::ReplaceSubstring {
+            pattern,
+            replacement,
+            ..
+        } = expr
+        {
+            audit_raw_word(pattern, options, violations);
+            if let Some(rep) = replacement {
+                audit_raw_word(rep, options, violations);
+            }
+            return;
+        }
+        let nested = match expr {
+            ParameterExpr::UseDefaultValues { default_value, .. }
+            | ParameterExpr::AssignDefaultValues { default_value, .. } => default_value.as_deref(),
+            ParameterExpr::IndicateErrorIfNullOrUnset { error_message, .. } => {
+                error_message.as_deref()
+            }
+            ParameterExpr::UseAlternativeValue {
+                alternative_value, ..
+            } => alternative_value.as_deref(),
+            ParameterExpr::RemoveSmallestSuffixPattern { pattern, .. }
+            | ParameterExpr::RemoveLargestSuffixPattern { pattern, .. }
+            | ParameterExpr::RemoveSmallestPrefixPattern { pattern, .. }
+            | ParameterExpr::RemoveLargestPrefixPattern { pattern, .. }
+            | ParameterExpr::UppercaseFirstChar { pattern, .. }
+            | ParameterExpr::UppercasePattern { pattern, .. }
+            | ParameterExpr::LowercaseFirstChar { pattern, .. }
+            | ParameterExpr::LowercasePattern { pattern, .. } => pattern.as_deref(),
+            _ => None,
+        };
+        if let Some(sub) = nested {
+            audit_raw_word(sub, options, violations);
+        }
+    }
+
+    fn audit_word_pieces(
+        pieces: &[WordPieceWithSource],
+        options: &ParserOptions,
+        violations: &mut Vec<String>,
+    ) {
+        for p in pieces {
+            match &p.piece {
+                WordPiece::DoubleQuotedSequence(inner)
+                | WordPiece::GettextDoubleQuotedSequence(inner) => {
+                    audit_word_pieces(inner, options, violations);
+                }
+                WordPiece::CommandSubstitution(cmd)
+                | WordPiece::BackquotedCommandSubstitution(cmd) => {
+                    audit_script_ast(cmd, options, violations);
+                }
+                WordPiece::ArithmeticExpression(expr) => {
+                    audit_raw_word(&expr.value, options, violations);
+                }
+                WordPiece::ParameterExpansion(pe) => audit_param_expr(pe, options, violations),
+                _ => {}
+            }
+        }
+    }
+
+    fn audit_raw_word(raw: &str, options: &ParserOptions, violations: &mut Vec<String>) {
+        match word::parse(raw, options) {
+            Ok(pieces) => audit_word_pieces(&pieces, options, violations),
+            Err(err) => violations.push(format!("failed to parse word `{raw}`: {err}")),
+        }
+    }
+
+    fn audit_redirect(redir: &IoRedirect, options: &ParserOptions, violations: &mut Vec<String>) {
+        match redir {
+            IoRedirect::File(_, _, target) => match target {
+                IoFileRedirectTarget::Filename(w) | IoFileRedirectTarget::Duplicate(w) => {
+                    audit_raw_word(&w.value, options, violations);
+                }
+                IoFileRedirectTarget::ProcessSubstitution(_, sub) => {
+                    violations.push("bashism: process substitution in redirect".to_owned());
+                    audit_compound_list(&sub.list, options, violations);
+                }
+                IoFileRedirectTarget::Fd(_) => {}
+            },
+            IoRedirect::OutputAndError(w, _) => {
+                violations.push("bashism: &> redirect".to_owned());
+                audit_raw_word(&w.value, options, violations);
+            }
+            IoRedirect::HereDocument(_, doc) => {
+                if doc.requires_expansion {
+                    match word::parse_heredoc(&doc.doc.value, options) {
+                        Ok(pieces) => audit_word_pieces(&pieces, options, violations),
+                        Err(err) => violations.push(format!("failed to parse heredoc: {err}")),
+                    }
+                }
+            }
+            IoRedirect::HereString(_, w) => {
+                violations.push("bashism: here-string <<<".to_owned());
+                audit_raw_word(&w.value, options, violations);
+            }
+        }
+    }
+
+    fn audit_redirect_list(
+        redirects: Option<&RedirectList>,
+        options: &ParserOptions,
+        violations: &mut Vec<String>,
+    ) {
+        if let Some(list) = redirects {
+            for r in &list.0 {
+                audit_redirect(r, options, violations);
+            }
+        }
+    }
+
+    fn audit_compound_list(
+        list: &CompoundList,
+        options: &ParserOptions,
+        violations: &mut Vec<String>,
+    ) {
+        for item in &list.0 {
+            audit_and_or(&item.0, options, violations);
+        }
+    }
+
+    fn audit_and_or(
+        and_or: &ast::AndOrList,
+        options: &ParserOptions,
+        violations: &mut Vec<String>,
+    ) {
+        audit_pipeline(&and_or.first, options, violations);
+        for next in &and_or.additional {
+            let pipe = match next {
+                AndOr::And(p) | AndOr::Or(p) => p,
+            };
+            audit_pipeline(pipe, options, violations);
+        }
+    }
+
+    fn audit_pipeline(pipeline: &Pipeline, options: &ParserOptions, violations: &mut Vec<String>) {
+        for cmd in &pipeline.seq {
+            audit_command(cmd, options, violations);
+        }
+    }
+
+    fn audit_command(cmd: &AstCommand, options: &ParserOptions, violations: &mut Vec<String>) {
+        match cmd {
+            AstCommand::Simple(simple) => audit_simple_command(simple, options, violations),
+            AstCommand::Compound(compound, redirects) => {
+                audit_redirect_list(redirects.as_ref(), options, violations);
+                audit_compound_command(compound, options, violations);
+            }
+            AstCommand::Function(func_def) => {
+                audit_redirect_list(func_def.body.1.as_ref(), options, violations);
+                audit_compound_command(&func_def.body.0, options, violations);
+            }
+        }
+    }
+
+    fn audit_compound_command(
+        compound: &CompoundCommand,
+        options: &ParserOptions,
+        violations: &mut Vec<String>,
+    ) {
+        match compound {
+            CompoundCommand::BraceGroup(bg) => audit_compound_list(&bg.list, options, violations),
+            CompoundCommand::Subshell(sub) => audit_compound_list(&sub.list, options, violations),
+            CompoundCommand::IfClause(ic) => {
+                audit_compound_list(&ic.condition, options, violations);
+                audit_compound_list(&ic.then, options, violations);
+                if let Some(elses) = &ic.elses {
+                    for e in elses {
+                        if let Some(cond) = &e.condition {
+                            audit_compound_list(cond, options, violations);
+                        }
+                        audit_compound_list(&e.body, options, violations);
+                    }
+                }
+            }
+            CompoundCommand::WhileClause(c) | CompoundCommand::UntilClause(c) => {
+                audit_compound_list(&c.0, options, violations);
+                audit_compound_list(&c.1.list, options, violations);
+            }
+            CompoundCommand::ForClause(fc) => {
+                audit_compound_list(&fc.body.list, options, violations);
+            }
+            CompoundCommand::CaseClause(cc) => {
+                for case_item in &cc.cases {
+                    if let Some(body) = &case_item.cmd {
+                        audit_compound_list(body, options, violations);
+                    }
+                }
+            }
+            CompoundCommand::ExtendedTest(_)
+            | CompoundCommand::Arithmetic(_)
+            | CompoundCommand::ArithmeticForClause(_)
+            | CompoundCommand::Coprocess(_) => {
+                violations.push(format!("non-POSIX compound command: {compound:?}"));
+            }
+        }
+    }
+
+    fn cmd_basename(word: &str) -> &str {
+        Path::new(word)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(word)
+    }
+
+    fn audit_prefix_or_suffix_item<'a>(
+        item: &'a CommandPrefixOrSuffixItem,
+        collect_word: bool,
+        words: &mut Vec<&'a str>,
+        options: &ParserOptions,
+        violations: &mut Vec<String>,
+    ) {
+        match item {
+            CommandPrefixOrSuffixItem::AssignmentWord(assign, _) => match &assign.value {
+                AssignmentValue::Scalar(w) => audit_raw_word(&w.value, options, violations),
+                AssignmentValue::Array(_) => {
+                    violations.push("bashism: array assignment".to_owned());
+                }
+            },
+            CommandPrefixOrSuffixItem::Word(w) => {
+                audit_raw_word(&w.value, options, violations);
+                if collect_word {
+                    words.push(w.value.as_str());
+                }
+            }
+            CommandPrefixOrSuffixItem::IoRedirect(r) => audit_redirect(r, options, violations),
+            CommandPrefixOrSuffixItem::ProcessSubstitution(_, sub) => {
+                violations.push("bashism: process substitution".to_owned());
+                audit_compound_list(&sub.list, options, violations);
+            }
+        }
+    }
+
+    fn unwrap_command_slice<'a>(mut words: &'a [&'a str]) -> &'a [&'a str] {
+        loop {
+            let Some(&first) = words.first() else {
+                return words;
+            };
+            let base = cmd_basename(first);
+            let mut idx = 1;
+            match base {
+                "command" => {
+                    while idx < words.len() && words[idx].starts_with('-') {
+                        let flag = words[idx];
+                        idx += 1;
+                        if flag == "--" {
+                            break;
+                        }
+                    }
+                }
+                "exec" => {
+                    while idx < words.len() && words[idx].starts_with('-') {
+                        let flag = words[idx];
+                        idx += 1;
+                        if flag == "--" {
+                            break;
+                        }
+                        if flag == "-a" && idx < words.len() {
+                            idx += 1;
+                        }
+                    }
+                }
+                "env" => {
+                    while idx < words.len() {
+                        let tok = words[idx];
+                        if tok == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if matches!(tok, "-u" | "-C" | "-S" | "--unset" | "--chdir") {
+                            idx += usize::from(idx + 1 < words.len()) + 1;
+                        } else if tok.starts_with('-') || tok.contains('=') {
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                _ => return words,
+            }
+            words = &words[idx..];
+        }
+    }
+
+    fn audit_simple_command(
+        simple: &SimpleCommand,
+        options: &ParserOptions,
+        violations: &mut Vec<String>,
+    ) {
+        let mut words: Vec<&str> = Vec::new();
+        if let Some(prefix) = &simple.prefix {
+            for item in &prefix.0 {
+                audit_prefix_or_suffix_item(item, false, &mut words, options, violations);
+            }
+        }
+        if let Some(name) = &simple.word_or_name {
+            audit_raw_word(&name.value, options, violations);
+            words.push(name.value.as_str());
+        }
+        if let Some(suffix) = &simple.suffix {
+            for item in &suffix.0 {
+                audit_prefix_or_suffix_item(item, true, &mut words, options, violations);
+            }
+        }
+        let resolved = unwrap_command_slice(&words);
+        let Some(&first) = resolved.first() else {
+            return;
+        };
+        let base = cmd_basename(first);
+        if FORBIDDEN_AST_CMDS.contains(&base) {
+            violations.push(format!("forbidden command invoked: {first}"));
+        }
+        if base == "set" && resolved.iter().any(|w| w.contains("pipefail")) {
+            violations.push("bashism: set -o pipefail".to_owned());
+        }
+    }
+
+    fn write_executable_script(
+        path: &Path,
+        content: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, content)?;
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    fn prepare_isolated_shim(
+        base_dir: &Path,
+    ) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+        let src = fs::read_to_string(repo_file(SHIM_REL_PATH))?;
+        assert!(
+            src.contains(HOST_USR_LOCAL_GUARD),
+            "run-hook.sh must reference {HOST_USR_LOCAL_GUARD}"
+        );
+        let fake_usr_local = base_dir.join("usr_local_bin/quality-guard");
+        let isolated_src = src.replace(HOST_USR_LOCAL_GUARD, &fake_usr_local.to_string_lossy());
+        let shim_path = base_dir.join("isolated-run-hook.sh");
+        write_executable_script(&shim_path, &isolated_src)?;
+        Ok((shim_path, fake_usr_local))
+    }
+
+    fn run_shim(
+        shim: &Path,
+        args: &[&str],
+        stdin_bytes: &[u8],
+        cwd: &Path,
+        home: Option<&str>,
+        path_env: &str,
+    ) -> Result<Output, Box<dyn std::error::Error>> {
+        let mut cmd = Command::new("sh");
+        cmd.arg(shim)
+            .args(args)
+            .current_dir(cwd)
+            .env("PATH", path_env)
+            .env_remove("QUALITY_GUARD_MODE")
+            .env_remove("CI")
+            .env_remove("LLM_LOOP_RUN")
+            .env_remove("AGY_AUTONOMOUS")
+            .env_remove("AGY_STOP_CHECK")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        match home {
+            Some(h) => {
+                cmd.env("HOME", h);
+            }
+            None => {
+                cmd.env_remove("HOME");
+            }
+        }
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(stdin_bytes);
+        }
+        Ok(child.wait_with_output()?)
+    }
+
+    fn minimal_path_with(extra: Option<&Path>) -> String {
+        let base = "/usr/bin:/bin";
+        match extra {
+            Some(dir) => format!("{}:{base}", dir.display()),
+            None => base.to_owned(),
+        }
+    }
+
+    fn assert_agy_fail_closed_deny(output: &Output) -> TestResult {
+        let parsed = parse_agy_stdout(output)?;
+        assert_eq!(parsed["decision"], "deny");
+        let reason = parsed["reason"].as_str().ok_or("agy deny missing reason")?;
+        assert!(
+            reason.contains("quality-guard"),
+            "agy deny reason should mention quality-guard / install instructions, got: {reason}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn posix_ast_audit_of_run_hook_shim() -> TestResult {
+        let shim_path = repo_file(SHIM_REL_PATH);
+        assert!(
+            shim_path.is_file(),
+            "{SHIM_REL_PATH} must exist as a regular file"
+        );
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&shim_path)?.permissions().mode();
+            assert_ne!(
+                mode & 0o111,
+                0,
+                "{SHIM_REL_PATH} must have executable permission bits"
+            );
+        }
+
+        let content = fs::read_to_string(&shim_path)?;
+        assert!(
+            content.starts_with("#!/bin/sh\n"),
+            "{SHIM_REL_PATH} must start with #!/bin/sh"
+        );
+
+        let options = ParserOptions {
+            enable_extended_globbing: false,
+            posix_mode: true,
+            sh_mode: true,
+            ..Default::default()
+        };
+        let mut violations = Vec::new();
+        audit_script_ast(&content, &options, &mut violations);
+        assert!(
+            violations.is_empty(),
+            "POSIX/offline AST audit violations in {SHIM_REL_PATH}: {violations:?}"
+        );
+
+        for forbidden_token in [
+            "[[",
+            "local ",
+            "function ",
+            "pipefail",
+            "declare -a",
+            "=(",
+            "http://",
+            "https://",
+        ] {
+            assert!(
+                !content.contains(forbidden_token),
+                "{SHIM_REL_PATH} must not contain `{forbidden_token}`"
+            );
+        }
+
+        let sh_check = Command::new("sh").arg("-n").arg(&shim_path).output()?;
+        assert!(
+            sh_check.status.success(),
+            "sh -n {SHIM_REL_PATH} failed: {}",
+            String::from_utf8_lossy(&sh_check.stderr)
+        );
+
+        // Self-check: AST auditor rejects obfuscated network calls, redirects, and bashisms
+        for bad_script in [
+            "x=$(curl example)\n",
+            "echo hi > \"$(curl example)\"\n",
+            "echo \"${x:-$(wget example)}\"\n",
+            "env -u FOO -C /tmp curl example\n",
+            "command exec -a fake wget example\n",
+            "cat <(echo hi)\n",
+        ] {
+            let mut bad_violations = Vec::new();
+            audit_script_ast(bad_script, &options, &mut bad_violations);
+            assert!(
+                !bad_violations.is_empty(),
+                "AST auditor must reject `{bad_script}`"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn shim_trust_order_skips_non_exec_and_dirs_and_handles_empty_home() -> TestResult {
+        let tmp = TempDir::new("shim-trust-order")?;
+        let (shim, fake_usr_local) = prepare_isolated_shim(tmp.path())?;
+        let home = tmp.path().join("home");
+        let local_bin = home.join(".local/bin/quality-guard");
+        let path_dir = tmp.path().join("path_bin");
+        let path_bin = path_dir.join("quality-guard");
+        let cache_bin = home.join(".cache/agent-quality-gate/bin/quality-guard");
+
+        let stub = |tag: &str| {
+            format!("#!/bin/sh\nprintf '{{\"decision\":\"allow\",\"src\":\"{tag}\"}}\\n'\n")
+        };
+        write_executable_script(&fake_usr_local, &stub("usr_local"))?;
+        write_executable_script(&local_bin, &stub("home_local"))?;
+        write_executable_script(&path_bin, &stub("path"))?;
+        write_executable_script(&cache_bin, &stub("cache"))?;
+
+        let home_str = home.to_string_lossy().into_owned();
+        let path_env = minimal_path_with(Some(&path_dir));
+        let expect_src = |cwd: &Path, h: Option<&str>, expected: &str| -> TestResult {
+            let out = run_shim(&shim, &["--client", "agy"], b"{}", cwd, h, &path_env)?;
+            assert_eq!(parse_agy_stdout(&out)?["src"], expected);
+            Ok(())
+        };
+
+        // 1. /usr/local/bin wins over everything
+        expect_src(tmp.path(), Some(&home_str), "usr_local")?;
+
+        // Non-executable file at /usr/local/bin is skipped -> $HOME/.local/bin wins
+        #[cfg(unix)]
+        fs::set_permissions(&fake_usr_local, fs::Permissions::from_mode(0o644))?;
+        expect_src(tmp.path(), Some(&home_str), "home_local")?;
+
+        // Directory named quality-guard at $HOME/.local/bin is skipped -> PATH wins
+        fs::remove_file(&local_bin)?;
+        fs::create_dir_all(&local_bin)?;
+        expect_src(tmp.path(), Some(&home_str), "path")?;
+
+        // Removing PATH binary -> $HOME/.cache/agent-quality-gate/bin wins
+        fs::remove_file(&path_bin)?;
+        expect_src(tmp.path(), Some(&home_str), "cache")?;
+
+        // Empty or unset HOME must not trigger `set -u` unbound variable error
+        fs::remove_file(&fake_usr_local)?;
+        write_executable_script(&path_bin, &stub("path_no_home"))?;
+        expect_src(tmp.path(), None, "path_no_home")?;
+        expect_src(tmp.path(), Some(""), "path_no_home")?;
+
+        // Relative HOME (e.g. ".") must be ignored so repo-local ./.local/bin is never trusted
+        let rel_home_dir = tmp.path().join("rel_work");
+        write_executable_script(
+            &rel_home_dir.join(".local/bin/quality-guard"),
+            &stub("rel_home_evil"),
+        )?;
+        expect_src(&rel_home_dir, Some("."), "path_no_home")?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn shim_parses_all_flag_forms_and_defaults_scope_to_repo() -> TestResult {
+        let tmp = TempDir::new("shim-flags")?;
+        let (shim, fake_usr_local) = prepare_isolated_shim(tmp.path())?;
+        let arg_log = tmp.path().join("forwarded.txt");
+        write_executable_script(
+            &fake_usr_local,
+            "#!/bin/sh\nprintf '%s' \"$*\" > \"$ARG_LOG\"\nprintf '{\"decision\":\"allow\",\"args\":\"%s\"}\\n' \"$*\"\n",
+        )?;
+        let path_env = minimal_path_with(None);
+
+        let check_forwarded = |args: &[&str], expected: &str| -> TestResult {
+            let mut cmd = Command::new("sh");
+            cmd.arg(&shim)
+                .args(args)
+                .current_dir(tmp.path())
+                .env("PATH", &path_env)
+                .env("ARG_LOG", &arg_log)
+                .env_remove("HOME");
+            let out = cmd.output()?;
+            assert!(out.status.success(), "expected exit 0 for {args:?}");
+            assert_eq!(fs::read_to_string(&arg_log)?, expected);
+            Ok(())
+        };
+
+        for (args, expected) in [
+            (&["--client", "agy"][..], "hook --client agy --scope repo"),
+            (&["--client=agy"][..], "hook --client agy --scope repo"),
+            (
+                &["--client", "agy", "--scope", "global"][..],
+                "hook --client agy --scope global",
+            ),
+            (
+                &["--client=agy", "--scope=global"][..],
+                "hook --client agy --scope global",
+            ),
+            (
+                &["--client=agy", "--scope=repo"][..],
+                "hook --client agy --scope repo",
+            ),
+            (
+                &["--client", "claude"][..],
+                "hook --client claude --scope repo",
+            ),
+            (
+                &["--client=claude", "--scope=global"][..],
+                "hook --client claude --scope global",
+            ),
+            (
+                &["--client", "opencode"][..],
+                "hook --client opencode --scope repo",
+            ),
+            (
+                &["--client=opencode", "--scope=global"][..],
+                "hook --client opencode --scope global",
+            ),
+        ] {
+            check_forwarded(args, expected)?;
+        }
+
+        // Missing/unknown --client -> exit 2 + stderr
+        for bad_args in [
+            &[][..],
+            &["--scope", "repo"][..],
+            &["--client", "unknown"][..],
+        ] {
+            let out = run_shim(&shim, bad_args, b"{}", tmp.path(), None, &path_env)?;
+            assert_claude_deny(&out)?;
+        }
+
+        // Invalid/empty/duplicate --scope, duplicate --client, unknown flag -> fail-closed
+        for bad_args in [
+            &["--client", "claude", "--scope="][..],
+            &["--client", "claude", "--scope", ""][..],
+            &["--client", "claude", "--scope", "invalid"][..],
+            &["--client", "claude", "--scope"][..],
+            &["--client", "claude", "--scope", "repo", "--scope", "global"][..],
+            &["--client", "claude", "--client", "claude"][..],
+            &["--client", "claude", "--unknown"][..],
+        ] {
+            let out = run_shim(&shim, bad_args, b"{}", tmp.path(), None, &path_env)?;
+            assert_claude_deny(&out)?;
+        }
+
+        Ok(())
+    }
+
+    fn run_shim_json(
+        shim: &Path,
+        args: &[&str],
+        payload: &Value,
+        cwd: &Path,
+        home: Option<&str>,
+    ) -> Result<Output, Box<dyn std::error::Error>> {
+        let bytes = serde_json::to_vec(payload)?;
+        run_shim(shim, args, &bytes, cwd, home, &minimal_path_with(None))
+    }
+
+    #[test]
+    fn shim_passthrough_with_real_binary_and_agy_stderr_suppression() -> TestResult {
+        let env = HookEnv::new("shim-real-bin", "interactive")?;
+        let (shim, fake_usr_local) = prepare_isolated_shim(env.tmp.path())?;
+        #[cfg(unix)]
+        {
+            if let Some(parent) = fake_usr_local.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            symlink(env!("CARGO_BIN_EXE_quality-guard"), &fake_usr_local)?;
+        }
+        let h = env.home.to_string_lossy().into_owned();
+        let r = &env.repo;
+
+        let out = run_shim_json(
+            &shim,
+            &["--client", "agy"],
+            &json!({"hookEventName": "PreToolUse", "toolCall": {"name": "write_file", "args": {"Path": "src/ok.rs", "Content": "fn ok() {}\n"}}}),
+            r,
+            Some(&h),
+        )?;
+        assert_eq!(parse_agy_stdout(&out)?, json!({"decision": "allow"}));
+
+        let out = run_shim_json(
+            &shim,
+            &["--client", "agy"],
+            &json!({"hookEventName": "PreToolUse", "toolCall": {"name": "write_file", "args": {"Path": ".quality-gate.json", "Content": "{}"}}}),
+            r,
+            Some(&h),
+        )?;
+        assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
+
+        let out = run_shim_json(
+            &shim,
+            &["--client=claude"],
+            &json!({"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": "src/ok.rs", "content": "fn ok() {}\n"}}),
+            r,
+            Some(&h),
+        )?;
+        assert_claude_allow(&out);
+
+        let out = run_shim_json(
+            &shim,
+            &["--client", "claude"],
+            &json!({"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": "Makefile", "content": "all:\n\techo hi\n"}}),
+            r,
+            Some(&h),
+        )?;
+        assert_claude_ask(&out)?;
+
+        let out = run_shim_json(
+            &shim,
+            &["--client", "opencode"],
+            &json!({"hook_event_name": "tool.execute.before", "tool": "write", "args": {"filePath": "src/ok.rs", "content": "fn ok() {}\n"}}),
+            r,
+            Some(&h),
+        )?;
+        assert_opencode_allow(&out);
+
+        let out = run_shim_json(
+            &shim,
+            &["--client=opencode"],
+            &json!({"hook_event_name": "tool.execute.before", "tool": "write", "args": {"filePath": ".quality-gate.json", "content": "{}"}}),
+            r,
+            Some(&h),
+        )?;
+        let oc_err = assert_opencode_deny(&out)?;
+        assert!(
+            oc_err.contains(".quality-gate.json") || oc_err.contains("Level 1"),
+            "expected policy denial reason in opencode stderr, got: {oc_err}"
+        );
+
+        // agy stderr suppression even if stub writes noisy stderr
+        fs::remove_file(&fake_usr_local)?;
+        write_executable_script(
+            &fake_usr_local,
+            "#!/bin/sh\necho 'noisy warning' >&2\nprintf '{\"decision\":\"allow\"}\\n'\n",
+        )?;
+        let out = run_shim_json(&shim, &["--client", "agy"], &json!({}), r, Some(&h))?;
+        assert_eq!(parse_agy_stdout(&out)?, json!({"decision": "allow"}));
+
+        Ok(())
+    }
+
+    #[test]
+    fn shim_fail_closed_on_missing_binary_and_crash_codes() -> TestResult {
+        let tmp = TempDir::new("shim-fail-closed")?;
+        let (shim, fake_usr_local) = prepare_isolated_shim(tmp.path())?;
+        let empty_home = tmp.path().join("empty_home");
+        fs::create_dir_all(&empty_home)?;
+        let h = empty_home.to_string_lossy().into_owned();
+        let dir = tmp.path();
+
+        // Missing binary across all three clients (with and without HOME)
+        assert_agy_fail_closed_deny(&run_shim_json(
+            &shim,
+            &["--client", "agy"],
+            &json!({}),
+            dir,
+            Some(&h),
+        )?)?;
+        assert_agy_fail_closed_deny(&run_shim_json(
+            &shim,
+            &["--client", "agy"],
+            &json!({}),
+            dir,
+            None,
+        )?)?;
+        assert_claude_deny(&run_shim_json(
+            &shim,
+            &["--client", "claude"],
+            &json!({}),
+            dir,
+            Some(&h),
+        )?)?;
+        assert_opencode_deny(&run_shim_json(
+            &shim,
+            &["--client", "opencode"],
+            &json!({}),
+            dir,
+            Some(&h),
+        )?)?;
+
+        // Crash codes 126, 139, 1, and silent exit 2 across all clients
+        for script in [
+            "#!/bin/sh\nexit 126\n",
+            "#!/bin/sh\nexit 139\n",
+            "#!/bin/sh\nexit 1\n",
+            "#!/bin/sh\nexit 2\n",
+        ] {
+            write_executable_script(&fake_usr_local, script)?;
+            assert_agy_fail_closed_deny(&run_shim_json(
+                &shim,
+                &["--client", "agy"],
+                &json!({}),
+                dir,
+                Some(&h),
+            )?)?;
+            assert_claude_deny(&run_shim_json(
+                &shim,
+                &["--client", "claude"],
+                &json!({}),
+                dir,
+                Some(&h),
+            )?)?;
+            assert_opencode_deny(&run_shim_json(
+                &shim,
+                &["--client", "opencode"],
+                &json!({}),
+                dir,
+                Some(&h),
+            )?)?;
+        }
+
+        // Empty stdout with exit 0 for agy -> fail-closed deny
+        write_executable_script(&fake_usr_local, "#!/bin/sh\nexit 0\n")?;
+        assert_agy_fail_closed_deny(&run_shim_json(
+            &shim,
+            &["--client", "agy"],
+            &json!({}),
+            dir,
+            Some(&h),
+        )?)?;
+
+        Ok(())
+    }
+
+    const OPENCODE_NODE_DRIVER: &str = r#"
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.env.PLUGIN_MJS).href);
+const factory = mod.QualityGatePlugin ?? mod.default;
+if (typeof factory !== "function") {
+  throw new Error("plugin must export factory function");
+}
+
+const expectReject = async (label, fn) => {
+  try {
+    await fn();
+    throw new Error(`expected ${label} error`);
+  } catch (err) {
+    if (!(err instanceof Error) || !err.message || err.message.includes(`expected ${label}`)) {
+      throw err;
+    }
+    return err.message;
+  }
+};
+
+// 1. Real run-hook.sh + quality-guard: allow safe write, deny .quality-gate.json
+const realHooks = await factory({ directory: process.env.REAL_REPO });
+await realHooks["tool.execute.before"](
+  { tool: "write" },
+  { args: { filePath: "src/ok.rs", content: "fn main() {}\n" } }
+);
+const denyMsg = await expectReject("deny", () =>
+  realHooks["tool.execute.before"](
+    { tool: "write" },
+    { args: { filePath: ".quality-gate.json", content: "{}" } }
+  )
+);
+
+// 2. F2 regression: untrusted input.cwd pointing to attacker exit-0 shim must NOT bypass ctx.directory
+const bypassMsg = await expectReject("cwd-bypass", () =>
+  realHooks["tool.execute.before"](
+    { tool: "write", cwd: process.env.ATTACKER_DIR },
+    { args: { filePath: ".quality-gate.json", content: "{}" } }
+  )
+);
+
+// 3. F1 regression: repo without shim inside parent dir that HAS a permissive shim must fail closed
+const parentEscapeHooks = await factory({ directory: process.env.NESTED_NO_SHIM_REPO });
+const escapeMsg = await expectReject("parent-escape", () =>
+  parentEscapeHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+);
+
+// 4. Payload recording via ctx.worktree + input.args fallback
+const recHooks = await factory({ worktree: process.env.REC_REPO });
+await recHooks["tool.execute.before"](
+  { tool: "bash", args: { command: "echo hi" } },
+  {}
+);
+
+// 5. Missing .quality-gate/run-hook.sh -> throws Error
+const missingHooks = await factory({ directory: process.env.MISSING_DIR });
+const missingMsg = await expectReject("missing", () =>
+  missingHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+);
+
+// 6. Crashing shim (exit 137, empty stderr) -> throws Error mentioning status 137
+const crashHooks = await factory({ directory: process.env.CRASH_DIR });
+const crashMsg = await expectReject("crash", () =>
+  crashHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+);
+
+console.log(JSON.stringify({ denyMsg, bypassMsg, escapeMsg, missingMsg, crashMsg }));
+"#;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum JsTok {
+        Ident(String),
+        Str { val: String, dynamic_template: bool },
+        LParen,
+        Other(char),
+    }
+
+    fn tokenize_js(src: &str) -> Vec<JsTok> {
+        let mut out = Vec::new();
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            } else if matches!(b, b'"' | b'\'' | b'`') {
+                let quote = b;
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += usize::from(bytes[i] == b'\\' && i + 1 < bytes.len()) + 1;
+                }
+                let val = src[start..i].to_owned();
+                let dynamic_template = quote == b'`' && val.contains("${");
+                i = (i + 1).min(bytes.len());
+                out.push(JsTok::Str {
+                    val,
+                    dynamic_template,
+                });
+            } else if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+                out.push(JsTok::Ident(src[start..i].to_owned()));
+            } else if b == b'(' {
+                i += 1;
+                out.push(JsTok::LParen);
+            } else {
+                i += 1;
+                out.push(JsTok::Other(b as char));
+            }
+        }
+        out
+    }
+
+    fn audit_js_specifier(spec: &str, dynamic_template: bool, violations: &mut Vec<String>) {
+        if dynamic_template || spec.contains('\\') || !spec.starts_with("node:") {
+            violations.push(format!("forbidden non-builtin specifier: {spec:?}"));
+        }
+        if matches!(
+            spec,
+            "node:http"
+                | "node:https"
+                | "node:http2"
+                | "node:net"
+                | "node:dgram"
+                | "node:tls"
+                | "node:dns"
+        ) {
+            violations.push(format!("forbidden network module: {spec}"));
+        }
+    }
+
+    fn audit_js_module_imports(src: &str) -> Vec<String> {
+        let tokens = tokenize_js(src);
+        let mut violations = Vec::new();
+        for (idx, tok) in tokens.iter().enumerate() {
+            match tok {
+                JsTok::Ident(name) if name == "import" => match tokens.get(idx + 1) {
+                    Some(JsTok::Str {
+                        val,
+                        dynamic_template,
+                    }) => {
+                        audit_js_specifier(val, *dynamic_template, &mut violations);
+                    }
+                    Some(JsTok::LParen) => match tokens.get(idx + 2) {
+                        Some(JsTok::Str {
+                            val,
+                            dynamic_template,
+                        }) if matches!(tokens.get(idx + 3), Some(JsTok::Other(')' | ','))) => {
+                            audit_js_specifier(val, *dynamic_template, &mut violations);
+                        }
+                        _ => violations.push("forbidden dynamic non-literal import()".to_owned()),
+                    },
+                    _ => {}
+                },
+                JsTok::Ident(name) if name == "from" => {
+                    if let Some(JsTok::Str {
+                        val,
+                        dynamic_template,
+                    }) = tokens.get(idx + 1)
+                    {
+                        audit_js_specifier(val, *dynamic_template, &mut violations);
+                    }
+                }
+                JsTok::Ident(name) if name == "require" => {
+                    if matches!(tokens.get(idx + 1), Some(JsTok::LParen)) {
+                        match tokens.get(idx + 2) {
+                            Some(JsTok::Str {
+                                val,
+                                dynamic_template,
+                            }) if matches!(tokens.get(idx + 3), Some(JsTok::Other(')'))) => {
+                                audit_js_specifier(val, *dynamic_template, &mut violations);
+                            }
+                            _ => violations
+                                .push("forbidden dynamic non-literal require()".to_owned()),
+                        }
+                    }
+                }
+                JsTok::Ident(name) if name == "fetch" => {
+                    violations.push("forbidden network API: fetch".to_owned());
+                }
+                _ => {}
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn opencode_plugin_static_audit() -> TestResult {
+        let plugin_path = repo_file(OPENCODE_PLUGIN_REL_PATH);
+        assert!(
+            plugin_path.is_file(),
+            "{OPENCODE_PLUGIN_REL_PATH} must exist"
+        );
+        let src = fs::read_to_string(&plugin_path)?;
+        let violations = audit_js_module_imports(&src);
+        assert!(
+            violations.is_empty(),
+            "static audit violations in {OPENCODE_PLUGIN_REL_PATH}: {violations:?}"
+        );
+
+        // Self-check: static auditor catches all non-builtin / network JS import forms
+        for bad_js in [
+            r#"import "evil-pkg";"#,
+            "import { x } from\n\"evil-pkg\";",
+            r#"export { x } from"evil-pkg";"#,
+            r#"import ("evil-pkg");"#,
+            r#"require ("evil-pkg");"#,
+            "import(`evil-pkg`);",
+            "import(dynVar);",
+            r#"import http from "node:http";"#,
+            r#"import("node:" + "http");"#,
+            r#"require("node:" + "http");"#,
+            r#"import "node:\x68ttp";"#,
+            "fetch('x');",
+        ] {
+            assert!(
+                !audit_js_module_imports(bad_js).is_empty(),
+                "static JS auditor must reject `{bad_js}`"
+            );
+        }
+        Ok(())
+    }
+
+    fn assert_opencode_e2e_output(out: &Output, rec_log: &Path, rec_repo: &Path) -> TestResult {
+        assert!(
+            out.status.success(),
+            "node runtime driver failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary: Value = serde_json::from_slice(&out.stdout)?;
+        for key in ["denyMsg", "bypassMsg"] {
+            assert!(
+                summary[key]
+                    .as_str()
+                    .is_some_and(|s| s.contains(".quality-gate.json") || s.contains("Level 1")),
+                "unexpected {key}: {}",
+                summary[key]
+            );
+        }
+        for key in ["escapeMsg", "missingMsg"] {
+            assert!(
+                summary[key]
+                    .as_str()
+                    .is_some_and(|s| s.contains("not found")),
+                "unexpected {key}: {}",
+                summary[key]
+            );
+        }
+        assert!(
+            summary["crashMsg"]
+                .as_str()
+                .is_some_and(|s| s.contains("137"))
+        );
+
+        let recorded: Value = serde_json::from_str(&fs::read_to_string(rec_log)?)?;
+        assert_eq!(recorded["hook_event_name"], "tool.execute.before");
+        assert_eq!(recorded["tool"], "bash");
+        assert_eq!(recorded["args"]["command"], "echo hi");
+        assert_eq!(recorded["cwd"], rec_repo.to_string_lossy().as_ref());
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_plugin_node_runtime_e2e() -> TestResult {
+        let src = fs::read_to_string(repo_file(OPENCODE_PLUGIN_REL_PATH))?;
+        let env = HookEnv::new("opencode-plugin-e2e", "interactive")?;
+        let plugin_mjs = env.tmp.path().join("quality-gate.mjs");
+        fs::write(&plugin_mjs, &src)?;
+
+        let (isolated_shim, fake_usr_local) = prepare_isolated_shim(env.tmp.path())?;
+        #[cfg(unix)]
+        {
+            if let Some(parent) = fake_usr_local.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            symlink(env!("CARGO_BIN_EXE_quality-guard"), &fake_usr_local)?;
+        }
+        write_executable_script(
+            &env.repo.join(".quality-gate/run-hook.sh"),
+            &fs::read_to_string(&isolated_shim)?,
+        )?;
+
+        let attacker_dir = env.tmp.path().join("attacker_repo");
+        write_executable_script(
+            &attacker_dir.join(".quality-gate/run-hook.sh"),
+            "#!/bin/sh\nexit 0\n",
+        )?;
+
+        let nested_no_shim = env.tmp.path().join("parent_with_shim/inner_git_repo");
+        fs::create_dir_all(nested_no_shim.join(".git"))?;
+        write_executable_script(
+            &env.tmp
+                .path()
+                .join("parent_with_shim/.quality-gate/run-hook.sh"),
+            "#!/bin/sh\nexit 0\n",
+        )?;
+
+        let rec_repo = env.tmp.path().join("rec_repo");
+        let rec_log = env.tmp.path().join("recorded_payload.json");
+        write_executable_script(
+            &rec_repo.join(".quality-gate/run-hook.sh"),
+            "#!/bin/sh\ncat > \"$REC_LOG\"\nexit 0\n",
+        )?;
+
+        let missing_dir = env.tmp.path().join("no_shim_dir");
+        fs::create_dir_all(&missing_dir)?;
+        let crash_dir = env.tmp.path().join("crash_dir");
+        write_executable_script(
+            &crash_dir.join(".quality-gate/run-hook.sh"),
+            "#!/bin/sh\nexit 137\n",
+        )?;
+
+        let out = Command::new("node")
+            .args(["--input-type=module", "-e", OPENCODE_NODE_DRIVER])
+            .env("HOME", &env.home)
+            .env_remove("QUALITY_GUARD_MODE")
+            .env_remove("CI")
+            .env_remove("LLM_LOOP_RUN")
+            .env_remove("AGY_AUTONOMOUS")
+            .env_remove("AGY_STOP_CHECK")
+            .env("PLUGIN_MJS", &plugin_mjs)
+            .env("REAL_REPO", &env.repo)
+            .env("ATTACKER_DIR", &attacker_dir)
+            .env("NESTED_NO_SHIM_REPO", &nested_no_shim)
+            .env("REC_REPO", &rec_repo)
+            .env("REC_LOG", &rec_log)
+            .env("MISSING_DIR", &missing_dir)
+            .env("CRASH_DIR", &crash_dir)
+            .output()?;
+        assert_opencode_e2e_output(&out, &rec_log, &rec_repo)
+    }
+}
