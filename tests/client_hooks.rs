@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use common::TempDir;
+use quality_guard::Client;
+use quality_guard::clients::handle_hook;
+use quality_guard::policy::{GuardEnv, Scope};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -2089,6 +2092,139 @@ fn gate1_eval_fifo_target_fails_closed_without_hanging() -> TestResult {
         }),
     )?;
     assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for Gate 1b review findings (F15, F16/F2, F1/F17)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gate1b_patch_context_diff_nonadjacent_headers_and_tab_prefixes() -> TestResult {
+    let env = HookEnv::new("gate1b-patch", "interactive")?;
+    fs::write(env.repo.join("notes.md"), "old\n")?;
+
+    let denied_patches = [
+        // F15: context diff embedded inside ApplyPatch hunk
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: notes.md\n",
+            "@@\n",
+            "*** a/.quality-gate.json\t2026-01-01\n",
+            "--- b/.quality-gate.json\t2026-01-01\n",
+            "***************\n",
+            "*** 1 ****\n",
+            "! old\n",
+            "--- 1 ----\n",
+            "! new\n",
+            "*** End Patch\n",
+        ),
+        // F15: non-adjacent --- / +++ separated by blank line inside ApplyPatch hunk
+        concat!(
+            "*** Begin Patch\n",
+            "*** Update File: notes.md\n",
+            "@@\n",
+            "--- a/.quality-gate.json\n",
+            "\n",
+            "+++ b/.quality-gate.json\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-x\n",
+            "+y\n",
+            "*** End Patch\n",
+        ),
+        // F15: unrecognized *** / context diff header outside active unified hunk
+        concat!(
+            "--- a/notes.md\n",
+            "+++ b/notes.md\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old\n",
+            "+new\n",
+            "*** a/.quality-gate.json\t2026-01-01\n",
+            "--- b/.quality-gate.json\t2026-01-01\n",
+            "***************\n",
+            "*** 1 ****\n",
+            "! old\n",
+            "--- 1 ----\n",
+            "! new\n",
+        ),
+        // F16: tab-delimited ---\t / +++\t after clean unified file
+        concat!(
+            "--- a/notes.md\n",
+            "+++ b/notes.md\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old\n",
+            "+new\n",
+            "---\ta/.quality-gate.json\n",
+            "+++\tb/.quality-gate.json\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-x\n",
+            "+y\n",
+        ),
+        // F16: tab-delimited ---\t / +++\t inside ApplyPatch section before @@
+        concat!(
+            "*** Update File: notes.md\n",
+            "---\ta/.quality-gate.json\n",
+            "+++\tb/.quality-gate.json\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old\n",
+            "+new\n",
+        ),
+    ];
+
+    for patch in denied_patches {
+        let out = env.run_json(
+            &["hook", "--client", "opencode"],
+            &json!({"tool": "apply_patch", "args": {"patchText": patch}}),
+        )?;
+        assert_opencode_deny(&out)?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn gate1b_policy_settings_managed_path_l1_intersections() -> TestResult {
+    let env = HookEnv::new("gate1b-policy-managed", "interactive")?;
+    let managed = "/etc/claude-code/managed-settings.json";
+    let payload = json!({
+        "hook_event_name": "ConfigChange",
+        "source": "policy_settings",
+        "file_path": managed
+    });
+
+    // Clean managed-settings.json still allowed -> exit 0
+    let out = env.run_json(&["hook", "--client", "claude"], &payload)?;
+    assert_claude_allow(&out);
+
+    // F1: current_exe pointing to managed-settings.json must be denied (exit 2)
+    let guard_env = GuardEnv {
+        home_dirs: vec![env.home.clone()],
+        current_exe: Some(PathBuf::from(managed)),
+        ..GuardEnv::default()
+    };
+    let stdin_bytes = serde_json::to_vec(&payload)?;
+    let resp = handle_hook(
+        Client::Claude,
+        Scope::Repo,
+        &stdin_bytes,
+        &env.repo,
+        &guard_env,
+    );
+    assert_eq!(
+        resp.exit_code, 2,
+        "managed policy_settings colliding with current_exe must be denied: {:?}",
+        resp.stderr
+    );
+
+    // F1: $HOME/.claude/settings.json symlinked to managed-settings.json must be denied (exit 2)
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(env.home.join(".claude"))?;
+        symlink(managed, env.home.join(".claude/settings.json"))?;
+        let out = env.run_json(&["hook", "--client", "claude"], &payload)?;
+        assert_claude_deny(&out)?;
+    }
 
     Ok(())
 }

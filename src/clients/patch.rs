@@ -30,7 +30,7 @@ struct PatchFile {
     paths: Vec<PatchPathEntry>,
     added_lines: Vec<String>,
     in_hunk: bool,
-    prev_was_triple_minus: bool,
+    seen_triple_minus: bool,
     old_rem: usize,
     new_rem: usize,
 }
@@ -98,6 +98,12 @@ fn parse_patch_files(patch_text: &str) -> Result<Vec<PatchFile>, String> {
         if in_apply_patch {
             consume_apply_patch_body_line(line, &mut files)?;
             continue;
+        }
+
+        if line.starts_with("***") {
+            return Err(format!(
+                "unrecognized '***' patch header or context diff line: '{line}' (fail-closed)"
+            ));
         }
 
         if is_binary_patch_marker(line) {
@@ -181,45 +187,51 @@ fn is_binary_patch_marker(line: &str) -> bool {
 }
 
 fn consume_apply_patch_body_line(line: &str, files: &mut [PatchFile]) -> Result<(), String> {
-    if line.starts_with("diff --git ")
-        || line.starts_with("rename from ")
-        || line.starts_with("rename to ")
-        || line.starts_with("copy from ")
-        || line.starts_with("copy to ")
-    {
-        return Err(
-            "mixed git diff header inside ApplyPatch section is denied (fail-closed)".to_owned(),
-        );
+    let is_allowed_body_line = line.starts_with("@@")
+        || line.starts_with('+')
+        || line.starts_with('-')
+        || line.starts_with(' ')
+        || line.is_empty()
+        || line == "\\ No newline at end of file";
+    if !is_allowed_body_line {
+        return Err(format!(
+            "unexpected line inside ApplyPatch section: '{line}' (fail-closed)"
+        ));
     }
     let Some(curr) = files.last_mut() else {
         return Err("internal patch parser state error (fail-closed)".to_owned());
     };
-    if !curr.in_hunk && is_binary_patch_marker(line) {
-        return Err("binary patches cannot be inspected and are denied (fail-closed)".to_owned());
+    if strip_unified_header_prefix(line, "---").is_some() {
+        if !curr.in_hunk {
+            return Err(
+                "mixed unified diff header '---' inside ApplyPatch section is denied (fail-closed)"
+                    .to_owned(),
+            );
+        }
+        curr.seen_triple_minus = true;
+        return Ok(());
     }
-    if !curr.in_hunk && line.starts_with("--- ") {
+    if curr.in_hunk && curr.seen_triple_minus && strip_unified_header_prefix(line, "+++").is_some()
+    {
         return Err(
-            "mixed unified diff header '--- ' inside ApplyPatch section is denied (fail-closed)"
-                .to_owned(),
-        );
-    }
-    if curr.in_hunk && curr.prev_was_triple_minus && line.starts_with("+++ ") {
-        return Err(
-            "mixed unified diff header pair '--- '/'+++ ' inside ApplyPatch hunk is denied (fail-closed)"
+            "mixed unified diff header pair '---'/'+++' inside ApplyPatch hunk is denied (fail-closed)"
                 .to_owned(),
         );
     }
     if line.starts_with("@@") {
         curr.in_hunk = true;
-        curr.prev_was_triple_minus = false;
         return Ok(());
     }
-    curr.prev_was_triple_minus = line.starts_with("--- ");
     if let Some(added) = line.strip_prefix('+') {
         curr.in_hunk = true;
         curr.added_lines.push(added.to_owned());
     }
     Ok(())
+}
+
+fn strip_unified_header_prefix<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(marker)?;
+    rest.strip_prefix(' ').or_else(|| rest.strip_prefix('\t'))
 }
 
 fn start_unified_hunk(line: &str, files: &mut [PatchFile]) -> Result<(), String> {
@@ -378,7 +390,7 @@ fn try_parse_git_diff_header(line: &str, files: &mut Vec<PatchFile>) -> Result<b
 }
 
 fn try_parse_unified_header(line: &str, files: &mut Vec<PatchFile>) -> Result<bool, String> {
-    if let Some(rest) = line.strip_prefix("--- ") {
+    if let Some(rest) = strip_unified_header_prefix(line, "---") {
         let (_, paths) = extract_unified_header_paths(rest)?;
         let need_new = files
             .last()
@@ -397,7 +409,7 @@ fn try_parse_unified_header(line: &str, files: &mut Vec<PatchFile>) -> Result<bo
         }
         return Ok(true);
     }
-    if let Some(rest) = line.strip_prefix("+++ ") {
+    if let Some(rest) = strip_unified_header_prefix(line, "+++") {
         let (is_dev_null, paths) = extract_unified_header_paths(rest)?;
         if is_dev_null && let Some(curr) = files.last_mut() {
             for existing in &mut curr.paths {
@@ -497,7 +509,7 @@ fn single_path_file(
         }],
         added_lines: Vec::new(),
         in_hunk: false,
-        prev_was_triple_minus: false,
+        seen_triple_minus: false,
         old_rem: 0,
         new_rem: 0,
     }

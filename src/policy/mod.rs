@@ -248,12 +248,24 @@ impl PolicyEngine {
     }
 }
 
-fn read_verified_regular_utf8(
+pub(crate) fn read_verified_regular_bytes(
     path: &Path,
     link_meta: &fs::Metadata,
     max_bytes: u64,
     label: &str,
-) -> Result<String, PolicyError> {
+) -> Result<Vec<u8>, PolicyError> {
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(PolicyError::new(format!(
+            "{label} '{}' must be a regular file, not a symlink or special file (fail-closed)",
+            path.display()
+        )));
+    }
+    if link_meta.len() > max_bytes {
+        return Err(PolicyError::new(format!(
+            "{label} at '{}' exceeds maximum size of {max_bytes} bytes (fail-closed)",
+            path.display()
+        )));
+    }
     let file = File::open(path).map_err(|err| {
         PolicyError::new(format!(
             "failed to open {label} '{}' (fail-closed): {err}",
@@ -284,7 +296,28 @@ fn read_verified_regular_utf8(
     }
     #[cfg(not(unix))]
     let _ = link_meta;
-    read_open_file_utf8_bounded(file, path, max_bytes, label)
+    if fd_meta.len() > max_bytes {
+        return Err(PolicyError::new(format!(
+            "{label} at '{}' exceeds maximum size of {max_bytes} bytes (fail-closed)",
+            path.display()
+        )));
+    }
+    read_open_file_bytes_bounded(file, path, max_bytes, label)
+}
+
+fn read_verified_regular_utf8(
+    path: &Path,
+    link_meta: &fs::Metadata,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, PolicyError> {
+    let bytes = read_verified_regular_bytes(path, link_meta, max_bytes, label)?;
+    String::from_utf8(bytes).map_err(|err| {
+        PolicyError::new(format!(
+            "{label} at '{}' is not valid UTF-8 (fail-closed): {err}",
+            path.display()
+        ))
+    })
 }
 
 pub(crate) fn read_file_utf8_bounded(
@@ -298,15 +331,21 @@ pub(crate) fn read_file_utf8_bounded(
             path.display()
         ))
     })?;
-    read_open_file_utf8_bounded(file, path, max_bytes, label)
+    let bytes = read_open_file_bytes_bounded(file, path, max_bytes, label)?;
+    String::from_utf8(bytes).map_err(|err| {
+        PolicyError::new(format!(
+            "{label} at '{}' is not valid UTF-8 (fail-closed): {err}",
+            path.display()
+        ))
+    })
 }
 
-fn read_open_file_utf8_bounded(
+fn read_open_file_bytes_bounded(
     file: File,
     path: &Path,
     max_bytes: u64,
     label: &str,
-) -> Result<String, PolicyError> {
+) -> Result<Vec<u8>, PolicyError> {
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -322,10 +361,5 @@ fn read_open_file_utf8_bounded(
             path.display()
         )));
     }
-    String::from_utf8(buf).map_err(|err| {
-        PolicyError::new(format!(
-            "{label} at '{}' is not valid UTF-8 (fail-closed): {err}",
-            path.display()
-        ))
-    })
+    Ok(buf)
 }

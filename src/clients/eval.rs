@@ -1,7 +1,7 @@
 //! Shared file-mutation, edit reconstruction, `NotebookEdit`, and `manage_task` evaluators.
 
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::{Map, Value};
@@ -15,7 +15,7 @@ use crate::guards::suppressions::{
     check_suppressions, check_suppressions_with_lexer_path, is_prose_data_or_lock_path,
 };
 use crate::guards::test_tamper::check_test_tampering;
-use crate::policy::{PolicyEngine, PolicyError};
+use crate::policy::{PolicyEngine, PolicyError, read_verified_regular_bytes};
 use crate::{Decision, DecisionKind};
 
 #[cfg(unix)]
@@ -627,19 +627,9 @@ fn read_optional_before(path: &Path, require_utf8: bool) -> Result<Option<String
             ));
         }
     };
-    if !link_meta.file_type().is_file() {
-        return Err(format!(
-            "target '{}' is not a regular file (fail-closed)",
-            path.display()
-        ));
-    }
-    if link_meta.len() > MAX_FILE_BYTES as u64 {
-        return Err(format!(
-            "existing file '{}' exceeds 16 MiB limit (fail-closed)",
-            path.display()
-        ));
-    }
-    let bytes = read_bounded_bytes(path, &link_meta)?;
+    let bytes =
+        read_verified_regular_bytes(path, &link_meta, MAX_FILE_BYTES as u64, "existing file")
+            .map_err(|err| err.to_string())?;
     match String::from_utf8(bytes) {
         Ok(text) => Ok(Some(text)),
         Err(err) if require_utf8 => Err(format!(
@@ -658,59 +648,4 @@ fn read_required_before(path: &Path) -> Result<String, String> {
             path.display()
         )),
     }
-}
-
-fn read_bounded_bytes(path: &Path, link_meta: &fs::Metadata) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|err| {
-        format!(
-            "failed to open existing file '{}' (fail-closed): {err}",
-            path.display()
-        )
-    })?;
-    let fd_meta = file.metadata().map_err(|err| {
-        format!(
-            "failed to inspect open file '{}' (fail-closed): {err}",
-            path.display()
-        )
-    })?;
-    if !fd_meta.file_type().is_file() {
-        return Err(format!(
-            "target '{}' is not a regular file (fail-closed)",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if (fd_meta.dev(), fd_meta.ino()) != (link_meta.dev(), link_meta.ino()) {
-            return Err(format!(
-                "target '{}' changed concurrently during open (fail-closed)",
-                path.display()
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = link_meta;
-    if fd_meta.len() > MAX_FILE_BYTES as u64 {
-        return Err(format!(
-            "existing file '{}' exceeds 16 MiB limit (fail-closed)",
-            path.display()
-        ));
-    }
-    let mut buf = Vec::new();
-    file.take((MAX_FILE_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|err| {
-            format!(
-                "failed to read existing file '{}' (fail-closed): {err}",
-                path.display()
-            )
-        })?;
-    if buf.len() > MAX_FILE_BYTES {
-        return Err(format!(
-            "existing file '{}' exceeds 16 MiB limit (fail-closed)",
-            path.display()
-        ));
-    }
-    Ok(buf)
 }

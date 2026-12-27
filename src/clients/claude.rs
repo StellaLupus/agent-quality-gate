@@ -5,8 +5,8 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::guards::paths::{
-    PathContext, PathOp, ResolvedPath, check_path, normalize_separators, path_starts_with_ci,
-    resolve_path,
+    PathContext, PathOp, ResolvedPath, check_path, check_path_level1_excluding_global_absolute,
+    check_path_strict_source_roots, path_starts_with_ci, resolve_path, validate_env_roots,
 };
 use crate::guards::shell::check_shell_command;
 use crate::policy::{GuardEnv, GuardMode, PolicyEngine, Scope};
@@ -309,6 +309,7 @@ fn verify_policy_settings_path(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Result<(), String> {
+    validate_env_roots(engine).map_err(|err| err.to_string())?;
     let path = Path::new(raw);
     let resolved = resolve_path(path, ctx).map_err(|err| err.to_string())?;
     verify_resolved_is_external(raw, &resolved, ctx, engine)?;
@@ -327,20 +328,26 @@ fn verify_policy_settings_path(
         if let Some(ref literal) = literal_opt
             && !is_claude_managed_policy_path(literal, ctx)?
         {
-            return check_policy_settings_path_guard(path, ctx, engine);
+            return check_policy_settings_path_guard(path, ctx, engine, true);
         }
-        return verify_managed_not_hardlinked(raw, &resolved);
+        verify_managed_not_symlink_or_hardlinked(raw, &resolved)?;
+        return check_policy_settings_path_guard(path, ctx, engine, false);
     }
 
-    check_policy_settings_path_guard(path, ctx, engine)
+    check_policy_settings_path_guard(path, ctx, engine, true)
 }
 
 fn check_policy_settings_path_guard(
     path: &Path,
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
+    include_global_absolute: bool,
 ) -> Result<(), String> {
-    let verdict = check_path(path, PathOp::Write, ctx, engine);
+    let verdict = if include_global_absolute {
+        check_path_strict_source_roots(path, PathOp::Write, ctx, engine)
+    } else {
+        check_path_level1_excluding_global_absolute(path, PathOp::Write, ctx, engine)
+    };
     if verdict.kind() == DecisionKind::Allow {
         Ok(())
     } else {
@@ -363,12 +370,6 @@ fn verify_resolved_is_external(
         ));
     }
     for home in &engine.env().home_dirs {
-        if home.as_os_str().is_empty() || !home.is_absolute() {
-            return Err(format!(
-                "invalid home directory '{}' for policy_settings check (fail-closed)",
-                home.display()
-            ));
-        }
         let home_res = resolve_path(home, ctx).map_err(|err| err.to_string())?;
         if resolved_starts_with_any(resolved, &home_res) {
             return Err(format!(
@@ -376,59 +377,7 @@ fn verify_resolved_is_external(
             ));
         }
     }
-    verify_source_roots_external(raw, resolved, ctx, engine)?;
-    let self_set = engine.embedded().project_self_protection_set();
-    for cand in [&resolved.lexical, &resolved.canonical] {
-        let norm = normalize_separators(&cand.to_string_lossy());
-        let trimmed = norm.trim_start_matches('/');
-        if !trimmed.is_empty() && self_set.is_match(trimmed) {
-            return Err(format!(
-                "policy_settings path '{raw}' matches Level 1 self-protection glob (denied)"
-            ));
-        }
-    }
     Ok(())
-}
-
-fn verify_source_roots_external(
-    raw: &str,
-    resolved: &ResolvedPath,
-    ctx: PathContext<'_>,
-    engine: &PolicyEngine,
-) -> Result<(), String> {
-    for root in &engine.env().source_roots {
-        if !is_valid_absolute_root(root) {
-            return Err(format!(
-                "invalid QUALITY_GUARD_SOURCE_ROOT '{}' for policy_settings check (fail-closed)",
-                root.display()
-            ));
-        }
-        let root_res = resolve_path(root, ctx).map_err(|err| err.to_string())?;
-        if resolved_starts_with_any(resolved, &root_res) {
-            return Err(format!(
-                "policy_settings path '{raw}' points inside source root (denied)"
-            ));
-        }
-    }
-    if let Some(compiled) = option_env!("CARGO_MANIFEST_DIR")
-        && !compiled.trim().is_empty()
-    {
-        let root_res = resolve_path(Path::new(compiled), ctx).map_err(|err| err.to_string())?;
-        if resolved_starts_with_any(resolved, &root_res) {
-            return Err(format!(
-                "policy_settings path '{raw}' points inside compiled source root (denied)"
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn is_valid_absolute_root(root: &Path) -> bool {
-    if root.as_os_str().is_empty() || !root.is_absolute() {
-        return false;
-    }
-    root.to_str()
-        .is_some_and(|text| !text.trim().is_empty() && !text.contains('\0'))
 }
 
 fn resolved_starts_with_any(target: &ResolvedPath, base: &ResolvedPath) -> bool {
@@ -453,35 +402,55 @@ fn is_claude_managed_policy_path(
     Ok(false)
 }
 
-#[cfg(unix)]
-fn verify_managed_not_hardlinked(raw: &str, resolved: &ResolvedPath) -> Result<(), String> {
+fn verify_managed_not_symlink_or_hardlinked(
+    raw: &str,
+    resolved: &ResolvedPath,
+) -> Result<(), String> {
     use std::io::ErrorKind;
-    use std::os::unix::fs::MetadataExt as _;
 
     for cand in [&resolved.canonical, &resolved.lexical] {
-        for meta_res in [std::fs::symlink_metadata(cand), std::fs::metadata(cand)] {
-            match meta_res {
-                Ok(meta) => {
+        match std::fs::symlink_metadata(cand) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "managed policy_settings path '{raw}' is a symlink (denied)"
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
                     if !meta.file_type().is_dir() && meta.nlink() > 1 {
                         return Err(format!(
                             "managed policy_settings path '{raw}' is a hardlink alias (denied)"
                         ));
                     }
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => {
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect policy_settings path '{raw}' (fail-closed): {err}"
+                ));
+            }
+        }
+        #[cfg(unix)]
+        match std::fs::metadata(cand) {
+            Ok(meta) => {
+                use std::os::unix::fs::MetadataExt as _;
+                if !meta.file_type().is_dir() && meta.nlink() > 1 {
                     return Err(format!(
-                        "failed to inspect policy_settings path '{raw}' (fail-closed): {err}"
+                        "managed policy_settings path '{raw}' is a hardlink alias (denied)"
                     ));
                 }
             }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect policy_settings path '{raw}' (fail-closed): {err}"
+                ));
+            }
         }
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-const fn verify_managed_not_hardlinked(_raw: &str, _resolved: &ResolvedPath) -> Result<(), String> {
     Ok(())
 }
 
