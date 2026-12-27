@@ -190,40 +190,65 @@ fn is_valid_claude_tool_response(response: Option<&Value>) -> bool {
 }
 
 fn is_valid_claude_response_object(map: &Map<String, Value>) -> bool {
-    if map.is_empty() {
+    if map.is_empty() || has_response_error_indicator(map) {
         return false;
     }
-    for bool_key in ["is_error", "interrupted"] {
-        if let Some(val) = map.get(bool_key)
-            && val.as_bool() != Some(false)
-        {
-            return false;
-        }
-    }
-    if let Some(status_val) = map.get("status") {
-        let Some(status) = status_val.as_str() else {
-            return false;
-        };
-        if status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed") {
-            return false;
-        }
-    }
-    for key in ["exit_code", "exitCode", "returnCode", "status_code"] {
-        if let Some(code_val) = map.get(key)
-            && !is_zero_exit_code_value(code_val)
-        {
-            return false;
-        }
-    }
-    true
+    !matches!(extract_structured_exit_code(map), Some(code) if code != 0)
 }
 
-fn is_zero_exit_code_value(val: &Value) -> bool {
-    match val {
-        Value::Number(n) => n.as_i64() == Some(0) || n.as_u64() == Some(0),
-        Value::String(s) => s.trim() == "0",
-        _ => false,
+/// Returns `true` when a tool response object carries an explicit error indicator
+/// (`is_error`, `isError`, `interrupted` not strictly `false`; or `status` non-string
+/// or case-insensitively `"error"` / `"failed"`).
+#[must_use]
+pub(crate) fn has_response_error_indicator(obj: &Map<String, Value>) -> bool {
+    for bool_key in ["is_error", "isError", "interrupted"] {
+        if let Some(val) = obj.get(bool_key)
+            && val.as_bool() != Some(false)
+        {
+            return true;
+        }
     }
+    if let Some(status_val) = obj.get("status") {
+        let Some(status) = status_val.as_str() else {
+            return true;
+        };
+        if status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts a structured exit code from standard response keys
+/// (`exit_code`, `exitCode`, `returnCode`, `status_code`).
+///
+/// Any malformed or non-zero value fails closed by returning a non-zero code (`Some(code)`).
+/// Returns `Some(0)` if at least one key was present and all were `0`, or `None` if absent.
+#[must_use]
+pub(crate) fn extract_structured_exit_code(obj: &Map<String, Value>) -> Option<i64> {
+    let mut saw_zero = false;
+    for key in ["exit_code", "exitCode", "returnCode", "status_code"] {
+        if let Some(val) = obj.get(key) {
+            let Some(code) = parse_exit_code_value(val) else {
+                return Some(1);
+            };
+            if code != 0 {
+                return Some(code);
+            }
+            saw_zero = true;
+        }
+    }
+    if saw_zero { Some(0) } else { None }
+}
+
+fn parse_exit_code_value(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        return Some(n);
+    }
+    if let Some(u) = val.as_u64() {
+        return Some(i64::try_from(u).unwrap_or(1));
+    }
+    val.as_str().and_then(|s| s.trim().parse::<i64>().ok())
 }
 
 /// Verifies that a persisted SHA-256 receipt exists for `repo_root` and matches the

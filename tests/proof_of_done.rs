@@ -1785,3 +1785,263 @@ fn e2e_agy_stop_missing_and_readonly_home_no_infinite_loop() -> Result<(), Strin
     }
     Ok(())
 }
+
+// --- Final Gate 2 regressions (F9/F5, F10, F7/F12, F11) ---
+
+#[test]
+fn e2e_agy_transcript_sticky_failure_and_untagged_binding_f9_f5() -> Result<(), String> {
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","proof_of_done":{"require_fresh_check":true}}"#;
+    let (tmp, home) = init_proof_repo("e2e-gate2-f9-f5", cfg)?;
+    let repo = tmp.path().join("repo");
+    fs::write(repo.join("src/app.py"), "def ok():\n    return 2\n").map_err(|e| e.to_string())?;
+
+    let untagged_run = serde_json::json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"./scripts/check.sh"}}]}).to_string();
+    let tagged_run = serde_json::json!({"type":"PLANNER_RESPONSE","tool_calls":[{"id":"tc-1","name":"run_command","args":{"CommandLine":"./scripts/check.sh"}}]}).to_string();
+    let read_call = serde_json::json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"src/app.py"}}]}).to_string();
+
+    let reject_cases: Vec<(&str, Vec<String>)> = vec![
+        (
+            "fail-then-read-untagged-ok",
+            vec![
+                untagged_run.clone(),
+                r#"{"type":"GENERIC","exitCode":1}"#.to_owned(),
+                read_call.clone(),
+                r#"{"type":"GENERIC","output":"Command exited with code 0."}"#.to_owned(),
+            ],
+        ),
+        (
+            "fail-text-then-read-untagged-exit0",
+            vec![
+                untagged_run.clone(),
+                r#"{"type":"GENERIC","output":"Command exited with code 1."}"#.to_owned(),
+                read_call,
+                r#"{"type":"GENERIC","exit_code":0}"#.to_owned(),
+            ],
+        ),
+        (
+            "sticky-fail-same-id",
+            vec![
+                tagged_run.clone(),
+                r#"{"type":"GENERIC","tool_call_id":"tc-1","exitCode":1}"#.to_owned(),
+                r#"{"type":"GENERIC","tool_call_id":"tc-1","exitCode":0}"#.to_owned(),
+            ],
+        ),
+        (
+            "tagged-bg-untagged-generic",
+            vec![
+                tagged_run,
+                r#"{"type":"GENERIC","output":"Command exited with code 0."}"#.to_owned(),
+            ],
+        ),
+    ];
+    for (label, mut lines) in reject_cases {
+        lines.insert(0, r#"{"type":"USER_INPUT"}"#.to_owned());
+        let p = tmp.path().join(format!("{label}.jsonl"));
+        fs::write(&p, lines.join("\n") + "\n").map_err(|e| e.to_string())?;
+        assert_agy_continue(
+            &run_hook_bin(
+                "agy",
+                "repo",
+                &repo,
+                Some(&home),
+                &[],
+                &agy_stop_with_transcript(&format!("c-{label}"), &p),
+            )?,
+            label,
+        )?;
+    }
+
+    // Legitimate untagged sync run_command immediately followed by untagged GENERIC exit 0 -> `{}`.
+    let ok_path = tmp.path().join("legit-untagged.jsonl");
+    let ok_lines = [
+        r#"{"type":"USER_INPUT"}"#.to_owned(),
+        untagged_run,
+        r#"{"type":"GENERIC","output":"ok\nCommand exited with code 0."}"#.to_owned(),
+    ];
+    fs::write(&ok_path, ok_lines.join("\n") + "\n").map_err(|e| e.to_string())?;
+    assert_agy_ok(
+        &run_hook_bin(
+            "agy",
+            "repo",
+            &repo,
+            Some(&home),
+            &[],
+            &agy_stop_with_transcript("c-legit-untagged", &ok_path),
+        )?,
+        "legit untagged sync run_command",
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_agy_transcript_delegating_tools_invalidate_check_f10() -> Result<(), String> {
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","proof_of_done":{"require_fresh_check":true}}"#;
+    let (tmp, home) = init_proof_repo("e2e-gate2-f10", cfg)?;
+    let repo = tmp.path().join("repo");
+    fs::write(repo.join("src/app.py"), "def ok():\n    return 2\n").map_err(|e| e.to_string())?;
+
+    let launch = serde_json::json!({"type":"PLANNER_RESPONSE","tool_calls":[{"id":"tc-1","name":"run_command","args":{"CommandLine":"./scripts/check.sh"}}]}).to_string();
+    let ok_res = r#"{"type":"GENERIC","tool_call_id":"tc-1","exitCode":0}"#.to_owned();
+
+    for tool in [
+        "invoke_subagent",
+        "send_message",
+        "define_subagent",
+        "manage_subagents",
+        "schedule",
+        "swarm",
+    ] {
+        let after = serde_json::json!({"type":"PLANNER_RESPONSE","tool_calls":[{"id":"tc-2","name":tool,"args":{}}]}).to_string();
+        let path = tmp.path().join(format!("f10-{tool}.jsonl"));
+        fs::write(
+            &path,
+            [
+                r#"{"type":"USER_INPUT"}"#.to_owned(),
+                launch.clone(),
+                ok_res.clone(),
+                after,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_agy_continue(
+            &run_hook_bin(
+                "agy",
+                "repo",
+                &repo,
+                Some(&home),
+                &[],
+                &agy_stop_with_transcript(&format!("c-f10-{tool}"), &path),
+            )?,
+            tool,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn e2e_shared_error_and_exit_code_helpers_f7_f12() -> Result<(), String> {
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","proof_of_done":{"require_fresh_check":true}}"#;
+    let (tmp, home) = init_proof_repo("e2e-gate2-f7-f12", cfg)?;
+    let repo = tmp.path().join("repo");
+    fs::write(repo.join("src/app.py"), "def ok():\n    return 2\n").map_err(|e| e.to_string())?;
+
+    let launch = serde_json::json!({"type":"PLANNER_RESPONSE","tool_calls":[{"id":"tc-1","name":"run_command","args":{"CommandLine":"./scripts/check.sh"}}]}).to_string();
+    for (label, res_line) in [
+        (
+            "f7-returnCode",
+            r#"{"type":"GENERIC","tool_call_id":"tc-1","returnCode":1,"output":"Command exited with code 0."}"#,
+        ),
+        (
+            "f7-isError",
+            r#"{"type":"GENERIC","tool_call_id":"tc-1","isError":true,"exitCode":0}"#,
+        ),
+    ] {
+        let p = tmp.path().join(format!("{label}.jsonl"));
+        fs::write(
+            &p,
+            [r#"{"type":"USER_INPUT"}"#, &launch, res_line].join("\n") + "\n",
+        )
+        .map_err(|e| e.to_string())?;
+        assert_agy_continue(
+            &run_hook_bin(
+                "agy",
+                "repo",
+                &repo,
+                Some(&home),
+                &[],
+                &agy_stop_with_transcript(&format!("c-{label}"), &p),
+            )?,
+            label,
+        )?;
+    }
+
+    // Claude PostToolUse with `{"isError": true}` must NOT write a receipt.
+    let bad_post = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "./scripts/check.sh"},
+        "tool_response": {"isError": true}
+    })
+    .to_string();
+    assert_claude_allow(
+        &run_hook_bin("claude", "repo", &repo, Some(&home), &[], &bad_post)?,
+        "F12 PostToolUse isError exits 0",
+    );
+    assert_claude_block(
+        &run_hook_bin(
+            "claude",
+            "repo",
+            &repo,
+            Some(&home),
+            &[],
+            &claude_stop_payload("s-f12", false),
+        )?,
+        "F12 Stop blocks because isError receipt not written",
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_agy_transcript_effective_cwd_and_relative_path_f11() -> Result<(), String> {
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","proof_of_done":{"require_fresh_check":true}}"#;
+    let (tmp, home) = init_proof_repo("e2e-gate2-f11", cfg)?;
+    let repo = tmp.path().join("repo");
+    let sub = repo.join("sub");
+    fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+    fs::write(repo.join("src/app.py"), "def ok():\n    return 2\n").map_err(|e| e.to_string())?;
+
+    let stop_with = |conv: &str, cwd: &Path, tp: &str| {
+        serde_json::json!({
+            "hookEventName": "Stop",
+            "conversationId": conv,
+            "cwd": cwd.to_string_lossy(),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "executionNum": 0,
+            "continuationActive": false,
+            "transcriptPath": tp
+        })
+        .to_string()
+    };
+
+    // Omitted Cwd when Stop cwd is a subdir -> continue.
+    let t_no_cwd = tmp.path().join("f11-no-cwd.jsonl");
+    fs::write(&t_no_cwd, [
+        r#"{"type":"USER_INPUT"}"#.to_owned(),
+        serde_json::json!({"type":"PLANNER_RESPONSE","tool_calls":[{"id":"tc-1","name":"run_command","args":{"CommandLine":"./scripts/check.sh"}}]}).to_string(),
+        r#"{"type":"GENERIC","tool_call_id":"tc-1","exitCode":0}"#.to_owned(),
+    ].join("\n") + "\n").map_err(|e| e.to_string())?;
+    assert_agy_continue(
+        &run_hook_bin(
+            "agy",
+            "repo",
+            &repo,
+            Some(&home),
+            &[],
+            &stop_with("c-f11-no", &sub, &t_no_cwd.to_string_lossy()),
+        )?,
+        "F11 subdir cwd + omitted run_command Cwd must continue",
+    )?;
+
+    // Explicit Cwd == repo_root + relative transcriptPath resolved against effective_cwd -> `{}`.
+    let t_rel = sub.join("rel-transcript.jsonl");
+    fs::write(&t_rel, [
+        r#"{"type":"USER_INPUT"}"#.to_owned(),
+        serde_json::json!({"type":"PLANNER_RESPONSE","tool_calls":[{"id":"tc-1","name":"run_command","args":{"CommandLine":"./scripts/check.sh","Cwd":repo.to_string_lossy()}}]}).to_string(),
+        r#"{"type":"GENERIC","tool_call_id":"tc-1","exitCode":0}"#.to_owned(),
+    ].join("\n") + "\n").map_err(|e| e.to_string())?;
+    assert_agy_ok(
+        &run_hook_bin(
+            "agy",
+            "repo",
+            &repo,
+            Some(&home),
+            &[],
+            &stop_with("c-f11-ok", &sub, "rel-transcript.jsonl"),
+        )?,
+        "F11 subdir cwd + explicit repo_root Cwd + relative transcriptPath",
+    );
+    Ok(())
+}

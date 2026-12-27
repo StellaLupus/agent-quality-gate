@@ -2974,6 +2974,20 @@ mod template_hooks {
         )?;
         expect_src(&rel_home_dir, Some("."), "path_no_home")?;
 
+        // F8/pkt-4 F1: Relative PATH entry (".") must NOT execute ./quality-guard in cwd
+        let rel_path_dir = tmp.path().join("rel_path_work");
+        write_executable_script(&rel_path_dir.join("quality-guard"), &stub("rel_path_evil"))?;
+        let dot_path = format!(".:{}", minimal_path_with(None));
+        let out_rel_path = run_shim(
+            &shim,
+            &["--client", "agy"],
+            b"{}",
+            &rel_path_dir,
+            None,
+            &dot_path,
+        )?;
+        assert_agy_fail_closed_deny(&out_rel_path)?;
+
         Ok(())
     }
 
@@ -3308,7 +3322,27 @@ const crashMsg = await expectReject("crash", () =>
   crashHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
 );
 
-console.log(JSON.stringify({ denyMsg, bypassMsg, escapeMsg, missingMsg, crashMsg }));
+// 7. F6 regression: explicit args: null must pass null to quality-guard (fail-closed), not {}
+const nullArgsMsg = await expectReject("null-args", () =>
+  realHooks["tool.execute.before"]({ tool: "read" }, { args: null })
+);
+
+// 8. F17 regression: symlink .quality-gate/run-hook.sh must fail closed
+const symlinkShimHooks = await factory({ directory: process.env.SYMLINK_SHIM_DIR });
+const symlinkShimMsg = await expectReject("symlink-shim", () =>
+  symlinkShimHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+);
+
+// 9. pkt-4 F2 regression: dangling .git symlink stops upward search for parent shim
+const danglingGitHooks = await factory({ directory: process.env.DANGLING_GIT_REPO });
+const danglingGitMsg = await expectReject("dangling-git", () =>
+  danglingGitHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+);
+
+console.log(JSON.stringify({
+  denyMsg, bypassMsg, escapeMsg, missingMsg, crashMsg,
+  nullArgsMsg, symlinkShimMsg, danglingGitMsg,
+}));
 "#;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -3498,7 +3532,12 @@ console.log(JSON.stringify({ denyMsg, bypassMsg, escapeMsg, missingMsg, crashMsg
                 summary[key]
             );
         }
-        for key in ["escapeMsg", "missingMsg"] {
+        for key in [
+            "escapeMsg",
+            "missingMsg",
+            "symlinkShimMsg",
+            "danglingGitMsg",
+        ] {
             assert!(
                 summary[key]
                     .as_str()
@@ -3507,6 +3546,13 @@ console.log(JSON.stringify({ denyMsg, bypassMsg, escapeMsg, missingMsg, crashMsg
                 summary[key]
             );
         }
+        assert!(
+            summary["nullArgsMsg"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "unexpected nullArgsMsg: {}",
+            summary["nullArgsMsg"]
+        );
         assert!(
             summary["crashMsg"]
                 .as_str()
@@ -3571,6 +3617,22 @@ console.log(JSON.stringify({ denyMsg, bypassMsg, escapeMsg, missingMsg, crashMsg
             "#!/bin/sh\nexit 137\n",
         )?;
 
+        let symlink_shim_dir = env.tmp.path().join("symlink_shim_dir");
+        fs::create_dir_all(symlink_shim_dir.join(".quality-gate"))?;
+        #[cfg(unix)]
+        symlink(
+            attacker_dir.join(".quality-gate/run-hook.sh"),
+            symlink_shim_dir.join(".quality-gate/run-hook.sh"),
+        )?;
+
+        let dangling_git_repo = env.tmp.path().join("parent_with_shim/dangling_git_repo");
+        fs::create_dir_all(&dangling_git_repo)?;
+        #[cfg(unix)]
+        symlink(
+            env.tmp.path().join("nonexistent-git-target"),
+            dangling_git_repo.join(".git"),
+        )?;
+
         let out = Command::new("node")
             .args(["--input-type=module", "-e", OPENCODE_NODE_DRIVER])
             .env("HOME", &env.home)
@@ -3587,6 +3649,8 @@ console.log(JSON.stringify({ denyMsg, bypassMsg, escapeMsg, missingMsg, crashMsg
             .env("REC_LOG", &rec_log)
             .env("MISSING_DIR", &missing_dir)
             .env("CRASH_DIR", &crash_dir)
+            .env("SYMLINK_SHIM_DIR", &symlink_shim_dir)
+            .env("DANGLING_GIT_REPO", &dangling_git_repo)
             .output()?;
         assert_opencode_e2e_output(&out, &rec_log, &rec_repo)
     }

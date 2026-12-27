@@ -11,15 +11,35 @@ use crate::guards::paths::{PathContext, resolve_path};
 use crate::policy::{PolicyEngine, parse_json_value_no_duplicates};
 
 use super::check_cmd::{is_readonly_shell_command, matches_check_cmd};
+use super::stop::{extract_structured_exit_code, has_response_error_indicator};
 
 const MAX_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 const EXIT_CODE_PREFIX: &str = "Command exited with code ";
+
+const DELEGATING_TOOLS: &[&str] = &[
+    "invoke_subagent",
+    "send_message",
+    "define_subagent",
+    "manage_subagents",
+    "schedule",
+    "swarm",
+];
 
 struct CheckRun {
     launch_idx: usize,
     tool_call_id: Option<String>,
     task_id: Option<String>,
     completed_ok: bool,
+    failed: bool,
+}
+
+struct VerifyCtx<'a> {
+    repo_root: &'a Path,
+    repo_canonical: &'a Path,
+    effective_cwd: &'a Path,
+    effective_cwd_is_repo_root: bool,
+    patterns: &'a [String],
+    engine: &'a PolicyEngine,
 }
 
 struct TranscriptState {
@@ -51,6 +71,7 @@ impl TranscriptState {
 pub fn verify_agy_transcript(
     transcript_path: &Path,
     repo_root: &Path,
+    effective_cwd: &Path,
     engine: &PolicyEngine,
 ) -> Result<(), String> {
     let tail_text = read_transcript_tail(transcript_path)?;
@@ -65,9 +86,19 @@ pub fn verify_agy_transcript(
     let repo_canonical = resolve_path(repo_root, PathContext::new(repo_root, None))
         .map_err(|err| err.to_string())?
         .canonical;
+    let effective_cwd_is_repo_root = resolve_path(effective_cwd, PathContext::new(repo_root, None))
+        .is_ok_and(|res| res.canonical == repo_canonical);
     let patterns = engine
         .project()
         .map_or(&[][..], |p| p.proof_of_done.check_cmd_patterns.as_slice());
+    let vctx = VerifyCtx {
+        repo_root,
+        repo_canonical: &repo_canonical,
+        effective_cwd,
+        effective_cwd_is_repo_root,
+        patterns,
+        engine,
+    };
 
     let mut state = TranscriptState::new();
     for line in active_lines {
@@ -79,14 +110,7 @@ pub fn verify_agy_transcript(
                 "non-object JSONL record in active transcript tail (fail-closed)".to_owned(),
             );
         };
-        process_record(
-            obj,
-            repo_root,
-            &repo_canonical,
-            patterns,
-            engine,
-            &mut state,
-        )?;
+        process_record(obj, &vctx, &mut state)?;
     }
 
     let Some(latest) = state.check_runs.last() else {
@@ -95,7 +119,7 @@ pub fn verify_agy_transcript(
                 .to_owned(),
         );
     };
-    if !latest.completed_ok {
+    if !latest.completed_ok || latest.failed {
         return Err(
             "latest check command in transcript did not exit with code 0; re-run the repository check command before stopping"
                 .to_owned(),
@@ -198,16 +222,11 @@ fn record_type(obj: &Map<String, Value>) -> Option<&str> {
 
 fn process_record(
     obj: &Map<String, Value>,
-    repo_root: &Path,
-    repo_canonical: &Path,
-    patterns: &[String],
-    engine: &PolicyEngine,
+    vctx: &VerifyCtx<'_>,
     state: &mut TranscriptState,
 ) -> Result<(), String> {
     match record_type(obj) {
-        Some("PLANNER_RESPONSE") => {
-            process_planner_response(obj, repo_root, repo_canonical, patterns, engine, state)
-        }
+        Some("PLANNER_RESPONSE") => process_planner_response(obj, vctx, state),
         Some("GENERIC") => {
             process_result_record(obj, state, true);
             Ok(())
@@ -222,10 +241,7 @@ fn process_record(
 
 fn process_planner_response(
     obj: &Map<String, Value>,
-    repo_root: &Path,
-    repo_canonical: &Path,
-    patterns: &[String],
-    engine: &PolicyEngine,
+    vctx: &VerifyCtx<'_>,
     state: &mut TranscriptState,
 ) -> Result<(), String> {
     let Some(raw_calls) = obj.get("tool_calls").or_else(|| obj.get("toolCalls")) else {
@@ -241,19 +257,13 @@ fn process_planner_response(
         let Some(call) = call_val.as_object() else {
             return Err("non-object entry in PLANNER_RESPONSE.tool_calls (fail-closed)".to_owned());
         };
-        process_tool_call(call, repo_root, repo_canonical, patterns, engine, state);
+        process_tool_call(call, vctx, state);
     }
     Ok(())
 }
 
-fn process_tool_call(
-    call: &Map<String, Value>,
-    repo_root: &Path,
-    repo_canonical: &Path,
-    patterns: &[String],
-    engine: &PolicyEngine,
-    state: &mut TranscriptState,
-) {
+fn process_tool_call(call: &Map<String, Value>, vctx: &VerifyCtx<'_>, state: &mut TranscriptState) {
+    state.last_untagged_run_idx = None;
     let step_idx = state.step_idx;
     state.step_idx = state.step_idx.saturating_add(1);
 
@@ -286,22 +296,13 @@ fn process_tool_call(
         });
     let args_obj = raw_args.and_then(unwrap_json_object_up_to_2_levels);
 
-    if is_builtin_read_only(name) {
+    if is_builtin_read_only(name) && !DELEGATING_TOOLS.contains(&name) {
         return;
     }
 
     match name {
         "run_command" => {
-            handle_run_command_call(
-                step_idx,
-                call_id,
-                args_obj.as_ref(),
-                repo_root,
-                repo_canonical,
-                patterns,
-                engine,
-                state,
-            );
+            handle_run_command_call(step_idx, call_id, args_obj.as_ref(), vctx, state);
         }
         "manage_task" => {
             let action = args_obj
@@ -328,15 +329,11 @@ fn process_tool_call(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_run_command_call(
     step_idx: usize,
     call_id: Option<String>,
     args_obj: Option<&Map<String, Value>>,
-    repo_root: &Path,
-    repo_canonical: &Path,
-    patterns: &[String],
-    engine: &PolicyEngine,
+    vctx: &VerifyCtx<'_>,
     state: &mut TranscriptState,
 ) {
     let Some(args) = args_obj else {
@@ -347,33 +344,32 @@ fn handle_run_command_call(
         state.last_mutation_idx = Some(step_idx);
         return;
     };
-    let cwd_ok = verify_run_command_cwd(args, repo_root, repo_canonical);
-    let ctx = PathContext::new(repo_root, None);
-    if cwd_ok && matches_check_cmd(cmd, patterns, ctx, engine) {
+    let cwd_ok = verify_run_command_cwd(args, vctx);
+    let ctx = PathContext::new(vctx.repo_root, None);
+    if cwd_ok && matches_check_cmd(cmd, vctx.patterns, ctx, vctx.engine) {
         let run_pos = state.check_runs.len();
+        let is_untagged = call_id.is_none();
         state.check_runs.push(CheckRun {
             launch_idx: step_idx,
             tool_call_id: call_id,
             task_id: None,
             completed_ok: false,
+            failed: false,
         });
-        state.last_untagged_run_idx = Some(run_pos);
+        if is_untagged {
+            state.last_untagged_run_idx = Some(run_pos);
+        }
         return;
     }
 
-    state.last_untagged_run_idx = None;
-    if !(cwd_ok && is_readonly_shell_command(cmd, ctx, engine)) {
+    if !(cwd_ok && is_readonly_shell_command(cmd, ctx, vctx.engine)) {
         state.last_mutation_idx = Some(step_idx);
     }
 }
 
-fn verify_run_command_cwd(
-    args: &Map<String, Value>,
-    repo_root: &Path,
-    repo_canonical: &Path,
-) -> bool {
+fn verify_run_command_cwd(args: &Map<String, Value>, vctx: &VerifyCtx<'_>) -> bool {
     let Some(cwd_val) = args.get("Cwd") else {
-        return true;
+        return vctx.effective_cwd_is_repo_root;
     };
     let Some(raw_cwd) = cwd_val.as_str() else {
         return false;
@@ -381,10 +377,11 @@ fn verify_run_command_cwd(
     if raw_cwd.trim().is_empty() || raw_cwd.contains('\0') {
         return false;
     }
-    let Ok(resolved) = resolve_path(Path::new(raw_cwd), PathContext::new(repo_root, None)) else {
+    let ctx = PathContext::new(vctx.repo_root, Some(vctx.effective_cwd));
+    let Ok(resolved) = resolve_path(Path::new(raw_cwd), ctx) else {
         return false;
     };
-    resolved.canonical == repo_canonical
+    resolved.canonical == vctx.repo_canonical
 }
 
 fn unwrap_json_object_up_to_2_levels(val: &Value) -> Option<Map<String, Value>> {
@@ -422,13 +419,20 @@ fn process_result_record(
     let Some(idx) = matched_idx else {
         return;
     };
+    state.last_untagged_run_idx = None;
     if let Some(tid) = task_id
         && state.check_runs[idx].task_id.is_none()
     {
         state.check_runs[idx].task_id = Some(tid.to_owned());
     }
     if let Some(code) = extract_exit_code(obj) {
-        state.check_runs[idx].completed_ok = code == 0;
+        let run = &mut state.check_runs[idx];
+        if code != 0 {
+            run.failed = true;
+            run.completed_ok = false;
+        } else if !run.failed {
+            run.completed_ok = true;
+        }
     }
 }
 
@@ -461,21 +465,14 @@ fn find_matching_run(
 }
 
 fn extract_exit_code(obj: &Map<String, Value>) -> Option<i64> {
-    if has_error_indicator(obj) {
+    if has_response_error_indicator(obj) {
         return Some(1);
     }
-    let mut saw_zero = false;
-    for key in ["exitCode", "exit_code"] {
-        if let Some(val) = obj.get(key) {
-            let Some(code) = parse_exit_code_value(val) else {
-                return Some(1);
-            };
-            if code != 0 {
-                return Some(code);
-            }
-            saw_zero = true;
-        }
-    }
+    let mut saw_zero = match extract_structured_exit_code(obj) {
+        Some(0) => true,
+        Some(code) => return Some(code),
+        None => false,
+    };
     for key in ["output", "text", "content", "message", "result"] {
         if let Some(text) = obj.get(key).and_then(Value::as_str)
             && let Some(code) = parse_terminal_exit_code(text)
@@ -487,32 +484,6 @@ fn extract_exit_code(obj: &Map<String, Value>) -> Option<i64> {
         }
     }
     if saw_zero { Some(0) } else { None }
-}
-
-fn has_error_indicator(obj: &Map<String, Value>) -> bool {
-    for bool_key in ["is_error", "interrupted"] {
-        if let Some(val) = obj.get(bool_key)
-            && val.as_bool() != Some(false)
-        {
-            return true;
-        }
-    }
-    if let Some(status_val) = obj.get("status") {
-        let Some(status) = status_val.as_str() else {
-            return true;
-        };
-        if status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed") {
-            return true;
-        }
-    }
-    false
-}
-
-fn parse_exit_code_value(val: &Value) -> Option<i64> {
-    if let Some(n) = val.as_i64() {
-        return Some(n);
-    }
-    val.as_str().and_then(|s| s.trim().parse::<i64>().ok())
 }
 
 fn parse_terminal_exit_code(text: &str) -> Option<i64> {

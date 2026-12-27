@@ -117,10 +117,27 @@ if [ -f "/usr/local/bin/quality-guard" ] && [ -x "/usr/local/bin/quality-guard" 
 elif [ -n "$home_dir" ] && [ -f "${home_dir}/.local/bin/quality-guard" ] && [ -x "${home_dir}/.local/bin/quality-guard" ]; then
     bin="${home_dir}/.local/bin/quality-guard"
 else
-    path_cand=$(command -v quality-guard 2>/dev/null || true)
-    if [ -n "$path_cand" ] && [ -f "$path_cand" ] && [ -x "$path_cand" ]; then
-        bin="$path_cand"
-    elif [ -n "$home_dir" ] && [ -f "${home_dir}/.cache/agent-quality-gate/bin/quality-guard" ] && [ -x "${home_dir}/.cache/agent-quality-gate/bin/quality-guard" ]; then
+    old_ifs="${IFS:-}"
+    has_ifs="${IFS+1}"
+    IFS=:
+    set -f
+    for path_dir in ${PATH:-}; do
+        case "$path_dir" in
+            /*)
+                if [ -f "${path_dir}/quality-guard" ] && [ -x "${path_dir}/quality-guard" ]; then
+                    bin="${path_dir}/quality-guard"
+                    break
+                fi
+                ;;
+        esac
+    done
+    set +f
+    if [ -n "$has_ifs" ]; then
+        IFS="$old_ifs"
+    else
+        unset IFS
+    fi
+    if [ -z "$bin" ] && [ -n "$home_dir" ] && [ -f "${home_dir}/.cache/agent-quality-gate/bin/quality-guard" ] && [ -x "${home_dir}/.cache/agent-quality-gate/bin/quality-guard" ]; then
         bin="${home_dir}/.cache/agent-quality-gate/bin/quality-guard"
     fi
 fi
@@ -157,7 +174,7 @@ case "$client" in
             exit 0
         fi
         if [ -s "$err_file" ]; then
-            cat -- "$err_file" >&2
+            cat -- "$err_file" >&2 || printf 'quality-guard failed with exit code %s (install quality-guard into /usr/local/bin or ~/.local/bin)\n' "$rc" >&2
         else
             printf 'quality-guard failed with exit code %s (install quality-guard into /usr/local/bin or ~/.local/bin)\n' "$rc" >&2
         fi

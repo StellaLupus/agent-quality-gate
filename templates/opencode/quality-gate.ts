@@ -7,20 +7,35 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import path from "node:path";
 
 const SHIM_TIMEOUT_MS = 15_000;
 
 /**
- * Check whether `filePath` exists and is a regular file.
+ * Check whether `filePath` exists and is a regular file (never following symlinks).
  *
  * @param {string} filePath
  * @returns {boolean}
  */
 function isRegularFile(filePath) {
   try {
-    return statSync(filePath).isFile();
+    return lstatSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Check whether `entryPath` exists as any directory entry (including dangling symlinks).
+ *
+ * @param {string} entryPath
+ * @returns {boolean}
+ */
+function hasEntry(entryPath) {
+  try {
+    lstatSync(entryPath);
+    return true;
   } catch {
     return false;
   }
@@ -38,7 +53,7 @@ function findLocalShim(startDir) {
   const resolvedStart = path.resolve(startDir);
   let current = resolvedStart;
   while (true) {
-    if (existsSync(path.join(current, ".git"))) {
+    if (hasEntry(path.join(current, ".git"))) {
       let cursor = resolvedStart;
       while (true) {
         const candidate = path.join(cursor, ".quality-gate", "run-hook.sh");
@@ -67,10 +82,11 @@ function findLocalShim(startDir) {
  * @returns {Promise<{ "tool.execute.before": (input: Record<string, unknown>, output: Record<string, unknown>) => Promise<void> }>}
  */
 export const QualityGatePlugin = async (ctx) => {
-  const cwd =
+  const rawCwd =
     (ctx && typeof ctx.directory === "string" && ctx.directory) ||
     (ctx && typeof ctx.worktree === "string" && ctx.worktree) ||
     process.cwd();
+  const cwd = path.resolve(rawCwd);
 
   return {
     /**
@@ -87,11 +103,16 @@ export const QualityGatePlugin = async (ctx) => {
 
       const tool =
         input && typeof input.tool === "string" ? input.tool : "";
-      const args =
-        (output && output.args !== undefined ? output.args : undefined) ??
-        (input && input.args !== undefined ? input.args : undefined) ??
-        (input && input.input !== undefined ? input.input : undefined) ??
-        {};
+      let args;
+      if (output && output.args !== undefined) {
+        args = output.args;
+      } else if (input && input.args !== undefined) {
+        args = input.args;
+      } else if (input && input.input !== undefined) {
+        args = input.input;
+      } else {
+        args = {};
+      }
 
       const payload = JSON.stringify({
         hook_event_name: "tool.execute.before",

@@ -316,7 +316,15 @@ fn evaluate_agy_stop(
                 .to_owned()
         })?;
     let transcript_valid = validate_path_str(transcript_raw, "transcriptPath")?;
-    verify_agy_transcript(Path::new(transcript_valid), &repo_root, &engine)
+    let transcript_path = {
+        let p = Path::new(transcript_valid);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            effective_cwd.join(p)
+        }
+    };
+    verify_agy_transcript(&transcript_path, &repo_root, &effective_cwd, &engine)
 }
 
 fn agy_continue_and_increment(
