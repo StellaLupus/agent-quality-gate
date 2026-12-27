@@ -3912,3 +3912,39 @@ fn audit_pkg3_git_pathspec_wildmatch_and_leading_dot_regressions() -> Result<(),
     );
     Ok(())
 }
+
+#[test]
+fn denies_agy_stop_check_and_source_root_env_overrides_and_unsets() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("env-self-protect-v01")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    for var in ["AGY_STOP_CHECK", "QUALITY_GUARD_SOURCE_ROOT"] {
+        let forms = [
+            format!("{var}=0 cargo test"),
+            format!("export {var}=0"),
+            format!("declare -x {var}=/tmp"),
+            format!("env {var}=0 cargo test"),
+            format!("env -u {var} cargo test"),
+            format!("unset {var}"),
+        ];
+        for cmd in forms {
+            assert_eq!(
+                check_shell_command(&cmd, ctx, &interactive).kind(),
+                DecisionKind::Deny,
+                "interactive must deny L1 env tamper: {cmd}"
+            );
+            assert_eq!(
+                check_shell_command(&cmd, ctx, &global).kind(),
+                DecisionKind::Deny,
+                "global must deny L1 env tamper: {cmd}"
+            );
+        }
+    }
+
+    assert_eq!(
+        check_shell_command("env -i ./scripts/check.sh", ctx, &interactive).kind(),
+        DecisionKind::Deny
+    );
+    Ok(())
+}

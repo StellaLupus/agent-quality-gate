@@ -1,0 +1,157 @@
+//! Sandbox-safe Proof-of-Done primitives: AST command matching, worktree SHA-256,
+//! atomic receipts, and stop-retry counters.
+
+mod check_cmd;
+mod worktree;
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::audit::state_dir;
+use crate::policy::GuardEnv;
+
+pub use check_cmd::{DEFAULT_CHECK_CMD_PATTERNS, matches_check_cmd};
+pub use worktree::compute_worktree_sha256;
+
+const RECEIPTS_SUBDIR: &str = "receipts";
+const STOP_RETRIES_SUBDIR: &str = "stop_retries";
+const MAX_STATE_JSON_BYTES: u64 = 64 * 1024;
+
+/// Receipt proving a valid check command passed on a specific repository worktree state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub worktree_sha256: String,
+    pub command: String,
+    pub timestamp_ms: u128,
+}
+
+/// Persisted stop-hook retry counter for a conversation/session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopRetryState {
+    pub count: u32,
+}
+
+/// Computes a lowercase hex SHA-256 key suitable for state filenames.
+#[must_use]
+pub fn hash_key_hex(raw: &[u8]) -> String {
+    let digest = Sha256::digest(raw);
+    worktree::encode_hex(&digest)
+}
+
+fn receipt_filename(repo_root: &Path) -> String {
+    let key = hash_key_hex(path_bytes(repo_root));
+    format!("{key}.json")
+}
+
+fn stop_retry_filename(key: &str) -> String {
+    let hashed = hash_key_hex(key.as_bytes());
+    format!("{hashed}.json")
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt as _;
+    path.as_os_str().as_bytes()
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> &[u8] {
+    path.to_str().map_or(b"", str::as_bytes)
+}
+
+/// Atomically writes a [`Receipt`] for `repo_root` under `<state_home>/.local/state/agent-quality-gate/receipts/`.
+///
+/// Returns `Ok(false)` when `env.state_home` is `None` (write skipped).
+///
+/// # Errors
+///
+/// Returns an error if serialization fails or the two-phase `state_dir` check rejects the path.
+pub fn write_receipt(env: &GuardEnv, repo_root: &Path, receipt: &Receipt) -> Result<bool, String> {
+    let Some(dir) = state_dir::resolve_state_dir(env, Some(RECEIPTS_SUBDIR), true)? else {
+        return Ok(false);
+    };
+    let bytes =
+        serde_json::to_vec(receipt).map_err(|err| format!("failed to serialize receipt: {err}"))?;
+    let filename = receipt_filename(repo_root);
+    state_dir::write_file_atomic(&dir, &filename, &bytes)?;
+    Ok(true)
+}
+
+/// Reads the persisted [`Receipt`] for `repo_root`, if present.
+///
+/// Returns `Ok(None)` when `env.state_home` is `None` or no receipt exists yet.
+///
+/// # Errors
+///
+/// Returns an error if the receipt path is a symlink/hardlink/FIFO, oversized, or invalid JSON.
+pub fn read_receipt(env: &GuardEnv, repo_root: &Path) -> Result<Option<Receipt>, String> {
+    let Some(dir) = state_dir::resolve_state_dir(env, Some(RECEIPTS_SUBDIR), false)? else {
+        return Ok(None);
+    };
+    let filename = receipt_filename(repo_root);
+    let Some(bytes) = state_dir::read_file_bounded(&dir, &filename, MAX_STATE_JSON_BYTES)? else {
+        return Ok(None);
+    };
+    let receipt: Receipt =
+        serde_json::from_slice(&bytes).map_err(|err| format!("invalid receipt JSON: {err}"))?;
+    Ok(Some(receipt))
+}
+
+/// Atomically writes a [`StopRetryState`] under `<state_home>/.local/state/agent-quality-gate/stop_retries/`.
+///
+/// Returns `Ok(false)` when `env.state_home` is `None` (write skipped).
+///
+/// # Errors
+///
+/// Returns an error if serialization fails or the two-phase `state_dir` check rejects the path.
+pub fn save_stop_retries(
+    env: &GuardEnv,
+    key: &str,
+    state: &StopRetryState,
+) -> Result<bool, String> {
+    let Some(dir) = state_dir::resolve_state_dir(env, Some(STOP_RETRIES_SUBDIR), true)? else {
+        return Ok(false);
+    };
+    let bytes = serde_json::to_vec(state)
+        .map_err(|err| format!("failed to serialize stop retry state: {err}"))?;
+    let filename = stop_retry_filename(key);
+    state_dir::write_file_atomic(&dir, &filename, &bytes)?;
+    Ok(true)
+}
+
+/// Loads the persisted [`StopRetryState`] for `key`, if present.
+///
+/// Returns `Ok(None)` when `env.state_home` is `None` or no counter file exists yet.
+///
+/// # Errors
+///
+/// Returns an error if the file path is a symlink/hardlink/FIFO, oversized, or invalid JSON.
+pub fn load_stop_retries(env: &GuardEnv, key: &str) -> Result<Option<StopRetryState>, String> {
+    let Some(dir) = state_dir::resolve_state_dir(env, Some(STOP_RETRIES_SUBDIR), false)? else {
+        return Ok(None);
+    };
+    let filename = stop_retry_filename(key);
+    let Some(bytes) = state_dir::read_file_bounded(&dir, &filename, MAX_STATE_JSON_BYTES)? else {
+        return Ok(None);
+    };
+    let state: StopRetryState =
+        serde_json::from_slice(&bytes).map_err(|err| format!("invalid stop retry JSON: {err}"))?;
+    Ok(Some(state))
+}
+
+/// Removes the persisted [`StopRetryState`] for `key` if present.
+///
+/// Returns `Ok(false)` when `env.state_home` is `None` or no counter file exists.
+///
+/// # Errors
+///
+/// Returns an error if the directory/file is a symlink, hardlink, or special file.
+pub fn reset_stop_retries(env: &GuardEnv, key: &str) -> Result<bool, String> {
+    let Some(dir) = state_dir::resolve_state_dir(env, Some(STOP_RETRIES_SUBDIR), false)? else {
+        return Ok(false);
+    };
+    let filename = stop_retry_filename(key);
+    state_dir::remove_file_safe(&dir, &filename)
+}

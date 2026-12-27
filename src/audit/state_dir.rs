@@ -1,0 +1,371 @@
+//! Two-phase pure `std::fs` protection for `<state_home>/.local/state/agent-quality-gate/`.
+//!
+//! Rejects symlinks (dangling or live) on directory segments and target files, hardlinks
+//! (`nlink > 1`), and special files (FIFO/socket/device) without `libc` or `unsafe`.
+
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::policy::GuardEnv;
+
+const BASE_SEGMENTS: [&str; 3] = [".local", "state", "agent-quality-gate"];
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Validates (and optionally creates with `0700`) `<state_home>/.local/state/agent-quality-gate[/subdir]`.
+///
+/// Returns `Ok(None)` when `env.state_home` is `None` or (when `create == false`) any
+/// segment does not exist yet.
+///
+/// # Errors
+///
+/// Returns an error if `state_home` is relative, or any segment below `state_home` is
+/// a symlink, non-directory, or cannot be stat'd/created.
+pub(crate) fn resolve_state_dir(
+    env: &GuardEnv,
+    subdir: Option<&str>,
+    create: bool,
+) -> Result<Option<PathBuf>, String> {
+    let Some(home) = env.state_home.as_deref() else {
+        return Ok(None);
+    };
+    if !home.is_absolute() {
+        return Err(format!(
+            "state_home '{}' must be an absolute path (fail-closed)",
+            home.display()
+        ));
+    }
+
+    let mut cur = home.to_path_buf();
+    for seg in BASE_SEGMENTS {
+        cur.push(seg);
+        if !ensure_dir_segment(&cur, create)? {
+            return Ok(None);
+        }
+    }
+    if let Some(sub) = subdir {
+        cur.push(sub);
+        if !ensure_dir_segment(&cur, create)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn ensure_dir_segment(path: &Path, create: bool) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            check_is_real_dir(path, &meta)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if !create {
+                return Ok(false);
+            }
+            create_dir_0700(path)?;
+            let meta = fs::symlink_metadata(path).map_err(|e| {
+                format!(
+                    "failed to stat state dir '{}' after create: {e}",
+                    path.display()
+                )
+            })?;
+            check_is_real_dir(path, &meta)?;
+            Ok(true)
+        }
+        Err(err) => Err(format!(
+            "failed to stat state dir segment '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+fn check_is_real_dir(path: &Path, meta: &Metadata) -> Result<(), String> {
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "state dir segment '{}' must be a real directory, not a symlink or file",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_dir_0700(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(format!(
+            "failed to create state dir '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+fn create_dir_0700(path: &Path) -> Result<(), String> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(format!(
+            "failed to create state dir '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+fn open_create_new_0600(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn verify_link_meta_regular_single(path: &Path, meta: &Metadata) -> Result<(), String> {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "state file '{}' must be a regular file, not a symlink or special file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "state file '{}' must not be a hardlink (nlink={})",
+                path.display(),
+                meta.nlink()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_fd_matches_link_meta(
+    path: &Path,
+    file: &File,
+    link_meta: &Metadata,
+) -> Result<(), String> {
+    let fd_meta = file
+        .metadata()
+        .map_err(|err| format!("failed to stat open fd for '{}': {err}", path.display()))?;
+    if !fd_meta.file_type().is_file() {
+        return Err(format!(
+            "open state file '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fd_meta.nlink() != 1 {
+            return Err(format!(
+                "open state file '{}' has nlink={} (expected 1)",
+                path.display(),
+                fd_meta.nlink()
+            ));
+        }
+        if fd_meta.dev() != link_meta.dev() || fd_meta.ino() != link_meta.ino() {
+            return Err(format!(
+                "state file '{}' changed identity between stat and open",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = link_meta;
+    Ok(())
+}
+
+fn check_target_replaceable(target: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(target) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(meta) => verify_link_meta_regular_single(target, &meta),
+        Err(err) => Err(format!(
+            "failed to stat target state file '{}': {err}",
+            target.display()
+        )),
+    }
+}
+
+/// Atomically writes `bytes` to `dir/filename` via `.tmp-<pid>-<nanos>-<seq>` (`0600`) + `rename`.
+///
+/// # Errors
+///
+/// Returns an error if `target` is a symlink/hardlink/special file or IO fails.
+pub(crate) fn write_file_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> {
+    let target = dir.join(filename);
+    check_target_replaceable(&target)?;
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".tmp-{pid}-{nanos}-{seq}"));
+
+    let mut tmp_file = open_create_new_0600(&tmp_path).map_err(|err| {
+        format!(
+            "failed to create temp state file '{}': {err}",
+            tmp_path.display()
+        )
+    })?;
+
+    if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.flush()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temp state file '{}': {err}",
+            tmp_path.display()
+        ));
+    }
+    drop(tmp_file);
+
+    if let Err(err) = check_target_replaceable(&target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to rename '{}' to '{}': {err}",
+            tmp_path.display(),
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Safely appends `line_bytes` to `dir/filename` using two-phase `symlink_metadata` + fd verification.
+///
+/// # Errors
+///
+/// Returns an error if `target` is a dangling/live symlink, hardlink, FIFO, or IO fails.
+pub(crate) fn append_file_line(
+    dir: &Path,
+    filename: &str,
+    line_bytes: &[u8],
+) -> Result<(), String> {
+    let target = dir.join(filename);
+    match fs::symlink_metadata(&target) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut file = open_create_new_0600(&target)
+                .map_err(|e| format!("failed to create state file '{}': {e}", target.display()))?;
+            file.write_all(line_bytes)
+                .map_err(|e| format!("failed to write state file '{}': {e}", target.display()))
+        }
+        Ok(link_meta) => {
+            verify_link_meta_regular_single(&target, &link_meta)?;
+            match OpenOptions::new().append(true).open(&target) {
+                Ok(mut file) => {
+                    verify_fd_matches_link_meta(&target, &file, &link_meta)?;
+                    file.write_all(line_bytes).map_err(|e| {
+                        format!("failed to append state file '{}': {e}", target.display())
+                    })
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    let mut file = open_create_new_0600(&target).map_err(|e| {
+                        format!(
+                            "failed to create state file '{}' after race: {e}",
+                            target.display()
+                        )
+                    })?;
+                    file.write_all(line_bytes).map_err(|e| {
+                        format!("failed to write state file '{}': {e}", target.display())
+                    })
+                }
+                Err(err) => Err(format!(
+                    "failed to open state file '{}' for append: {err}",
+                    target.display()
+                )),
+            }
+        }
+        Err(err) => Err(format!(
+            "failed to stat state file '{}': {err}",
+            target.display()
+        )),
+    }
+}
+
+/// Safely reads `dir/filename` up to `max_bytes` after verifying it is a regular single-link file.
+///
+/// Returns `Ok(None)` when the file does not exist.
+///
+/// # Errors
+///
+/// Returns an error if `target` is a symlink, hardlink, FIFO, oversized, or IO fails.
+pub(crate) fn read_file_bounded(
+    dir: &Path,
+    filename: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let target = dir.join(filename);
+    let link_meta = match fs::symlink_metadata(&target) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Ok(meta) => meta,
+        Err(err) => {
+            return Err(format!(
+                "failed to stat state file '{}': {err}",
+                target.display()
+            ));
+        }
+    };
+    verify_link_meta_regular_single(&target, &link_meta)?;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .open(&target)
+        .map_err(|err| format!("failed to open state file '{}': {err}", target.display()))?;
+    verify_fd_matches_link_meta(&target, &file, &link_meta)?;
+
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read state file '{}': {err}", target.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "state file '{}' exceeds max size of {max_bytes} bytes",
+            target.display()
+        ));
+    }
+    Ok(Some(buf))
+}
+
+/// Safely removes `dir/filename` only if it is a regular single-link file.
+///
+/// Returns `Ok(false)` if the file does not exist.
+///
+/// # Errors
+///
+/// Returns an error if `target` is a symlink, hardlink, special file, or removal fails.
+pub(crate) fn remove_file_safe(dir: &Path, filename: &str) -> Result<bool, String> {
+    let target = dir.join(filename);
+    let link_meta = match fs::symlink_metadata(&target) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Ok(meta) => meta,
+        Err(err) => {
+            return Err(format!(
+                "failed to stat state file '{}': {err}",
+                target.display()
+            ));
+        }
+    };
+    verify_link_meta_regular_single(&target, &link_meta)?;
+    match fs::remove_file(&target) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "failed to remove state file '{}': {err}",
+            target.display()
+        )),
+    }
+}

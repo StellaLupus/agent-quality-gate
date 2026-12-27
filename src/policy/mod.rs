@@ -172,8 +172,8 @@ impl PolicyEngine {
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError`] if `.quality-gate.json` is missing, is a broken symlink,
-    /// cannot be read, or fails validation.
+    /// Returns [`PolicyError`] if `.quality-gate.json` is missing, is a symlink or
+    /// non-regular file, cannot be read, or fails validation.
     pub fn load(scope: Scope, repo_root: &Path, env: &GuardEnv) -> Result<Self, PolicyError> {
         if scope == Scope::Global {
             return Self::baseline(env);
@@ -186,25 +186,19 @@ impl PolicyEngine {
                 config_path.display()
             ))
         })?;
-        let target_meta = fs::metadata(&config_path).map_err(|err| {
-            let detail = if link_meta.file_type().is_symlink() {
-                "broken symlink"
-            } else {
-                "inaccessible config"
-            };
-            PolicyError::new(format!(
-                "{detail} at '{}' (fail-closed): {err}",
-                config_path.display()
-            ))
-        })?;
-        if !target_meta.file_type().is_file() {
+        if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
             return Err(PolicyError::new(format!(
-                ".quality-gate.json at '{}' must be a regular file (fail-closed)",
+                ".quality-gate.json at '{}' must be a regular file, not a symlink or special file (fail-closed)",
                 config_path.display()
             )));
         }
 
-        let raw = read_file_utf8_bounded(&config_path, MAX_CONFIG_BYTES, ".quality-gate.json")?;
+        let raw = read_verified_regular_utf8(
+            &config_path,
+            &link_meta,
+            MAX_CONFIG_BYTES,
+            ".quality-gate.json",
+        )?;
         Self::from_project_json(Some(&raw), env)
     }
 
@@ -254,6 +248,45 @@ impl PolicyEngine {
     }
 }
 
+fn read_verified_regular_utf8(
+    path: &Path,
+    link_meta: &fs::Metadata,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, PolicyError> {
+    let file = File::open(path).map_err(|err| {
+        PolicyError::new(format!(
+            "failed to open {label} '{}' (fail-closed): {err}",
+            path.display()
+        ))
+    })?;
+    let fd_meta = file.metadata().map_err(|err| {
+        PolicyError::new(format!(
+            "failed to stat open {label} '{}' (fail-closed): {err}",
+            path.display()
+        ))
+    })?;
+    if !fd_meta.file_type().is_file() {
+        return Err(PolicyError::new(format!(
+            "open {label} '{}' is not a regular file (fail-closed)",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fd_meta.dev() != link_meta.dev() || fd_meta.ino() != link_meta.ino() {
+            return Err(PolicyError::new(format!(
+                "{label} '{}' changed identity between stat and open (fail-closed)",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = link_meta;
+    read_open_file_utf8_bounded(file, path, max_bytes, label)
+}
+
 pub(crate) fn read_file_utf8_bounded(
     path: &Path,
     max_bytes: u64,
@@ -265,6 +298,15 @@ pub(crate) fn read_file_utf8_bounded(
             path.display()
         ))
     })?;
+    read_open_file_utf8_bounded(file, path, max_bytes, label)
+}
+
+fn read_open_file_utf8_bounded(
+    file: File,
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, PolicyError> {
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)

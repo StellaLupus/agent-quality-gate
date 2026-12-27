@@ -896,3 +896,137 @@ fn audit_pkg3_ignore_suppression_paths_glob_overlap_and_extra_globs_validation()
     }
     Ok(())
 }
+
+#[test]
+fn scope_repo_rejects_any_symlink_including_valid_target_2a() -> Result<(), String> {
+    let env = GuardEnv::default();
+
+    #[cfg(unix)]
+    {
+        let dir = TempDir::new("repo-valid-symlink-cfg")?;
+        let target = dir.path().join("real-config.json");
+        fs::write(&target, minimal_config_json(Some("interactive")))
+            .map_err(|err| format!("write target failed: {err}"))?;
+        let link = dir.path().join(".quality-gate.json");
+        std::os::unix::fs::symlink(&target, &link)
+            .map_err(|err| format!("symlink failed: {err}"))?;
+
+        assert_denied(
+            PolicyEngine::load(Scope::Repo, dir.path(), &env),
+            "Scope::Repo valid symlink .quality-gate.json must be rejected (2A)",
+        );
+
+        let global =
+            PolicyEngine::load(Scope::Global, dir.path(), &env).map_err(|err| err.to_string())?;
+        assert_eq!(global.scope(), Scope::Global);
+        assert!(!global.is_level2_active());
+
+        let fifo_dir = TempDir::new("repo-fifo-cfg")?;
+        let fifo_path = fifo_dir.path().join(".quality-gate.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .map_err(|err| format!("mkfifo failed: {err}"))?;
+        assert!(status.success(), "mkfifo must succeed");
+        assert_denied(
+            PolicyEngine::load(Scope::Repo, fifo_dir.path(), &env),
+            "Scope::Repo FIFO .quality-gate.json must be rejected without hanging",
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn agy_stop_check_validation_and_mode_orthogonality() -> Result<(), String> {
+    let interactive_json = minimal_config_json(Some("interactive"));
+
+    for truthy in ["1", "true", "TRUE", "yes", "on"] {
+        let env = GuardEnv {
+            agy_stop_check: Some(truthy.to_owned()),
+            ..GuardEnv::default()
+        };
+        assert!(
+            env.is_agy_stop_check_enabled()
+                .map_err(|err| err.to_string())?,
+            "AGY_STOP_CHECK={truthy} should be enabled"
+        );
+        let engine = PolicyEngine::from_project_json(Some(&interactive_json), &env)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(
+            engine.effective_mode(),
+            GuardMode::Interactive,
+            "AGY_STOP_CHECK={truthy} must not escalate Interactive to Strict"
+        );
+    }
+
+    for falsy in ["0", "false", "", "no"] {
+        let env = GuardEnv {
+            agy_stop_check: Some(falsy.to_owned()),
+            ..GuardEnv::default()
+        };
+        assert!(
+            !env.is_agy_stop_check_enabled()
+                .map_err(|err| err.to_string())?,
+            "AGY_STOP_CHECK={falsy} should be disabled"
+        );
+    }
+
+    let invalid = GuardEnv {
+        agy_stop_check: Some("\u{FFFD}".to_owned()),
+        ..GuardEnv::default()
+    };
+    assert_denied(
+        invalid.is_agy_stop_check_enabled(),
+        "invalid UTF-8 AGY_STOP_CHECK",
+    );
+    assert_denied(
+        PolicyEngine::baseline(&invalid),
+        "baseline with invalid AGY_STOP_CHECK",
+    );
+    assert_denied(
+        PolicyEngine::strict_repo_baseline(&invalid),
+        "strict_repo_baseline with invalid AGY_STOP_CHECK",
+    );
+    assert_denied(
+        PolicyEngine::from_project_json(Some(&interactive_json), &invalid),
+        "from_project_json with invalid AGY_STOP_CHECK",
+    );
+
+    let dir = TempDir::new("repo-bad-stop-check")?;
+    fs::write(dir.path().join(".quality-gate.json"), &interactive_json)
+        .map_err(|err| format!("write failed: {err}"))?;
+    assert_denied(
+        PolicyEngine::load(Scope::Repo, dir.path(), &invalid),
+        "load with invalid AGY_STOP_CHECK",
+    );
+    Ok(())
+}
+
+#[test]
+fn guard_env_state_home_requires_explicit_absolute_home() {
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    assert_eq!(GuardEnv::state_home_from_env_val(None), None);
+    assert_eq!(
+        GuardEnv::state_home_from_env_val(Some(OsStr::new(""))),
+        None
+    );
+    assert_eq!(
+        GuardEnv::state_home_from_env_val(Some(OsStr::new("   \t "))),
+        None
+    );
+    assert_eq!(
+        GuardEnv::state_home_from_env_val(Some(OsStr::new("relative/home"))),
+        None
+    );
+    assert_eq!(
+        GuardEnv::state_home_from_env_val(Some(OsStr::new("./home"))),
+        None
+    );
+    assert_eq!(
+        GuardEnv::state_home_from_env_val(Some(OsStr::new("/tmp/isolated-home"))),
+        Some(PathBuf::from("/tmp/isolated-home"))
+    );
+}
