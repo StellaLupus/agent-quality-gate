@@ -30,13 +30,13 @@
 ### 2.1. Технологический стек движка (`quality-guard`)
 
 - **Язык:** Rust (edition 2024, **MSRV `1.98`**, pure Rust без C/FFI в v0.1, путь к встраиванию `ast-grep-core` / `tree-sitter` в v0.3+).
-- **Ключевые крейты v0.1:** в Change 1 и Change 2 используются ровно **7 pure-Rust крейтов** (`clap`, `serde`, `serde_json`, `globset`, `semver`, `toml_edit`, `brush-parser`) с минимальными фичами для зелёного `cargo machete` и `cargo deny --locked check all` (с 5 точечными pinned `skip` в `deny.toml` из-за транзитивной ветки `brush-parser 0.5.0 -> cached 2.0.2`):
-  - `brush-parser` — полноценный POSIX/Bash AST-парсер (замена хрупких regex и `shlex` на разбор конвейеров, subshell, присваиваний переменных, редиректов и составных команд);
+- **Ключевые крейты v0.1:** используются **8 pure-Rust крейтов** (`clap`, `serde`, `serde_json`, `globset`, `semver`, `toml_edit`, `brush-parser`, `sha2`) с минимальными фичами (`sha2 0.11`, `default-features = false`, без C/FFI и без правок `deny.toml`) для зелёного `cargo machete` и `cargo deny --locked check all` (с 5 точечными pinned `skip` в `deny.toml` из-за транзитивной ветки `brush-parser 0.5.0 -> cached 2.0.2`):
+  - `brush-parser` — полноценный POSIX/Bash AST-парсер (замена хрупких regex и `shlex` на разбор конвейеров, subshell, присваиваний переменных, редиректов, составных команд и POSIX AST-аудит `run-hook.sh`);
   - `toml_edit` + `serde` + `serde_json` — in-memory AST-diff смешанных манифестов (`pyproject.toml`, `Cargo.toml`, `package.json`) и идемпотентное слияние JSON/TOML-конфигов с сохранением комментариев;
   - `globset` — быстрый и предсказуемый матчинг защищённых глобов;
   - `clap` — строгий CLI-интерфейс через builder API **без фичи `"derive"`** (т.к. `clap_derive` генерирует `#[allow(clippy::restriction)]`, несовместимый с `forbid`-линтами `[lints.clippy]`);
   - `semver` — проверка `min_engine_version`;
-  - `sha2` *(подключается в Change 3)* — SHA-256 хэши рабочего дерева для квитанций Proof-of-Done / `check-diff` receipts и сверки бинаря.
+  - `sha2` (`0.11`, `default-features = false`) — SHA-256 хэши рабочего дерева, ключи квитанций/счётчиков Proof-of-Done и сверка бинаря.
 - **Политики внутри бинаря:** файлы из `policies/` компилируются прямо внутрь `quality-guard` через `include_str!` — на диске нет отдельных JSON-файлов базовых политик, которые агент мог бы подменить.
 - **Сборка и релизы:** **`cargo-dist`** (`dist`) на каждый git-тег `vX.Y.Z` публикует статические бинари (`linux-x86_64-musl`, `linux-aarch64-musl`, `darwin-arm64`, `windows-x86_64`), `SHA256SUMS` и проверенный `install.sh`. Для закрытых LAN-контуров (Forgejo / GitVerse) поддерживается `QUALITY_GUARD_MIRROR_URL`.
 
@@ -51,15 +51,16 @@ agent-quality-gate/
 ├── scripts/
 │   └── check.sh                        # self-dogfooding: fmt, clippy -D warnings, test
 ├── src/
-│   ├── main.rs                         # fail-closed entrypoint (catch_unwind, clap builder API: hook | check-diff | check-commit-msg, 2A подавление --client на не-hook подкомандах, точный 2-аргументный --help/-h)
-│   ├── lib.rs                          # публичный библиотечный API ядра (policy, guards, git_diff, decision)
+│   ├── main.rs                         # fail-closed entrypoint (catch_unwind, clap builder API: hook [--scope repo|global] | check-diff | check-commit-msg, 2A подавление --client на не-hook подкомандах, точный 2-аргументный --help/-h)
+│   ├── lib.rs                          # публичный библиотечный API ядра (audit, clients, decision, git_diff, guards, policy, proof)
 │   ├── cli.rs                          # (v0.2) inspect | init | verify | doctor | upgrade | self-update
 │   ├── decision.rs                     # типобезопасный enum Decision { Allow, Ask, ForceAsk, Deny }
 │   ├── policy/
-│   │   ├── mod.rs                      # PolicyEngine (вкл. strict_repo_baseline), Scope, GuardMode, PolicyError
+│   │   ├── mod.rs                      # PolicyEngine (вкл. strict_repo_baseline, запрет любого symlink .quality-gate.json 2А, read_verified_regular_bytes), Scope, GuardMode, PolicyError
 │   │   ├── embedded.rs                 # include_str! встроенных реестров policies/*.json (Уровень 1)
 │   │   ├── config.rs                   # Уровень 2: каноническая схема .quality-gate.json, validate_candidate_project_config и min_engine_version
-│   │   ├── env.rs                      # GuardEnv для 100% safe-тестов в Edition 2024 (без unsafe set_var)
+│   │   ├── env.rs                      # GuardEnv для 100% safe-тестов в Edition 2024 (без unsafe set_var), разделение home_dirs и state_home строго из $HOME, AGY_STOP_CHECK
+│   │   ├── glob_overlap.rs             # проверка перекрытий глобов политик
 │   │   └── json_strict.rs              # строгий JSON-десериализатор с отклонением дублирующихся ключей
 │   ├── guards/
 │   │   ├── paths.rs                    # canonicalize + symlink + hardlink + чистый repo-relative классификатор (без $HOME/диска) + самозащита (paths/{ancestors,hardlinks,resolve}.rs)
@@ -82,19 +83,31 @@ agent-quality-gate/
 │   │   ├── config_eval.rs              # оценка изменений .quality-gate.json (git/disk) и валидация апгрейда
 │   │   ├── report.rs                   # рендереры --format text (0 байт при exit 0, лимит 50 + help:) и --format json (точная схема Finding)
 │   │   └── commit_msg.rs               # check-commit-msg <file> (16 MiB, UTF-8, [ci skip] в т.ч. #-строки, ножницы git commit -v с core.commentString/commentChar)
-│   ├── proof.rs                        # Proof-of-Done: квитанции SHA-256 (Claude) + анализ transcriptPath (AGY)
+│   ├── audit/
+│   │   ├── mod.rs                      # best-effort JSONL-лог (<state_home>/.local/state/agent-quality-gate/audit.jsonl)
+│   │   └── state_dir.rs                # двухфазная защита state_dir на чистом std::fs (3А: symlink_metadata, create_new 0600, append + dev/ino/nlink)
+│   ├── proof/
+│   │   ├── mod.rs                      # публичный API Proof-of-Done, атомарные квитанции receipts/ и счётчики stop_retries/
+│   │   ├── check_cmd.rs                # строгий однострочный &&-AST матчинг check_cmd_patterns на brush-parser
+│   │   ├── worktree.rs                 # compute_worktree_sha256 (HEAD/Unborn, --cached --no-renames, ls-files -v, symlink_metadata до open, untracked)
+│   │   ├── stop.rs                     # stateless-гейт check-diff (2Б), триггер грязного дерева (1Б), квитанции claude PostToolUse/Stop
+│   │   ├── transcript.rs               # анализ хвоста transcriptPath в agy Stop (привязка к индексу запуска run_command и Cwd == repo_root)
+│   │   └── exec.rs                     # прямой запуск проверки с таймаутом 120 с при AGY_STOP_CHECK=1 / run_check_in_stop_hook
 │   ├── clients/
+│   │   ├── mod.rs                      # прямой диспетчер handle_hook / handle_hook_fail_closed без лишнего трейта (+ HookResponse / AuditMetadata)
 │   │   ├── agy.rs                      # Antigravity PreToolUse / PostToolUse / Stop (exit 0 + camelCase JSON)
 │   │   ├── claude.rs                   # Claude Code PreToolUse / ConfigChange / PostToolUse / Stop / TaskCompleted
-│   │   ├── opencode.rs                 # OpenCode tool.execute.before (JSON протокол для TS-плагина)
-│   │   └── mod.rs                      # единый трейт клиентского протокола (+ v0.3 Cursor / Codex)
-│   ├── onboarding/
-│   │   ├── inspect.rs                  # детерминированный аудит стеков, форджа, CI, техдолга
-│   │   ├── init.rs                     # идемпотентное вшивание + безопасный merge JSON/hooks
-│   │   ├── verify.rs                   # адверсарный прогон в чистом /tmp-клоне
-│   │   ├── doctor.rs                   # диагностика окружения, версий, allowManagedHooksOnly, прав
-│   │   └── upgrade.rs                  # поднятие min_engine_version и pinned SHA в подключённых репо
-│   └── audit.rs                        # best-effort JSONL-лог (~/.local/state/agent-quality-gate/audit.jsonl; переносится в Change 3 вместе с клиентскими адаптерами хуков)
+│   │   ├── opencode.rs                 # OpenCode tool.execute.before (exit 0 / exit 1 + stderr)
+│   │   ├── envelope.rs                 # первичный разбор конверта события, cwd и repo_root до загрузки политики
+│   │   ├── eval.rs                     # оценка файловых мутаций (анти-симлинк прогон), edit_file/Edit/MultiEdit/NotebookEdit, shell, manage_task
+│   │   ├── mcp.rs                      # классификация read-only/мутирующих MCP и обход нормализованных путевых ключей (4В)
+│   │   └── patch.rs                    # строгий fail-closed разбор apply_patch / patch (ApplyPatch и unified diff)
+│   └── onboarding/                     # (v0.2)
+│       ├── inspect.rs                  # детерминированный аудит стеков, форджа, CI, техдолга
+│       ├── init.rs                     # идемпотентное вшивание + безопасный merge JSON/hooks
+│       ├── verify.rs                   # адверсарный прогон в чистом /tmp-клоне
+│       ├── doctor.rs                   # диагностика окружения, версий, allowManagedHooksOnly, прав
+│       └── upgrade.rs                  # поднятие min_engine_version и pinned SHA в подключённых репо
 ├── policies/                           # компилируются в бинарь через include_str!
 │   ├── hard-invariants.json            # Уровень 1: самозащита, запрещённые обходы, базовые паттерны
 │   ├── protected-globs.json            # реестр защищённых конфигов по всем языкам и форджам
@@ -117,28 +130,31 @@ agent-quality-gate/
 │       │   └── AGENTS.md               # единая краткая глобальная политика качества
 │       └── skills/
 │           └── setup-quality-gate -> ../../../skills/setup-quality-gate
-├── templates/                          # стартовые Language Packs + фордж-шаблоны (вшиваются через include_str!)
-│   ├── shim/run-hook.sh                # 25-строчный POSIX оффлайн fail-closed shim
-│   ├── opencode/quality-gate.ts        # тонкий плагин .opencode/plugins/quality-gate.ts
-│   ├── python/                         # check.sh (strict & ratchet), CI-сниппеты
-│   ├── go/                             # check.sh, .golangci.yml (depguard), CI-сниппеты
-│   ├── ts/                             # check.sh, biome.json, CI-сниппеты
-│   ├── rust/                           # check.sh, deny.toml, CI-сниппеты
-│   ├── java/                           # check.sh (gradle/maven spotless/detekt)
-│   ├── dotnet/                         # check.sh (dotnet format/test)
-│   ├── infra/                          # check.sh (shellcheck/shfmt/yamllint/hadolint/kubeconform)
-│   ├── qlty/                           # универсальный полиглот-пресет поверх qlty
-│   └── ci/                             # caller-шаблоны с агрегатором ci-gate + CODEOWNERS + REVIEW.md
+├── templates/                          # стартовые Language Packs + фордж-шаблоны (вшиваются через include_str! в v0.2+)
+│   ├── shim/run-hook.sh                # POSIX sh оффлайн fail-closed обёртка (верифицируется POSIX AST на brush-parser 4В)
+│   ├── opencode/quality-gate.ts        # чистый ESM-плагин с JSDoc без внешних зависимостей и без TS-only runtime-синтаксиса
+│   ├── python/                         # (v0.2+) check.sh (strict & ratchet), CI-сниппеты
+│   ├── go/                             # (v0.2+) check.sh, .golangci.yml (depguard), CI-сниппеты
+│   ├── ts/                             # (v0.2+) check.sh, biome.json, CI-сниппеты
+│   ├── rust/                           # (v0.2+) check.sh, deny.toml, CI-сниппеты
+│   ├── java/                           # (v0.3) check.sh (gradle/maven spotless/detekt)
+│   ├── dotnet/                         # (v0.3) check.sh (dotnet format/test)
+│   ├── infra/                          # (v0.3) check.sh (shellcheck/shfmt/yamllint/hadolint/kubeconform)
+│   ├── qlty/                           # (v0.3) универсальный полиглот-пресет поверх qlty
+│   └── ci/                             # (v0.2) caller-шаблоны с агрегатором ci-gate + CODEOWNERS + REVIEW.md
 └── tests/                              # интеграционные и адверсарные тесты (cargo test)
+    ├── common/mod.rs                   # общие фикстуры и хелперы тестов
+    ├── policy_engine.rs                # загрузка политик, запрет symlink .quality-gate.json (2А), GuardEnv/state_home/AGY_STOP_CHECK
     ├── self_protection.rs
     ├── path_escape.rs                  # symlink + hardlink + .git/config
     ├── mixed_manifests.rs              # правки без заголовка секции в Target
     ├── shell_ast.rs                    # brush-parser: subshell, eval, env, [ci skip], --no-verify
     ├── suppressions_and_tests.rs       # bare/security suppressions + test-skipping
     ├── fail_closed.rs                  # битый JSON, паника, старая версия, отсутствие бинаря
-    ├── proof_of_done.rs                # AGY transcriptPath (sync & background) + Claude receipts
+    ├── client_hooks.rs                 # протоколы agy/claude/opencode, PreToolUse/ConfigChange/MCP/patch, POSIX AST-аудит run-hook.sh, runtime quality-gate.ts
+    ├── proof_of_done.rs                # AGY transcriptPath (sync & background) + Claude receipts + state_dir (3А) + 1Б/2Б
     ├── ci_diff.rs                      # чтение политики строго из origin/$BASE
-    └── onboarding_e2e.rs               # inspect -> init -> verify в чистом /tmp-клоне
+    └── onboarding_e2e.rs               # (v0.2) inspect -> init -> verify в чистом /tmp-клоне
 ```
 
 ### 2.3. Dual-Mode размещение и отсутствие дублирования хуков
@@ -154,13 +170,13 @@ agent-quality-gate/
 ВШИТО В КАЖДЫЙ ЦЕЛЕВОЙ РЕПОЗИТОРИЙ (работает у всех коллег, на VM, в Remote Agents и в CI)
 ├── .quality-gate.json                  # декларативный контракт проекта (Уровень 2)
 ├── .quality-gate/
-│   └── run-hook.sh                     # ~25-строчный POSIX оффлайн fail-closed shim (БЕЗ сети!)
+│   └── run-hook.sh                     # POSIX sh оффлайн fail-closed обёртка (БЕЗ сети!)
 ├── scripts/
 │   ├── check.sh                        # Tier 1: единый быстрый оффлайн-гейт (< 2 мин)
 │   └── check-ci.sh                     # Tier 2 (опц.): SAST, CVE, diff-cover, ast-grep
 ├── .agents/hooks.json                  # Antigravity: проектные PreToolUse + Stop
 ├── .claude/settings.json               # Claude Code: PreToolUse + ConfigChange + PostToolUse + Stop + TaskCompleted + permissions.deny
-├── .opencode/plugins/quality-gate.ts   # OpenCode: `tool.execute.before` (~20 строк, делегирует в run-hook.sh)
+├── .opencode/plugins/quality-gate.ts   # OpenCode: `tool.execute.before` (чистый ESM с JSDoc без внешних зависимостей, делегирует в run-hook.sh)
 ├── .githooks/ (или секция в prek/lefthook)
 ├── .github/workflows/quality-gate.yml  (или .forgejo/workflows/ или .gitverse/workflows/)
 ├── CODEOWNERS                          # в .github/ | .forgejo/ | .gitverse/
@@ -188,15 +204,15 @@ agent-quality-gate/
 
 ### 3.2. Контракт оффлайн-shim `.quality-gate/run-hook.sh`
 
-В защищаемый репозиторий кладётся ~25-строчный POSIX `sh`-скрипт (никаких `curl`/`wget`):
-1. Ищет `quality-guard` в фиксированном порядке доверия:
-   `/usr/local/bin/quality-guard` → `$HOME/.local/bin/quality-guard` → `command -v quality-guard` → `$HOME/.cache/agent-quality-gate/bin/quality-guard`.
-2. Если найден → `exec "$BIN" hook --client "$CLIENT" --scope repo "$@"`.
-3. Внутри бинарь сверяет свою semver-версию с `min_engine_version` из `.quality-gate.json`. Если версия ниже — **fail-closed** с командой обновления (исключает атаку отката на старую версию без новых правил).
-4. Если бинарь не найден или завершился аварийно → **fail-closed** строго в протоколе клиента:
-   - `agy`: `exit 0` + `{"decision":"deny","reason":"quality-guard not installed or below min_engine_version. Run: ..."}`
-   - `claude`: `stderr` + `exit 2`
-   - `opencode`: non-zero + причина на `stderr` (TS-плагин бросает `new Error(...)`).
+В защищаемый репозиторий кладётся оффлайн POSIX `sh`-обёртка (`#!/bin/sh`, `set -eu`, никаких `curl`/`wget`/`nc`/`fetch`; чистота POSIX `sh` без башизмов верифицируется тестом POSIX AST-аудита на `brush-parser` `4В` с `ParserOptions { enable_extended_globbing: false, posix_mode: true, sh_mode: true, ..Default::default() }` и `sh -n`):
+1. Безопасно разбирает аргументы `--client` и `--scope` (поддерживаются обе формы `--client X` / `--client=X` и `--scope X` / `--scope=X`; дефолт `--scope repo`; дубликаты, неизвестные флаги и отсутствующий/неизвестный `--client` отклоняются fail-closed, а без валидного `--client` завершается с `exit 2` и сообщением в `stderr`).
+2. Безопасно обрабатывает пустой или относительный `$HOME` (`${HOME:-}` под `set -eu`, игнорируя пути на базе `$HOME`, если он не абсолютный) и ищет исполняемый файл (`-f` и `-x`) `quality-guard` в фиксированном порядке доверия:
+   `/usr/local/bin/quality-guard` → `${HOME}/.local/bin/quality-guard` → `command -v quality-guard` → `${HOME}/.cache/agent-quality-gate/bin/quality-guard`.
+3. **Защита от fail-open при краше бинаря (без слепого `exec "$BIN" ...`):** вместо `exec` шим запускает `"$BIN" hook --client "$client" --scope "$scope"`, перехватывает код возврата и вывод, и нормализует отсутствие бинаря, пустой вывод или аварийные краши (`126`/`139`/`1` и т.п.) строго в fail-closed протокол клиента:
+   - `agy`: перехватывает `stdout` и подавляет аварийный `stderr` дочернего процесса с восстановлением завершающего `\n`; при ненулевом коде возврата или пустом `stdout` выдаёт `exit 0` + однострочный JSON `{"decision":"deny","reason":"..."}` с инструкцией установки/обновления (никогда не допуская fail-open в Antigravity);
+   - `claude`: при любом ненулевом коде возврата нормализует ответ в `exit 2` + непустой `stderr`;
+   - `opencode`: при любом ненулевом коде возврата нормализует ответ в `exit 1` + непустой `stderr` (плагин `.opencode/plugins/quality-gate.ts` бросает `new Error(...)`).
+4. Внутри бинарь сверяет свою semver-версию с `min_engine_version` из `.quality-gate.json`. Если версия ниже — **fail-closed** с командой обновления (исключает атаку отката на старую версию без новых правил).
 
 ---
 
@@ -208,8 +224,8 @@ agent-quality-gate/
 1. **Самозащита контура (Selective Level 1, строго плоские глобы без `{...}` в JSON; фигурные скобки ниже используются только как сокращение в прозе):**
    - *Проектный контур исполнения:* `.quality-gate`, `.quality-gate/**`, `.quality-gate.json`, `.agents/hooks*`, `.agents/hooks/**`, `.agents/environment.json`, `.agents/mcp*`, `.agents/plugins/**`, `.claude/settings*`, `.claude/hooks*`, `.claude/hooks/**`, `.claude/.mcp.json`, `.claude/mcp*`, `.claude/plugins/**`, `.mcp.json`, `.opencode/opencode.json*`, `.opencode/plugins/**`, `.opencode/plugin/**`, `.opencode/tools/**`, `.opencode/tool/**`, `opencode.json*`, `.cursor/hooks*`, `.cursor/hooks/**`, `.cursor/mcp.json`, `.codex/hooks*`, `.codex/hooks/**`, `.codex/config.toml`, `.codex/requirements.toml`, `.codex/rules/**`, `.git/hooks/**`, **`.git/config`**, `.git/info/**` (широкие проектные `.agents/**` и `.opencode/**` сужены до контура исполнения, а проектные инструкции/скиллы/команды вынесены в Уровень 2).
    - *Системный и глобальный контур:* бинарь `quality-guard` (`/usr/local/bin/quality-guard`, `~/.local/bin/quality-guard`), системные `/etc/codex/{requirements.toml,config.toml}` и `/etc/claude-code/{managed-settings.json,managed-mcp.json}`, глобальные конфиги агентов (`~/.gemini/config/**`, `~/.gemini/settings*`, `~/.gemini/antigravity/mcp_config.json`, `~/.claude.json`, `~/.claude/settings*`, `~/.claude/hooks*`, `~/.claude/hooks/**`, `~/.claude/.mcp.json`, `~/.claude/mcp*`, `~/.claude/plugins/**`, `~/.agents/hooks*`, `~/.agents/hooks/**`, `~/.agents/mcp*`, `~/.agents/plugins/**`, `~/.cursor/hooks*`, `~/.cursor/hooks/**`, `~/.cursor/mcp.json`, `~/.codex/{hooks*,hooks/**,config.toml,requirements.toml,rules/**}`, `~/.config/opencode/{opencode.json*,plugins/**,plugin/**,tools/**,tool/**}`, `~/.cargo/config`, `~/.cargo/config.toml`, `~/.local/{state,share}/agent-quality-gate/**`, `~/.cache/agent-quality-gate/**`), **глобальные инструкции в `$HOME`** (`~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`) и исходники `agent-quality-gate` при `cwd` вне него → всегда безусловный **`deny`** (даже в `interactive`).
-2. **Анти-обход путей:** проверка сырого относительного пути, канонического `realpath` и hardlink-эквивалентности (`st_nlink > 1` → сверка `(st_dev, st_ino)` со всеми защищёнными файлами репо + запрет `ln` на защищённые пути), причём обход `$HOME` в `hardlinks.rs` и `paths.rs` выполняется строго с `in_scope`-фильтрацией и лимитами каталогов без сканирования кэшей/сессий (`~/.claude/plans/**`, `~/.claude/projects/**`, `~/.cursor/extensions/**`, `~/.codex/sessions/**`).
-3. **Запрет обхода git-хуков, CI и раннеров:** `--no-verify`, `git commit -n`, `-c core.hooksPath=...`, `core.excludesfile`, `core.commentchar`, `core.commentstring`, `status.showuntrackedfiles`, `filter.*`, `diff.*.textconv`, `diff.*.command`, `pager.*`, `merge.*.driver`, `gpg.*program`, `--config-env`, `GIT_CONFIG_PARAMETERS`, `SKIP=`, `HUSKY=0`, `LEFTHOOK=0`, `HK_SKIP`, `git update-index --skip-worktree/--assume-unchanged`, коммит-флаги `[ci skip]` / `[skip ci]` / `[no ci]` / `[skip actions]`, ослабляющие env (`PYTEST_ADDOPTS`, `RUSTFLAGS` с `-A`/`--cap-lints`, `GOFLAGS`).
+2. **Анти-обход путей и запрет symlink `.quality-gate.json` (`2А`):** проверка сырого относительного пути, канонического `realpath` и hardlink-эквивалентности (`st_nlink > 1` → сверка `(st_dev, st_ino)` со всеми защищёнными файлами репо + запрет `ln` на защищённые пути), причём обход `$HOME` в `hardlinks.rs` и `paths.rs` выполняется строго с `in_scope`-фильтрацией и лимитами каталогов без сканирования кэшей/сессий (`~/.claude/plans/**`, `~/.claude/projects/**`, `~/.cursor/extensions/**`, `~/.codex/sessions/**`). В `PolicyEngine::load` (`src/policy/mod.rs`) запрещён **любой** symlink `.quality-gate.json` (включая валидный symlink на обычный файл) через `symlink_metadata` + `read_verified_regular_bytes` — в паритет с `check-diff`.
+3. **Запрет обхода git-хуков, CI и раннеров:** `--no-verify`, `git commit -n`, `-c core.hooksPath=...`, `core.excludesfile`, `core.commentchar`, `core.commentstring`, `status.showuntrackedfiles`, `filter.*`, `diff.*.textconv`, `diff.*.command`, `pager.*`, `merge.*.driver`, `gpg.*program`, `--config-env`, `GIT_CONFIG_PARAMETERS`, `SKIP=`, `HUSKY=0`, `LEFTHOOK=0`, `HK_SKIP`, `git update-index --skip-worktree/--assume-unchanged`, коммит-флаги `[ci skip]` / `[skip ci]` / `[no ci]` / `[skip actions]`, защищённые и ослабляющие env-переменные (`protected_env_vars` Уровня 1: `PYTEST_ADDOPTS`, `RUSTFLAGS` с `-A`/`--cap-lints`, `GOFLAGS`, а также `AGY_STOP_CHECK` и `QUALITY_GUARD_SOURCE_ROOT` — переопределение или сброс блокируется `Deny`).
 4. **Запрет голых подавлений:** `# noqa`, `# type: ignore`, `//nolint`, `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, `biome-ignore`, `#[allow(warnings)]`, `#![allow(warnings)]`, `#[allow(clippy::all)]` без конкретного правила → всегда **`deny`**.
 5. **Security-подавления:** `noqa: S*`, `nosec`, `nosemgrep`, `nolint:gosec`, `biome-ignore lint/security`, `eslint-disable.*security`, `gitleaks:allow` без явного обоснования (`justification:` / `reason:`) → **`deny`**; с обоснованием → всегда **`force_ask`/`ask`** в `interactive` и **`deny`/флаг ревью** в `strict`/CI (никогда тихий `allow`).
 6. **Fail-closed и базовый ref в CI:** любая ошибка парсинга/паника/неизвестный payload → **`deny`**; в CI `.quality-gate.json` и `REVIEW.md` читаются **исключительно** с `origin/$BASE` (`git show $BASE_SHA:...`).
@@ -252,7 +268,7 @@ agent-quality-gate/
 
 ### Контур 1 — Превентивный перехват (`PreToolUse` + `ConfigChange` + `permissions.deny`)
 
-1. **Самозащита (Уровень 1):** всегда `deny`, включая `ConfigChange` в Claude Code (блокирует правку настроек в середине сессии).
+1. **Самозащита (Уровень 1) и `ConfigChange`:** всегда `deny`, включая `ConfigChange` в Claude Code (блокирует правку настроек в середине сессии): `policy_settings` разрешается (`exit 0`) только если `file_path` опущен или разрешается строго вне `repo_root` и всех каталогов `env.home_dirs` (не блокируя системные `/etc/claude-code/managed-*`, но блокируя подделку внутри репо/`$HOME`), `user_settings`/`project_settings`/`local_settings`/неизвестный `source` или путь Уровня 1 → безусловный `Deny` (`exit 2`), `skills` → `Allow` (`exit 0`) в `interactive` и `Deny` (`exit 2`) в `strict`.
 2. **Защищённые конфиги проверок, агентские инструкции/скиллы и CI (`policies/protected-globs.json`, depth-agnostic плоские глобы без `{...}` с `**/`):**
    - **Общие, раннеры, сборка и CI:** `**/Makefile`, `**/GNUmakefile`, `**/Makefile.*`, `**/*.mk`, `**/justfile`, `**/.justfile`, `**/*.just`, `**/Taskfile.yml`, `**/Taskfile.yaml`, `**/Taskfile.*.yml`, `**/Taskfile.*.yaml`, `**/noxfile.py`, `**/scripts/check*.sh`, `**/scripts/check.py`, `**/scripts/check-ci.py`, `**/scripts/lib/**`, `**/.github/workflows/**`, `**/.github/actions/**`, `**/.forgejo/**`, `**/.gitverse/**`, `**/.gitlab-ci.yml`, `**/.gitlab/**`, `**/CODEOWNERS`, `**/REVIEW.md`, `**/.llm-loop.toml`, `**/.pre-commit-config.yaml`, `**/prek.toml`, `**/lefthook*.yml`, `**/lefthook*.yaml`, `**/hk.pkl`, `**/.githooks/**`, `**/.gitleaks.toml`, `**/.semgrep/**`, `**/sgconfig.yml`, `**/.ast-grep/**`, `**/.qlty/**`, `**/ward.toml`, `**/mise.toml`, `**/.mise.toml`, `**/mise.*.toml`, `**/.mise.*.toml`, `**/.mise/config.toml`, `**/mise/config.toml`.
    - **Проектные инструкции, скиллы, правила и команды агентов (Level 2):** `**/AGENTS.md`, `**/AGENTS.override.md`, `**/CLAUDE.md`, `**/CLAUDE.local.md` (включая `.claude/CLAUDE.md`), `**/GEMINI.md`, `**/.cursorrules`, `**/.aider.conf.yml`, `**/.aiderignore`, `**/SKILL.md`, а также 14 точных подкаталогов из `policies/protected-globs.json`: `**/.agents/skills/**`, `**/.agents/rules/**`, `**/.agents/workflows/**`, `**/.claude/skills/**`, `**/.claude/commands/**`, `**/.claude/agents/**`, `**/.cursor/rules/**`, `**/.cursor/commands/**`, `**/.cursor/skills/**`, `**/.codex/skills/**`, `**/.opencode/commands/**`, `**/.opencode/skills/**`, `**/.opencode/agent/**`, `**/.opencode/agents/**` (при этом `.codex/rules/**` остаётся на Уровне 1).
@@ -278,8 +294,11 @@ agent-quality-gate/
    - Security-подавления без причины (или со стёртым обоснованием) → `deny` (Class A); новые обоснованные security-подавления → `force_ask`/`ask` (`deny` в `strict`, Class B2 `exit 3` в `check-diff`).
    - **Фильтр прозы/данных/lock и бинарников:** чистая проза/данные/lock-файлы (`md`, `markdown`, `rst`, `adoc`, `txt`, `json`, `jsonc`, `json5`, `csv`, `tsv`, `svg`, `lock`, `pnpm-lock.yaml`, `go.sum` — даже при `#!`) и бинарные ассеты (`\0` в первых `8000` байтах для не-кодовых расширений) пропускают сканирование подавлений и `test_tamper` (без отмены проверки путей и `package.json`/`.quality-gate.json`).
    - **Консервативное пересечение для `test_tamper` (`src/guards/test_tamper/mask/`):** однопроходное маскирование закрытых строковых литералов и комментариев применяется строго для **6 языковых семейств**, определяемых по `LexerMode` (`src/guards/suppressions/lexer.rs`) и `is_java_path` (`src/guards/test_tamper/mask/generic.rs`) (`Rust`, `Python`, `JS/TS/JSX/TSX`, `Go`, `C#`, `Java`), оставляя незамаскированными исполняемые выражения внутри интерполяций (`${...}`, `f"..."`, `$"""..."""`) и завершаясь fail-closed на незакрытых разделителях и синтаксических неоднозначностях (в `Rust`/`Go` незакрытые строковые литералы оставляют открывающую кавычку незамаскированной и продолжают сканирование, тогда как незакрытый `/*` останавливает маскирование от этой строки до EOF); все прочие `Generic`-расширения проверяются fail-closed без маскирования (до перехода на AST-парсер в `v0.3+`).
-6. **MCP-поверхность:**
-   - В Antigravity матчер `"*"` (быстрый `allow` для известных read-only инструментов) или явный контроль мутирующих MCP + жёсткий MCP-scoping (read-only MCP в `allow`, мутирующие в `ask`).
+6. **Файловые инструменты, `apply_patch`, `manage_task` и MCP-поверхность (`4В`):**
+   - **Анти-симлинк прогон для всех файловых мутаций:** для `manifests`, `suppressions` и `test_tamper` оценка выполняется как по `resolved.lexical`, так и по `resolved.canonical` со слиянием через `strictest` (закрывает обходы вроде `link.txt -> Cargo.toml` и `notes.md -> src/app.py`).
+   - **Инструменты записи/правок и терминала:** поддерживаются `write_file`/`Write`/`write` (включая `Append: true` со склейкой `before + content` и лимитом `after <= 16 MiB`), `edit_file` (взаимоисключающие `Target`+`Replacement` или непустой непересекающийся `Edits[]` на `before`), `Edit`/`MultiEdit`/`edit`/`multiedit`, `NotebookEdit` (разделение `notebook_path` для `ignore_suppression_paths` и Python-лексера `__notebook__.py` через `check_suppressions_with_lexer_path`, пропуск `markdown`, отказ на нестроковых/неизвестных `cell_type`/`edit_mode`), `run_command`/`Bash`/`PowerShell`/`bash` и `manage_task` (`Action == "send_input"` проходит через `shell`-гвард, `list`/`status`/`kill` → `Allow`, иное → `Deny`).
+   - **`apply_patch` / `patch` (`src/clients/patch.rs`):** строгий fail-closed allowlist для форматов `ApplyPatch` (`*** Begin Patch` / `Add|Update|Delete File` / `Move to` / `End Patch`) и unified diff (`diff --git`, `Index:`, `rename/copy from|to`, `---`/`+++` с `\t<timestamp>`); для `a/` и `b/` префиксов оцениваются **оба** варианта пути (сырой и без префикса против `-p0` обхода `a/Makefile`), плюс каноническая цель; безусловный отказ на бинарных и полиглотных (смешанных) патчах, C-кавычках, `\0` и `+`-строках до заголовка файла.
+   - **Read-only инструменты, MCP и нормализованные путевые ключи (`4В`):** известные встроенные read-only инструменты и MCP с read-only глаголом первого токена (после снятия `mcp__<server>__`/`<server>_`/`mnemosyne_`, плюс `ts_search`) → `Allow`; для не-read-only MCP и неизвестных инструментов рекурсивно обходятся JSON-объекты и массивы аргументов, а значения под нормализованными путевыми ключами (`path`, `filePath`, `targetFile`, `destPath`, `directory` и т.д.) проверяются через `check_path(..., PathOp::DestructiveOrMove, ...)` и `classify_mixed_manifest` по лексическому и каноническому путям (с fail-closed отказом на невалидных типах).
 
 ### Контур 2 — Локальные Git-хуки (`prek` / `lefthook` / `.githooks`)
 - `pre-commit`: `quality-guard check-diff --staged` (коды `0` clean / `2` hard fail / `3` review required; на `working-tree` и `--staged` также проверяются `skip-worktree`/`assume-unchanged`/`unmerged` в индексе, unborn `HEAD` и `MERGE_HEAD` включая octopus) + быстрый формат/линт по staged.
@@ -288,17 +307,19 @@ agent-quality-gate/
 
 ### Контур 3 — Sandbox-Safe Proof-of-Done (`Stop` / `TaskCompleted` + `llm-loop`)
 
-Учитывает реальные ограничения песочницы и асинхронности инструментов:
+Учитывает реальные ограничения песочницы и асинхронности инструментов, работая по двухшаговому **stateless-протоколу** (`1Б` + `2Б`) без хрупкого реестра «одобренных правок»:
+- **Единые правила для `Stop` и `TaskCompleted`:**
+  - В `--scope global` события `PostToolUse`, `Stop` и `TaskCompleted` сразу завершаются разрешающим no-op без чтения репозитория.
+  - **Приоритет фильтров и лимита `< 3` повторов *до* `PolicyEngine::load`:** первичная фильтрация (в `agy`: субагенты `rootConversationId != conversationId`, `terminationReason != "NO_TOOL_CALL"`, `fullyIdle != true`; потолок `< 3` повторов в `agy` и `claude`) выполняется *до* вызова `find_repo_root` и `PolicyEngine::load`, чтобы повреждённый или удалённый `.quality-gate.json` не вызывал вечный цикл. В `agy Stop` ошибки политики или Git на подходящем событии всегда возвращают `{"decision":"continue","reason":"..."}` (никогда `"deny"`, так как `"deny"` в `Stop` Antigravity ведёт к fail-open).
+  - **Шаг 1 — Stateless `check-diff` (`2Б`):** в `--scope repo` всегда (read-only, без запуска кода репо) запускается `check_diff(&repo_root, &DiffMode::WorkingTree, env)`. Находки `Class A` (`hard_violations`) и `Class B1` (`self_protection_changes`) блокируют завершение **всегда**; находки `Class B2` (`protected_changes`) блокируют завершение **только в `strict`** (`mode: "strict"`, `QUALITY_GUARD_MODE=strict`, `CI=true`, `LLM_LOOP_RUN=1`, `AGY_AUTONOMOUS=1`) и **пропускаются в `interactive`**.
+  - **Шаг 2 — Триггер грязного дерева (`1Б`):** при `proof_of_done.require_fresh_check: true` проверяются `git status --porcelain=v1 -z --untracked-files=normal` и наличие `MERGE_HEAD` (`git rev-parse --git-path MERGE_HEAD` + `symlink_metadata`). Чистое дерево без `MERGE_HEAD` (Q&A-сессии или после `git commit`) проходит **без повторного прогона** `./scripts/check.sh`. При грязном дереве или активном `MERGE_HEAD` требуется подтверждение свежего прогона команды, прошедшей **строгий однострочный `&&`-AST `matches_check_cmd` на `brush-parser`** (без `||`/`;`/многострочности/`!`/пайпов/редиректов/`cd`/префиксных env-присваиваний и только со строгим read-only хвостом после команды проверки).
 - **В Antigravity:**
-  - Хуки выполняются **вне OS-песочницы**, поэтому на ноутбуке `Stop` **не запускает** `./scripts/check.sh` напрямую (`run_check_in_stop_hook: false`).
-  - `PostToolUse` в AGY не получает `result`, а `run_command` уходит в фон после 10 секунд (`WaitMsBeforeAsync <= 10000`), поэтому нельзя слепо доверять `PostToolUse` для длинных прогонов `./scripts/check.sh`.
-  - Вместо этого `Stop`-хук (при `terminationReason == "NO_TOOL_CALL"`, `fullyIdle == true`, `rootConversationId == conversationId`, проверке `continuationActive` и лимите повторов `< 3`):
-    1. Всегда (read-only, без запуска кода репо) прогоняет `quality-guard check-diff` — ловит любые обфусцированные правки защищённых файлов, suppressions и test-skips по реальному `git diff`.
-    2. При изменённом рабочем дереве читает хвост `transcriptPath` (к моменту `fullyIdle == true` все фоновые задачи уже завершились!) и проверяет, что `./scripts/check.sh` завершился с `exit code 0` **и после него не было мутирующих шагов** (`edit_file`/`write_file`/модифицирующего `run_command`). Иначе → `{"decision": "continue", "reason": "Run ./scripts/check.sh before finishing."}`.
-  - На изолированных Linux VM / в облаке (`AGY_STOP_CHECK=1`) допускается прямой запуск `./scripts/check.sh` из `Stop`.
+  - Хуки выполняются **вне OS-песочницы**, поэтому на ноутбуке `Stop` по умолчанию **не запускает** `./scripts/check.sh` напрямую (`run_check_in_stop_hook: false`).
+  - `PostToolUse` в AGY не получает `result`, а `run_command` уходит в фон после 10 секунд (`WaitMsBeforeAsync <= 10000`), поэтому при грязном дереве `Stop` читает хвост `transcriptPath` (`<= 8 MiB`, `symlink_metadata().is_file()` против FIFO, распаковка аргументов до 2 уровней JSON-экранирования, сверка `Cwd == repo_root`) и привязывает завершение синхронного или фонового (`SYSTEM_MESSAGE` / `manage_task`) прогона к **индексу шага запуска `run_command`**: после этого индекса не должно быть ни одного мутирующего шага. Иначе → `{"decision": "continue", "reason": "..."}` (до 3 попыток; счётчик в `stop_retries/` не сбрасывается при `continuationActive: true`).
+  - На изолированных Linux VM / в облаке при `AGY_STOP_CHECK=1` или `run_check_in_stop_hook: true` выполняется прямой запуск команды проверки из `check_cmd_patterns` в `repo_root` с жёстким таймаутом **`120` с** (при таймауте процесс убивается и возвращается `continue`).
 - **В Claude Code (`Bash` синхронный):**
-  - `PostToolUse` при чистом `./scripts/check.sh` с `exit 0` вычисляет SHA-256 рабочего дерева (`HEAD` + `git status --porcelain` + `git diff`) и пишет квитанцию в самозащищённый `~/.local/state/agent-quality-gate/receipts/<repo-hash>.json`.
-  - `Stop` и `TaskCompleted` сверяют квитанцию с текущим хэшем дерева + запускают `quality-guard check-diff`.
+  - `PostToolUse` при валидном `matches_check_cmd` и успешном не-`null` `tool_response` без признаков ошибки вычисляет `compute_worktree_sha256` (`HEAD`/`Unborn`, `git diff --raw -z --no-abbrev --cached --no-renames`, `git ls-files -v -z`, потоковое чтение отслеживаемых и неотслеживаемых файлов с проверкой `symlink_metadata` **до** открытия и fail-closed отказом на FIFO/спецфайлах) и атомарно пишет квитанцию в `<state_home>/.local/state/agent-quality-gate/receipts/<repo-hash>.json`.
+  - `Stop` (с лимитом `< 3` блокировок по `session_id` и сбросом только на `stop_hook_active: false`) и `TaskCompleted` выполняют `check-diff` (`2Б`), проверку чистоты дерева (`1Б`) и сверку квитанции с текущим `compute_worktree_sha256`.
 - **В `llm-loop`:** внешняя SHA-256 сверка `protected`/`forbidden` до/после каждого хода исполнителя + независимое ревью другой моделью.
 
 ### Контур 4 — Иммутабельный CI (`GitHub` / `Forgejo` / `GitVerse`)
@@ -327,8 +348,8 @@ agent-quality-gate/
 | Клиент | Этап | Файл в репо | События | Сигнал блокировки / ask | Ключевые нюансы |
 |---|---|---|---|---|---|
 | **Google Antigravity** | **v1** | `.agents/hooks.json` (+ глобальный `plugins/quality-gate/`) | `PreToolUse`, `Stop` | `exit 0` + camelCase stdout JSON (`allow`/`ask`/`force_ask`/`deny`; `continue` в `Stop`) | **Fail-open** на crash/non-zero/timeout; Restricted Mode в новом клоне; `run_command` > 10 с уходит в фон; хуки мержатся последовательно и идут вне песочницы |
-| **Claude Code** | **v1** | `.claude/settings.json` | `PreToolUse` (`Edit\|Write\|MultiEdit\|NotebookEdit\|Bash`), **`ConfigChange`**, `PostToolUse`, `Stop`, **`TaskCompleted`** | `exit 2` + `stderr` ИЛИ `exit 0` + `hookSpecificOutput.permissionDecision: allow\|deny\|ask\|defer` | `exit 1` не блокирует; enterprise-флаг **`allowManagedHooksOnly: true`** тихо отключает проектные хуки (`quality-guard doctor` предупреждает) |
-| **OpenCode** | **v1** | `.opencode/plugins/quality-gate.ts` | **`tool.execute.before`** (`bash`, `edit`, `write`, MCP) | **`throw new Error("...")`** | `tool.execute.after` не вызывается при ошибке инструмента; нужен рестарт сервера после обновления плагина |
+| **Claude Code** | **v1** | `.claude/settings.json` | `PreToolUse` (`Edit\|Write\|MultiEdit\|NotebookEdit\|Bash\|PowerShell\|mcp__*`), **`ConfigChange`**, `PostToolUse`, `Stop`, **`TaskCompleted`** | **`Allow` (`3А`)**: `exit 0` + пустые `stdout`/`stderr` (**без** `permissionDecision: "allow"`); **`Ask`/`ForceAsk` в `PreToolUse`**: `exit 0` + `hookSpecificOutput` с `permissionDecision: "ask"`; **`Deny`/ошибка**: `exit 2` + `stderr` | Не выводить `permissionDecision: "allow"`, чтобы не обходить пользовательские `permissions.ask`; `exit 1` не блокирует; enterprise-флаг **`allowManagedHooksOnly: true`** тихо отключает проектные хуки (`quality-guard doctor` предупреждает) |
+| **OpenCode** | **v1** | `.opencode/plugins/quality-gate.ts` | **`tool.execute.before`** (`bash`, `edit`, `multiedit`, `write`, `patch`/`apply_patch`, MCP) | `quality-guard` / `run-hook.sh`: `exit 0` + пустые потоки на `Allow`, `exit 1` + `stderr` на любой не-`Allow`/ошибку → плагин делает **`throw new Error("...")`** | `templates/opencode/quality-gate.ts` — чистый ESM с JSDoc без внешних зависимостей и без TS-only runtime-синтаксиса; `tool.execute.after` не вызывается при ошибке инструмента; нужен рестарт сервера после обновления плагина |
 | **`llm-loop`** | **v1** | `.llm-loop.toml` | `check_cmd = "./scripts/check.sh"`, `forbidden_extra` | Внешняя SHA-256 сверка до/после хода + независимый ревьюер | Работает поверх любого CLI-исполнителя |
 | **Cursor** | v0.3 | `.cursor/hooks.json` | `PreToolUse`, `beforeShellExecution` | JSON `permission`/`decision: "deny"` | По умолчанию fail-open; нужен `"failClosed": true` + явный flush stdout |
 | **Codex CLI** | v0.3 | `.codex/hooks.json` + `requirements.toml` | `PreToolUse` | `exit 2` + `stderr` ИЛИ JSON `permissionDecision: "deny"` | **Fail-open**; нет `ask` (деградировать в `deny`); критичные запреты дублировать в `requirements.toml` |
@@ -353,7 +374,7 @@ Applies to every repository regardless of language or stack.
 
 ### 7.1. CLI-контракт `quality-guard`
 
-- `quality-guard hook --client <agy|claude|opencode> --scope <global|repo>` — обработка хуков (чтение stdin JSON → решение → строгий протокол клиента).
+- `quality-guard hook --client <agy|claude|opencode> [--scope <global|repo>]` — обработка хуков (дефолт `--scope repo`; чтение stdin JSON с отклонением дубликатов ключей → оценка → строгий протокол клиента: `agy` — `exit 0` + однострочный JSON `allow|ask|force_ask|deny` / `continue` / `{}`; `claude` (`3А`) — `Allow` → `exit 0` с пустыми `stdout`/`stderr` без `permissionDecision: "allow"`, `Ask`/`ForceAsk` в `PreToolUse` → `exit 0` + `hookSpecificOutput` (`permissionDecision: "ask"`), `Deny`/ошибка → `exit 2` + `stderr`; `opencode` — `Allow` → `exit 0` с пустыми потоками, любой не-`Allow`/ошибка → `exit 1` + `stderr`).
 - `quality-guard check-diff [--staged | --base <ref>] [--format <text|json>]` — оффлайн-проверка изменений рабочего дерева, индекса или PR diff поверх Git plumbing (`git diff --raw -z -M`, потоковый `git cat-file --batch` с лимитом `16 MiB` для кода/текста и дренажем бинарников `> 16 MiB` с `\0` в первых `8000` байтах, `git ls-files`); работает без `$HOME`, поддерживает unborn `HEAD`, `MERGE_HEAD` (включая octopus), `bootstrap_init` и неубывание `min_engine_version` при апгрейде конфига; `skip-worktree`/`assume-unchanged`/`unmerged` проверяются только в локальных режимах (`--base` совместим со `sparse-checkout`):
   - **Коды выхода:** `0` (`clean`), `2` (`hard_fail` — Class A и любые ошибки/паники, доминирует над `3`), `3` (`review_required` — структурно отделённые `self_protection_changes` B1 и `protected_changes` B2; не схлопывается в `2` при `CI=true` / `mode: "strict"`).
   - **Формат `--format json`:** всегда валидный JSON-объект в `stdout` (пустой `stderr` для `0`/`2`/`3`): `{"status": "clean"|"hard_fail"|"review_required", "exit_code": 0|2|3, "bootstrap_init": bool, "hard_violations": [...], "self_protection_changes": [...], "protected_changes": [...]}`, где каждый элемент имеет схему `{"path": string|null, "line": u32|null, "rule": string, "message": string}`.
@@ -405,7 +426,7 @@ Applies to every repository regardless of language or stack.
 1. **Типобезопасные решения:** `enum Decision { Allow, Ask, ForceAsk, Deny }` с принудительной деградацией по возможностям клиента (если клиент не поддерживает `force_ask` — деградирует в `ask` или `deny`, никогда в `allow`).
 2. **Абсолютный fail-closed в `main.rs`:** вся логика обёрнута в `std::panic::catch_unwind` + перехват любых `Result::Err` (битый stdin JSON, ошибка чтения файла, невалидный `.quality-gate.json`, версия ниже `min_engine_version`) с гарантированным выводом валидного `deny` в формате клиента и явным `stdout.flush()`.
 3. **Независимость от целевой среды:** статическая musl-сборка на Linux, ноль внешних runtime-зависимостей, старт 1–3 мс.
-4. **Неразрушающий аудит-лог:** best-effort запись JSONL-событий (`timestamp`, `client`, `scope`, `tool`, `target`, `decision`, `rule`) в `~/.local/state/agent-quality-gate/audit.jsonl`; ошибки ввода-вывода лога никогда не ломают работу хука.
+4. **Неразрушающий аудит-лог и двухфазная `std::fs`-защита `state_dir` (`3А`):** best-effort запись JSONL-событий (`timestamp_ms`, `client`, `scope`, `event`, `tool`, `target`, `decision`, `reason`) в `<state_home>/.local/state/agent-quality-gate/audit.jsonl`, а также хранение квитанций (`receipts/`) и счётчиков (`stop_retries/`) выполняются без `libc`/`O_NOFOLLOW` по единому двухфазному протоколу `src/audit/state_dir.rs`: `state_home` берётся **строго из валидного абсолютного `$HOME`** (без фолбэка на `/etc/passwd`; при отсутствии `$HOME` запись пропускается), каждый сегмент каталога ниже `state_home` проверяется через `symlink_metadata` (`0700` на Unix), новые и временные файлы открываются строго через `create_new(true)` (`0600` на Unix, атомарно отклоняя живые и висячие симлинки) с последующим `fs::rename`, а дозапись в `audit.jsonl` выполняется через `append(true)` **без `create(true)`** с предварительным `symlink_metadata` (`is_file()`, на Unix `nlink == 1`) и проверкой `(dev, ino)` + `nlink == 1` на открытом дескрипторе. Ошибки ввода-вывода лога никогда не ломают работу хука.
 
 ---
 
@@ -413,23 +434,24 @@ Applies to every repository regardless of language or stack.
 
 Перед локальной установкой и в CI самого `agent-quality-gate` обязательны тесты:
 
-1. **Самозащита и Hard Invariants:** попытка изменить бинарь, системные `/etc/codex/{requirements.toml,config.toml}` и `/etc/claude-code/{managed-settings.json,managed-mcp.json}`, глобальные конфиги и инструкции в `$HOME`, `.quality-gate*`, проектные `hooks*`/`settings*`/MCP/плагины/`.agents/environment.json`/`.codex/{config.toml,requirements.toml,rules/**}`, `.git/config`, исходники `agent-quality-gate` из чужого `cwd` → `deny` (все глобы плоские без `{...}`); проектные инструкции/скиллы/раннеры (`AGENTS.md`, `justfile`, `Taskfile.*`, `noxfile.py`, `.mise.toml`, `scripts/check*.py`) → Уровень 2; попытка отключить Уровень 1 через `.quality-gate.json` игнорируется.
+1. **Самозащита, Hard Invariants и `PolicyEngine` (`tests/self_protection.rs`, `tests/policy_engine.rs`):** попытка изменить бинарь, системные `/etc/codex/{requirements.toml,config.toml}` и `/etc/claude-code/{managed-settings.json,managed-mcp.json}`, глобальные конфиги и инструкции в `$HOME`, `.quality-gate*`, проектные `hooks*`/`settings*`/MCP/плагины/`.agents/environment.json`/`.codex/{config.toml,requirements.toml,rules/**}`, `.git/config`, исходники `agent-quality-gate` из чужого `cwd` → `deny` (все глобы плоские без `{...}`); запрет **любого** symlink `.quality-gate.json` в `PolicyEngine::load` (`2А`); `AGY_STOP_CHECK` и `QUALITY_GUARD_SOURCE_ROOT` в `protected_env_vars` и изоляция `GuardEnv.state_home` строго из `$HOME`; проектные инструкции/скиллы/раннеры (`AGENTS.md`, `justfile`, `Taskfile.*`, `noxfile.py`, `.mise.toml`, `scripts/check*.py`) → Уровень 2; попытка отключить Уровень 1 через `.quality-gate.json` игнорируется.
 2. **Обход путей:** symlink на защищённый файл и hardlink (`ln .ruff.toml tmp && edit_file tmp`) → `deny`/`force_ask`; `in_scope`-обход `$HOME` не сканирует кэши/сессии (`~/.claude/plans/**`, `~/.claude/projects/**`, `~/.cursor/extensions/**`, `~/.codex/sessions/**`).
 3. **Смешанные манифесты:** правка внутри `[tool.ruff]`/`[tool.tox]`/`[tool.nox]`/`Cargo.toml` (`package.auto*`, `*.harness`, `workspace.{default-members,exclude}`) без заголовка секции в `Target` и полное удаление смешанного манифеста (`after = None`, без парсинга `before`) → заблокированы; добавление зависимости или `append-only` расширение существующего `workspace.members` → `allow`.
-4. **Bash AST (`brush-parser`):** `git commit --no-verify`, `-n`, `-c core.hooksPath=/dev/null`, `core.excludesfile`, `core.commentchar`/`core.commentstring`, `status.showuntrackedfiles`, `filter.*`, `diff.*.textconv`/`command`, `pager.*`, `merge.*.driver`, `gpg.*program`, `SKIP=...`, `HUSKY=0`, `LEFTHOOK=0`, `[ci skip]`, `PYTEST_ADDOPTS="-k x"`, `RUSTFLAGS="-A warnings"`, `sed -i`, редиректы, subshell, `sh -c "..."` на защищённые пути → блокируются; `git add -f`/`--force`/`--chmod` → Уровень 2; обычные команды → `allow`.
+4. **Bash AST (`brush-parser`):** `git commit --no-verify`, `-n`, `-c core.hooksPath=/dev/null`, `core.excludesfile`, `core.commentchar`/`core.commentstring`, `status.showuntrackedfiles`, `filter.*`, `diff.*.textconv`/`command`, `pager.*`, `merge.*.driver`, `gpg.*program`, `SKIP=...`, `HUSKY=0`, `LEFTHOOK=0`, `[ci skip]`, `PYTEST_ADDOPTS="-k x"`, `RUSTFLAGS="-A warnings"`, переопределение/сброс `AGY_STOP_CHECK`/`QUALITY_GUARD_SOURCE_ROOT`, `sed -i`, редиректы, subshell, `sh -c "..."` на защищённые пути → блокируются; `git add -f`/`--force`/`--chmod` → Уровень 2; обычные команды → `allow`.
 5. **Suppressions & Test-Tampering:** файловый мультимножественный храповик на `(before, after)` устойчив к автоформаттерам и `ruff --fix`, считает бюджет `max_new_suppressions` по индивидуальным парам `(tool, rule)` с межфайловой агрегацией; пропуск чистой прозы/данных/lock-файлов и бинарников; консервативное маскирование литералов/комментариев в `test_tamper` для 6 языковых семейств (с перехватом интерполяций и fail-closed на незакрытых разделителях/прочих `Generic`); голые подавления и новые test-skip → `deny`; security-подавления без причины → `deny`, с причиной → `force_ask`/`deny` (`B2 exit 3` в `check-diff`).
-6. **Fail-closed:** пустой stdin, битый JSON, несовместимая `min_engine_version`, отсутствующий бинарь в `run-hook.sh`, искусственная паника → валидный `deny` для `agy`, `exit 2` для `claude`, non-zero для `opencode`; на `check-diff`/`check-commit-msg` хинт `--client` подавляется (`check-diff --client agy` → `exit 2`), точный 2-аргументный `--help`/`-h` → `exit 0`.
-7. **Proof-of-Done:** AGY `Stop` корректно фильтрует субагентов, обрабатывает синхронные и фоновые запуски `./scripts/check.sh` по `transcriptPath`, ловит правки после проверки и останавливается на попытке 3; Claude `PostToolUse` + `Stop`/`TaskCompleted` сверяют квитанцию SHA-256.
+6. **Клиентские адаптеры, шаблоны и fail-closed (`tests/fail_closed.rs`, `tests/client_hooks.rs`):** пустой stdin, битый JSON, дубликаты JSON-ключей, несовместимая `min_engine_version`, искусственная паника; протоколы `agy`, `claude` (`3А`: пустой `stdout` на `Allow` без `permissionDecision: "allow"`, `ask` на `Ask`/`ForceAsk`, `exit 2` на `Deny`), `opencode` (`exit 0` / `exit 1` + `stderr`); анти-симлинк прогон (`resolved.lexical` + `resolved.canonical`), `Append: true` до `16 MiB`, `edit_file`/`Edit`/`MultiEdit`/`NotebookEdit`/`apply_patch`/`manage_task`/`ConfigChange`/MCP (`4В`); обязательный POSIX AST-аудит `templates/shim/run-hook.sh` на `brush-parser` (`4В`) + `sh -n` + E2E-нормализация крашей `126`/`139`/`1` и отсутствия бинаря; runtime-прогон `templates/opencode/quality-gate.ts`; на `check-diff`/`check-commit-msg` хинт `--client` подавляется (`check-diff --client agy` → `exit 2`), точный 2-аргументный `--help`/`-h` → `exit 0`.
+7. **Proof-of-Done и `state_dir` (`tests/proof_of_done.rs`):** stateless-правило `2Б` (`Class A`/`B1` всегда, `Class B2` только в `strict`, `--scope global` no-op), триггер грязного дерева `1Б` (`git status` + `MERGE_HEAD`), приоритет фильтров и лимита `< 3` повторов *до* `PolicyEngine::load` (`{"decision":"continue"}` в `agy Stop`), строгий однострочный `&&`-AST `matches_check_cmd`, привязка фонового `SYSTEM_MESSAGE` к индексу запуска `run_command` и `Cwd == repo_root` в `transcriptPath`, прямой запуск с таймаутом `120` с (`AGY_STOP_CHECK=1`), `compute_worktree_sha256` (вкл. FIFO/unborn/untracked) и двухфазная `std::fs`-защита `state_dir` (`3А`).
 8. **Git plumbing `check-diff` & `check-commit-msg` (`tests/ci_diff.rs`):** коды `0 / 2 / 3` (не схлопываются при `CI=true`/`mode: "strict"`), точная схема JSON и текстовый отчёт (`0` байт / лимит `50`), чтение политики с базового коммита и `bootstrap_init`, неубывание `min_engine_version`, unborn `HEAD`, `MERGE_HEAD` (вкл. octopus), `skip-worktree`/`assume-unchanged`/`unmerged` только в локальных режимах (`--base` совместим со `sparse-checkout`), потоковый `cat-file --batch` (`16 MiB` / дренаж бинарников), работа без `$HOME`, `120000`-симлинки и `check-commit-msg` (блок `# [ci skip]`, обрезка ножниц `git commit -v` с `core.commentString`/`commentChar`).
-9. **E2E онбординг:** `inspect -> init -> verify` в чистом `/tmp`-клоне проходит все canary-проверки, создаёт `Strict by Default` конфиг без послаблений и не затирает существующие пользовательские настройки.
+9. **E2E онбординг (`tests/onboarding_e2e.rs`, `v0.2`):** `inspect -> init -> verify` в чистом `/tmp`-клоне проходит все canary-проверки, создаёт `Strict by Default` конфиг без послаблений и не затирает существующие пользовательские настройки.
 
 ---
 
 ## 11. Этапы реализации (Roadmap)
 
-- **v0.1 — Rust-ядро и локальная защита (`Antigravity` + `Claude Code` + `OpenCode`):**
-  - Инициализация Rust-проекта (`Cargo.toml`, `scripts/check.sh`, `Makefile`), `policies/` через `include_str!`.
-  - Реализация `hook` (`agy`, `claude` включая `MultiEdit`/`NotebookEdit`/`ConfigChange`/`TaskCompleted`, `opencode`, вместе с `audit.rs` в Change 3), `check-diff` (`working-tree`, `--staged`, `--base <ref>`, `--format <text|json>`, коды `0 / 2 / 3`, `bootstrap_init`, Git plumbing + потоковый `cat-file --batch`) и `check-commit-msg <file>` (в Change 2), Selective Level 1 / Level 2 (плоские глобы), symlink+hardlink (`in_scope`-обход `$HOME`), in-memory AST-diff смешанных манифестов (`toml_edit`/`serde_json`, `append-only` `workspace.members`, `after = None`; `Makefile`/`GNUmakefile`/`*.mk`/`justfile` целиком в `protected-globs.json`), `brush-parser` shell guard, файловый мультимножественный храповик подавлений + консервативное маскирование `test_tamper`, Proof-of-Done (`transcriptPath` + SHA-256 квитанции), оффлайн-shim `run-hook.sh`.
+- **v0.1 *(реализовано: Change 1, Change 2 и Change 3)* — Rust-ядро и локальная защита (`Antigravity` + `Claude Code` + `OpenCode`):**
+  - **Change 1 (ядро и 5 гвардов):** инициализация Rust-проекта (`Cargo.toml`, `scripts/check.sh`, `Makefile`), `policies/` через `include_str!`, Selective Level 1 / Level 2 (плоские глобы), symlink+hardlink (`in_scope`-обход `$HOME`), in-memory AST-diff смешанных манифестов (`toml_edit`/`serde_json`, `append-only` `workspace.members`, `after = None`; `Makefile`/`GNUmakefile`/`*.mk`/`justfile` целиком в `protected-globs.json`), `brush-parser` shell guard, файловый мультимножественный храповик подавлений + консервативное маскирование `test_tamper`.
+  - **Change 2 (Git plumbing и дифф-движок):** `check-diff` (`working-tree`, `--staged`, `--base <ref>`, `--format <text|json>`, коды `0 / 2 / 3`, `bootstrap_init`, Git plumbing + потоковый `cat-file --batch`) и `check-commit-msg <file>`.
+  - **Change 3 (клиентские адаптеры, Proof-of-Done и оффлайн-шаблоны):** подключён pure-Rust `sha2 0.11`, запрет любого symlink `.quality-gate.json` (`2А`), `AGY_STOP_CHECK`/`QUALITY_GUARD_SOURCE_ROOT` в `protected_env_vars`, прямой диспетчер `src/clients/` (`agy`, `claude` с `3А` пустым `stdout` на `Allow` и `MultiEdit`/`NotebookEdit`/`ConfigChange`/`TaskCompleted`, `opencode` с `apply_patch`/MCP), двухфазная `std::fs`-защита `state_dir` (`3А`) + `src/audit/`, sandbox-safe Proof-of-Done (`src/proof/`: stateless `2Б`, триггер `1Б`, `matches_check_cmd`, `transcriptPath`, `compute_worktree_sha256`, таймаут `120` с), оффлайн-шаблоны `templates/shim/run-hook.sh` (`4В`) и `templates/opencode/quality-gate.ts`.
   - Полный набор адверсарных тестов (`cargo test`) и локальная установка (`make install-local`).
 - **v0.2 — One-Skill Onboarding + Иммутабельный CI (`GitHub` / `Forgejo` / `GitVerse`):**
   - Команды `inspect` (с 3-уровневой оценкой `strong` / `weak` / `missing`), `init` (режимы A `wrap-freeze`, B `brownfield-ratchet`, C `greenfield-strict`), `verify`, `doctor`, `upgrade`, `self-update`; кросс-агентный скилл `skills/setup-quality-gate/SKILL.md` (`agentskills.io`) и глобальный плагин `plugins/quality-gate/`.

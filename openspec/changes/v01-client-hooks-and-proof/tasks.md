@@ -28,7 +28,7 @@
 
 ## 5. Синхронизация корневого `design.md` и финальная проверка ворот `v0.1`
 
-- [ ] 5.1 Синхронизировать корневой `design.md` с финальной архитектурой Change 3 (подключённый `sha2 0.11` в `Cargo.toml`, запрет любого symlink `.quality-gate.json` в `PolicyEngine::load` `2А`, протокол `claude` с пустым `stdout` на `Allow` `3А`, stateless-правило `2Б` и триггер грязного дерева `1Б` на `Stop`/`TaskCompleted`, анти-симлинк прогон и диспетчеризация `4В`, двухфазная `std::fs`-защита `state_dir` `3А` с `state_home` строго из `$HOME` и защита `run-hook.sh` от fail-open крашей бинаря) и прогнать полный гейт репозитория. Проверка: `./scripts/check.sh && cargo deny --locked check all && (command -v cargo-machete >/dev/null 2>&1 && cargo machete || true) && make openspec-validate`.
+- [x] 5.1 Синхронизировать корневой `design.md` с финальной архитектурой Change 3 (подключённый `sha2 0.11` в `Cargo.toml`, запрет любого symlink `.quality-gate.json` в `PolicyEngine::load` `2А`, протокол `claude` с пустым `stdout` на `Allow` `3А`, stateless-правило `2Б` и триггер грязного дерева `1Б` на `Stop`/`TaskCompleted`, анти-симлинк прогон и диспетчеризация `4В`, двухфазная `std::fs`-защита `state_dir` `3А` с `state_home` строго из `$HOME` и защита `run-hook.sh` от fail-open крашей бинаря) и прогнать полный гейт репозитория. Проверка: `./scripts/check.sh && cargo deny --locked check all && (command -v cargo-machete >/dev/null 2>&1 && cargo machete || true) && make openspec-validate`.
 
 ## Workflow follow-up
 
