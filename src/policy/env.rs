@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::PolicyError;
 use super::config::GuardMode;
@@ -17,7 +17,9 @@ pub struct GuardEnv {
     pub ci: Option<String>,
     pub llm_loop_run: Option<String>,
     pub agy_autonomous: Option<String>,
+    pub agy_stop_check: Option<String>,
     pub home_dirs: Vec<PathBuf>,
+    pub state_home: Option<PathBuf>,
     pub source_roots: Vec<PathBuf>,
     pub current_exe: Option<PathBuf>,
 }
@@ -27,16 +29,53 @@ impl GuardEnv {
     #[must_use]
     pub fn from_process_env() -> Self {
         let home_dirs = collect_home_dirs();
+        let state_home = Self::state_home_from_env_val(std::env::var_os("HOME").as_deref());
         let source_roots = collect_source_roots();
         Self {
             quality_guard_mode: read_env_lossy("QUALITY_GUARD_MODE"),
             ci: read_env_lossy("CI"),
             llm_loop_run: read_env_lossy("LLM_LOOP_RUN"),
             agy_autonomous: read_env_lossy("AGY_AUTONOMOUS"),
+            agy_stop_check: read_env_lossy("AGY_STOP_CHECK"),
             home_dirs,
+            state_home,
             source_roots,
             current_exe: std::env::current_exe().ok(),
         }
+    }
+
+    /// Resolves `state_home` strictly from an explicit absolute `HOME` environment value.
+    ///
+    /// Returns `None` when `HOME` is unset, empty, whitespace-only, or relative, never
+    /// falling back to `/etc/passwd`.
+    #[must_use]
+    pub fn state_home_from_env_val(val: Option<&OsStr>) -> Option<PathBuf> {
+        let raw = val?;
+        if raw.is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
+            return None;
+        }
+        let path = Path::new(raw);
+        if !path.is_absolute() {
+            return None;
+        }
+        Some(path.to_path_buf())
+    }
+
+    /// Evaluates `AGY_STOP_CHECK` without escalating `GuardMode`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError`] if `AGY_STOP_CHECK` contains non-UTF-8 data (`\u{FFFD}`).
+    pub fn is_agy_stop_check_enabled(&self) -> Result<bool, PolicyError> {
+        let Some(raw) = self.agy_stop_check.as_deref() else {
+            return Ok(false);
+        };
+        if raw.contains('\u{FFFD}') {
+            return Err(PolicyError::new(
+                "environment variable AGY_STOP_CHECK contains invalid UTF-8 (fail-closed)",
+            ));
+        }
+        Ok(is_truthy_env(raw))
     }
 
     /// Builds the additive list of protected `agent-quality-gate` source roots
@@ -58,6 +97,8 @@ impl GuardEnv {
     /// Returns [`PolicyError`] if `QUALITY_GUARD_MODE` is present with an empty
     /// or unrecognized value, or if an autonomous env variable contains non-UTF-8 data.
     pub fn resolve_mode(&self, project_mode: GuardMode) -> Result<GuardMode, PolicyError> {
+        let _ = self.is_agy_stop_check_enabled()?;
+
         let env_mode = match self.quality_guard_mode.as_deref() {
             None => None,
             Some(raw) => Some(parse_mode_env(raw)?),

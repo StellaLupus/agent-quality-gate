@@ -100,7 +100,21 @@ pub fn check_suppressions(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    let report = scan_suppression_ratchet(path, before, after, engine);
+    check_suppressions_with_lexer_path(path, path, before, after, ctx, engine)
+}
+
+/// Evaluates file-level suppression changes using `ignore_path` for
+/// `protect.ignore_suppression_paths` matching and `lexer_path` for language/ratchet scanning.
+#[must_use]
+pub fn check_suppressions_with_lexer_path(
+    ignore_path: &Path,
+    lexer_path: &Path,
+    before: Option<&str>,
+    after: &str,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let report = scan_suppression_ratchet(lexer_path, before, after, engine);
 
     if let Some(first) = report.bare_violations.first() {
         return Decision::deny(format!(
@@ -131,7 +145,7 @@ pub fn check_suppressions(
                 ))
             });
 
-    let level2_verdict = evaluate_level2_scoped(path, &report.scoped_excess, ctx, engine);
+    let level2_verdict = evaluate_level2_scoped(ignore_path, &report.scoped_excess, ctx, engine);
     strictest(security_verdict, level2_verdict)
 }
 

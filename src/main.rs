@@ -8,19 +8,22 @@ use std::process::ExitCode;
 
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Arg, ArgAction, Command as ClapCommand};
+use quality_guard::audit::append_audit_event;
+use quality_guard::clients::{
+    EXIT_CLAUDE_DENY, EXIT_OPENCODE_DENY, HookResponse, fail_closed_response,
+    handle_hook_fail_closed,
+};
 use quality_guard::git_diff::{
     DiffMode, DiffReport, check_commit_msg_file, check_diff, format_json_report,
     format_text_report, run_diff_fail_closed,
 };
-use quality_guard::policy::GuardEnv;
-use quality_guard::{Client, Decision, evaluate_hook_payload, format_agy_json, run_fail_closed};
+use quality_guard::policy::{GuardEnv, Scope};
+use quality_guard::{Client, Decision, format_agy_json};
 
 const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
-const EXIT_CLAUDE_DENY: u8 = 2;
-const EXIT_OPENCODE_DENY: u8 = 1;
 
 enum CliCommand {
-    Hook { client: Client },
+    Hook { client: Client, scope: Scope },
     CheckDiff { mode: DiffMode, json_format: bool },
     CheckCommitMsg { file: String },
 }
@@ -133,7 +136,16 @@ fn parse_hook_subcommand(sub: &clap::ArgMatches) -> CliParseOutcome {
             "unsupported client '{client_str}' (expected agy, claude, or opencode)"
         ));
     };
-    CliParseOutcome::Command(CliCommand::Hook { client })
+    let scope = match sub.get_one::<String>("scope").map(String::as_str) {
+        Some("global") => Scope::Global,
+        Some("repo") | None => Scope::Repo,
+        Some(other) => {
+            return CliParseOutcome::Deny(format!(
+                "unsupported scope '{other}' (expected repo or global)"
+            ));
+        }
+    };
+    CliParseOutcome::Command(CliCommand::Hook { client, scope })
 }
 
 fn parse_check_diff_subcommand(sub: &clap::ArgMatches) -> CliParseOutcome {
@@ -201,12 +213,8 @@ fn dispatch(raw_args: &[OsString], fallback_client: Option<Client>, json_hint: b
     match parse_cli(&args) {
         CliParseOutcome::Display(text) => write_stdout_text(&text),
         CliParseOutcome::Deny(reason) => emit_cli_error(fallback_client, json_hint, reason),
-        CliParseOutcome::Command(CliCommand::Hook { client }) => {
-            let decision = run_fail_closed(|| match read_stdin_bounded() {
-                Ok(bytes) => evaluate_hook_payload(&bytes),
-                Err(msg) => Decision::deny(msg),
-            });
-            emit_decision(Some(client), &decision)
+        CliParseOutcome::Command(CliCommand::Hook { client, scope }) => {
+            run_hook_command(client, scope)
         }
         CliParseOutcome::Command(CliCommand::CheckDiff { mode, json_format }) => {
             run_check_diff_command(&mode, json_format)
@@ -215,6 +223,45 @@ fn dispatch(raw_args: &[OsString], fallback_client: Option<Client>, json_hint: b
             run_check_commit_msg_command(&file)
         }
     }
+}
+
+fn run_hook_command(client: Client, scope: Scope) -> ExitCode {
+    let env = GuardEnv::from_process_env();
+    let response = match read_stdin_bounded() {
+        Ok(bytes) => match std::env::current_dir() {
+            Ok(process_cwd) => handle_hook_fail_closed(client, scope, &bytes, &process_cwd, &env),
+            Err(err) => fail_closed_response(
+                client,
+                "invalid",
+                &format!("failed to determine current directory (fail-closed): {err}"),
+            ),
+        },
+        Err(msg) => fail_closed_response(client, "invalid", &msg),
+    };
+    let HookResponse {
+        exit_code,
+        stdout,
+        stderr,
+        audit,
+    } = response;
+    let audit_event = audit.into_audit_event(client, scope);
+    append_audit_event(&env, &audit_event);
+    emit_hook_streams(exit_code, &stdout, &stderr)
+}
+
+fn emit_hook_streams(exit_code: u8, stdout_text: &str, stderr_text: &str) -> ExitCode {
+    if !stdout_text.is_empty() {
+        let mut stdout = std::io::stdout().lock();
+        if stdout.write_all(stdout_text.as_bytes()).is_err() || stdout.flush().is_err() {
+            return ExitCode::from(EXIT_CLAUDE_DENY);
+        }
+    }
+    if !stderr_text.is_empty() {
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(stderr_text.as_bytes());
+        let _ = stderr.flush();
+    }
+    ExitCode::from(exit_code)
 }
 
 fn run_check_diff_command(mode: &DiffMode, json_format: bool) -> ExitCode {

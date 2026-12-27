@@ -1,0 +1,163 @@
+//! Direct check-command execution with hard timeout for `AGY_STOP_CHECK=1` /
+//! `proof_of_done.run_check_in_stop_hook`.
+
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::DEFAULT_CHECK_CMD_PATTERNS;
+
+/// Default timeout (`120` seconds) for direct check-command execution in `Stop`.
+pub const DEFAULT_STOP_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+const MAX_TAIL_BYTES: usize = 2048;
+
+/// Selects the first non-empty configured check command pattern, or defaults to `./scripts/check.sh`.
+#[must_use]
+pub fn select_check_command(patterns: &[String]) -> &str {
+    patterns
+        .iter()
+        .map(String::as_str)
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_CHECK_CMD_PATTERNS[0])
+}
+
+/// Runs `cmd` via `sh -c` in `repo_root` with a hard `timeout`.
+///
+/// On timeout, terminates the child process (`kill` + `wait`) and returns `Err`.
+/// On non-zero exit, returns `Err` containing up to `2 KiB` of the combined output tail.
+///
+/// # Errors
+///
+/// Returns an error if spawning fails, the command times out, or it exits with non-zero status.
+pub fn run_check_command_with_timeout(
+    repo_root: &Path,
+    cmd: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(repo_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn check command '{cmd}': {err}"))?;
+
+    let stdout_handle = child.stdout.take().map(spawn_bounded_reader);
+    let stderr_handle = child.stderr.take().map(spawn_bounded_reader);
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "check command '{cmd}' timed out after {}ms (killed)",
+                        timeout.as_millis()
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(POLL_INTERVAL.min(remaining));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed while waiting for '{cmd}': {err}"));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if status.success() {
+        return Ok(());
+    }
+
+    let tail = format_output_tail(&stdout_bytes, &stderr_bytes);
+    if tail.is_empty() {
+        Err(format!("check command '{cmd}' failed ({status})"))
+    } else {
+        Err(format!("check command '{cmd}' failed ({status}): {tail}"))
+    }
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > MAX_CAPTURE_BYTES {
+                        let drop_len = buf.len() - MAX_TAIL_BYTES;
+                        buf.drain(..drop_len);
+                    }
+                }
+            }
+        }
+        buf
+    })
+}
+
+fn format_output_tail(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> String {
+    let mut combined = String::new();
+    let stdout_text = String::from_utf8_lossy(stdout_bytes);
+    let stderr_text = String::from_utf8_lossy(stderr_bytes);
+    if !stdout_text.trim().is_empty() {
+        combined.push_str(stdout_text.trim());
+    }
+    if !stderr_text.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push_str(" | ");
+        }
+        combined.push_str(stderr_text.trim());
+    }
+    if combined.len() <= MAX_TAIL_BYTES {
+        return combined;
+    }
+    let mut start = combined.len() - MAX_TAIL_BYTES;
+    while start < combined.len() && !combined.is_char_boundary(start) {
+        start += 1;
+    }
+    combined[start..].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_check_command_with_timeout_kills_hanging_child() {
+        let tmp = std::env::temp_dir();
+        let started = Instant::now();
+        let res = run_check_command_with_timeout(&tmp, "exec sleep 30", Duration::from_millis(150));
+        let elapsed = started.elapsed();
+        assert!(res.is_err(), "hanging command must time out");
+        if let Err(msg) = res {
+            assert!(
+                msg.contains("timed out"),
+                "expected timeout reason, got: {msg}"
+            );
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout must kill child promptly, took {elapsed:?}"
+        );
+    }
+}

@@ -201,6 +201,12 @@ pub fn classify_repo_rel_path_with_manifests(
     Ok(RepoPathTier::Clean)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PathCheckOptions {
+    include_global_absolute: bool,
+    include_current_repo_source_roots: bool,
+}
+
 /// Evaluates a filesystem path operation against Level 1 self-protection, Level 2 protected
 /// globs, parent directory protection (`DestructiveOrMove`), and Unix hardlink aliasing.
 #[must_use]
@@ -210,10 +216,83 @@ pub fn check_path(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    match check_path_inner(target, op, ctx, engine) {
+    check_path_with_options(
+        target,
+        op,
+        ctx,
+        engine,
+        PathCheckOptions {
+            include_global_absolute: true,
+            include_current_repo_source_roots: false,
+        },
+    )
+}
+
+/// Evaluates a filesystem path against all Level 1 self-protection checks (including
+/// `current_exe`, home globs and symlinked home prefixes, all `source_roots` including the
+/// current repository, git metadata directories, project self-protection globs, destructive
+/// ancestor checks, and Unix hardlinks), excluding direct matches of `global_absolute_paths`
+/// (hardlink-alias checks against them are preserved).
+#[must_use]
+pub(crate) fn check_path_level1_excluding_global_absolute(
+    target: &Path,
+    op: PathOp,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    check_path_with_options(
+        target,
+        op,
+        ctx,
+        engine,
+        PathCheckOptions {
+            include_global_absolute: false,
+            include_current_repo_source_roots: true,
+        },
+    )
+}
+
+/// Evaluates a filesystem path with full Level 1 + Level 2 protection while blocking all
+/// `source_roots` (including when the current repository is inside a source root).
+#[must_use]
+pub(crate) fn check_path_strict_source_roots(
+    target: &Path,
+    op: PathOp,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    check_path_with_options(
+        target,
+        op,
+        ctx,
+        engine,
+        PathCheckOptions {
+            include_global_absolute: true,
+            include_current_repo_source_roots: true,
+        },
+    )
+}
+
+fn check_path_with_options(
+    target: &Path,
+    op: PathOp,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+    opts: PathCheckOptions,
+) -> Decision {
+    match check_path_inner(target, op, ctx, engine, opts) {
         Ok(decision) => decision,
         Err(err) => err.to_decision(),
     }
+}
+
+struct ResolvedCheckCtx<'a> {
+    path_ctx: PathContext<'a>,
+    git_dirs: &'a [PathBuf],
+    source_roots: &'a [PathBuf],
+    extra_globs: Option<&'a GlobSet>,
+    opts: PathCheckOptions,
+    engine: &'a PolicyEngine,
 }
 
 fn check_path_inner(
@@ -221,23 +300,25 @@ fn check_path_inner(
     op: PathOp,
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
+    opts: PathCheckOptions,
 ) -> Result<Decision, PolicyError> {
     validate_env_roots(engine)?;
 
     let git_dirs = discover_git_dirs(ctx.repo_root)?;
-    let foreign_source_roots = collect_foreign_source_roots(ctx, engine)?;
+    let source_roots = collect_source_roots(ctx, engine, opts.include_current_repo_source_roots)?;
     let extra_globs = compile_extra_globs(engine)?;
 
-    let resolved = resolve_path(target, ctx)?;
-    let mut verdict = check_resolved_path(
-        &resolved,
-        op,
-        ctx,
-        &git_dirs,
-        &foreign_source_roots,
-        extra_globs.as_ref(),
+    let check_ctx = ResolvedCheckCtx {
+        path_ctx: ctx,
+        git_dirs: &git_dirs,
+        source_roots: &source_roots,
+        extra_globs: extra_globs.as_ref(),
+        opts,
         engine,
-    )?;
+    };
+
+    let resolved = resolve_path(target, ctx)?;
+    let mut verdict = check_resolved_path(&resolved, op, &check_ctx)?;
     if verdict.kind() == DecisionKind::Deny {
         return Ok(verdict);
     }
@@ -245,15 +326,7 @@ fn check_path_inner(
     #[cfg(unix)]
     if target.to_str().is_some_and(|s| s.contains('\\')) {
         let literal = resolve_path_literal(target, ctx)?;
-        let literal_verdict = check_resolved_path(
-            &literal,
-            op,
-            ctx,
-            &git_dirs,
-            &foreign_source_roots,
-            extra_globs.as_ref(),
-            engine,
-        )?;
+        let literal_verdict = check_resolved_path(&literal, op, &check_ctx)?;
         verdict = strictest(verdict, literal_verdict);
     }
 
@@ -263,25 +336,32 @@ fn check_path_inner(
 fn check_resolved_path(
     resolved: &ResolvedPath,
     op: PathOp,
-    ctx: PathContext<'_>,
-    git_dirs: &[PathBuf],
-    foreign_source_roots: &[PathBuf],
-    extra_globs: Option<&GlobSet>,
-    engine: &PolicyEngine,
+    check_ctx: &ResolvedCheckCtx<'_>,
 ) -> Result<Decision, PolicyError> {
-    let level1 = check_level1(resolved, op, git_dirs, foreign_source_roots, engine)?;
+    let level1 = check_level1(
+        resolved,
+        op,
+        check_ctx.git_dirs,
+        check_ctx.source_roots,
+        check_ctx.opts.include_global_absolute,
+        check_ctx.engine,
+    )?;
     if level1.kind() == DecisionKind::Deny {
         return Ok(level1);
     }
 
-    let mut verdict = check_level2(resolved, extra_globs, engine);
+    let mut verdict = check_level2(resolved, check_ctx.extra_globs, check_ctx.engine);
     if verdict.kind() == DecisionKind::Deny {
         return Ok(verdict);
     }
 
     if op == PathOp::DestructiveOrMove {
-        let ancestor_verdict =
-            check_destructive_ancestors(resolved, ctx.repo_root, extra_globs, engine)?;
+        let ancestor_verdict = check_destructive_ancestors(
+            resolved,
+            check_ctx.path_ctx.repo_root,
+            check_ctx.extra_globs,
+            check_ctx.engine,
+        )?;
         verdict = strictest(verdict, ancestor_verdict);
         if verdict.kind() == DecisionKind::Deny {
             return Ok(verdict);
@@ -290,16 +370,16 @@ fn check_resolved_path(
 
     let hardlink_verdict = check_hardlinks(
         resolved,
-        ctx,
-        git_dirs,
-        foreign_source_roots,
-        extra_globs,
-        engine,
+        check_ctx.path_ctx,
+        check_ctx.git_dirs,
+        check_ctx.source_roots,
+        check_ctx.extra_globs,
+        check_ctx.engine,
     )?;
     Ok(strictest(verdict, hardlink_verdict))
 }
 
-fn validate_env_roots(engine: &PolicyEngine) -> Result<(), PolicyError> {
+pub(crate) fn validate_env_roots(engine: &PolicyEngine) -> Result<(), PolicyError> {
     let env = engine.env();
     if env.home_dirs.is_empty() {
         return Err(PolicyError::new(
@@ -356,15 +436,16 @@ fn check_level1(
     resolved: &ResolvedPath,
     op: PathOp,
     git_dirs: &[PathBuf],
-    foreign_source_roots: &[PathBuf],
+    source_roots: &[PathBuf],
+    include_global_absolute: bool,
     engine: &PolicyEngine,
 ) -> Result<Decision, PolicyError> {
-    let global = check_global_level1(resolved, op, engine)?;
+    let global = check_global_level1(resolved, op, include_global_absolute, engine)?;
     if global.kind() == DecisionKind::Deny {
         return Ok(global);
     }
 
-    let source = check_source_roots_level1(resolved, op, foreign_source_roots);
+    let source = check_source_roots_level1(resolved, op, source_roots);
     if source.kind() == DecisionKind::Deny {
         return Ok(source);
     }
@@ -380,18 +461,21 @@ fn check_level1(
 fn check_global_level1(
     resolved: &ResolvedPath,
     op: PathOp,
+    include_global_absolute: bool,
     engine: &PolicyEngine,
 ) -> Result<Decision, PolicyError> {
     let embedded = engine.embedded();
     let env = engine.env();
 
-    for abs_raw in &embedded.hard_invariants.global_absolute_paths {
-        let abs = Path::new(abs_raw);
-        let abs_canon = resolve_best_effort(abs)?;
-        if matches_path_or_ancestor(resolved, op, &[abs, &abs_canon]) {
-            return Ok(Decision::deny(format!(
-                "modification of Level 1 global protected path '{abs_raw}' is denied"
-            )));
+    if include_global_absolute {
+        for abs_raw in &embedded.hard_invariants.global_absolute_paths {
+            let abs = Path::new(abs_raw);
+            let abs_canon = resolve_best_effort(abs)?;
+            if matches_path_or_ancestor(resolved, op, &[abs, &abs_canon]) {
+                return Ok(Decision::deny(format!(
+                    "modification of Level 1 global protected path '{abs_raw}' is denied"
+                )));
+            }
         }
     }
 
@@ -873,9 +957,10 @@ fn check_level2(
     Decision::allow()
 }
 
-fn collect_foreign_source_roots(
+fn collect_source_roots(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
+    include_current_repo: bool,
 ) -> Result<Vec<PathBuf>, PolicyError> {
     let repo_lex = lexical_normalize(ctx.repo_root);
     let repo_canon = resolve_best_effort(ctx.repo_root)?;
@@ -892,10 +977,16 @@ fn collect_foreign_source_roots(
         }
     }
 
-    let mut foreign = Vec::new();
+    let mut selected = Vec::new();
     for root in all_roots {
         let root_lex = lexical_normalize(&root);
         let root_canon = resolve_best_effort(&root)?;
+
+        if include_current_repo {
+            push_unique(&mut selected, root_lex);
+            push_unique(&mut selected, root_canon);
+            continue;
+        }
 
         let repo_inside = path_starts_with(&repo_lex, &root_lex)
             || path_starts_with(&repo_canon, &root_canon)
@@ -905,11 +996,11 @@ fn collect_foreign_source_roots(
             || path_starts_with(&cwd_canon, &root_lex);
 
         if !(repo_inside && cwd_inside) {
-            push_unique(&mut foreign, root_lex);
-            push_unique(&mut foreign, root_canon);
+            push_unique(&mut selected, root_lex);
+            push_unique(&mut selected, root_canon);
         }
     }
-    Ok(foreign)
+    Ok(selected)
 }
 
 fn discover_git_dirs(repo_root: &Path) -> Result<Vec<PathBuf>, PolicyError> {
@@ -1084,10 +1175,58 @@ pub(super) const fn severity(kind: DecisionKind) -> u8 {
     }
 }
 
-pub(super) fn strictest(a: Decision, b: Decision) -> Decision {
+/// Checks whether `path` starts with `prefix` component-wise
+/// (case-insensitively on macOS/Windows).
+#[must_use]
+pub(crate) fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
+    path_starts_with(path, prefix)
+}
+
+/// Returns the stricter of two [`Decision`]s (`Deny > ForceAsk > Ask > Allow`).
+#[must_use]
+pub fn strictest(a: Decision, b: Decision) -> Decision {
     if severity(b.kind()) > severity(a.kind()) {
         b
     } else {
         a
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::GuardEnv;
+
+    #[test]
+    fn level1_excluding_global_absolute_denies_destructive_ancestor_of_repo()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = std::env::temp_dir().join(format!("qg-paths-f19-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let parent_dir = tmp.join("workspace");
+        let repo_root = parent_dir.join("repo");
+        let home_dir = tmp.join("home");
+        fs::create_dir_all(&repo_root)?;
+        fs::create_dir_all(&home_dir)?;
+
+        let env = GuardEnv {
+            home_dirs: vec![home_dir],
+            ..GuardEnv::default()
+        };
+        let engine = PolicyEngine::strict_repo_baseline(&env)?;
+        let ctx = PathContext::new(&repo_root, None);
+
+        let decision = check_path_level1_excluding_global_absolute(
+            &parent_dir,
+            PathOp::DestructiveOrMove,
+            ctx,
+            &engine,
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Deny,
+            "destructive op on ancestor of repo_root must be denied: {decision:?}"
+        );
+        Ok(())
     }
 }
