@@ -1,0 +1,548 @@
+//! Fail-closed `apply_patch` / `patch` parser and evaluator for `OpenCode`.
+
+use std::path::Path;
+
+use crate::guards::paths::{PathContext, PathOp, check_path, resolve_path, strictest};
+use crate::guards::suppressions::check_suppressions;
+use crate::guards::test_tamper::check_test_tampering;
+use crate::policy::PolicyEngine;
+use crate::{Decision, DecisionKind};
+
+use super::mcp::check_manifest_path_tier;
+
+#[derive(Debug, Clone)]
+struct PatchPathEntry {
+    raw: String,
+    op: PathOp,
+    strip_ab_prefix: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SectionKind {
+    #[default]
+    Unified,
+    ApplyPatch,
+}
+
+#[derive(Debug, Default)]
+struct PatchFile {
+    kind: SectionKind,
+    paths: Vec<PatchPathEntry>,
+    added_lines: Vec<String>,
+    in_hunk: bool,
+    old_rem: usize,
+    new_rem: usize,
+}
+
+/// Evaluates `patchText` / `patch` / `diff` from `OpenCode` `apply_patch` or `patch`.
+pub(crate) fn eval_patch(
+    patch_text: &str,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> (Option<String>, Decision) {
+    if patch_text.trim().is_empty() {
+        return (None, Decision::deny("empty patch text (fail-closed)"));
+    }
+    if patch_text.contains('\0') {
+        return (
+            None,
+            Decision::deny("patch text contains NUL byte (fail-closed)"),
+        );
+    }
+
+    let files = match parse_patch_files(patch_text) {
+        Ok(f) => f,
+        Err(msg) => return (None, Decision::deny(msg)),
+    };
+
+    let total_paths: usize = files.iter().map(|f| f.paths.len()).sum();
+    if total_paths == 0 {
+        return (
+            None,
+            Decision::deny("patch contains no recognized file headers (fail-closed)"),
+        );
+    }
+
+    let first_target = files
+        .iter()
+        .flat_map(|f| f.paths.iter())
+        .next()
+        .map(|p| p.raw.clone());
+
+    let mut verdict = Decision::allow();
+    for file in &files {
+        verdict = strictest(verdict, eval_patch_file(file, ctx, engine));
+        if verdict.kind() == DecisionKind::Deny {
+            return (first_target, verdict);
+        }
+    }
+    (first_target, verdict)
+}
+
+fn parse_patch_files(patch_text: &str) -> Result<Vec<PatchFile>, String> {
+    let mut files: Vec<PatchFile> = Vec::new();
+    let mut in_apply_patch = false;
+    for raw_line in patch_text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        if in_active_unified_hunk(&files) {
+            consume_unified_hunk_line(line, &mut files)?;
+            continue;
+        }
+
+        if try_parse_apply_patch_header(line, &mut files, &mut in_apply_patch)? {
+            continue;
+        }
+
+        if in_apply_patch {
+            consume_apply_patch_body_line(line, &mut files, &mut in_apply_patch)?;
+            continue;
+        }
+
+        if try_parse_git_diff_header(line, &mut files)?
+            || try_parse_unified_header(line, &mut files)?
+        {
+            continue;
+        }
+
+        if line.starts_with("@@") {
+            start_unified_hunk(line, &mut files)?;
+            continue;
+        }
+
+        if let Some(added) = line.strip_prefix('+') {
+            let Some(curr) = files.last_mut() else {
+                return Err(
+                    "patch contains '+' hunk line before any file header (fail-closed)".to_owned(),
+                );
+            };
+            if curr.kind == SectionKind::ApplyPatch {
+                return Err(
+                    "patch contains '+' hunk line after closed ApplyPatch section (fail-closed)"
+                        .to_owned(),
+                );
+            }
+            curr.in_hunk = true;
+            curr.added_lines.push(added.to_owned());
+        }
+    }
+    Ok(files)
+}
+
+fn in_active_unified_hunk(files: &[PatchFile]) -> bool {
+    files
+        .last()
+        .is_some_and(|f| f.kind == SectionKind::Unified && (f.old_rem > 0 || f.new_rem > 0))
+}
+
+fn consume_unified_hunk_line(line: &str, files: &mut [PatchFile]) -> Result<(), String> {
+    let Some(curr) = files.last_mut() else {
+        return Err("internal patch parser state error (fail-closed)".to_owned());
+    };
+    if let Some(added) = line.strip_prefix('+') {
+        if curr.new_rem == 0 {
+            return Err(
+                "unexpected '+' line exceeding unified hunk new-line count (fail-closed)"
+                    .to_owned(),
+            );
+        }
+        curr.new_rem -= 1;
+        curr.added_lines.push(added.to_owned());
+    } else if line.starts_with('-') {
+        if curr.old_rem == 0 {
+            return Err(
+                "unexpected '-' line exceeding unified hunk old-line count (fail-closed)"
+                    .to_owned(),
+            );
+        }
+        curr.old_rem -= 1;
+    } else if line.starts_with(' ') || line.is_empty() {
+        curr.old_rem = curr.old_rem.saturating_sub(1);
+        curr.new_rem = curr.new_rem.saturating_sub(1);
+    } else if line.starts_with('\\') {
+        // "\ No newline at end of file" does not consume hunk line counts.
+    } else {
+        return Err(format!(
+            "unexpected line inside unified hunk: '{line}' (fail-closed)"
+        ));
+    }
+    Ok(())
+}
+
+fn consume_apply_patch_body_line(
+    line: &str,
+    files: &mut Vec<PatchFile>,
+    in_apply_patch: &mut bool,
+) -> Result<(), String> {
+    if line.starts_with("diff --git ") {
+        *in_apply_patch = false;
+        let _ = try_parse_git_diff_header(line, files)?;
+        return Ok(());
+    }
+    if line.starts_with("@@") {
+        if let Some(curr) = files.last_mut() {
+            curr.in_hunk = true;
+        }
+        return Ok(());
+    }
+    if let Some(added) = line.strip_prefix('+')
+        && let Some(curr) = files.last_mut()
+    {
+        curr.in_hunk = true;
+        curr.added_lines.push(added.to_owned());
+    }
+    Ok(())
+}
+
+fn start_unified_hunk(line: &str, files: &mut [PatchFile]) -> Result<(), String> {
+    let Some(curr) = files.last_mut() else {
+        return Err("patch contains '@@' hunk before any file header (fail-closed)".to_owned());
+    };
+    let (old_count, new_count) = parse_unified_hunk_counts(line)?;
+    curr.in_hunk = true;
+    curr.old_rem = old_count;
+    curr.new_rem = new_count;
+    Ok(())
+}
+
+fn parse_unified_hunk_counts(line: &str) -> Result<(usize, usize), String> {
+    let rest = line
+        .strip_prefix("@@ ")
+        .ok_or_else(|| format!("malformed unified hunk header '{line}' (fail-closed)"))?;
+    let (range_part, _) = rest
+        .split_once(" @@")
+        .ok_or_else(|| format!("malformed unified hunk header '{line}' (fail-closed)"))?;
+    let mut parts = range_part.split_whitespace();
+    let old_tok = parts
+        .next()
+        .and_then(|s| s.strip_prefix('-'))
+        .ok_or_else(|| format!("missing old range in hunk header '{line}' (fail-closed)"))?;
+    let new_tok = parts
+        .next()
+        .and_then(|s| s.strip_prefix('+'))
+        .ok_or_else(|| format!("missing new range in hunk header '{line}' (fail-closed)"))?;
+    let old_count = parse_range_count(old_tok, line)?;
+    let new_count = parse_range_count(new_tok, line)?;
+    Ok((old_count, new_count))
+}
+
+fn parse_range_count(token: &str, line: &str) -> Result<usize, String> {
+    if let Some((start, count)) = token.split_once(',') {
+        let _ = start
+            .parse::<usize>()
+            .map_err(|_| format!("invalid hunk start in '{line}' (fail-closed)"))?;
+        count
+            .parse::<usize>()
+            .map_err(|_| format!("invalid hunk count in '{line}' (fail-closed)"))
+    } else {
+        let _ = token
+            .parse::<usize>()
+            .map_err(|_| format!("invalid hunk line number in '{line}' (fail-closed)"))?;
+        Ok(1)
+    }
+}
+
+fn try_parse_apply_patch_header(
+    line: &str,
+    files: &mut Vec<PatchFile>,
+    in_apply_patch: &mut bool,
+) -> Result<bool, String> {
+    if line == "*** Begin Patch" || line == "*** End of File" {
+        return Ok(true);
+    }
+    if line == "*** End Patch" {
+        *in_apply_patch = false;
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("*** Add File:") {
+        let path = validate_header_path(rest.trim())?;
+        files.push(single_path_file(
+            SectionKind::ApplyPatch,
+            path,
+            PathOp::Write,
+            false,
+        ));
+        *in_apply_patch = true;
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("*** Update File:") {
+        let path = validate_header_path(rest.trim())?;
+        files.push(single_path_file(
+            SectionKind::ApplyPatch,
+            path,
+            PathOp::Write,
+            false,
+        ));
+        *in_apply_patch = true;
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("*** Delete File:") {
+        let path = validate_header_path(rest.trim())?;
+        files.push(single_path_file(
+            SectionKind::ApplyPatch,
+            path,
+            PathOp::DestructiveOrMove,
+            false,
+        ));
+        *in_apply_patch = true;
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("*** Move to:") {
+        let dest = validate_header_path(rest.trim())?;
+        let Some(curr) = files.last_mut() else {
+            return Err("'*** Move to:' without preceding file header (fail-closed)".to_owned());
+        };
+        for existing in &mut curr.paths {
+            existing.op = PathOp::DestructiveOrMove;
+        }
+        curr.paths.push(PatchPathEntry {
+            raw: dest,
+            op: PathOp::Write,
+            strip_ab_prefix: false,
+        });
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn try_parse_git_diff_header(line: &str, files: &mut Vec<PatchFile>) -> Result<bool, String> {
+    if let Some(rest) = line.strip_prefix("diff --git ") {
+        let (p1, p2) = split_diff_git_paths(rest)?;
+        let mut file = PatchFile::default();
+        file.paths.push(PatchPathEntry {
+            raw: p1,
+            op: PathOp::Write,
+            strip_ab_prefix: true,
+        });
+        file.paths.push(PatchPathEntry {
+            raw: p2,
+            op: PathOp::Write,
+            strip_ab_prefix: true,
+        });
+        files.push(file);
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("rename from ") {
+        let path = validate_header_path(rest.trim())?;
+        push_or_attach_path(files, path, PathOp::DestructiveOrMove, false);
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("rename to ") {
+        let path = validate_header_path(rest.trim())?;
+        push_or_attach_path(files, path, PathOp::Write, false);
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("copy from ") {
+        let _ = validate_header_path(rest.trim())?;
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("copy to ") {
+        let path = validate_header_path(rest.trim())?;
+        push_or_attach_path(files, path, PathOp::Write, false);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn try_parse_unified_header(line: &str, files: &mut Vec<PatchFile>) -> Result<bool, String> {
+    if let Some(rest) = line.strip_prefix("--- ") {
+        let path_part = strip_unified_timestamp(rest);
+        let need_new = files
+            .last()
+            .is_none_or(|f| f.in_hunk || f.kind == SectionKind::ApplyPatch);
+        if need_new {
+            files.push(PatchFile::default());
+        }
+        if path_part != "/dev/null" {
+            let path = validate_header_path(path_part)?;
+            if let Some(curr) = files.last_mut() {
+                curr.paths.push(PatchPathEntry {
+                    raw: path,
+                    op: PathOp::Write,
+                    strip_ab_prefix: true,
+                });
+            }
+        }
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("+++ ") {
+        let path_part = strip_unified_timestamp(rest);
+        if path_part == "/dev/null" {
+            if let Some(curr) = files.last_mut() {
+                for existing in &mut curr.paths {
+                    existing.op = PathOp::DestructiveOrMove;
+                }
+            }
+            return Ok(true);
+        }
+        let path = validate_header_path(path_part)?;
+        push_or_attach_path(files, path, PathOp::Write, true);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn split_diff_git_paths(rest: &str) -> Result<(String, String), String> {
+    let trimmed = rest.trim();
+    if trimmed.contains('"') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err(
+            "quoted or escaped path in 'diff --git' header is denied (fail-closed)".to_owned(),
+        );
+    }
+    if trimmed.starts_with("a/") {
+        let b_matches: Vec<(usize, &str)> = trimmed.match_indices(" b/").collect();
+        if b_matches.len() > 1 {
+            return Err(format!(
+                "ambiguous 'diff --git' header with multiple ' b/' segments '{trimmed}' (fail-closed)"
+            ));
+        }
+        if let Some(&(idx, _)) = b_matches.first() {
+            let left_raw = &trimmed[..idx];
+            if left_raw.trim_end() != left_raw {
+                return Err(format!(
+                    "ambiguous extra whitespace in 'diff --git' header '{trimmed}' (fail-closed)"
+                ));
+            }
+            let left = validate_header_path(left_raw)?;
+            let right = validate_header_path(&trimmed[idx + 1..])?;
+            return Ok((left, right));
+        }
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() != 2 {
+        return Err(format!(
+            "cannot unambiguously parse 'diff --git' header '{trimmed}' (fail-closed)"
+        ));
+    }
+    Ok((
+        validate_header_path(parts[0])?,
+        validate_header_path(parts[1])?,
+    ))
+}
+
+fn strip_unified_timestamp(raw: &str) -> &str {
+    raw.split('\t').next().unwrap_or(raw).trim()
+}
+
+fn validate_header_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("empty file path in patch header (fail-closed)".to_owned());
+    }
+    if raw.contains('"') || raw.contains('\\') || raw.contains('\0') {
+        return Err(format!(
+            "quoted, backslash-escaped, or NUL path '{raw}' in patch header is denied (fail-closed)"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn single_path_file(
+    kind: SectionKind,
+    raw: String,
+    op: PathOp,
+    strip_ab_prefix: bool,
+) -> PatchFile {
+    PatchFile {
+        kind,
+        paths: vec![PatchPathEntry {
+            raw,
+            op,
+            strip_ab_prefix,
+        }],
+        added_lines: Vec::new(),
+        in_hunk: false,
+        old_rem: 0,
+        new_rem: 0,
+    }
+}
+
+fn push_or_attach_path(files: &mut Vec<PatchFile>, raw: String, op: PathOp, strip_ab_prefix: bool) {
+    if files
+        .last()
+        .is_none_or(|f| f.in_hunk || f.kind == SectionKind::ApplyPatch)
+    {
+        files.push(PatchFile::default());
+    }
+    if let Some(curr) = files.last_mut() {
+        curr.paths.push(PatchPathEntry {
+            raw,
+            op,
+            strip_ab_prefix,
+        });
+    }
+}
+
+fn eval_patch_file(file: &PatchFile, ctx: PathContext<'_>, engine: &PolicyEngine) -> Decision {
+    let added_text = file.added_lines.join("\n");
+    let mut verdict = Decision::allow();
+
+    for entry in &file.paths {
+        for candidate in candidate_paths(entry) {
+            verdict = strictest(
+                verdict,
+                eval_patch_candidate(candidate, entry.op, &added_text, ctx, engine),
+            );
+            if verdict.kind() == DecisionKind::Deny {
+                return verdict;
+            }
+        }
+    }
+    verdict
+}
+
+fn candidate_paths(entry: &PatchPathEntry) -> Vec<&str> {
+    let mut out = vec![entry.raw.as_str()];
+    if entry.strip_ab_prefix
+        && let Some(stripped) = entry
+            .raw
+            .strip_prefix("a/")
+            .or_else(|| entry.raw.strip_prefix("b/"))
+        && !stripped.is_empty()
+    {
+        out.push(stripped);
+    }
+    out
+}
+
+fn eval_patch_candidate(
+    raw_path: &str,
+    op: PathOp,
+    added_text: &str,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let path = Path::new(raw_path);
+    let mut verdict = check_path(path, op, ctx, engine);
+    if verdict.kind() == DecisionKind::Deny {
+        return verdict;
+    }
+
+    verdict = strictest(verdict, check_manifest_path_tier(path, ctx, engine));
+    if verdict.kind() == DecisionKind::Deny || added_text.is_empty() {
+        return verdict;
+    }
+
+    let resolved = match resolve_path(path, ctx) {
+        Ok(r) => r,
+        Err(err) => return err.to_decision(),
+    };
+    verdict = strictest(
+        verdict,
+        check_suppressions(&resolved.canonical, None, added_text, ctx, engine),
+    );
+    verdict = strictest(
+        verdict,
+        check_test_tampering(&resolved.canonical, None, added_text, engine),
+    );
+    if resolved.lexical != resolved.canonical {
+        verdict = strictest(
+            verdict,
+            check_suppressions(&resolved.lexical, None, added_text, ctx, engine),
+        );
+        verdict = strictest(
+            verdict,
+            check_test_tampering(&resolved.lexical, None, added_text, engine),
+        );
+    }
+    verdict
+}

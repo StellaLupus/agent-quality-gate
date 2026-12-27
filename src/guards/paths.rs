@@ -1084,7 +1084,16 @@ pub(super) const fn severity(kind: DecisionKind) -> u8 {
     }
 }
 
-pub(super) fn strictest(a: Decision, b: Decision) -> Decision {
+/// Checks whether `path` starts with `prefix` component-wise
+/// (case-insensitively on macOS/Windows).
+#[must_use]
+pub(crate) fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
+    path_starts_with(path, prefix)
+}
+
+/// Returns the stricter of two [`Decision`]s (`Deny > ForceAsk > Ask > Allow`).
+#[must_use]
+pub fn strictest(a: Decision, b: Decision) -> Decision {
     if severity(b.kind()) > severity(a.kind()) {
         b
     } else {

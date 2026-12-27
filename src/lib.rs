@@ -1,6 +1,7 @@
 //! Core fail-closed primitives for `quality-guard`.
 
 pub mod audit;
+pub mod clients;
 pub mod decision;
 pub mod git_diff;
 pub mod guards;
@@ -54,7 +55,7 @@ where
         .unwrap_or_else(|_| Decision::deny("internal panic intercepted (fail-closed)"))
 }
 
-fn escape_json_string(input: &str) -> String {
+pub(crate) fn escape_json_string(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
