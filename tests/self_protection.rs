@@ -934,3 +934,101 @@ fn audit_pkg3_cachedir_tag_inside_git_dir_does_not_hide_hardlink() -> Result<(),
     );
     Ok(())
 }
+
+const V02_NESTED_LEVEL2_GLOB_SAMPLES: &[&str] = &[
+    // .NET
+    "Directory.Build.props",
+    "src/Directory.Build.props",
+    "Directory.Build.targets",
+    "src/Directory.Build.targets",
+    "Directory.Packages.props",
+    "services/api/Directory.Packages.props",
+    ".editorconfig",
+    "sub/.editorconfig",
+    ".csharpierrc",
+    ".csharpierrc.json",
+    "src/.csharpierrc.yaml",
+    // JVM
+    "gradle.properties",
+    "backend/gradle.properties",
+    "detekt.yml",
+    "config/detekt-rules.yaml",
+    "checkstyle.xml",
+    "config/checkstyle-main.xml",
+    "pmd.xml",
+    "config/pmd-ruleset.xml",
+    "spotbugs.xml",
+    "config/spotbugs-exclude.xml",
+    // Infra & clone detectors
+    ".jscpd.json",
+    "web/.jscpd.json",
+    "jscpd.json",
+    "web/jscpd.json",
+    ".go-arch-lint.yml",
+    "cmd/.go-arch-lint.yaml",
+    ".tflint.hcl",
+    "infra/.tflint.hcl",
+    "tflint.hcl",
+    "infra/tflint.hcl",
+    ".hadolint.yaml",
+    "docker/.hadolint.yml",
+    "hadolint.yaml",
+    "docker/hadolint.yml",
+    ".yamllint",
+    "ci/.yamllint.yml",
+    "ci/.yamllint.yaml",
+    ".shellcheckrc",
+    "scripts/.shellcheckrc",
+];
+
+#[test]
+fn v02_dotnet_jvm_infra_and_clone_detector_globs_are_level2_protected() -> Result<(), String> {
+    let tmp = TempDir::new("v02-l2-globs")?;
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let strict = strict_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for rel in V02_NESTED_LEVEL2_GLOB_SAMPLES {
+        let d_int = check_path(Path::new(rel), PathOp::Write, ctx, &interactive);
+        assert_eq!(
+            d_int.kind(),
+            DecisionKind::ForceAsk,
+            "interactive should force_ask for '{rel}', got {d_int:?}"
+        );
+        let d_strict = check_path(Path::new(rel), PathOp::Write, ctx, &strict);
+        assert_eq!(
+            d_strict.kind(),
+            DecisionKind::Deny,
+            "strict should deny for '{rel}', got {d_strict:?}"
+        );
+    }
+
+    // Root `global.json` is protected, while nested `locales/en/global.json` MUST remain Allow.
+    assert_eq!(
+        check_path(Path::new("global.json"), PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::ForceAsk
+    );
+    assert_eq!(
+        check_path(Path::new("global.json"), PathOp::Write, ctx, &strict).kind(),
+        DecisionKind::Deny
+    );
+    for allowed in ["locales/en/global.json", "src/i18n/global.json"] {
+        assert_eq!(
+            check_path(Path::new(allowed), PathOp::Write, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "nested '{allowed}' must remain Allow in interactive"
+        );
+        assert_eq!(
+            check_path(Path::new(allowed), PathOp::Write, ctx, &strict).kind(),
+            DecisionKind::Allow,
+            "nested '{allowed}' must remain Allow in strict"
+        );
+    }
+    Ok(())
+}

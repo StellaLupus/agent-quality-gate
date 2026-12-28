@@ -3948,3 +3948,32 @@ fn denies_agy_stop_check_and_source_root_env_overrides_and_unsets() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn shell_globs_cover_dotnet_proj_and_maven_pom_xml_manifests() -> Result<(), String> {
+    let (tmp, interactive, strict, _global) = setup_workspace("xml-manifest-globs")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let commands = [
+        "rm *.csproj",
+        "rm *.fsproj",
+        "rm *.vbproj",
+        "rm **/*.csproj",
+        "sed -i 's/a/b/' pom.xml",
+        "rm services/**/pom.xml",
+    ];
+    for cmd in commands {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "interactive should force_ask on XML manifest shell glob: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "strict should deny on XML manifest shell glob: {cmd}"
+        );
+    }
+    Ok(())
+}
