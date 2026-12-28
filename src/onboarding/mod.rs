@@ -1,5 +1,6 @@
 //! Repository onboarding commands (`inspect`, `init`, `doctor`, `verify`) and workspace helpers.
 
+pub mod inspect;
 pub mod workspace;
 
 use std::path::Path;
@@ -16,16 +17,6 @@ pub fn format_onboarding_json_error(message: &str) -> String {
     };
     let escaped = escape_json_string(clean);
     format!("{{\"status\":\"error\",\"exit_code\":2,\"error\":\"{escaped}\"}}\n")
-}
-
-/// Temporary fail-closed handler for `inspect` until stack inspection is wired in task 2.2.
-///
-/// # Errors
-///
-/// Always returns an error (first verifying `cwd` is inside a Git repository).
-pub fn run_inspect_stub(cwd: &Path) -> Result<(), String> {
-    let _repo_root = workspace::find_repo_root(cwd)?;
-    Err("inspect command is not yet implemented (fail-closed)".to_owned())
 }
 
 /// Temporary fail-closed handler for `init` until repository onboarding is wired in task 4.1.

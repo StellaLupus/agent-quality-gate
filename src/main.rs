@@ -21,8 +21,9 @@ use quality_guard::git_diff::{
     DiffMode, DiffReport, check_commit_msg_file, check_diff, format_json_report,
     format_text_report, run_diff_fail_closed,
 };
+use quality_guard::onboarding::inspect::{format_inspect_json, format_inspect_text, inspect_repo};
 use quality_guard::onboarding::{
-    format_onboarding_json_error, run_doctor_stub, run_init_stub, run_inspect_stub, run_verify_stub,
+    format_onboarding_json_error, run_doctor_stub, run_init_stub, run_verify_stub,
 };
 use quality_guard::policy::{GuardEnv, Scope};
 use quality_guard::{Client, Decision, format_agy_json};
@@ -76,13 +77,33 @@ fn dispatch_command(cmd: CliCommand) -> ExitCode {
         CliCommand::Hook { client, scope } => run_hook_command(client, scope),
         CliCommand::CheckDiff { mode, json_format } => run_check_diff_command(&mode, json_format),
         CliCommand::CheckCommitMsg { file } => run_check_commit_msg_command(&file),
-        CliCommand::Inspect { json } => run_onboarding_stub(json, run_inspect_stub),
+        CliCommand::Inspect { json } => run_inspect_command(json),
         CliCommand::Init(args) => run_init_command(&args),
         CliCommand::Doctor { json } => run_onboarding_stub(json, run_doctor_stub),
         CliCommand::Verify { skip_check } => {
             let _ = skip_check;
             run_onboarding_stub(false, run_verify_stub)
         }
+    }
+}
+
+fn run_inspect_command(json: bool) -> ExitCode {
+    let result = match std::env::current_dir() {
+        Ok(cwd) => inspect_repo(&cwd).and_then(|report| {
+            if json {
+                format_inspect_json(&report)
+            } else {
+                Ok(format_inspect_text(&report))
+            }
+        }),
+        Err(err) => Err(format!(
+            "failed to determine current directory (fail-closed): {err}"
+        )),
+    };
+    match result {
+        Ok(output) => write_stdout_text(&output),
+        Err(msg) if json => emit_onboarding_json_error(&msg),
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
     }
 }
 
