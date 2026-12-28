@@ -127,7 +127,7 @@ const CODE_OR_INFRA_EXTS: &[&str] = &[
 /// Returns `true` when `path` is a non-manifest pure prose, structured data, or lockfile
 /// whose blob body should not be read or size-checked.
 #[must_use]
-pub(super) fn should_skip_body_read(path: &str) -> bool {
+pub(crate) fn should_skip_body_read(path: &str) -> bool {
     path != CONFIG_REL_PATH
         && classify_mixed_manifest(path).is_none()
         && is_prose_data_or_lock_path(Path::new(path))
@@ -135,7 +135,7 @@ pub(super) fn should_skip_body_read(path: &str) -> bool {
 
 /// Returns `true` when `rel_path` matches the explicit source code / infrastructure registry.
 #[must_use]
-pub(super) fn is_code_or_infra_path(rel_path: &str) -> bool {
+pub(crate) fn is_code_or_infra_path(rel_path: &str) -> bool {
     let path = Path::new(rel_path);
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let lower = name.to_ascii_lowercase();

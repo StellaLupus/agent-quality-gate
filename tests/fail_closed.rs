@@ -559,12 +559,20 @@ fn check_diff_and_check_commit_msg_suppress_client_hint_and_enforce_strict_cli()
         assert_stderr_deny(&output, 2, &format!("{args:?}"))?;
     }
 
-    // Exact 2-arg --help / -h on check-diff and check-commit-msg must exit 0 with stdout usage.
-    let valid_help_cases: [&[&str]; 4] = [
+    // Exact 2-arg --help / -h on all 6 non-hook subcommands must exit 0 with stdout usage.
+    let valid_help_cases: [&[&str]; 12] = [
         &["check-diff", "--help"],
         &["check-diff", "-h"],
         &["check-commit-msg", "--help"],
         &["check-commit-msg", "-h"],
+        &["inspect", "--help"],
+        &["inspect", "-h"],
+        &["init", "--help"],
+        &["init", "-h"],
+        &["doctor", "--help"],
+        &["doctor", "-h"],
+        &["verify", "--help"],
+        &["verify", "-h"],
     ];
     for args in valid_help_cases {
         let output = run_bin(args, b"")?;
@@ -582,6 +590,125 @@ fn check_diff_and_check_commit_msg_suppress_client_hint_and_enforce_strict_cli()
         assert!(
             stdout.contains("Usage:"),
             "{args:?} stdout must contain Usage:, got: {stdout:?}"
+        );
+    }
+    Ok(())
+}
+
+fn assert_onboarding_json_error(
+    output: &Output,
+    label: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{label} must exit 2, got {:?}",
+        output.status
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{label} must keep stderr empty, got {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    assert!(
+        stdout.ends_with('\n'),
+        "{label} stdout must end with newline, got: {stdout:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(stdout)?;
+    assert_eq!(parsed["status"], "error", "{label}: {parsed}");
+    assert_eq!(parsed["exit_code"], 2, "{label}: {parsed}");
+    let err_msg = parsed["error"]
+        .as_str()
+        .ok_or_else(|| format!("{label} missing string 'error' field: {parsed}"))?;
+    assert!(
+        !err_msg.trim().is_empty(),
+        "{label} error message must be non-empty"
+    );
+    Ok(err_msg.to_owned())
+}
+
+#[test]
+fn onboarding_subcommands_enforce_strict_cli_and_suppress_client_hint() -> TestResult {
+    // --client agy on all 4 new non-hook subcommands must NEVER emit agy JSON or exit 0.
+    let suppressed_stderr_cases: [&[&str]; 14] = [
+        &["inspect", "--client", "agy"],
+        &["inspect", "--client=agy"],
+        &["init", "--client", "agy"],
+        &["init", "--client=agy"],
+        &["doctor", "--client", "agy"],
+        &["doctor", "--client=agy"],
+        &["verify", "--client", "agy"],
+        &["verify", "--client=agy"],
+        &["init", "--profile", "wrap-freeze", "--help"],
+        &["init", "--profile", "wrap-freeze", "--version"],
+        &["inspect", "--"],
+        &["init", "--"],
+        &["doctor", "--"],
+        &["verify", "--"],
+    ];
+    for args in suppressed_stderr_cases {
+        let output = run_bin(args, b"")?;
+        assert_stderr_deny(&output, 2, &format!("{args:?}"))?;
+    }
+
+    // inspect --json and doctor --json errors must emit JSON error envelope on stdout, empty stderr, exit 2.
+    let json_error_cases: [&[&str]; 7] = [
+        &["inspect", "--json", "--help"],
+        &["inspect", "--json", "-h"],
+        &["doctor", "--json", "--help"],
+        &["doctor", "--json", "-h"],
+        &["doctor", "--json", "--client", "agy"],
+        &["inspect", "--json", "--"],
+        &["doctor", "--json", "--unknown"],
+    ];
+    for args in json_error_cases {
+        let output = run_bin(args, b"")?;
+        assert_onboarding_json_error(&output, &format!("{args:?}"))?;
+    }
+
+    // Running inspect --json and doctor --json outside any Git repo must return JSON error envelope.
+    let non_git_dir =
+        std::env::temp_dir().join(format!("qg-non-git-onboarding-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&non_git_dir);
+    std::fs::create_dir_all(&non_git_dir)?;
+    for args in [&["inspect", "--json"][..], &["doctor", "--json"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_quality-guard"))
+            .args(args)
+            .current_dir(&non_git_dir)
+            .stdin(Stdio::null())
+            .output()?;
+        assert_onboarding_json_error(&output, &format!("outside git {args:?}"))?;
+    }
+    let _ = std::fs::remove_dir_all(&non_git_dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn onboarding_subcommands_reject_non_utf8_args_fail_closed() -> TestResult {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bad = OsStr::from_bytes(b"\xff");
+    for sub in ["inspect", "init", "doctor", "verify"] {
+        let out = run_bin_os(
+            &[
+                OsStr::new(sub),
+                OsStr::new("--client"),
+                OsStr::new("agy"),
+                bad,
+            ],
+            b"",
+        )?;
+        assert_stderr_deny(&out, 2, &format!("{sub} non-utf8"))?;
+    }
+
+    for sub in ["inspect", "doctor"] {
+        let out = run_bin_os(&[OsStr::new(sub), OsStr::new("--json"), bad], b"")?;
+        let err = assert_onboarding_json_error(&out, &format!("{sub} --json non-utf8"))?;
+        assert!(
+            err.contains("non-UTF-8"),
+            "expected non-UTF-8 reason for {sub} --json, got: {err}"
         );
     }
     Ok(())

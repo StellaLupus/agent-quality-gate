@@ -1,6 +1,7 @@
 //! Direct check-command execution with hard timeout for `AGY_STOP_CHECK=1` /
 //! `proof_of_done.run_check_in_stop_hook`.
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -39,13 +40,54 @@ pub fn run_check_command_with_timeout(
     cmd: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    let mut child = Command::new("sh")
+    run_check_command_with_timeout_env(repo_root, cmd, timeout, &[], &[], &[])
+}
+
+/// Runs `cmd` via `sh -c` in `repo_root` with a hard `timeout` and sanitized environment.
+///
+/// Before applying `env_overrides`, removes every exact variable listed in `env_removals`
+/// and every process environment variable whose name starts with any prefix in
+/// `env_remove_prefixes` (for example `"GIT_"`).
+///
+/// # Errors
+///
+/// Returns an error if spawning fails, the command times out, or it exits with non-zero status.
+pub(crate) fn run_check_command_with_timeout_env(
+    repo_root: &Path,
+    cmd: &str,
+    timeout: Duration,
+    env_overrides: &[(&str, &OsStr)],
+    env_removals: &[&str],
+    env_remove_prefixes: &[&str],
+) -> Result<(), String> {
+    let mut command = Command::new("sh");
+    command
         .arg("-c")
         .arg(cmd)
         .current_dir(repo_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    for key in env_removals {
+        command.env_remove(key);
+    }
+    if !env_remove_prefixes.is_empty() {
+        for (key, _) in std::env::vars_os() {
+            let key_bytes = key.as_encoded_bytes();
+            if env_remove_prefixes
+                .iter()
+                .any(|prefix| key_bytes.starts_with(prefix.as_bytes()))
+            {
+                command.env_remove(&key);
+            }
+        }
+    }
+    for (key, val) in env_overrides {
+        command.env(key, val);
+    }
+
+    let mut child = command
         .spawn()
         .map_err(|err| format!("failed to spawn check command '{cmd}': {err}"))?;
 
@@ -159,5 +201,62 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "timeout must kill child promptly, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn run_check_command_with_timeout_env_strips_git_prefixes_and_applies_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let exe = std::env::current_exe()?;
+        let output = Command::new(&exe)
+            .args([
+                "--exact",
+                "proof::exec::tests::child_verify_git_env_strip",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("GIT_DIR", "/tmp/fake-git-dir")
+            .env("GIT_INDEX_FILE", "/tmp/fake-index")
+            .env("GIT_WORK_TREE", "/tmp/fake-worktree")
+            .env("QG_TEST_REMOVED", "must-be-removed")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "child git env strip test failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "invoked in child process with GIT_* vars by run_check_command_with_timeout_env_strips_git_prefixes_and_applies_overrides"]
+    fn child_verify_git_env_strip() {
+        assert_eq!(
+            std::env::var("GIT_DIR").ok().as_deref(),
+            Some("/tmp/fake-git-dir")
+        );
+        assert_eq!(
+            std::env::var("GIT_INDEX_FILE").ok().as_deref(),
+            Some("/tmp/fake-index")
+        );
+        assert_eq!(
+            std::env::var("GIT_WORK_TREE").ok().as_deref(),
+            Some("/tmp/fake-worktree")
+        );
+        assert_eq!(
+            std::env::var("QG_TEST_REMOVED").ok().as_deref(),
+            Some("must-be-removed")
+        );
+
+        let tmp = std::env::temp_dir();
+        let res = run_check_command_with_timeout_env(
+            &tmp,
+            "test -z \"${GIT_DIR:-}\" && test -z \"${GIT_INDEX_FILE:-}\" && test -z \"${GIT_WORK_TREE:-}\" && test -z \"${QG_TEST_REMOVED:-}\" && test \"${QG_TEST_OVERRIDE:-}\" = \"ok\"",
+            Duration::from_secs(5),
+            &[("QG_TEST_OVERRIDE", OsStr::new("ok"))],
+            &["QG_TEST_REMOVED"],
+            &["GIT_"],
+        );
+        assert!(res.is_ok(), "env sanitization check failed: {res:?}");
     }
 }

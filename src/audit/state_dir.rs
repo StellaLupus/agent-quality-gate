@@ -5,7 +5,7 @@
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -197,12 +197,95 @@ fn check_target_replaceable(target: &Path) -> Result<(), String> {
     }
 }
 
+/// Verifies that every path segment from `root` to `target` (including `target` when it
+/// exists) contains no symlinks (live or dangling) and that every existing intermediate
+/// segment is a real directory.
+///
+/// # Errors
+///
+/// Returns an error if `target` is outside `root`, contains `..` components, or has any
+/// symlink segment or non-directory intermediate segment.
+pub(crate) fn verify_no_symlink_ancestors(root: &Path, target: &Path) -> Result<(), String> {
+    let rel = target.strip_prefix(root).map_err(|_| {
+        format!(
+            "target '{}' is outside root '{}' (fail-closed)",
+            target.display(),
+            root.display()
+        )
+    })?;
+
+    let mut segments = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => segments.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "target '{}' contains disallowed path component (fail-closed)",
+                    target.display()
+                ));
+            }
+        }
+    }
+
+    let last_idx = segments.len().saturating_sub(1);
+    let mut cur = root.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        let is_final = idx == last_idx;
+        match fs::symlink_metadata(&cur) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                // If an intermediate directory does not exist yet, nothing beneath it exists.
+                return Ok(());
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "path segment '{}' must not be a symlink (fail-closed)",
+                        cur.display()
+                    ));
+                }
+                if !is_final && !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "intermediate path segment '{}' must be a directory (fail-closed)",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to stat path segment '{}': {err}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Atomically writes `bytes` to `dir/filename` via `.tmp-<pid>-<nanos>-<seq>` (`0600`) + `rename`.
 ///
 /// # Errors
 ///
 /// Returns an error if `target` is a symlink/hardlink/special file or IO fails.
 pub(crate) fn write_file_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> {
+    write_file_atomic_with_mode(dir, filename, bytes, 0o600, false)
+}
+
+/// Atomically writes `bytes` to `dir/filename` with explicit Unix permissions (`unix_mode`)
+/// applied on the open temporary file descriptor (immune to `umask` and TOCTOU), optionally
+/// calling `sync_all()` before renaming.
+///
+/// # Errors
+///
+/// Returns an error if `target` is a symlink/hardlink/special file or IO fails.
+pub(crate) fn write_file_atomic_with_mode(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+    unix_mode: u32,
+    sync: bool,
+) -> Result<(), String> {
     let target = dir.join(filename);
     check_target_replaceable(&target)?;
 
@@ -213,18 +296,14 @@ pub(crate) fn write_file_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> Res
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!(".tmp-{pid}-{nanos}-{seq}"));
 
-    let mut tmp_file = open_create_new_0600(&tmp_path).map_err(|err| {
-        format!(
-            "failed to create temp state file '{}': {err}",
-            tmp_path.display()
-        )
-    })?;
+    let mut tmp_file = open_create_new_0600(&tmp_path)
+        .map_err(|err| format!("failed to create temp file '{}': {err}", tmp_path.display()))?;
 
-    if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.flush()) {
+    if let Err(err) = write_and_finalize_temp_file(&mut tmp_file, bytes, unix_mode, sync) {
         drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
-            "failed to write temp state file '{}': {err}",
+            "failed to write temp file '{}': {err}",
             tmp_path.display()
         ));
     }
@@ -241,6 +320,27 @@ pub(crate) fn write_file_atomic(dir: &Path, filename: &str, bytes: &[u8]) -> Res
             tmp_path.display(),
             target.display()
         ));
+    }
+    Ok(())
+}
+
+fn write_and_finalize_temp_file(
+    file: &mut File,
+    bytes: &[u8],
+    unix_mode: u32,
+    sync: bool,
+) -> std::io::Result<()> {
+    file.write_all(bytes)?;
+    file.flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(unix_mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+    if sync {
+        file.sync_all()?;
     }
     Ok(())
 }
