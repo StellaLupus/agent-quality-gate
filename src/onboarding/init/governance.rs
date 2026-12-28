@@ -14,7 +14,7 @@ const HASH_BEGIN: &str = "# BEGIN quality-gate";
 const HASH_END: &str = "# END quality-gate";
 const MD_BEGIN: &str = "<!-- BEGIN quality-gate -->";
 const MD_END: &str = "<!-- END quality-gate -->";
-const PLACEHOLDER_OWNER: &str = "@CHANGE-ME-OWNER";
+pub(crate) const PLACEHOLDER_OWNER: &str = "@CHANGE-ME-OWNER";
 
 /// Planned file write for a governance document (`CODEOWNERS`, `REVIEW.md`, `AGENTS.md`).
 #[derive(Debug, Clone)]
@@ -248,7 +248,7 @@ pub(crate) fn resolve_codeowners_path(repo_root: &Path, forge: Forge) -> &'stati
     }
 }
 
-fn path_exists_no_follow(path: &Path) -> bool {
+pub(crate) fn path_exists_no_follow(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(_) => true,
         Err(err) => err.kind() != ErrorKind::NotFound,

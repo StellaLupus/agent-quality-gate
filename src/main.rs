@@ -21,9 +21,10 @@ use quality_guard::git_diff::{
     DiffMode, DiffReport, check_commit_msg_file, check_diff, format_json_report,
     format_text_report, run_diff_fail_closed,
 };
+use quality_guard::onboarding::doctor::{doctor_repo, format_doctor_json, format_doctor_text};
 use quality_guard::onboarding::init::{InitOptions, format_init_text, init_repo};
 use quality_guard::onboarding::inspect::{format_inspect_json, format_inspect_text, inspect_repo};
-use quality_guard::onboarding::{format_onboarding_json_error, run_doctor_stub, run_verify_stub};
+use quality_guard::onboarding::{format_onboarding_json_error, run_verify_stub};
 use quality_guard::policy::{Forge, GuardEnv, Profile, Scope};
 use quality_guard::{Client, Decision, format_agy_json};
 
@@ -78,7 +79,7 @@ fn dispatch_command(cmd: CliCommand) -> ExitCode {
         CliCommand::CheckCommitMsg { file } => run_check_commit_msg_command(&file),
         CliCommand::Inspect { json } => run_inspect_command(json),
         CliCommand::Init(args) => run_init_command(&args),
-        CliCommand::Doctor { json } => run_onboarding_stub(json, run_doctor_stub),
+        CliCommand::Doctor { json } => run_doctor_command(json),
         CliCommand::Verify { skip_check } => {
             let _ = skip_check;
             run_onboarding_stub(false, run_verify_stub)
@@ -148,6 +149,28 @@ fn parse_init_options(args: &InitArgs) -> Result<InitOptions, String> {
         codeowners: args.codeowners.clone(),
         merge_governance: args.merge_governance,
     })
+}
+
+fn run_doctor_command(json: bool) -> ExitCode {
+    let result = match std::env::current_dir() {
+        Ok(cwd) => doctor_repo(&cwd).and_then(|report| {
+            let exit_code = report.exit_code;
+            let text = if json {
+                format_doctor_json(&report)?
+            } else {
+                format_doctor_text(&report)
+            };
+            Ok((text, exit_code))
+        }),
+        Err(err) => Err(format!(
+            "failed to determine current directory (fail-closed): {err}"
+        )),
+    };
+    match result {
+        Ok((output, code)) => write_stdout_text_with_code(&output, code),
+        Err(msg) if json => emit_onboarding_json_error(&msg),
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
+    }
 }
 
 fn run_onboarding_stub(json: bool, op: fn(&Path) -> Result<(), String>) -> ExitCode {
@@ -313,6 +336,10 @@ fn read_stdin_bounded() -> Result<Vec<u8>, String> {
 }
 
 fn write_stdout_text(text: &str) -> ExitCode {
+    write_stdout_text_with_code(text, 0)
+}
+
+fn write_stdout_text_with_code(text: &str, code: u8) -> ExitCode {
     let mut stdout = std::io::stdout().lock();
     let needs_newline = !text.ends_with('\n');
     if stdout.write_all(text.as_bytes()).is_err()
@@ -321,7 +348,7 @@ fn write_stdout_text(text: &str) -> ExitCode {
     {
         return ExitCode::from(EXIT_CLAUDE_DENY);
     }
-    ExitCode::SUCCESS
+    ExitCode::from(code)
 }
 
 fn emit_decision(client: Option<Client>, decision: &Decision) -> ExitCode {

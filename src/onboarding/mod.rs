@@ -1,5 +1,6 @@
 //! Repository onboarding commands (`inspect`, `init`, `doctor`, `verify`) and workspace helpers.
 
+pub mod doctor;
 pub mod init;
 pub mod inspect;
 pub mod workspace;
@@ -18,16 +19,6 @@ pub fn format_onboarding_json_error(message: &str) -> String {
     };
     let escaped = escape_json_string(clean);
     format!("{{\"status\":\"error\",\"exit_code\":2,\"error\":\"{escaped}\"}}\n")
-}
-
-/// Temporary fail-closed handler for `doctor` until diagnostics are wired in task 4.2.
-///
-/// # Errors
-///
-/// Always returns an error (first verifying `cwd` is inside a Git repository).
-pub fn run_doctor_stub(cwd: &Path) -> Result<(), String> {
-    let _repo_root = workspace::find_repo_root(cwd)?;
-    Err("doctor command is not yet implemented (fail-closed)".to_owned())
 }
 
 /// Temporary fail-closed handler for `verify` until canary verification is wired in task 5.2.

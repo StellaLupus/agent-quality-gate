@@ -7,6 +7,7 @@ mod indirect;
 mod interpreters;
 mod mutators;
 mod preparse;
+mod shim_audit;
 mod words;
 mod wrappers;
 
@@ -25,6 +26,7 @@ use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
 pub use preparse::{MAX_AST_DEPTH, MAX_SHELL_CMD_BYTES, MAX_SHELL_NESTING};
+pub use shim_audit::audit_posix_shim_script;
 
 use env_vars::check_env_var_name;
 use globs::{check_shell_path_target, contains_glob_meta};

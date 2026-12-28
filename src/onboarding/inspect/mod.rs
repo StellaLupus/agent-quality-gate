@@ -296,7 +296,7 @@ fn evaluate_stack(ctx: &RepoContext<'_>, stack: &StackEntry, layers: &mut Vec<La
     }
 }
 
-fn detect_forge(repo_root: &Path, files: &[String]) -> Forge {
+pub(crate) fn detect_forge(repo_root: &Path, files: &[String]) -> Forge {
     if files.iter().any(|f| f.starts_with(".forgejo/")) {
         return Forge::Forgejo;
     }

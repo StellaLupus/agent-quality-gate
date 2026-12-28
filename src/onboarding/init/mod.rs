@@ -573,7 +573,7 @@ fn plan_git_hooks(repo_root: &Path, files: &[String]) -> Result<GitHooksPlan, St
     })
 }
 
-fn detect_external_hook_manager(files: &[String]) -> Option<&'static str> {
+pub(crate) fn detect_external_hook_manager(files: &[String]) -> Option<&'static str> {
     let has = |p: &str| files.binary_search_by(|f| f.as_str().cmp(p)).is_ok();
     if has("prek.toml") || has(".prek.toml") {
         return Some("prek");
@@ -598,7 +598,7 @@ fn is_root_lefthook_config(path: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
 }
 
-fn read_effective_hooks_path(repo_root: &Path) -> Option<String> {
+pub(crate) fn read_effective_hooks_path(repo_root: &Path) -> Option<String> {
     let out = plumbing::git_cmd(repo_root)
         .args(["config", "--get", "core.hooksPath"])
         .output()

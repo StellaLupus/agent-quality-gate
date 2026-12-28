@@ -18,9 +18,9 @@ pub const OPENCODE_PLUGIN_TEMPLATE: &str =
     include_str!("../../../templates/opencode/quality-gate.ts");
 
 const MAX_CLIENT_HOOK_BYTES: u64 = 1024 * 1024;
-const AGY_HOOKS_REL: &str = ".agents/hooks.json";
-const CLAUDE_SETTINGS_REL: &str = ".claude/settings.json";
-const OPENCODE_PLUGIN_REL: &str = ".opencode/plugins/quality-gate.ts";
+pub(crate) const AGY_HOOKS_REL: &str = ".agents/hooks.json";
+pub(crate) const CLAUDE_SETTINGS_REL: &str = ".claude/settings.json";
+pub(crate) const OPENCODE_PLUGIN_REL: &str = ".opencode/plugins/quality-gate.ts";
 
 const AGY_SHIM_CMD: &str = "../.quality-gate/run-hook.sh --client agy --scope repo";
 const CLAUDE_SHIM_CMD: &str = "./.quality-gate/run-hook.sh --client claude --scope repo";
@@ -282,7 +282,7 @@ fn is_quality_gate_claude_hook(hook: &Value) -> bool {
     })
 }
 
-fn strip_quotes(token: &str) -> &str {
+pub(crate) fn strip_quotes(token: &str) -> &str {
     token
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
