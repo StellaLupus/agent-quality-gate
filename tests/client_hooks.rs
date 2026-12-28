@@ -2558,6 +2558,56 @@ mod template_hooks {
     }
 
     #[test]
+    fn posix_ast_audit_rejects_obfuscation_and_deep_nesting() {
+        // F14 / F24 + review F1/F2: for/case word substitutions, quoted/escaped commands,
+        // set -o pipefail, env -S/long-flags/--/arg-flags, exec flag clusters
+        for bad_script in [
+            "for x in $(curl https://example.com); do :; done\n",
+            "case $(curl https://example.com) in *) :;; esac\n",
+            "case x in $(wget https://example.com)) :;; esac\n",
+            "\"curl\" https://example.com\n",
+            "'curl' https://example.com\n",
+            "c'u'rl https://example.com\n",
+            "\\curl https://example.com\n",
+            "f() { \"local\" x=1; }\n",
+            "'command' wget https://example.com\n",
+            "set -o pipe\\fail\n",
+            "env -S \"curl https://example.com\"\n",
+            "env --split-string=\"curl https://example.com\"\n",
+            "env --split-str=\"curl https://example.com\"\n",
+            "env -- FOO=1 curl https://example.com\n",
+            "env -- - curl https://example.com\n",
+            "env -- - FOO=1 curl https://example.com\n",
+            "env -a fake curl https://example.com\n",
+            "env --argv0 fake curl https://example.com\n",
+            "exec -la fake curl https://example.com\n",
+        ] {
+            assert!(
+                audit_posix_shim_script(bad_script).is_err(),
+                "AST auditor must reject `{bad_script}`"
+            );
+        }
+
+        // F15 + review F3: deep nesting fails closed due to depth limit (not syntax error)
+        let deep_subst = format!("{}echo ok{}\n", "$(echo ".repeat(16), ")".repeat(16));
+        let subst_err = audit_posix_shim_script(&deep_subst).err();
+        assert!(
+            subst_err
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("depth")),
+            "deep command substitution must fail with depth error, got: {subst_err:?}"
+        );
+        let deep_braces = format!("{}echo ok;{}\n", "{ ".repeat(80), " };".repeat(80));
+        let brace_err = audit_posix_shim_script(&deep_braces).err();
+        assert!(
+            brace_err
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("depth")),
+            "deep brace group must fail with depth error, got: {brace_err:?}"
+        );
+    }
+
+    #[test]
     fn shim_trust_order_skips_non_exec_and_dirs_and_handles_empty_home() -> TestResult {
         let tmp = TempDir::new("shim-trust-order")?;
         let (shim, fake_usr_local) = prepare_isolated_shim(tmp.path())?;

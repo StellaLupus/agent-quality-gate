@@ -21,7 +21,10 @@ use crate::onboarding::init::client_hooks::{
 use crate::onboarding::init::governance::{
     PLACEHOLDER_OWNER, path_exists_no_follow, resolve_codeowners_path,
 };
-use crate::onboarding::init::{detect_external_hook_manager, read_effective_hooks_path};
+use crate::onboarding::init::{
+    detect_external_hook_manager, is_repo_githooks_path, normalize_hooks_path,
+    read_effective_hooks_path,
+};
 use crate::onboarding::{init, inspect, workspace};
 use crate::policy::config::validate_project_config;
 use crate::policy::{
@@ -602,26 +605,127 @@ fn is_posix_env_assignment(token: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn tokenize_simple_shell(cmd: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = cmd.chars().peekable();
+    let mut quote: Option<char> = None;
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\' | '$' | '`')
+                    {
+                        cur.push(chars.next()?);
+                    } else {
+                        cur.push(ch);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some(_) => return None,
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    cur.push(chars.next()?);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Some(tokens)
+}
+
+fn skip_shell_script_flags(tokens: &[String]) -> Option<&str> {
+    let mut idx = 0;
+    while let Some(tok) = tokens.get(idx) {
+        if tok == "--" {
+            idx += 1;
+            break;
+        }
+        if tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1 {
+            let flags = &tok[1..];
+            if flags.contains('c') || flags.contains('s') {
+                return None;
+            }
+            if flags
+                .chars()
+                .all(|c| matches!(c, 'e' | 'u' | 'x' | 'f' | 'v' | 'a'))
+            {
+                idx += 1;
+                continue;
+            }
+            return None;
+        }
+        break;
+    }
+    tokens.get(idx).map(String::as_str)
+}
+
 fn extract_local_check_script(cmd: &str) -> Option<(String, bool)> {
-    let mut tokens = cmd
-        .split_whitespace()
-        .map(strip_quotes)
-        .skip_while(|tok| is_posix_env_assignment(tok));
-    let first = tokens.next()?;
+    let tokens = tokenize_simple_shell(cmd)?;
+    let mut idx = 0;
+    while tokens
+        .get(idx)
+        .is_some_and(|tok| is_posix_env_assignment(tok))
+    {
+        idx += 1;
+    }
+    if tokens
+        .get(idx)
+        .is_some_and(|tok| matches!(tok.as_str(), "env" | "/usr/bin/env"))
+    {
+        idx += 1;
+        while tokens
+            .get(idx)
+            .is_some_and(|tok| is_posix_env_assignment(tok))
+        {
+            idx += 1;
+        }
+    }
+    let first = tokens.get(idx)?.as_str();
     if let Some(rel) = first.strip_prefix("./") {
         return (!rel.is_empty()).then(|| (rel.to_owned(), true));
     }
     if first.contains('/') && !first.starts_with('/') && !first.contains('=') {
         return Some((first.to_owned(), true));
     }
-    let script_tok = match first {
-        "sh" | "/bin/sh" | "bash" | "/bin/bash" => tokens.next(),
-        "env" | "/usr/bin/env" => match tokens.next() {
-            Some("sh" | "bash") => tokens.next(),
-            _ => None,
-        },
-        _ => None,
-    }?;
+    if !matches!(first, "sh" | "/bin/sh" | "bash" | "/bin/bash") {
+        return None;
+    }
+    let script_tok = skip_shell_script_flags(tokens.get(idx + 1..)?)?;
     if script_tok.starts_with('-') || script_tok.starts_with('/') {
         return None;
     }
@@ -793,7 +897,7 @@ fn check_codeowners(repo_root: &Path, forge: crate::policy::Forge) -> DoctorChec
 }
 
 fn check_claude_managed_flags(repo_root: &Path, opts: &DoctorOptions) -> DoctorCheck {
-    let has_project_claude = fs::symlink_metadata(repo_root.join(CLAUDE_SETTINGS_REL)).is_ok();
+    let has_project_claude = path_exists_no_follow(&repo_root.join(CLAUDE_SETTINGS_REL));
     let candidate_paths = collect_claude_settings_paths(repo_root, opts);
 
     let mut worst_status = DoctorStatus::Ok;
@@ -1025,13 +1129,13 @@ fn validate_hook_args(args: &[&str], expected_client: &str) -> bool {
             let Some(&val) = args.get(idx + 1) else {
                 return false;
             };
-            if seen_scope || !matches!(val, "repo" | "global") {
+            if seen_scope || val != "repo" {
                 return false;
             }
             seen_scope = true;
             idx += 2;
         } else if let Some(val) = arg.strip_prefix("--scope=") {
-            if seen_scope || !matches!(val, "repo" | "global") {
+            if seen_scope || val != "repo" {
                 return false;
             }
             seen_scope = true;
@@ -1086,7 +1190,7 @@ fn verify_agy_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
             Some("erroneous top-level 'hooks' key references run-hook.sh (must use named group 'quality-gate')".to_owned()),
         );
     }
-    if json_has_broken_agy_shim_path(&Value::Object(map.clone())) {
+    if map.values().any(json_has_broken_agy_shim_path) {
         return (
             DoctorStatus::Fail,
             Some(
@@ -1103,11 +1207,8 @@ fn verify_agy_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
         );
     };
 
-    if !has_valid_agy_pre_tool_use(qg_obj) {
-        return (
-            DoctorStatus::Fail,
-            Some("missing valid PreToolUse entry with matcher '*', type 'command', '../.quality-gate/run-hook.sh', and '--client agy'".to_owned()),
-        );
+    if let Err(msg) = validate_agy_pre_tool_use(qg_obj) {
+        return (DoctorStatus::Fail, Some(msg));
     }
     if let Err(msg) = validate_agy_stop(qg_obj) {
         return (DoctorStatus::Fail, Some(msg));
@@ -1115,18 +1216,41 @@ fn verify_agy_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
     (DoctorStatus::Ok, None)
 }
 
-fn has_valid_agy_pre_tool_use(qg_obj: &serde_json::Map<String, Value>) -> bool {
+fn validate_agy_pre_tool_use(qg_obj: &serde_json::Map<String, Value>) -> Result<(), String> {
     let Some(arr) = qg_obj.get("PreToolUse").and_then(Value::as_array) else {
-        return false;
+        return Err("missing 'PreToolUse' array in 'quality-gate' group".to_owned());
     };
-    arr.iter().any(|entry| {
+    let mut found_valid = false;
+    for entry in arr {
+        let Some(hooks) = entry.get("hooks").and_then(Value::as_array) else {
+            if json_contains_substring(entry, "run-hook.sh") {
+                return Err(
+                    "malformed PreToolUse entry referencing run-hook.sh in 'quality-gate' group"
+                        .to_owned(),
+                );
+            }
+            continue;
+        };
+        for hook in hooks {
+            if json_contains_substring(hook, "run-hook.sh") && !is_valid_agy_hook_entry(hook) {
+                return Err(
+                    "invalid run-hook.sh entry in quality-gate.PreToolUse (must use type 'command', '../.quality-gate/run-hook.sh', '--client agy', and repo scope)"
+                        .to_owned(),
+                );
+            }
+        }
         let matcher_ok = entry.get("matcher").and_then(Value::as_str) == Some("*");
-        let hook_ok = entry
-            .get("hooks")
-            .and_then(Value::as_array)
-            .is_some_and(|hooks| hooks.iter().any(is_valid_agy_hook_entry));
-        matcher_ok && hook_ok
-    })
+        if matcher_ok && hooks.iter().any(is_valid_agy_hook_entry) {
+            found_valid = true;
+        }
+    }
+    if !found_valid {
+        return Err(
+            "missing valid PreToolUse entry with matcher '*', type 'command', '../.quality-gate/run-hook.sh', and '--client agy'"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn validate_agy_stop(qg_obj: &serde_json::Map<String, Value>) -> Result<(), String> {
@@ -1135,16 +1259,23 @@ fn validate_agy_stop(qg_obj: &serde_json::Map<String, Value>) -> Result<(), Stri
     };
     let mut found_cmd = false;
     for entry in arr {
-        if is_valid_agy_hook_entry(entry) {
-            found_cmd = true;
-            let timeout_ok = entry
-                .get("timeout")
-                .and_then(Value::as_f64)
-                .is_some_and(|t| t > 120.0);
-            if !timeout_ok {
-                return Err("Stop hook timeout must be strictly > 120 seconds".to_owned());
-            }
+        if !json_contains_substring(entry, "run-hook.sh") {
+            continue;
         }
+        if !is_valid_agy_hook_entry(entry) {
+            return Err(
+                "invalid run-hook.sh entry in quality-gate.Stop (must use type 'command', '../.quality-gate/run-hook.sh', '--client agy', and repo scope)"
+                    .to_owned(),
+            );
+        }
+        let timeout_ok = entry
+            .get("timeout")
+            .and_then(Value::as_f64)
+            .is_some_and(|t| t > 120.0);
+        if !timeout_ok {
+            return Err("Stop hook timeout must be strictly > 120 seconds".to_owned());
+        }
+        found_cmd = true;
     }
     if !found_cmd {
         return Err(
@@ -1180,6 +1311,49 @@ fn json_contains_substring(val: &Value, needle: &str) -> bool {
     }
 }
 
+fn validate_claude_event_entries(
+    event: &str,
+    entries: &[Value],
+    require_wildcard_matcher: bool,
+    check_long_timeout: bool,
+) -> Result<bool, String> {
+    let mut found_valid = false;
+    for entry in entries {
+        let Some(hooks) = entry.get("hooks").and_then(Value::as_array) else {
+            if json_contains_substring(entry, "run-hook.sh") {
+                return Err(format!(
+                    "malformed hooks.{event} entry referencing run-hook.sh"
+                ));
+            }
+            continue;
+        };
+        for hook in hooks {
+            if !json_contains_substring(hook, "run-hook.sh") {
+                continue;
+            }
+            if !is_valid_claude_hook_entry(hook) {
+                return Err(format!(
+                    "invalid run-hook.sh entry in hooks.{event} (must use type 'command', './.quality-gate/run-hook.sh', '--client claude', and repo scope)"
+                ));
+            }
+            if check_long_timeout
+                && let Some(timeout_val) = hook.get("timeout")
+                && !timeout_val.as_f64().is_some_and(|t| t > 120.0)
+            {
+                return Err(format!(
+                    "hooks.{event} timeout must be strictly > 120 seconds when set"
+                ));
+            }
+        }
+        let matcher_ok =
+            !require_wildcard_matcher || entry.get("matcher").and_then(Value::as_str) == Some("*");
+        if matcher_ok && hooks.iter().any(is_valid_claude_hook_entry) {
+            found_valid = true;
+        }
+    }
+    Ok(found_valid)
+}
+
 fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
     let map = match read_strict_json_object(repo_root, CLAUDE_SETTINGS_REL) {
         Ok(m) => m,
@@ -1191,34 +1365,48 @@ fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
             Some("missing 'hooks' object".to_owned()),
         );
     };
-    for (event, require_wildcard_matcher) in [("PreToolUse", true), ("Stop", false)] {
-        let has_hook = hooks_obj
-            .get(event)
-            .and_then(Value::as_array)
-            .is_some_and(|entries| {
-                entries.iter().any(|entry| {
-                    let matcher_ok = !require_wildcard_matcher
-                        || entry.get("matcher").and_then(Value::as_str) == Some("*");
-                    let hook_ok = entry
-                        .get("hooks")
-                        .and_then(Value::as_array)
-                        .is_some_and(|hooks| hooks.iter().any(is_valid_claude_hook_entry));
-                    matcher_ok && hook_ok
-                })
-            });
-        if !has_hook {
-            let matcher_note = if require_wildcard_matcher {
-                "matcher '*', "
-            } else {
-                ""
-            };
-            return (
-                DoctorStatus::Fail,
-                Some(format!(
-                    "missing valid hooks.{event} entry with {matcher_note}type 'command', './.quality-gate/run-hook.sh', and '--client claude'"
-                )),
-            );
+    let mut has_pre_tool_use = false;
+    let mut has_stop = false;
+    for (event, val) in hooks_obj {
+        let require_wildcard = event == "PreToolUse";
+        let check_long_timeout = matches!(event.as_str(), "Stop" | "TaskCompleted");
+        let Some(entries) = val.as_array() else {
+            if json_contains_substring(val, "run-hook.sh") {
+                return (
+                    DoctorStatus::Fail,
+                    Some(format!("hooks.{event} must be an array")),
+                );
+            }
+            continue;
+        };
+        match validate_claude_event_entries(event, entries, require_wildcard, check_long_timeout) {
+            Ok(found) => {
+                if event == "PreToolUse" {
+                    has_pre_tool_use = found;
+                } else if event == "Stop" {
+                    has_stop = found;
+                }
+            }
+            Err(msg) => return (DoctorStatus::Fail, Some(msg)),
         }
+    }
+    if !has_pre_tool_use {
+        return (
+            DoctorStatus::Fail,
+            Some(
+                "missing valid hooks.PreToolUse entry with matcher '*', type 'command', './.quality-gate/run-hook.sh', and '--client claude'"
+                    .to_owned(),
+            ),
+        );
+    }
+    if !has_stop {
+        return (
+            DoctorStatus::Fail,
+            Some(
+                "missing valid hooks.Stop entry with type 'command', './.quality-gate/run-hook.sh', and '--client claude'"
+                    .to_owned(),
+            ),
+        );
     }
     let has_deprecated_write = map
         .get("permissions")
@@ -1262,19 +1450,33 @@ fn verify_opencode_plugin(repo_root: &Path) -> (DoctorStatus, Option<String>) {
 }
 
 fn check_git_hooks(repo_root: &Path, files: &[String]) -> DoctorCheck {
-    let hooks_path = read_effective_hooks_path(repo_root);
-    if hooks_path.as_deref() == Some("/dev/null") {
-        return DoctorCheck::new(
-            "git_hooks",
-            DoctorStatus::Warn,
-            Some("/dev/null".to_owned()),
-            "core.hooksPath=/dev/null disables all git hooks",
-        );
-    }
-    let using_githooks = matches!(hooks_path.as_deref(), Some(".githooks" | "./.githooks"));
-
-    if using_githooks {
-        return verify_githooks_scripts(repo_root, true);
+    let hooks_path = match read_effective_hooks_path(repo_root) {
+        Ok(val) => val,
+        Err(err) => {
+            return DoctorCheck::new("git_hooks", DoctorStatus::Fail, None, err);
+        }
+    };
+    if let Some(raw) = hooks_path.as_deref() {
+        let norm = normalize_hooks_path(raw);
+        if norm.is_empty() {
+            return DoctorCheck::new(
+                "git_hooks",
+                DoctorStatus::Warn,
+                None,
+                "core.hooksPath is empty, which disables git hooks",
+            );
+        }
+        if norm == "/dev/null" {
+            return DoctorCheck::new(
+                "git_hooks",
+                DoctorStatus::Warn,
+                Some(raw.to_owned()),
+                "core.hooksPath=/dev/null disables all git hooks",
+            );
+        }
+        if is_repo_githooks_path(raw) {
+            return verify_githooks_scripts(repo_root, true);
+        }
     }
     if let Some(mgr) = detect_external_hook_manager(files) {
         return DoctorCheck::new(
@@ -1314,11 +1516,23 @@ fn check_git_hooks(repo_root: &Path, files: &[String]) -> DoctorCheck {
     )
 }
 
+fn has_uncommented_substring(content: &str, needle: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return false;
+        }
+        let code = trimmed.split('#').next().unwrap_or(trimmed);
+        code.contains(needle)
+    })
+}
+
 fn verify_githooks_scripts(repo_root: &Path, active: bool) -> DoctorCheck {
     let specs = [
         (".githooks/pre-commit", "check-diff"),
         (".githooks/commit-msg", "check-commit-msg"),
     ];
+    let mut warnings = Vec::new();
     for (rel, expected_cmd) in specs {
         let (meta, bytes) = match read_repo_diag_file(repo_root, rel) {
             Ok(pair) => pair,
@@ -1339,8 +1553,26 @@ fn verify_githooks_scripts(repo_root: &Path, active: bool) -> DoctorCheck {
                 format!("{rel} is not executable"),
             );
         }
-        let content = String::from_utf8_lossy(&bytes);
-        if !content.contains(expected_cmd) {
+        let content = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                return DoctorCheck::new(
+                    "git_hooks",
+                    DoctorStatus::Fail,
+                    Some(rel.to_owned()),
+                    format!("{rel} is not valid UTF-8: {err}"),
+                );
+            }
+        };
+        if !content.starts_with("#!/bin/sh\n") {
+            return DoctorCheck::new(
+                "git_hooks",
+                DoctorStatus::Fail,
+                Some(rel.to_owned()),
+                format!("{rel} must start with POSIX shebang '#!/bin/sh'"),
+            );
+        }
+        if !has_uncommented_substring(&content, expected_cmd) {
             return DoctorCheck::new(
                 "git_hooks",
                 DoctorStatus::Fail,
@@ -1348,6 +1580,19 @@ fn verify_githooks_scripts(repo_root: &Path, active: bool) -> DoctorCheck {
                 format!("{rel} does not invoke `quality-guard {expected_cmd}`"),
             );
         }
+        if is_group_or_world_writable(&meta) {
+            warnings.push(format!(
+                "{rel} is group/world-writable; recommend mode 0755"
+            ));
+        }
+    }
+    if !warnings.is_empty() {
+        return DoctorCheck::new(
+            "git_hooks",
+            DoctorStatus::Warn,
+            Some(".githooks".to_owned()),
+            warnings.join("; "),
+        );
     }
     let msg = if active {
         "core.hooksPath=.githooks with executable pre-commit and commit-msg hooks"

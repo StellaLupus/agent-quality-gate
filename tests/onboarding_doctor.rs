@@ -888,3 +888,224 @@ fn doctor_git_hooks_warns_on_dev_null_even_when_external_hook_manager_exists() -
     assert_eq!(find_check(&rep, "git_hooks")?.status, DoctorStatus::Warn);
     Ok(())
 }
+
+#[test]
+fn doctor_client_hooks_rejects_global_scope_in_repo_configs() -> TestResult {
+    let tmp = TempDir::new("doctor-f23-global-scope")?;
+    let (repo, opts) = setup_healthy_repo(&tmp)?;
+    let agy_path = repo.join(".agents/hooks.json");
+    let claude_path = repo.join(".claude/settings.json");
+    let valid_agy = fs::read_to_string(&agy_path)?;
+
+    for bad_scope in ["--scope global", "--scope=global"] {
+        let agy_body = format!(
+            r#"{{"quality-gate":{{"PreToolUse":[{{"matcher":"*","hooks":[{{"type":"command","command":"../.quality-gate/run-hook.sh --client agy {bad_scope}","timeout":15}}]}}],"Stop":[{{"type":"command","command":"../.quality-gate/run-hook.sh --client agy --scope repo","timeout":135}}]}}}}"#
+        );
+        fs::write(&agy_path, agy_body)?;
+        let rep = doctor_with_options(&repo, &opts)?;
+        assert_eq!(
+            find_check(&rep, "client_hooks")?.status,
+            DoctorStatus::Fail,
+            "agy repo hook with `{bad_scope}` must fail"
+        );
+    }
+    fs::write(&agy_path, &valid_agy)?;
+
+    for bad_scope in ["--scope global", "--scope=global"] {
+        let claude_body = format!(
+            r#"{{"hooks":{{"PreToolUse":[{{"matcher":"*","hooks":[{{"type":"command","command":"./.quality-gate/run-hook.sh --client claude {bad_scope}","timeout":15}}]}}],"Stop":[{{"hooks":[{{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":135}}]}}]}}}}"#
+        );
+        fs::write(&claude_path, claude_body)?;
+        let rep = doctor_with_options(&repo, &opts)?;
+        assert_eq!(
+            find_check(&rep, "client_hooks")?.status,
+            DoctorStatus::Fail,
+            "claude repo hook with `{bad_scope}` must fail"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn doctor_config_extracts_local_script_with_quoted_env_and_shell_flags() -> TestResult {
+    let tmp = TempDir::new("doctor-f16-f25-check-cmd")?;
+    let (repo, opts) = setup_healthy_repo(&tmp)?;
+    fs::write(
+        repo.join("scripts/check.sh"),
+        "#!/usr/bin/env bash\n# quality-gate: placeholder-check\nexit 0\n",
+    )?;
+
+    for pattern in [
+        "FOO=\"a b\" ./scripts/check.sh",
+        "env FOO=\"a b\" ./scripts/check.sh",
+        "/usr/bin/env FOO=1 bash -eu scripts/check.sh",
+        "bash -eu scripts/check.sh",
+        "sh -e -u -- ./scripts/check.sh",
+    ] {
+        let cfg = format!(
+            r#"{{"schema_version":1,"min_engine_version":"{}","proof_of_done":{{"require_fresh_check":true,"check_cmd_patterns":[{pat}]}}}}"#,
+            env!("CARGO_PKG_VERSION"),
+            pat = serde_json::to_string(pattern)?
+        );
+        fs::write(repo.join(".quality-gate.json"), cfg)?;
+        let rep = doctor_with_options(&repo, &opts)?;
+        assert_eq!(
+            find_check(&rep, "config")?.status,
+            DoctorStatus::Warn,
+            "pattern `{pattern}` must extract scripts/check.sh and warn on placeholder"
+        );
+    }
+
+    // `-c` and `-s` must NOT be treated as local script paths
+    for non_script in ["bash -c \"scripts/check.sh\"", "sh -eu -s scripts/check.sh"] {
+        let cfg = format!(
+            r#"{{"schema_version":1,"min_engine_version":"{}","proof_of_done":{{"require_fresh_check":true,"check_cmd_patterns":[{pat}]}}}}"#,
+            env!("CARGO_PKG_VERSION"),
+            pat = serde_json::to_string(non_script)?
+        );
+        fs::write(repo.join(".quality-gate.json"), cfg)?;
+        let rep = doctor_with_options(&repo, &opts)?;
+        assert_eq!(
+            find_check(&rep, "config")?.status,
+            DoctorStatus::Ok,
+            "pattern `{non_script}` must stop at -c/-s and not treat arg as script"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn doctor_client_hooks_rejects_secondary_broken_entries_and_claude_stop_timeout() -> TestResult {
+    let tmp = TempDir::new("doctor-f17-entries")?;
+    let (repo, opts) = setup_healthy_repo(&tmp)?;
+    let agy_path = repo.join(".agents/hooks.json");
+    let claude_path = repo.join(".claude/settings.json");
+    let valid_agy = fs::read_to_string(&agy_path)?;
+
+    // Secondary broken entry inside quality-gate.PreToolUse alongside valid entry -> fail
+    fs::write(
+        &agy_path,
+        r#"{"quality-gate":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"../.quality-gate/run-hook.sh --client agy --scope repo","timeout":15},{"type":"command","command":"../.quality-gate/run-hook.sh --client agy || true","timeout":15}]}],"Stop":[{"type":"command","command":"../.quality-gate/run-hook.sh --client agy --scope repo","timeout":135}]}}"#,
+    )?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "client_hooks")?.status,
+        DoctorStatus::Fail
+    );
+
+    // Secondary broken Stop entry with timeout <= 120 alongside valid Stop -> fail
+    fs::write(
+        &agy_path,
+        r#"{"quality-gate":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"../.quality-gate/run-hook.sh --client agy --scope repo","timeout":15}]}],"Stop":[{"type":"command","command":"../.quality-gate/run-hook.sh --client agy --scope repo","timeout":135},{"type":"command","command":"../.quality-gate/run-hook.sh --client agy --scope repo","timeout":60}]}}"#,
+    )?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "client_hooks")?.status,
+        DoctorStatus::Fail
+    );
+    fs::write(&agy_path, &valid_agy)?;
+
+    // Claude Stop with explicit timeout <= 120 -> fail
+    fs::write(
+        &claude_path,
+        r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":15}]}],"Stop":[{"hooks":[{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":120}]}]}}"#,
+    )?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "client_hooks")?.status,
+        DoctorStatus::Fail
+    );
+
+    // Claude ConfigChange / PostToolUse / TaskCompleted with broken run-hook.sh -> fail
+    for broken_event in [
+        r#""ConfigChange":[{"hooks":[{"type":"command","command":"../.quality-gate/run-hook.sh --client claude --scope repo","timeout":15}]}]"#,
+        r#""PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"./.quality-gate/run-hook.sh --client claude || true","timeout":15}]}]"#,
+        r#""TaskCompleted":[{"hooks":[{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":60}]}]"#,
+    ] {
+        let body = format!(
+            r#"{{"hooks":{{"PreToolUse":[{{"matcher":"*","hooks":[{{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":15}}]}}],"Stop":[{{"hooks":[{{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":135}}]}}],{broken_event}}}}}"#
+        );
+        fs::write(&claude_path, body)?;
+        assert_eq!(
+            find_check(&doctor_with_options(&repo, &opts)?, "client_hooks")?.status,
+            DoctorStatus::Fail,
+            "broken claude hook event must fail: {broken_event}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_git_hooks_handles_trailing_slash_empty_path_shebang_comments_and_mode() -> TestResult {
+    let tmp = TempDir::new("doctor-f18-f26-githooks")?;
+    let (repo, opts) = setup_healthy_repo(&tmp)?;
+
+    // Trailing slash on .githooks/ -> still recognized as repo .githooks (ok)
+    run_git(&repo, &["config", "core.hooksPath", ".githooks/"])?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "git_hooks")?.status,
+        DoctorStatus::Ok
+    );
+
+    // Trailing slash on /dev/null/ -> warn
+    run_git(&repo, &["config", "core.hooksPath", "/dev/null/"])?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "git_hooks")?.status,
+        DoctorStatus::Warn
+    );
+
+    // Empty core.hooksPath="" -> warn
+    run_git(&repo, &["config", "core.hooksPath", ""])?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "git_hooks")?.status,
+        DoctorStatus::Warn
+    );
+
+    // Restore .githooks and test script hardening
+    run_git(&repo, &["config", "core.hooksPath", ".githooks"])?;
+
+    // Group/world-writable .githooks/pre-commit -> warn
+    let pre_commit = repo.join(".githooks/pre-commit");
+    let orig_pre = fs::read_to_string(&pre_commit)?;
+    fs::set_permissions(&pre_commit, fs::Permissions::from_mode(0o775))?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "git_hooks")?.status,
+        DoctorStatus::Warn
+    );
+
+    // Commented-out check-diff only -> fail
+    write_executable(
+        &pre_commit,
+        "#!/bin/sh\n# exec quality-guard check-diff --staged\nexit 0\n",
+        0o755,
+    )?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "git_hooks")?.status,
+        DoctorStatus::Fail
+    );
+
+    // Non-POSIX shebang -> fail
+    write_executable(
+        &pre_commit,
+        "#!/bin/bash\nexec quality-guard check-diff --staged\n",
+        0o755,
+    )?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "git_hooks")?.status,
+        DoctorStatus::Fail
+    );
+
+    // Restore valid script, then write non-UTF-8 core.hooksPath in .git/config -> git_hooks fail
+    write_executable(&pre_commit, &orig_pre, 0o755)?;
+    let git_cfg = repo.join(".git/config");
+    let orig_cfg = fs::read(&git_cfg)?;
+    let mut bad_cfg = orig_cfg.clone();
+    bad_cfg.extend_from_slice(b"\n[core]\n\thooksPath = ");
+    bad_cfg.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    fs::write(&git_cfg, &bad_cfg)?;
+    let broken_rep = doctor_with_options(&repo, &opts)?;
+    assert_eq!(
+        find_check(&broken_rep, "git_hooks")?.status,
+        DoctorStatus::Fail
+    );
+    fs::write(&git_cfg, orig_cfg)?;
+    Ok(())
+}

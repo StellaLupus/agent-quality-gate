@@ -545,9 +545,8 @@ fn plan_git_hooks(repo_root: &Path, files: &[String]) -> Result<GitHooksPlan, St
         )));
     }
 
-    if let Some(existing_path) = read_effective_hooks_path(repo_root)
-        && existing_path != ".githooks"
-        && existing_path != "./.githooks"
+    if let Some(existing_path) = read_effective_hooks_path(repo_root)?
+        && !is_repo_githooks_path(&existing_path)
     {
         return Ok(GitHooksPlan::SkipWithInstruction(format!(
             "Existing core.hooksPath='{existing_path}' was preserved. \
@@ -598,17 +597,38 @@ fn is_root_lefthook_config(path: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
 }
 
-pub(crate) fn read_effective_hooks_path(repo_root: &Path) -> Option<String> {
+pub(crate) fn normalize_hooks_path(raw: &str) -> &str {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() && raw.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+pub(crate) fn is_repo_githooks_path(raw: &str) -> bool {
+    matches!(normalize_hooks_path(raw), ".githooks" | "./.githooks")
+}
+
+pub(crate) fn read_effective_hooks_path(repo_root: &Path) -> Result<Option<String>, String> {
     let out = plumbing::git_cmd(repo_root)
         .args(["config", "--get", "core.hooksPath"])
         .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+        .map_err(|err| format!("failed to run git config --get core.hooksPath: {err}"))?;
+    if out.status.code() == Some(1) {
+        return Ok(None);
     }
-    let text = String::from_utf8(out.stdout).ok()?;
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "git config --get core.hooksPath failed ({}): {}",
+            out.status,
+            stderr.trim()
+        ));
+    }
+    let text = String::from_utf8(out.stdout)
+        .map_err(|err| format!("core.hooksPath is not valid UTF-8: {err}"))?;
+    Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
 }
 
 fn is_linked_worktree(repo_root: &Path) -> Result<bool, String> {
@@ -647,7 +667,10 @@ fn is_worktree_config_enabled(repo_root: &Path) -> bool {
 }
 
 fn configure_git_hooks_path(repo_root: &Path, use_worktree_config: bool) -> Result<(), String> {
-    if read_effective_hooks_path(repo_root).as_deref() == Some(".githooks") {
+    if read_effective_hooks_path(repo_root)?
+        .as_deref()
+        .is_some_and(is_repo_githooks_path)
+    {
         return Ok(());
     }
     let mut cmd = plumbing::git_cmd(repo_root);

@@ -1927,3 +1927,39 @@ fn cli_init_e2e_creates_all_files_and_second_run_produces_zero_diff()
 
     Ok(())
 }
+
+#[test]
+fn init_preserves_empty_and_trailing_slash_githooks_path() -> Result<(), Box<dyn std::error::Error>>
+{
+    // 1. Existing ./.githooks/ or .githooks/ must not be overwritten by configure_git_hooks_path
+    for existing in ["./.githooks", ".githooks/", "./.githooks/"] {
+        let repo = TempRepo::new("hooks-trailing-slash")?;
+        repo.git(&["config", "core.hooksPath", existing])?;
+        let report = init_repo(&repo.path, &InitOptions::default())?;
+        assert!(
+            report.git_hooks_instruction.is_none(),
+            "existing `{existing}` should be treated as repo .githooks"
+        );
+        assert_eq!(
+            repo.git(&["config", "--get", "core.hooksPath"])?.trim(),
+            existing,
+            "configure_git_hooks_path must skip rewriting `{existing}`"
+        );
+    }
+
+    // 2. Explicit empty core.hooksPath="" must be preserved with instruction (not silently overwritten)
+    let empty_repo = TempRepo::new("hooks-empty")?;
+    empty_repo.git(&["config", "core.hooksPath", ""])?;
+    let report = init_repo(&empty_repo.path, &InitOptions::default())?;
+    assert!(
+        report.git_hooks_instruction.is_some(),
+        "empty core.hooksPath must be preserved with instruction"
+    );
+    assert_eq!(
+        empty_repo
+            .git(&["config", "--get", "core.hooksPath"])?
+            .trim(),
+        ""
+    );
+    Ok(())
+}

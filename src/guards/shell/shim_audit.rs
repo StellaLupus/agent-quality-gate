@@ -6,7 +6,6 @@
 //! `ncat`, `netcat`, `fetch`, `ssh`, `scp`, `ftp`, `sftp`, `telnet`, `socat`).
 
 use std::io::Cursor;
-use std::path::Path;
 
 use brush_parser::ast::{
     self, AndOr, AssignmentValue, Command as AstCommand, CommandPrefixOrSuffixItem,
@@ -16,10 +15,40 @@ use brush_parser::ast::{
 use brush_parser::word::{self, ParameterExpr, WordPiece, WordPieceWithSource};
 use brush_parser::{Parser, ParserOptions};
 
+use super::mutators::cmd_basename;
+use super::preparse::{MAX_AST_DEPTH, MAX_SHELL_NESTING, check_preparse_limits};
+
 const FORBIDDEN_AST_CMDS: &[&str] = &[
     "local", "declare", "typeset", "shopt", "curl", "wget", "nc", "ncat", "netcat", "fetch", "ssh",
     "scp", "ftp", "sftp", "telnet", "socat",
 ];
+
+struct AuditCtx<'a> {
+    options: &'a ParserOptions,
+    violations: Vec<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AuditDepth {
+    ast: usize,
+    shell: usize,
+}
+
+impl AuditDepth {
+    const fn next_ast(self) -> Self {
+        Self {
+            ast: self.ast.saturating_add(1),
+            shell: self.shell,
+        }
+    }
+
+    const fn next_shell(self) -> Self {
+        Self {
+            ast: self.ast.saturating_add(1),
+            shell: self.shell.saturating_add(1),
+        }
+    }
+}
 
 /// Audits a POSIX `sh` hook shim script using `brush-parser` in strict `posix_mode + sh_mode`.
 ///
@@ -28,38 +57,79 @@ const FORBIDDEN_AST_CMDS: &[&str] = &[
 /// Returns an error describing all detected POSIX syntax errors, bashisms, or forbidden
 /// network commands.
 pub fn audit_posix_shim_script(source: &str) -> Result<(), String> {
+    if let Err(decision) = check_preparse_limits(source) {
+        let reason = decision
+            .reason()
+            .unwrap_or("shim script exceeded pre-parse limits (fail-closed)");
+        return Err(reason.to_owned());
+    }
     let options = ParserOptions {
         enable_extended_globbing: false,
         posix_mode: true,
         sh_mode: true,
         ..Default::default()
     };
-    let mut violations = Vec::new();
-    audit_script_ast(source, &options, &mut violations);
-    if violations.is_empty() {
+    let mut ctx = AuditCtx {
+        options: &options,
+        violations: Vec::new(),
+    };
+    audit_script_ast(source, &mut ctx, AuditDepth::default());
+    if ctx.violations.is_empty() {
         Ok(())
     } else {
-        Err(violations.join("; "))
+        Err(ctx.violations.join("; "))
     }
 }
 
-fn audit_script_ast(src: &str, options: &ParserOptions, violations: &mut Vec<String>) {
-    let mut parser = Parser::new(Cursor::new(src.as_bytes()), options);
+fn check_depth(ctx: &mut AuditCtx<'_>, depth: AuditDepth) -> bool {
+    if depth.shell > MAX_SHELL_NESTING {
+        ctx.violations.push(format!(
+            "shell nesting depth exceeds maximum limit of {MAX_SHELL_NESTING}"
+        ));
+        return false;
+    }
+    if depth.ast > MAX_AST_DEPTH {
+        ctx.violations.push(format!(
+            "AST nesting depth exceeds maximum limit of {MAX_AST_DEPTH}"
+        ));
+        return false;
+    }
+    true
+}
+
+fn audit_script_ast(src: &str, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
+    if !check_depth(ctx, depth) {
+        return;
+    }
+    if depth.shell > 0
+        && let Err(decision) = check_preparse_limits(src)
+    {
+        let reason = decision
+            .reason()
+            .unwrap_or("nested shim script exceeded pre-parse limits (fail-closed)");
+        ctx.violations.push(reason.to_owned());
+        return;
+    }
+    let mut parser = Parser::new(Cursor::new(src.as_bytes()), ctx.options);
     match parser.parse_program() {
         Ok(program) => {
             for complete in &program.complete_commands {
-                audit_compound_list(complete, options, violations);
+                audit_compound_list(complete, ctx, depth);
             }
         }
-        Err(err) => violations.push(format!("POSIX parse error: {err}")),
+        Err(err) => ctx.violations.push(format!("POSIX parse error: {err}")),
     }
 }
 
-fn audit_param_expr(expr: &ParameterExpr, options: &ParserOptions, violations: &mut Vec<String>) {
+fn audit_param_expr(expr: &ParameterExpr, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
+    if !check_depth(ctx, depth) {
+        return;
+    }
+    let next = depth.next_ast();
     if let ParameterExpr::Substring { offset, length, .. } = expr {
-        audit_raw_word(&offset.value, options, violations);
+        let _ = audit_raw_word(&offset.value, ctx, next);
         if let Some(len) = length {
-            audit_raw_word(&len.value, options, violations);
+            let _ = audit_raw_word(&len.value, ctx, next);
         }
         return;
     }
@@ -69,9 +139,9 @@ fn audit_param_expr(expr: &ParameterExpr, options: &ParserOptions, violations: &
         ..
     } = expr
     {
-        audit_raw_word(pattern, options, violations);
+        let _ = audit_raw_word(pattern, ctx, next);
         if let Some(rep) = replacement {
-            audit_raw_word(rep, options, violations);
+            let _ = audit_raw_word(rep, ctx, next);
         }
         return;
     }
@@ -93,139 +163,185 @@ fn audit_param_expr(expr: &ParameterExpr, options: &ParserOptions, violations: &
         _ => None,
     };
     if let Some(sub) = nested {
-        audit_raw_word(sub, options, violations);
+        let _ = audit_raw_word(sub, ctx, next);
     }
+}
+
+fn decode_escape_sequence(seq: &str) -> &str {
+    let Some(rest) = seq.strip_prefix('\\') else {
+        return seq;
+    };
+    if rest == "\n" { "" } else { rest }
 }
 
 fn audit_word_pieces(
     pieces: &[WordPieceWithSource],
-    options: &ParserOptions,
-    violations: &mut Vec<String>,
+    ctx: &mut AuditCtx<'_>,
+    depth: AuditDepth,
+    literal: &mut String,
 ) {
+    if !check_depth(ctx, depth) {
+        return;
+    }
+    let next = depth.next_ast();
     for piece_with_src in pieces {
         match &piece_with_src.piece {
+            WordPiece::Text(text) | WordPiece::SingleQuotedText(text) => {
+                literal.push_str(text);
+            }
+            WordPiece::EscapeSequence(seq) => {
+                literal.push_str(decode_escape_sequence(seq));
+            }
+            WordPiece::AnsiCQuotedText(_) => {
+                ctx.violations
+                    .push("bashism: ANSI-C quoting $'...'".to_owned());
+            }
             WordPiece::DoubleQuotedSequence(inner)
             | WordPiece::GettextDoubleQuotedSequence(inner) => {
-                audit_word_pieces(inner, options, violations);
+                audit_word_pieces(inner, ctx, next, literal);
             }
             WordPiece::CommandSubstitution(cmd) | WordPiece::BackquotedCommandSubstitution(cmd) => {
-                audit_script_ast(cmd, options, violations);
+                audit_script_ast(cmd, ctx, depth.next_shell());
             }
             WordPiece::ArithmeticExpression(expr) => {
-                audit_raw_word(&expr.value, options, violations);
+                let _ = audit_raw_word(&expr.value, ctx, next);
             }
-            WordPiece::ParameterExpansion(pe) => audit_param_expr(pe, options, violations),
-            _ => {}
+            WordPiece::ParameterExpansion(pe) => audit_param_expr(pe, ctx, next),
+            WordPiece::TildeExpansion(_) => {}
         }
     }
 }
 
-fn audit_raw_word(raw: &str, options: &ParserOptions, violations: &mut Vec<String>) {
-    match word::parse(raw, options) {
-        Ok(pieces) => audit_word_pieces(&pieces, options, violations),
-        Err(err) => violations.push(format!("failed to parse word `{raw}`: {err}")),
+fn audit_raw_word(raw: &str, ctx: &mut AuditCtx<'_>, depth: AuditDepth) -> String {
+    if !check_depth(ctx, depth) {
+        return String::new();
     }
+    let mut literal = String::with_capacity(raw.len());
+    match word::parse(raw, ctx.options) {
+        Ok(pieces) => audit_word_pieces(&pieces, ctx, depth.next_ast(), &mut literal),
+        Err(err) => {
+            ctx.violations
+                .push(format!("failed to parse word `{raw}`: {err}"));
+            literal.push_str(raw);
+        }
+    }
+    literal
 }
 
-fn audit_redirect(redir: &IoRedirect, options: &ParserOptions, violations: &mut Vec<String>) {
+fn audit_redirect(redir: &IoRedirect, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
     match redir {
         IoRedirect::File(_, _, target) => match target {
             IoFileRedirectTarget::Filename(w) | IoFileRedirectTarget::Duplicate(w) => {
-                audit_raw_word(&w.value, options, violations);
+                let _ = audit_raw_word(&w.value, ctx, depth);
             }
             IoFileRedirectTarget::ProcessSubstitution(_, sub) => {
-                violations.push("bashism: process substitution in redirect".to_owned());
-                audit_compound_list(&sub.list, options, violations);
+                ctx.violations
+                    .push("bashism: process substitution in redirect".to_owned());
+                audit_compound_list(&sub.list, ctx, depth.next_ast());
             }
             IoFileRedirectTarget::Fd(_) => {}
         },
         IoRedirect::OutputAndError(w, _) => {
-            violations.push("bashism: &> redirect".to_owned());
-            audit_raw_word(&w.value, options, violations);
+            ctx.violations.push("bashism: &> redirect".to_owned());
+            let _ = audit_raw_word(&w.value, ctx, depth);
         }
         IoRedirect::HereDocument(_, doc) => {
             if doc.requires_expansion {
-                match word::parse_heredoc(&doc.doc.value, options) {
-                    Ok(pieces) => audit_word_pieces(&pieces, options, violations),
-                    Err(err) => violations.push(format!("failed to parse heredoc: {err}")),
+                match word::parse_heredoc(&doc.doc.value, ctx.options) {
+                    Ok(pieces) => {
+                        let mut ignored = String::new();
+                        audit_word_pieces(&pieces, ctx, depth.next_ast(), &mut ignored);
+                    }
+                    Err(err) => ctx
+                        .violations
+                        .push(format!("failed to parse heredoc: {err}")),
                 }
             }
         }
         IoRedirect::HereString(_, w) => {
-            violations.push("bashism: here-string <<<".to_owned());
-            audit_raw_word(&w.value, options, violations);
+            ctx.violations.push("bashism: here-string <<<".to_owned());
+            let _ = audit_raw_word(&w.value, ctx, depth);
         }
     }
 }
 
 fn audit_redirect_list(
     redirects: Option<&RedirectList>,
-    options: &ParserOptions,
-    violations: &mut Vec<String>,
+    ctx: &mut AuditCtx<'_>,
+    depth: AuditDepth,
 ) {
     if let Some(list) = redirects {
         for redir in &list.0 {
-            audit_redirect(redir, options, violations);
+            audit_redirect(redir, ctx, depth);
         }
     }
 }
 
-fn audit_compound_list(list: &CompoundList, options: &ParserOptions, violations: &mut Vec<String>) {
+fn audit_compound_list(list: &CompoundList, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
     for item in &list.0 {
-        audit_and_or(&item.0, options, violations);
+        audit_and_or(&item.0, ctx, depth);
     }
 }
 
-fn audit_and_or(and_or: &ast::AndOrList, options: &ParserOptions, violations: &mut Vec<String>) {
-    audit_pipeline(&and_or.first, options, violations);
+fn audit_and_or(and_or: &ast::AndOrList, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
+    audit_pipeline(&and_or.first, ctx, depth);
     for next in &and_or.additional {
         let pipe = match next {
             AndOr::And(p) | AndOr::Or(p) => p,
         };
-        audit_pipeline(pipe, options, violations);
+        audit_pipeline(pipe, ctx, depth);
     }
 }
 
-fn audit_pipeline(pipeline: &Pipeline, options: &ParserOptions, violations: &mut Vec<String>) {
+fn audit_pipeline(pipeline: &Pipeline, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
     for cmd in &pipeline.seq {
-        audit_command(cmd, options, violations);
+        audit_command(cmd, ctx, depth);
     }
 }
 
-fn audit_command(cmd: &AstCommand, options: &ParserOptions, violations: &mut Vec<String>) {
+fn audit_command(cmd: &AstCommand, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
     match cmd {
-        AstCommand::Simple(simple) => audit_simple_command(simple, options, violations),
+        AstCommand::Simple(simple) => audit_simple_command(simple, ctx, depth),
         AstCommand::Compound(compound, redirects) => {
-            audit_redirect_list(redirects.as_ref(), options, violations);
-            audit_compound_command(compound, options, violations);
+            audit_redirect_list(redirects.as_ref(), ctx, depth);
+            audit_compound_command(compound, ctx, depth);
         }
         AstCommand::Function(func_def) => {
-            audit_redirect_list(func_def.body.1.as_ref(), options, violations);
-            audit_compound_command(&func_def.body.0, options, violations);
+            audit_redirect_list(func_def.body.1.as_ref(), ctx, depth);
+            audit_compound_command(&func_def.body.0, ctx, depth);
         }
     }
 }
 
-fn audit_compound_command(
-    compound: &CompoundCommand,
-    options: &ParserOptions,
-    violations: &mut Vec<String>,
-) {
+fn audit_compound_command(compound: &CompoundCommand, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
+    if !check_depth(ctx, depth) {
+        return;
+    }
+    let next = depth.next_ast();
     match compound {
-        CompoundCommand::BraceGroup(bg) => audit_compound_list(&bg.list, options, violations),
-        CompoundCommand::Subshell(sub) => audit_compound_list(&sub.list, options, violations),
-        CompoundCommand::IfClause(ic) => audit_if_clause(ic, options, violations),
+        CompoundCommand::BraceGroup(bg) => audit_compound_list(&bg.list, ctx, next),
+        CompoundCommand::Subshell(sub) => audit_compound_list(&sub.list, ctx, next),
+        CompoundCommand::IfClause(ic) => audit_if_clause(ic, ctx, next),
         CompoundCommand::WhileClause(c) | CompoundCommand::UntilClause(c) => {
-            audit_compound_list(&c.0, options, violations);
-            audit_compound_list(&c.1.list, options, violations);
+            audit_compound_list(&c.0, ctx, next);
+            audit_compound_list(&c.1.list, ctx, next);
         }
         CompoundCommand::ForClause(fc) => {
-            audit_compound_list(&fc.body.list, options, violations);
+            if let Some(values) = &fc.values {
+                for val in values {
+                    let _ = audit_raw_word(&val.value, ctx, next);
+                }
+            }
+            audit_compound_list(&fc.body.list, ctx, next);
         }
         CompoundCommand::CaseClause(cc) => {
+            let _ = audit_raw_word(&cc.value.value, ctx, next);
             for case_item in &cc.cases {
+                for pat in &case_item.patterns {
+                    let _ = audit_raw_word(&pat.value, ctx, next);
+                }
                 if let Some(body) = &case_item.cmd {
-                    audit_compound_list(body, options, violations);
+                    audit_compound_list(body, ctx, next);
                 }
             }
         }
@@ -233,67 +349,60 @@ fn audit_compound_command(
         | CompoundCommand::Arithmetic(_)
         | CompoundCommand::ArithmeticForClause(_)
         | CompoundCommand::Coprocess(_) => {
-            violations.push(format!("non-POSIX compound command: {compound:?}"));
+            ctx.violations
+                .push(format!("non-POSIX compound command: {compound:?}"));
         }
     }
 }
 
-fn audit_if_clause(
-    ic: &ast::IfClauseCommand,
-    options: &ParserOptions,
-    violations: &mut Vec<String>,
-) {
-    audit_compound_list(&ic.condition, options, violations);
-    audit_compound_list(&ic.then, options, violations);
+fn audit_if_clause(ic: &ast::IfClauseCommand, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
+    audit_compound_list(&ic.condition, ctx, depth);
+    audit_compound_list(&ic.then, ctx, depth);
     if let Some(elses) = &ic.elses {
         for clause in elses {
             if let Some(cond) = &clause.condition {
-                audit_compound_list(cond, options, violations);
+                audit_compound_list(cond, ctx, depth);
             }
-            audit_compound_list(&clause.body, options, violations);
+            audit_compound_list(&clause.body, ctx, depth);
         }
     }
 }
 
-fn cmd_basename(word: &str) -> &str {
-    Path::new(word)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(word)
-}
-
-fn audit_prefix_or_suffix_item<'a>(
-    item: &'a CommandPrefixOrSuffixItem,
+fn audit_prefix_or_suffix_item(
+    item: &CommandPrefixOrSuffixItem,
     collect_word: bool,
-    words: &mut Vec<&'a str>,
-    options: &ParserOptions,
-    violations: &mut Vec<String>,
+    words: &mut Vec<String>,
+    ctx: &mut AuditCtx<'_>,
+    depth: AuditDepth,
 ) {
     match item {
         CommandPrefixOrSuffixItem::AssignmentWord(assign, _) => match &assign.value {
-            AssignmentValue::Scalar(w) => audit_raw_word(&w.value, options, violations),
+            AssignmentValue::Scalar(w) => {
+                let _ = audit_raw_word(&w.value, ctx, depth);
+            }
             AssignmentValue::Array(_) => {
-                violations.push("bashism: array assignment".to_owned());
+                ctx.violations.push("bashism: array assignment".to_owned());
             }
         },
         CommandPrefixOrSuffixItem::Word(w) => {
-            audit_raw_word(&w.value, options, violations);
+            let decoded = audit_raw_word(&w.value, ctx, depth);
             if collect_word {
-                words.push(w.value.as_str());
+                words.push(decoded);
             }
         }
-        CommandPrefixOrSuffixItem::IoRedirect(r) => audit_redirect(r, options, violations),
+        CommandPrefixOrSuffixItem::IoRedirect(r) => audit_redirect(r, ctx, depth),
         CommandPrefixOrSuffixItem::ProcessSubstitution(_, sub) => {
-            violations.push("bashism: process substitution".to_owned());
-            audit_compound_list(&sub.list, options, violations);
+            ctx.violations
+                .push("bashism: process substitution".to_owned());
+            audit_compound_list(&sub.list, ctx, depth.next_ast());
         }
     }
 }
 
-fn skip_command_flags(words: &[&str]) -> usize {
+fn skip_command_flags(words: &[String]) -> usize {
     let mut idx = 1;
     while idx < words.len() && words[idx].starts_with('-') {
-        let flag = words[idx];
+        let flag = words[idx].as_str();
         idx += 1;
         if flag == "--" {
             break;
@@ -302,84 +411,162 @@ fn skip_command_flags(words: &[&str]) -> usize {
     idx
 }
 
-fn skip_exec_flags(words: &[&str]) -> usize {
-    let mut idx = 1;
-    while idx < words.len() && words[idx].starts_with('-') {
-        let flag = words[idx];
-        idx += 1;
-        if flag == "--" {
-            break;
-        }
-        if flag == "-a" && idx < words.len() {
-            idx += 1;
-        }
-    }
-    idx
-}
-
-fn skip_env_flags(words: &[&str]) -> usize {
+fn skip_exec_flags(words: &[String], violations: &mut Vec<String>) -> usize {
     let mut idx = 1;
     while idx < words.len() {
-        let tok = words[idx];
-        if tok == "--" {
+        let flag = words[idx].as_str();
+        if flag == "--" {
             idx += 1;
             break;
         }
-        if matches!(tok, "-u" | "-C" | "-S" | "--unset" | "--chdir") {
-            idx += usize::from(idx + 1 < words.len()) + 1;
-        } else if tok.starts_with('-') || tok.contains('=') {
-            idx += 1;
-        } else {
+        if !flag.starts_with('-') || flag == "-" {
             break;
+        }
+        idx += 1;
+        if flag.starts_with("--") {
+            violations.push(format!("non-POSIX exec flag `{flag}` is forbidden"));
+            continue;
+        }
+        let cluster = &flag[1..];
+        for (pos, ch) in cluster.char_indices() {
+            let rest = &cluster[pos + ch.len_utf8()..];
+            match ch {
+                'a' => {
+                    if rest.is_empty() && idx < words.len() {
+                        idx += 1;
+                    }
+                    break;
+                }
+                'c' | 'l' => {}
+                _ => {
+                    violations.push(format!("unknown exec flag `{flag}` is forbidden"));
+                    break;
+                }
+            }
         }
     }
     idx
 }
 
-fn unwrap_command_slice<'a>(mut words: &'a [&'a str]) -> &'a [&'a str] {
+fn parse_env_short_flags(
+    flag: &str,
+    idx: &mut usize,
+    words_len: usize,
+    violations: &mut Vec<String>,
+) {
+    let cluster = &flag[1..];
+    for (pos, ch) in cluster.char_indices() {
+        let rest = &cluster[pos + ch.len_utf8()..];
+        match ch {
+            'i' | '0' | 'v' => {}
+            'u' | 'C' | 'a' => {
+                if rest.is_empty() && *idx < words_len {
+                    *idx += 1;
+                }
+                break;
+            }
+            'S' => {
+                violations.push(format!(
+                    "non-POSIX env flag `{flag}` (-S/--split-string) is forbidden"
+                ));
+                break;
+            }
+            _ => {
+                violations.push(format!("non-POSIX env flag `{flag}` is forbidden"));
+                break;
+            }
+        }
+    }
+}
+
+fn skip_env_flags(words: &[String], violations: &mut Vec<String>) -> usize {
+    let mut idx = 1;
+    let mut after_dash = false;
+    let mut saw_assignment = false;
+    while idx < words.len() {
+        let tok = words[idx].as_str();
+        if after_dash {
+            if !saw_assignment && tok == "-" {
+                idx += 1;
+                continue;
+            }
+            if tok.contains('=') {
+                saw_assignment = true;
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        if tok == "--" {
+            after_dash = true;
+            idx += 1;
+            continue;
+        }
+        if !saw_assignment && tok == "-" {
+            idx += 1;
+            continue;
+        }
+        if tok.contains('=') && !tok.starts_with('-') {
+            saw_assignment = true;
+            idx += 1;
+            continue;
+        }
+        if tok.starts_with("--") {
+            violations.push(format!("non-POSIX env long flag `{tok}` is forbidden"));
+            idx += 1;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            parse_env_short_flags(tok, &mut idx, words.len(), violations);
+            continue;
+        }
+        break;
+    }
+    idx
+}
+
+fn unwrap_command_slice<'a>(mut words: &'a [String], violations: &mut Vec<String>) -> &'a [String] {
     loop {
-        let Some(&first) = words.first() else {
+        let Some(first) = words.first() else {
             return words;
         };
         let idx = match cmd_basename(first) {
             "command" => skip_command_flags(words),
-            "exec" => skip_exec_flags(words),
-            "env" => skip_env_flags(words),
+            "exec" => skip_exec_flags(words, violations),
+            "env" => skip_env_flags(words, violations),
             _ => return words,
         };
         words = &words[idx..];
     }
 }
 
-fn audit_simple_command(
-    simple: &SimpleCommand,
-    options: &ParserOptions,
-    violations: &mut Vec<String>,
-) {
-    let mut words: Vec<&str> = Vec::new();
+fn audit_simple_command(simple: &SimpleCommand, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
+    let mut words: Vec<String> = Vec::new();
     if let Some(prefix) = &simple.prefix {
         for item in &prefix.0 {
-            audit_prefix_or_suffix_item(item, false, &mut words, options, violations);
+            audit_prefix_or_suffix_item(item, false, &mut words, ctx, depth);
         }
     }
     if let Some(name) = &simple.word_or_name {
-        audit_raw_word(&name.value, options, violations);
-        words.push(name.value.as_str());
+        let decoded = audit_raw_word(&name.value, ctx, depth);
+        words.push(decoded);
     }
     if let Some(suffix) = &simple.suffix {
         for item in &suffix.0 {
-            audit_prefix_or_suffix_item(item, true, &mut words, options, violations);
+            audit_prefix_or_suffix_item(item, true, &mut words, ctx, depth);
         }
     }
-    let resolved = unwrap_command_slice(&words);
-    let Some(&first) = resolved.first() else {
+    let resolved = unwrap_command_slice(&words, &mut ctx.violations);
+    let Some(first) = resolved.first() else {
         return;
     };
     let base = cmd_basename(first);
     if FORBIDDEN_AST_CMDS.contains(&base) {
-        violations.push(format!("forbidden command invoked: {first}"));
+        ctx.violations
+            .push(format!("forbidden command invoked: {first}"));
     }
     if base == "set" && resolved.iter().any(|w| w.contains("pipefail")) {
-        violations.push("bashism: set -o pipefail".to_owned());
+        ctx.violations.push("bashism: set -o pipefail".to_owned());
     }
 }
