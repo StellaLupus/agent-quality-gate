@@ -114,28 +114,34 @@ pub(crate) enum ConfigRead {
 pub fn inspect_repo(cwd: &Path) -> Result<InspectReport, String> {
     let repo_root = workspace::find_repo_root(cwd)?;
     let walk = workspace::walk_repo_tree(&repo_root)?;
+    Ok(inspect_repo_with_walk(&repo_root, &walk))
+}
 
-    let forge = detect_forge(&repo_root, &walk.files);
-    let (stacks, has_ui) = stacks::detect_stacks_and_ui(&repo_root, &walk.files);
-    let existing = detect_existing(&repo_root, &walk.files);
+pub(crate) fn inspect_repo_with_walk(
+    repo_root: &Path,
+    walk: &workspace::WalkResult,
+) -> InspectReport {
+    let forge = detect_forge(repo_root, &walk.files);
+    let (stacks, has_ui) = stacks::detect_stacks_and_ui(repo_root, &walk.files);
+    let existing = detect_existing(repo_root, &walk.files);
 
     let mut layers = Vec::new();
     let repo_ctx = RepoContext {
-        repo_root: &repo_root,
+        repo_root,
         files: &walk.files,
         stacks: &stacks,
-        check_sh_content: read_check_sh_if_present(&repo_root),
-        ci_run_lines: eval_ci::collect_ci_run_commands(&repo_root, &walk.files),
+        check_sh_content: read_check_sh_if_present(repo_root),
+        ci_run_lines: eval_ci::collect_ci_run_commands(repo_root, &walk.files),
     };
     for stack in &stacks {
         evaluate_stack(&repo_ctx, stack, &mut layers);
     }
-    eval_ci::evaluate_ci_and_governance(&repo_root, &walk, &existing, &mut layers);
+    eval_ci::evaluate_ci_and_governance(repo_root, walk, &existing, &mut layers);
 
     let top_risks = compute_top_risks(&layers, walk.truncated);
     let recommended_profile = recommend_profile(&stacks, &existing, &layers);
 
-    Ok(InspectReport {
+    InspectReport {
         status: "ok".to_owned(),
         forge,
         stacks,
@@ -144,7 +150,7 @@ pub fn inspect_repo(cwd: &Path) -> Result<InspectReport, String> {
         layers,
         top_risks,
         recommended_profile,
-    })
+    }
 }
 
 /// Formats an [`InspectReport`] as a single-line JSON string with trailing newline.
@@ -335,7 +341,7 @@ fn extract_remote_host(remote: &str) -> Option<String> {
     None
 }
 
-fn read_origin_url(repo_root: &Path) -> Option<String> {
+pub(crate) fn read_origin_url(repo_root: &Path) -> Option<String> {
     let out = plumbing::git_cmd(repo_root)
         .args(["remote", "get-url", "origin"])
         .output()

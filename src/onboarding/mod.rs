@@ -1,5 +1,6 @@
 //! Repository onboarding commands (`inspect`, `init`, `doctor`, `verify`) and workspace helpers.
 
+pub mod init;
 pub mod inspect;
 pub mod workspace;
 
