@@ -16,12 +16,14 @@ use crate::audit::state_dir;
 use crate::policy::GuardEnv;
 
 pub use check_cmd::{DEFAULT_CHECK_CMD_PATTERNS, matches_check_cmd};
+pub(crate) use exec::run_check_command_with_timeout_env;
 pub use exec::{DEFAULT_STOP_CHECK_TIMEOUT, run_check_command_with_timeout, select_check_command};
 pub use stop::{
     check_diff_stop_gate, is_worktree_dirty, record_claude_post_tool_use, verify_claude_receipt,
 };
 pub use transcript::verify_agy_transcript;
 pub use worktree::compute_worktree_sha256;
+pub(crate) use worktree::{compute_worktree_sha256_sanitized, reject_non_ignored_special_files};
 
 const RECEIPTS_SUBDIR: &str = "receipts";
 const STOP_RETRIES_SUBDIR: &str = "stop_retries";

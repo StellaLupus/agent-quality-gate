@@ -3,9 +3,10 @@
 pub mod doctor;
 pub mod init;
 pub mod inspect;
+pub mod verify;
 pub mod workspace;
 
-use std::path::Path;
+use std::fs;
 
 use crate::escape_json_string;
 
@@ -21,12 +22,28 @@ pub fn format_onboarding_json_error(message: &str) -> String {
     format!("{{\"status\":\"error\",\"exit_code\":2,\"error\":\"{escaped}\"}}\n")
 }
 
-/// Temporary fail-closed handler for `verify` until canary verification is wired in task 5.2.
-///
-/// # Errors
-///
-/// Always returns an error (first verifying `cwd` is inside a Git repository).
-pub fn run_verify_stub(cwd: &Path) -> Result<(), String> {
-    let _repo_root = workspace::find_repo_root(cwd)?;
-    Err("verify command is not yet implemented (fail-closed)".to_owned())
+pub(crate) fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+pub(crate) fn is_executable_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
 }

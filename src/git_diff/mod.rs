@@ -19,6 +19,7 @@ use serde::Serialize;
 
 use crate::policy::GuardEnv;
 
+pub(crate) use classify::{is_code_or_infra_path, should_skip_body_read};
 pub use commit_msg::check_commit_msg_file;
 pub use report::{MAX_TEXT_FINDINGS, format_json_report, format_text_report};
 

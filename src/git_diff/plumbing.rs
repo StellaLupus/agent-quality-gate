@@ -86,7 +86,18 @@ pub struct TreeEntry {
 /// preserving `GIT_INDEX_FILE`.
 #[must_use]
 pub fn git_cmd(repo_root: &Path) -> Command {
+    git_cmd_inner(repo_root, false)
+}
+
+fn git_cmd_inner(repo_root: &Path, strip_git_env: bool) -> Command {
     let mut cmd = Command::new("git");
+    if strip_git_env {
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"GIT_") {
+                cmd.env_remove(&key);
+            }
+        }
+    }
     cmd.arg("-C")
         .arg(repo_root)
         .arg("--no-pager")
@@ -101,6 +112,10 @@ pub fn git_cmd(repo_root: &Path) -> Command {
         .env_remove("GIT_ICASE_PATHSPECS")
         .env_remove("GIT_EXTERNAL_DIFF")
         .env_remove("GIT_DIFF_OPTS");
+    if strip_git_env {
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
     cmd
 }
 
@@ -151,9 +166,18 @@ pub fn validate_base_ref(raw: &str) -> Result<(), String> {
 ///
 /// Returns an error if the revision does not resolve to a valid commit SHA.
 pub fn resolve_commit(repo_root: &Path, rev: &str) -> Result<String, String> {
+    resolve_commit_inner(repo_root, rev, false)
+}
+
+fn resolve_commit_inner(
+    repo_root: &Path,
+    rev: &str,
+    strip_git_env: bool,
+) -> Result<String, String> {
     let target = format!("{rev}^{{commit}}");
-    let out = run_git_bytes(
+    let out = run_git_bytes_inner(
         repo_root,
+        strip_git_env,
         &[
             "rev-parse",
             "--verify",
@@ -182,11 +206,25 @@ pub fn merge_base(repo_root: &Path, base_sha: &str, head_sha: &str) -> Result<St
 ///
 /// Returns an error if `HEAD` is neither a valid commit nor a valid unborn symbolic ref.
 pub fn head_or_empty_tree(repo_root: &Path) -> Result<HeadState, String> {
-    if let Ok(sha) = resolve_commit(repo_root, "HEAD") {
+    head_or_empty_tree_inner(repo_root, false)
+}
+
+/// Variant of [`head_or_empty_tree`] that strips inherited `GIT_*` environment variables and
+/// disables global/system Git config while preserving all corrupt-ref fail-closed checks.
+///
+/// # Errors
+///
+/// Returns an error if `HEAD` is neither a valid commit nor a valid unborn symbolic ref.
+pub(crate) fn head_or_empty_tree_sanitized(repo_root: &Path) -> Result<HeadState, String> {
+    head_or_empty_tree_inner(repo_root, true)
+}
+
+fn head_or_empty_tree_inner(repo_root: &Path, strip_git_env: bool) -> Result<HeadState, String> {
+    if let Ok(sha) = resolve_commit_inner(repo_root, "HEAD", strip_git_env) {
         return Ok(HeadState::Commit(sha));
     }
     // Confirm HEAD is a legitimate unborn symbolic ref rather than a corrupt ref/repository.
-    let sym = git_cmd(repo_root)
+    let sym = git_cmd_inner(repo_root, strip_git_env)
         .args(["symbolic-ref", "--quiet", "HEAD"])
         .output()
         .map_err(|err| format!("failed to run git symbolic-ref HEAD: {err}"))?;
@@ -201,15 +239,19 @@ pub fn head_or_empty_tree(repo_root: &Path) -> Result<HeadState, String> {
     if symref.is_empty() {
         return Err("git symbolic-ref HEAD returned empty ref (fail-closed)".to_owned());
     }
-    verify_symref_is_truly_unborn(repo_root, symref)?;
+    verify_symref_is_truly_unborn(repo_root, symref, strip_git_env)?;
 
-    let empty_tree_oid = compute_empty_tree_oid(repo_root)?;
+    let empty_tree_oid = compute_empty_tree_oid(repo_root, strip_git_env)?;
     Ok(HeadState::Unborn { empty_tree_oid })
 }
 
-fn verify_symref_is_truly_unborn(repo_root: &Path, symref: &str) -> Result<(), String> {
+fn verify_symref_is_truly_unborn(
+    repo_root: &Path,
+    symref: &str,
+    strip_git_env: bool,
+) -> Result<(), String> {
     // 1. Loose ref file must not exist (if it exists while HEAD failed to resolve, it is corrupt).
-    let loose_path = resolve_git_path(repo_root, symref)?;
+    let loose_path = resolve_git_path(repo_root, symref, strip_git_env)?;
     match fs::symlink_metadata(&loose_path) {
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Ok(_) => {
@@ -225,10 +267,10 @@ fn verify_symref_is_truly_unborn(repo_root: &Path, symref: &str) -> Result<(), S
     }
 
     // 2. Packed refs must either not exist or be a readable regular UTF-8 file without symref.
-    check_packed_refs_absent(repo_root, symref)?;
+    check_packed_refs_absent(repo_root, symref, strip_git_env)?;
 
     // 3. Git's ref backend (including reftable or non-commit targets) must not resolve symref.
-    let verify = git_cmd(repo_root)
+    let verify = git_cmd_inner(repo_root, strip_git_env)
         .args([
             "rev-parse",
             "--verify",
@@ -247,8 +289,12 @@ fn verify_symref_is_truly_unborn(repo_root: &Path, symref: &str) -> Result<(), S
     Ok(())
 }
 
-fn check_packed_refs_absent(repo_root: &Path, symref: &str) -> Result<(), String> {
-    let packed_path = resolve_git_path(repo_root, "packed-refs")?;
+fn check_packed_refs_absent(
+    repo_root: &Path,
+    symref: &str,
+    strip_git_env: bool,
+) -> Result<(), String> {
+    let packed_path = resolve_git_path(repo_root, "packed-refs", strip_git_env)?;
     let meta = match fs::symlink_metadata(&packed_path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Ok(m) => m,
@@ -283,8 +329,16 @@ fn check_packed_refs_absent(repo_root: &Path, symref: &str) -> Result<(), String
     Ok(())
 }
 
-fn resolve_git_path(repo_root: &Path, sub_path: &str) -> Result<PathBuf, String> {
-    let raw = run_git_bytes(repo_root, &["rev-parse", "--git-path", sub_path])?;
+fn resolve_git_path(
+    repo_root: &Path,
+    sub_path: &str,
+    strip_git_env: bool,
+) -> Result<PathBuf, String> {
+    let raw = run_git_bytes_inner(
+        repo_root,
+        strip_git_env,
+        &["rev-parse", "--git-path", sub_path],
+    )?;
     let text = String::from_utf8(raw)
         .map_err(|err| format!("git --git-path '{sub_path}' returned invalid UTF-8: {err}"))?;
     let trimmed = text.trim_end_matches(['\r', '\n']);
@@ -296,8 +350,8 @@ fn resolve_git_path(repo_root: &Path, sub_path: &str) -> Result<PathBuf, String>
     }
 }
 
-fn compute_empty_tree_oid(repo_root: &Path) -> Result<String, String> {
-    let mut child = git_cmd(repo_root)
+fn compute_empty_tree_oid(repo_root: &Path, strip_git_env: bool) -> Result<String, String> {
+    let mut child = git_cmd_inner(repo_root, strip_git_env)
         .args(["hash-object", "-t", "tree", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -577,7 +631,7 @@ pub fn scan_base_commits_for_ci_skip(
 /// Returns an error if `MERGE_HEAD` is a symlink, directory, empty, non-UTF-8,
 /// or contains invalid/unresolvable commit SHAs.
 pub fn load_merge_heads(repo_root: &Path) -> Result<Option<Vec<String>>, String> {
-    let full_path = resolve_git_path(repo_root, "MERGE_HEAD")?;
+    let full_path = resolve_git_path(repo_root, "MERGE_HEAD", false)?;
 
     let meta = match fs::symlink_metadata(&full_path) {
         Ok(m) => m,
@@ -712,7 +766,15 @@ pub fn is_zero_oid(oid: &str) -> bool {
 }
 
 fn run_git_bytes(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = git_cmd(repo_root)
+    run_git_bytes_inner(repo_root, false, args)
+}
+
+fn run_git_bytes_inner(
+    repo_root: &Path,
+    strip_git_env: bool,
+    args: &[&str],
+) -> Result<Vec<u8>, String> {
+    let out = git_cmd_inner(repo_root, strip_git_env)
         .args(args)
         .output()
         .map_err(|err| format!("failed to execute git {args:?}: {err}"))?;

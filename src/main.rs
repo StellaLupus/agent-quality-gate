@@ -22,9 +22,10 @@ use quality_guard::git_diff::{
     format_text_report, run_diff_fail_closed,
 };
 use quality_guard::onboarding::doctor::{doctor_repo, format_doctor_json, format_doctor_text};
+use quality_guard::onboarding::format_onboarding_json_error;
 use quality_guard::onboarding::init::{InitOptions, format_init_text, init_repo};
 use quality_guard::onboarding::inspect::{format_inspect_json, format_inspect_text, inspect_repo};
-use quality_guard::onboarding::{format_onboarding_json_error, run_verify_stub};
+use quality_guard::onboarding::verify::{format_verify_text, verify_repo};
 use quality_guard::policy::{Forge, GuardEnv, Profile, Scope};
 use quality_guard::{Client, Decision, format_agy_json};
 
@@ -80,10 +81,7 @@ fn dispatch_command(cmd: CliCommand) -> ExitCode {
         CliCommand::Inspect { json } => run_inspect_command(json),
         CliCommand::Init(args) => run_init_command(&args),
         CliCommand::Doctor { json } => run_doctor_command(json),
-        CliCommand::Verify { skip_check } => {
-            let _ = skip_check;
-            run_onboarding_stub(false, run_verify_stub)
-        }
+        CliCommand::Verify { skip_check } => run_verify_command(skip_check),
     }
 }
 
@@ -173,16 +171,15 @@ fn run_doctor_command(json: bool) -> ExitCode {
     }
 }
 
-fn run_onboarding_stub(json: bool, op: fn(&Path) -> Result<(), String>) -> ExitCode {
+fn run_verify_command(skip_check: bool) -> ExitCode {
     let result = match std::env::current_dir() {
-        Ok(cwd) => op(&cwd),
+        Ok(cwd) => verify_repo(&cwd, skip_check).map(|report| format_verify_text(&report)),
         Err(err) => Err(format!(
             "failed to determine current directory (fail-closed): {err}"
         )),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(msg) if json => emit_onboarding_json_error(&msg),
+        Ok(output) => write_stdout_text(&output),
         Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
     }
 }

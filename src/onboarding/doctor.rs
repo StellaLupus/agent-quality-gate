@@ -25,7 +25,7 @@ use crate::onboarding::init::{
     detect_external_hook_manager, is_repo_githooks_path, normalize_hooks_path,
     read_effective_hooks_path,
 };
-use crate::onboarding::{init, inspect, workspace};
+use crate::onboarding::{init, inspect, is_executable_meta, same_file_identity, workspace};
 use crate::policy::config::validate_project_config;
 use crate::policy::{
     EmbeddedPolicies, ProjectConfig, parse_json_no_duplicates, parse_json_value_no_duplicates,
@@ -497,32 +497,6 @@ fn detect_effective_uid() -> Option<u32> {
         .trim()
         .parse::<u32>()
         .ok()
-}
-
-fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        a.dev() == b.dev() && a.ino() == b.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (a, b);
-        false
-    }
-}
-
-fn is_executable_meta(meta: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        true
-    }
 }
 
 fn is_group_or_world_writable(meta: &fs::Metadata) -> bool {
