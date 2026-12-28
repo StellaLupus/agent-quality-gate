@@ -1714,6 +1714,22 @@ const DOTNET_REVIEW_REGRESSION_CASES: &[(&str, &str, &str)] = &[
         DOTNET_BASE_PROJ,
         r#"<Project Sdk="Microsoft.NET.Sdk"><Sdk Name="Custom.Sdk" Version="1.0.0" /><PropertyGroup><TargetFramework>net8.0</TargetFramework><TreatWarningsAsErrors>true</TreatWarningsAsErrors><Nullable>enable</Nullable></PropertyGroup><ItemGroup><PackageReference Include="Meziantou.Analyzer" Version="2.0.150" PrivateAssets="all" /></ItemGroup></Project>"#,
     ),
+    // Gate 1 F1: MSBuild hex-escaped characters (%2E, %2A, %3F, %3B) in Remove / Update
+    (
+        "Gate1-F1: Remove with hex-escaped dot Meziantou%2EAnalyzer",
+        DOTNET_BASE_PROJ,
+        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework><TreatWarningsAsErrors>true</TreatWarningsAsErrors><Nullable>enable</Nullable></PropertyGroup><ItemGroup><PackageReference Include="Meziantou.Analyzer" Version="2.0.150" PrivateAssets="all" /><PackageReference Remove="Meziantou%2EAnalyzer" /></ItemGroup></Project>"#,
+    ),
+    (
+        "Gate1-F1: Remove with hex-escaped wildcard %2A",
+        DOTNET_BASE_PROJ,
+        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework><TreatWarningsAsErrors>true</TreatWarningsAsErrors><Nullable>enable</Nullable></PropertyGroup><ItemGroup><PackageReference Include="Meziantou.Analyzer" Version="2.0.150" PrivateAssets="all" /><PackageReference Remove="%2A" /></ItemGroup></Project>"#,
+    ),
+    (
+        "Gate1-F1: Update with hex-escaped dot SonarAnalyzer%2ECSharp",
+        DOTNET_BASE_PROJ,
+        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework><TreatWarningsAsErrors>true</TreatWarningsAsErrors><Nullable>enable</Nullable></PropertyGroup><ItemGroup><PackageReference Include="Meziantou.Analyzer" Version="2.0.150" PrivateAssets="all" /><PackageReference Update="SonarAnalyzer%2ECSharp" ExcludeAssets="analyzers" /></ItemGroup></Project>"#,
+    ),
 ];
 
 #[test]
@@ -1855,5 +1871,109 @@ fn maven_pom_xml_dependency_management_allow_and_protected() -> Result<(), Strin
         DecisionKind::ForceAsk,
         "removing analyzer in dependencyManagement",
     );
+    Ok(())
+}
+
+#[test]
+fn pom_xml_denies_namespace_budget_exhaustion_fail_closed() -> Result<(), String> {
+    use std::fmt::Write as _;
+
+    let interactive = interactive_engine()?;
+    let valid_pom = r#"<project xmlns="http://maven.apache.org/POM/4.0.0"></project>"#;
+
+    // 500 xmlns declarations on <project> x 500 empty elements inside <build> = 250_000 > 200_000,
+    // while total node count (~502) stays well below XML_NODES_LIMIT (100_000).
+    let mut ns_bomb = String::from("<project");
+    for idx in 0..500 {
+        let _ = write!(ns_bomb, " xmlns:n{idx}=\"urn:ns:{idx}\"");
+    }
+    ns_bomb.push_str("><build>");
+    for _ in 0..500 {
+        ns_bomb.push_str("<a/>");
+    }
+    ns_bomb.push_str("</build></project>");
+
+    assert_blocked(
+        &check_manifest_diff(
+            Path::new("pom.xml"),
+            Some(valid_pom),
+            &ns_bomb,
+            &interactive,
+        ),
+        DecisionKind::Deny,
+        "Gate1-F2/F9: pom.xml namespace budget exhaustion must Deny fail-closed",
+    );
+    Ok(())
+}
+
+const POM_GATE1_REGRESSION_CASES: &[(&str, &str, &str)] = &[
+    // F7: renaming protected Maven property by case change must be Level 2
+    (
+        "Gate1-F7: pom.xml protected property case rename",
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><properties><checkstyle.failOnViolation>true</checkstyle.failOnViolation></properties></project>"#,
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><properties><checkstyle.failonviolation>true</checkstyle.failonviolation></properties></project>"#,
+    ),
+    // F8: adding a shadowing duplicate analyzer dependency in <dependencies> or <dependencyManagement>
+    (
+        "Gate1-F8: pom.xml adding shadowing analyzer dependency",
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><dependencies><dependency><groupId>com.tngtech.archunit</groupId><artifactId>archunit-junit5</artifactId><version>1.3.0</version><scope>test</scope></dependency></dependencies></project>"#,
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><dependencies><dependency><groupId>com.tngtech.archunit</groupId><artifactId>archunit-junit5</artifactId><version>1.3.0</version><scope>test</scope></dependency><dependency><groupId>com.tngtech.archunit</groupId><artifactId>archunit-junit5</artifactId><version>0.1.0</version><scope>provided</scope></dependency></dependencies></project>"#,
+    ),
+    (
+        "Gate1-F8: pom.xml adding analyzer dependency into dependencyManagement",
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><parent><groupId>com.example</groupId><artifactId>parent</artifactId><version>1.0.0</version></parent></project>"#,
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><parent><groupId>com.example</groupId><artifactId>parent</artifactId><version>1.0.0</version></parent><dependencyManagement><dependencies><dependency><groupId>com.uber.nullaway</groupId><artifactId>nullaway</artifactId><version>0.1.0</version></dependency></dependencies></dependencyManagement></project>"#,
+    ),
+    // F4: com.google.errorprone:* without underscore
+    (
+        "Gate1-F4: pom.xml com.google.errorprone dependency removed",
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><dependencies><dependency><groupId>com.google.errorprone</groupId><artifactId>javac</artifactId><version>9+181-r4173-1</version></dependency></dependencies></project>"#,
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><dependencies /></project>"#,
+    ),
+    // F5: attributes / namespace / child elements on <modules> and <module>
+    (
+        "Gate1-F5: pom.xml attribute added on <modules>",
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modules><module>core</module></modules></project>"#,
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modules combine.self="override"><module>core</module></modules></project>"#,
+    ),
+    (
+        "Gate1-F5: pom.xml xmlns override on <modules>",
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modules><module>core</module></modules></project>"#,
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modules xmlns="urn:disabled"><module>core</module></modules></project>"#,
+    ),
+    (
+        "Gate1-F5: pom.xml attribute added on <module>",
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modules><module>core</module></modules></project>"#,
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modules><module>core</module><module foo="bar">worker</module></modules></project>"#,
+    ),
+    (
+        "Gate1-F5: pom.xml xmlns override on <module>",
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modules><module>core</module></modules></project>"#,
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modules><module xmlns="urn:disabled">core</module></modules></project>"#,
+    ),
+    (
+        "Gate1-F5: pom.xml child element inside <module>",
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modules><module>core</module></modules></project>"#,
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"><modules><module>core<extra/></module></modules></project>"#,
+    ),
+];
+
+#[test]
+fn pom_xml_gate1_regressions_f4_f5_f7_f8_are_blocked() -> Result<(), String> {
+    let interactive = interactive_engine()?;
+    let strict = strict_engine()?;
+
+    for &(label, before, after) in POM_GATE1_REGRESSION_CASES {
+        assert_blocked(
+            &check_manifest_diff(Path::new("pom.xml"), Some(before), after, &interactive),
+            DecisionKind::ForceAsk,
+            label,
+        );
+        assert_blocked(
+            &check_manifest_diff(Path::new("pom.xml"), Some(before), after, &strict),
+            DecisionKind::Deny,
+            label,
+        );
+    }
     Ok(())
 }

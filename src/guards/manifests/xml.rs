@@ -45,6 +45,7 @@ const POM_PROTECTED_SECTIONS: &[&str] = &["parent", "build", "reporting", "profi
 const POM_ANALYZER_PATTERNS: &[&str] = &[
     "*archunit*",
     "*error_prone*",
+    "*errorprone*",
     "*nullaway*",
     "*spotbugs*",
     "*checkstyle*",
@@ -109,6 +110,7 @@ struct AnalyzerPkgRef {
 struct PomProjection {
     sections: BTreeMap<String, Vec<CanonXmlElement>>,
     modules_present: bool,
+    modules_headers: Vec<CanonXmlElement>,
     modules_unexpected: Vec<CanonXmlElement>,
     modules: Vec<String>,
     protected_properties: BTreeMap<String, Vec<CanonXmlElement>>,
@@ -199,20 +201,17 @@ pub(super) fn classify_pom_xml_diff(
     if let Some(outcome) = check_pom_modules(&before_proj, &after_proj) {
         return outcome;
     }
-    for (dep_key, &before_count) in &before_proj.analyzer_deps {
-        let after_count = after_proj.analyzer_deps.get(dep_key).copied().unwrap_or(0);
-        if after_count < before_count {
-            return ManifestDiffOutcome::ProtectedChange(
-                "removal or modification of analyzer/architecture <dependency> in mixed manifest 'pom.xml' requires approval"
-                    .to_owned(),
-            );
-        }
+    if before_proj.analyzer_deps != after_proj.analyzer_deps {
+        return ManifestDiffOutcome::ProtectedChange(
+            "modification of analyzer/architecture <dependency> in mixed manifest 'pom.xml' requires approval"
+                .to_owned(),
+        );
     }
     ManifestDiffOutcome::Clean
 }
 
 fn parse_xml<'a>(input: &'a str, label: &str, stage: &str) -> Result<Document<'a>, ManifestError> {
-    Document::parse_with_options(
+    let doc = Document::parse_with_options(
         input,
         ParsingOptions {
             allow_dtd: false,
@@ -224,7 +223,22 @@ fn parse_xml<'a>(input: &'a str, label: &str, stage: &str) -> Result<Document<'a
         ManifestError::new(format!(
             "failed to parse {label} ({stage}) as XML (fail-closed): {err}"
         ))
-    })
+    })?;
+    validate_xml_ns_budget(&doc)?;
+    Ok(doc)
+}
+
+fn validate_xml_ns_budget(doc: &Document<'_>) -> Result<(), ManifestError> {
+    let mut ns_checks = 0usize;
+    for elem in doc.descendants().filter(Node::is_element) {
+        ns_checks = ns_checks.saturating_add(elem.namespaces().len());
+        if ns_checks > MAX_XML_NS_CHECKS {
+            return Err(ManifestError::new(format!(
+                "XML namespace check budget exceeded limit {MAX_XML_NS_CHECKS} (fail-closed)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn check_xml_depth(depth: usize) -> Result<(), ManifestError> {
@@ -250,12 +264,10 @@ fn collect_namespaces(node: Node<'_, '_>, lowercase_names: bool) -> Vec<(Option<
     pairs
 }
 
-fn canonicalize_element(
+fn canonicalize_element_header(
     node: Node<'_, '_>,
     lowercase_names: bool,
-    depth: usize,
 ) -> Result<CanonXmlElement, ManifestError> {
-    check_xml_depth(depth)?;
     let name = norm_name(node.tag_name().name(), lowercase_names);
     let namespace = node.tag_name().namespace().map(|uri| uri.trim().to_owned());
     let namespaces = collect_namespaces(node, lowercase_names);
@@ -278,30 +290,40 @@ fn canonicalize_element(
             )));
         }
     }
-    let mut children = Vec::new();
-    for child in node.children() {
-        if child.is_element() {
-            children.push(CanonXmlChild::Element(canonicalize_element(
-                child,
-                lowercase_names,
-                depth + 1,
-            )?));
-        } else if child.is_text()
-            && let Some(text) = child.text()
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                children.push(CanonXmlChild::Text(trimmed.to_owned()));
-            }
-        }
-    }
     Ok(CanonXmlElement {
         name,
         namespace,
         namespaces,
         attrs,
-        children,
+        children: Vec::new(),
     })
+}
+
+fn canonicalize_element(
+    node: Node<'_, '_>,
+    lowercase_names: bool,
+    depth: usize,
+) -> Result<CanonXmlElement, ManifestError> {
+    check_xml_depth(depth)?;
+    let mut elem = canonicalize_element_header(node, lowercase_names)?;
+    for child in node.children() {
+        if child.is_element() {
+            elem.children
+                .push(CanonXmlChild::Element(canonicalize_element(
+                    child,
+                    lowercase_names,
+                    depth + 1,
+                )?));
+        } else if child.is_text()
+            && let Some(text) = child.text()
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                elem.children.push(CanonXmlChild::Text(trimmed.to_owned()));
+            }
+        }
+    }
+    Ok(elem)
 }
 
 fn norm_name(name: &str, lowercase: bool) -> String {
@@ -349,16 +371,9 @@ fn matches_any_pattern<S: AsRef<str>>(patterns: &[S], candidate: &str) -> bool {
 }
 
 fn validate_dotnet_no_case_duplicates(doc: &Document<'_>) -> Result<(), ManifestError> {
-    let mut ns_checks = 0usize;
     for elem in doc.descendants().filter(Node::is_element) {
         let mut seen_ns_prefixes: BTreeMap<String, &str> = BTreeMap::new();
         for ns in elem.namespaces() {
-            ns_checks = ns_checks.saturating_add(1);
-            if ns_checks > MAX_XML_NS_CHECKS {
-                return Err(ManifestError::new(format!(
-                    "XML namespace check budget exceeded limit {MAX_XML_NS_CHECKS} (fail-closed)"
-                )));
-            }
             if let Some(prefix) = ns.name()
                 && let Some(prev) = seen_ns_prefixes.insert(prefix.to_ascii_lowercase(), prefix)
                 && prev != prefix
@@ -500,7 +515,7 @@ fn is_analyzer_mutator_item(id: &str) -> bool {
         || id.contains('?')
         || id.contains("$(")
         || id.contains("@(")
-        || id.contains("%(")
+        || id.contains('%')
 }
 
 fn collect_dotnet_package_reference(
@@ -779,8 +794,17 @@ fn project_pom(
 
 fn collect_pom_modules(node: Node<'_, '_>, proj: &mut PomProjection) -> Result<(), ManifestError> {
     proj.modules_present = true;
+    let parent_ns = node.tag_name().namespace();
+    let parent_ns_pairs = collect_namespaces(node, false);
+    proj.modules_headers
+        .push(canonicalize_element_header(node, false)?);
     for child in node.children().filter(Node::is_element) {
-        if child.tag_name().name() == "module" {
+        let is_plain_module = child.tag_name().name() == "module"
+            && child.tag_name().namespace() == parent_ns
+            && collect_namespaces(child, false) == parent_ns_pairs
+            && child.attributes().len() == 0
+            && !child.children().any(|n| n.is_element());
+        if is_plain_module {
             let text = collect_element_text(child);
             if !text.is_empty() {
                 proj.modules.push(text);
@@ -801,11 +825,10 @@ fn collect_pom_properties(
     for prop in node.children().filter(Node::is_element) {
         let prop_name = prop.tag_name().name();
         if matches_any_pattern(prop_patterns, prop_name) {
-            let key = prop_name.to_ascii_lowercase();
             proj.protected_properties
-                .entry(key)
+                .entry(prop_name.to_owned())
                 .or_default()
-                .push(canonicalize_element(prop, true, 2)?);
+                .push(canonicalize_element(prop, false, 2)?);
         }
     }
     Ok(())
@@ -838,11 +861,14 @@ fn collect_pom_dependencies(
 fn check_pom_modules(before: &PomProjection, after: &PomProjection) -> Option<ManifestDiffOutcome> {
     if before.modules_present == after.modules_present
         && before.modules == after.modules
+        && before.modules_headers == after.modules_headers
         && before.modules_unexpected == after.modules_unexpected
     {
         return None;
     }
-    if before.modules_unexpected != after.modules_unexpected {
+    if before.modules_headers != after.modules_headers
+        || before.modules_unexpected != after.modules_unexpected
+    {
         return Some(ManifestDiffOutcome::ProtectedChange(
             "modification of <modules> in mixed manifest 'pom.xml' requires approval".to_owned(),
         ));

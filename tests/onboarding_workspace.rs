@@ -305,9 +305,36 @@ fn parse_diagnostic_xml_allows_doctype_and_enforces_nodes_limit() -> TestResult 
 }
 
 #[test]
+fn parse_yaml_bounded_keeps_merge_key_and_tags_unexpanded() -> TestResult {
+    let input =
+        "defaults: &def\n  enabled: true\n  name: !!str ruff\nservice:\n  <<: *def\n  copy: *def\n";
+    let parsed = parse_yaml_bounded(input)?;
+    let service = parsed.get("service").ok_or("missing service map")?;
+    // `<<:` is NOT expanded as a YAML merge key; it remains a literal `"<<"` key.
+    assert!(
+        service.get("enabled").is_none(),
+        "merge key <<: must not be expanded into parent mapping"
+    );
+    assert_eq!(
+        service
+            .get("<<")
+            .and_then(|m| m.get("enabled"))
+            .and_then(YamlNode::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        service
+            .get("copy")
+            .and_then(|m| m.get("name"))
+            .and_then(YamlNode::as_str),
+        Some("ruff")
+    );
+    Ok(())
+}
+
+#[test]
 fn parse_yaml_bounded_parses_valid_anchors_and_blocks_billion_laughs_and_depth() -> TestResult {
-    let valid =
-        "defaults: &def\n  enabled: true\n  name: ruff\nservice:\n  <<: *def\n  copy: *def\n";
+    let valid = "defaults: &def\n  enabled: true\n  name: ruff\nservice:\n  copy: *def\n";
     let parsed = parse_yaml_bounded(valid)?;
     assert!(matches!(parsed, YamlNode::Map(_)));
 
@@ -379,6 +406,83 @@ i: &i [*h, *h, *h, *h, *h, *h, *h, *h, *h, *h]
     assert!(
         nested_elapsed < Duration::from_secs(2),
         "nested anchored wrapper rejection must be fast, took {nested_elapsed:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn walk_repo_tree_uses_bfs_so_shallow_governance_dirs_precede_truncation() -> TestResult {
+    let base = TempDir::new("qg-ws-bfs")?;
+    let repo = base.path().join("repo");
+    fs::create_dir_all(repo.join(".github/workflows"))?;
+    fs::write(repo.join(".github/workflows/ci.yml"), "name: ci\n")?;
+    fs::create_dir_all(repo.join("a_shallow"))?;
+    fs::write(repo.join("a_shallow/config.toml"), "ok = true\n")?;
+
+    // Under LIFO DFS, `z_heavy` is pushed last and popped first, exhausting MAX_WALK_ENTRIES
+    // before `.github/workflows/ci.yml` or `a_shallow/config.toml` are visited.
+    // Under BFS, depth-1/depth-2 governance and shallow directories are visited before
+    // `z_heavy`'s deep subtrees exhaust MAX_WALK_ENTRIES.
+    for bucket in 0..21 {
+        let dir = repo.join(format!("z_heavy/b{bucket:02}"));
+        fs::create_dir_all(&dir)?;
+        for idx in 0..1_000 {
+            fs::write(dir.join(format!("f{idx:04}.txt")), "")?;
+        }
+    }
+
+    let walk = walk_repo_tree(&repo)?;
+    assert!(
+        walk.truncated,
+        "repo with >MAX_WALK_ENTRIES must set truncated"
+    );
+    assert!(
+        walk.files.iter().any(|p| p == ".github/workflows/ci.yml"),
+        "BFS must discover shallow .github/workflows/ci.yml before truncation"
+    );
+    assert!(
+        walk.files.iter().any(|p| p == "a_shallow/config.toml"),
+        "BFS must discover shallow a_shallow/config.toml before truncation"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_repo_tree_marks_truncated_on_unreadable_subdir_instead_of_failing() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct ChmodRestore(PathBuf);
+    impl Drop for ChmodRestore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let base = TempDir::new("qg-ws-unreadable")?;
+    let repo = base.path().join("repo");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n")?;
+
+    let locked = repo.join("locked_dir");
+    fs::create_dir_all(&locked)?;
+    fs::write(locked.join("hidden.txt"), "secret\n")?;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+    let _restore = ChmodRestore(locked.clone());
+
+    // Skip assertion if running with capabilities (e.g. root) that bypass mode 000.
+    if fs::read_dir(&locked).is_ok() {
+        return Ok(());
+    }
+
+    let walk = walk_repo_tree(&repo)?;
+    assert!(
+        walk.truncated,
+        "unreadable subdirectory must set truncated = true"
+    );
+    assert!(
+        walk.files.iter().any(|p| p == "src/lib.rs"),
+        "readable files must still be collected when a sibling subdir is unreadable"
     );
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! Safe repository workspace primitives and bounded AST parsers for `inspect`/`init`/`doctor`/`verify`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -34,7 +34,8 @@ pub const MAX_YAML_EVENTS: usize = 50_000;
 pub struct WalkResult {
     /// Sorted repo-relative POSIX paths (`/`-separated) of regular files.
     pub files: Vec<String>,
-    /// `true` when traversal hit `MAX_WALK_DEPTH` or `MAX_WALK_ENTRIES`.
+    /// `true` when traversal hit `MAX_WALK_DEPTH`, `MAX_WALK_ENTRIES`, or an unreadable
+    /// subdirectory/entry IO error (other than `ErrorKind::NotFound`).
     pub truncated: bool,
 }
 
@@ -109,10 +110,14 @@ pub fn find_repo_root(cwd: &Path) -> Result<PathBuf, String> {
     plumbing::find_repo_root(cwd)
 }
 
-/// Walks regular files inside `repo_root` up to [`MAX_WALK_DEPTH`] and [`MAX_WALK_ENTRIES`].
+/// Walks regular files inside `repo_root` in breadth-first order up to [`MAX_WALK_DEPTH`] and
+/// [`MAX_WALK_ENTRIES`].
 ///
-/// Skips `.git`, never follows symlinks, never opens FIFOs or special files, and sets
-/// `WalkResult::truncated = true` instead of failing when limits are reached.
+/// Uses BFS with deterministic alphabetical ordering per directory so shallow config and
+/// governance directories (`.agents/`, `.claude/`, `.github/`, `crates/`) are visited before
+/// deep subtrees can trigger [`MAX_WALK_ENTRIES`] truncation. Skips `.git`, never follows
+/// symlinks, never opens FIFOs or special files, and sets `WalkResult::truncated = true` instead
+/// of failing when limits are reached or a non-root directory/entry cannot be read.
 ///
 /// # Errors
 ///
@@ -121,14 +126,13 @@ pub fn walk_repo_tree(repo_root: &Path) -> Result<WalkResult, String> {
     let mut files = Vec::new();
     let mut visited: usize = 0;
     let mut truncated = false;
-    let mut stack: Vec<(PathBuf, String, usize)> =
-        vec![(repo_root.to_path_buf(), String::new(), 0)];
+    let mut queue: VecDeque<(PathBuf, String, usize)> =
+        VecDeque::from([(repo_root.to_path_buf(), String::new(), 0)]);
 
-    while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
-        let entries = fs::read_dir(&dir_path)
-            .map_err(|err| format!("failed to read directory '{}': {err}", dir_path.display()))?;
-        let mut children: Vec<fs::DirEntry> = entries.flatten().collect();
-        children.sort_by_key(fs::DirEntry::file_name);
+    while let Some((dir_path, rel_prefix, depth)) = queue.pop_front() {
+        let Some(children) = read_dir_children(&dir_path, depth == 0, &mut truncated)? else {
+            continue;
+        };
 
         for entry in children {
             if visited >= MAX_WALK_ENTRIES {
@@ -145,8 +149,13 @@ pub fn walk_repo_tree(repo_root: &Path) -> Result<WalkResult, String> {
                 continue;
             }
 
-            let Ok(file_type) = entry.file_type() else {
-                continue;
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(_) => {
+                    truncated = true;
+                    continue;
+                }
             };
             if file_type.is_symlink() {
                 continue;
@@ -162,7 +171,7 @@ pub fn walk_repo_tree(repo_root: &Path) -> Result<WalkResult, String> {
                 if depth >= MAX_WALK_DEPTH {
                     truncated = true;
                 } else {
-                    stack.push((entry.path(), rel, depth + 1));
+                    queue.push_back((entry.path(), rel, depth + 1));
                 }
             } else if file_type.is_file() {
                 files.push(rel);
@@ -175,6 +184,39 @@ pub fn walk_repo_tree(repo_root: &Path) -> Result<WalkResult, String> {
 
     files.sort();
     Ok(WalkResult { files, truncated })
+}
+
+fn read_dir_children(
+    dir_path: &Path,
+    is_root: bool,
+    truncated: &mut bool,
+) -> Result<Option<Vec<fs::DirEntry>>, String> {
+    let entries = match fs::read_dir(dir_path) {
+        Ok(rd) => rd,
+        Err(err) if is_root => {
+            return Err(format!(
+                "failed to read directory '{}': {err}",
+                dir_path.display()
+            ));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            *truncated = true;
+            return Ok(None);
+        }
+    };
+    let mut children = Vec::new();
+    for entry_res in entries {
+        match entry_res {
+            Ok(entry) => children.push(entry),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => {
+                *truncated = true;
+            }
+        }
+    }
+    children.sort_by_key(fs::DirEntry::file_name);
+    Ok(Some(children))
 }
 
 /// Safely reads a regular file inside `repo_root` (up to [`MAX_READ_BYTES`]).
@@ -629,6 +671,10 @@ fn parse_yaml_scalar(val: String, style: TScalarStyle) -> YamlNode {
 
 /// Parses a YAML document using streaming `yaml_rust2::parser::Parser` under strict
 /// depth, materialized node/byte, and event budgets (immune to Billion Laughs OOM).
+///
+/// YAML tags (such as `!!str` or custom tags) are not interpreted, and YAML 1.1 merge keys
+/// (`<<:`) are not expanded — they remain plain scalar/string keys (`"<<"`) in the resulting
+/// [`YamlNode::Map`].
 ///
 /// # Errors
 ///
