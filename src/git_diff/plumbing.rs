@@ -89,6 +89,14 @@ pub fn git_cmd(repo_root: &Path) -> Command {
     git_cmd_inner(repo_root, false)
 }
 
+/// Variant of [`git_cmd`] that strips inherited `GIT_*` environment variables and
+/// disables global/system Git config while preserving `GIT_NO_LAZY_FETCH=1` and
+/// `GIT_LITERAL_PATHSPECS=1`.
+#[must_use]
+pub(crate) fn git_cmd_sanitized(repo_root: &Path) -> Command {
+    git_cmd_inner(repo_root, true)
+}
+
 fn git_cmd_inner(repo_root: &Path, strip_git_env: bool) -> Command {
     let mut cmd = Command::new("git");
     if strip_git_env {

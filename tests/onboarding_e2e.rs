@@ -1424,3 +1424,125 @@ fn e2e_cli_pipeline_inspect_init_doctor_verify_on_clean_repo() -> TestResult {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_with_options_isolates_usr_local_bin_in_shim() -> TestResult {
+    let tmp = TempDir::new("verify-isolate-usr-local")?;
+    let repo = tmp.path().join("repo");
+    setup_initialized_repo(&repo, Some("#!/bin/sh\nexit 0\n"))?;
+
+    let verify_tmp = tmp.path().join("verify-tmp");
+    fs::create_dir_all(&verify_tmp)?;
+
+    // 1. When usr_local_bin points to a fake fail-open script (with shadow check disabled),
+    // the isolated shim MUST execute that override instead of host /usr/local/bin/quality-guard
+    // and Canary #1 must fail because of it.
+    let marker = tmp.path().join("override-was-executed.marker");
+    let fake_usr_local = tmp.path().join("fake-fail-open-quality-guard");
+    write_executable(
+        &fake_usr_local,
+        &format!(
+            "#!/bin/sh\nprintf 'hit\\n' > '{}'\nprintf '{{\"decision\":\"allow\"}}\\n'\nexit 0\n",
+            marker.display()
+        ),
+    )?;
+    let override_opts = VerifyOptions {
+        skip_check: true,
+        current_exe: Some(PathBuf::from(BIN_PATH)),
+        usr_local_bin: Some(fake_usr_local),
+        check_usr_local_shadow: false,
+        temp_base_dir: Some(verify_tmp.clone()),
+    };
+    let err = verify_with_options(&repo, &override_opts)
+        .err()
+        .ok_or("expected fail-open usr_local_bin override to fail Canary #1")?;
+    assert!(
+        err.contains("canary_1_malformed_json"),
+        "expected canary_1_malformed_json failure, got: {err}"
+    );
+    assert!(
+        marker.is_file(),
+        "isolated shim must have executed the custom usr_local_bin override"
+    );
+    assert_eq!(
+        count_entries(&verify_tmp),
+        0,
+        "RAII TempDirGuard must clean up after isolated shim canary failure"
+    );
+
+    // 2. When usr_local_bin points to a nonexistent path, isolated shim falls back to
+    // <temp>/home/.local/bin/quality-guard -> current_exe and passes all canaries.
+    let missing_opts = VerifyOptions {
+        skip_check: true,
+        current_exe: Some(PathBuf::from(BIN_PATH)),
+        usr_local_bin: Some(tmp.path().join("definitely-missing-quality-guard")),
+        check_usr_local_shadow: true,
+        temp_base_dir: Some(verify_tmp.clone()),
+    };
+    let report = verify_with_options(&repo, &missing_opts)?;
+    assert_verify_steps(&report, false);
+    assert_eq!(count_entries(&verify_tmp), 0);
+
+    // 3. Shell metacharacters in usr_local_bin override must fail closed.
+    let bad_override_opts = VerifyOptions {
+        skip_check: true,
+        current_exe: Some(PathBuf::from(BIN_PATH)),
+        usr_local_bin: Some(tmp.path().join("bad$path\"quote")),
+        check_usr_local_shadow: false,
+        temp_base_dir: Some(verify_tmp),
+    };
+    assert!(
+        verify_with_options(&repo, &bad_override_opts).is_err(),
+        "expected shell metacharacters in usr_local_bin override to fail closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn verify_with_options_handles_relative_temp_base_dir() -> TestResult {
+    let tmp = TempDir::new("verify-rel-tmpdir")?;
+    let repo = tmp.path().join("repo");
+    let rel_base_dir = tmp.path().join("rel-verify-tmp");
+    fs::create_dir_all(&rel_base_dir)?;
+    setup_initialized_repo(&repo, Some("#!/bin/sh\nexit 0\n"))?;
+
+    let exe = std::env::current_exe()?;
+    let output = Command::new(&exe)
+        .args([
+            "--exact",
+            "child_verify_with_relative_temp_base_dir",
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(tmp.path())
+        .env("QG_TEST_REPO_DIR", &repo)
+        .env("QG_TEST_REL_TEMP_BASE", "rel-verify-tmp")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "verify with relative temp_base_dir failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(count_entries(&rel_base_dir), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "invoked in child process with relative temp_base_dir by verify_with_options_handles_relative_temp_base_dir"]
+fn child_verify_with_relative_temp_base_dir() -> TestResult {
+    let repo = PathBuf::from(std::env::var("QG_TEST_REPO_DIR")?);
+    let rel_base = PathBuf::from(std::env::var("QG_TEST_REL_TEMP_BASE")?);
+    assert!(rel_base.is_relative(), "expected relative temp_base_dir");
+    let opts = VerifyOptions {
+        skip_check: true,
+        current_exe: Some(PathBuf::from(BIN_PATH)),
+        usr_local_bin: Some(repo.join("../nonexistent-usr-local-quality-guard")),
+        check_usr_local_shadow: true,
+        temp_base_dir: Some(rel_base),
+    };
+    let report = verify_with_options(&repo, &opts)?;
+    assert_verify_steps(&report, false);
+    Ok(())
+}

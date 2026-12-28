@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::policy::{GuardMode, ProjectConfig};
 
-use super::{SHIM_REL, VerifyStep, apply_sanitized_env, sanitized_git_cmd};
+use super::{VerifyStep, apply_sanitized_env, sanitized_git_cmd};
 
 const CANARY_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
@@ -22,6 +22,7 @@ pub(super) struct CanaryContext<'a> {
     pub(super) temp_root: &'a Path,
     pub(super) temp_repo: &'a Path,
     pub(super) temp_home: &'a Path,
+    pub(super) shim_path: &'a Path,
     pub(super) current_exe: &'a Path,
     pub(super) cfg: &'a ProjectConfig,
 }
@@ -404,6 +405,7 @@ fn resolve_unignored_canary_path(
 
 fn is_git_ignored(ctx: &CanaryContext<'_>, rel_path: &str) -> Result<bool, String> {
     let status = sanitized_git_cmd(ctx.temp_repo, Some(ctx.temp_home))
+        .env_remove("GIT_LITERAL_PATHSPECS")
         .args(["check-ignore", "-q", "--", rel_path])
         .status()
         .map_err(|err| format!("failed to run git check-ignore for '{rel_path}': {err}"))?;
@@ -495,8 +497,7 @@ fn run_shim(
     client: &str,
     stdin_bytes: &[u8],
 ) -> Result<CmdOutput, String> {
-    let shim_path = ctx.temp_repo.join(SHIM_REL);
-    let mut cmd = Command::new(&shim_path);
+    let mut cmd = Command::new(ctx.shim_path);
     cmd.args(["--client", client, "--scope", "repo"])
         .current_dir(ctx.temp_repo);
     apply_sanitized_env(&mut cmd, Some(ctx.temp_home));

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest as _, Sha256};
 
 use crate::git_diff::plumbing::{
-    HeadState, git_cmd, head_or_empty_tree, head_or_empty_tree_sanitized,
+    HeadState, git_cmd, git_cmd_sanitized, head_or_empty_tree, head_or_empty_tree_sanitized,
 };
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -388,19 +388,11 @@ fn update_tagged(hasher: &mut Sha256, tag: &[u8], data: &[u8]) {
 }
 
 fn worktree_git_cmd(repo_root: &Path, strip_git_env: bool) -> std::process::Command {
-    let mut cmd = git_cmd(repo_root);
     if strip_git_env {
-        for (key, _) in std::env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"GIT_") {
-                cmd.env_remove(&key);
-            }
-        }
-        cmd.env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        git_cmd_sanitized(repo_root)
+    } else {
+        git_cmd(repo_root)
     }
-    cmd
 }
 
 fn run_git_bytes(repo_root: &Path, strip_git_env: bool, args: &[&str]) -> Result<Vec<u8>, String> {

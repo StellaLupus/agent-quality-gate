@@ -11,6 +11,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::audit::state_dir::verify_no_symlink_ancestors;
+use crate::git_diff::plumbing::git_cmd_sanitized;
 use crate::git_diff::{is_code_or_infra_path, should_skip_body_read};
 use crate::guards::paths::classify_mixed_manifest;
 use crate::onboarding::workspace::MAX_READ_BYTES;
@@ -84,13 +85,27 @@ struct TempDirGuard {
 impl TempDirGuard {
     fn create(base_override: Option<&Path>) -> Result<Self, String> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let base = base_override.map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let raw_base = base_override.map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let base = if raw_base.is_absolute() {
+            raw_base
+        } else {
+            let cwd = std::env::current_dir().map_err(|err| {
+                format!("failed to resolve current directory for verify temp base: {err}")
+            })?;
+            cwd.join(raw_base)
+        };
         let pid = std::process::id();
         for _ in 0..64 {
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
             let candidate = base.join(format!("qg-verify-{pid}-{seq}"));
             match create_dir_0700(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
+                Ok(()) => {
+                    let mut guard = Self { path: candidate };
+                    if let Ok(canon) = fs::canonicalize(&guard.path) {
+                        guard.path = canon;
+                    }
+                    return Ok(guard);
+                }
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
                 Err(err) => {
                     return Err(format!(
@@ -173,11 +188,14 @@ pub fn verify_with_options(cwd: &Path, opts: &VerifyOptions) -> Result<VerifyRep
     let temp_home = prepare_temp_home(temp_guard.path(), &current_exe)?;
     let temp_repo = temp_guard.path().join("repo");
     prepare_contour_b_snapshot(&repo_root, &temp_repo, &temp_home)?;
+    let shim_path =
+        prepare_canary_shim(temp_guard.path(), &temp_repo, opts.usr_local_bin.as_deref())?;
 
     let canary_ctx = canaries::CanaryContext {
         temp_root: temp_guard.path(),
         temp_repo: &temp_repo,
         temp_home: &temp_home,
+        shim_path: &shim_path,
         current_exe: &current_exe,
         cfg: &cfg,
     };
@@ -354,6 +372,54 @@ fn prepare_temp_home(temp_root: &Path, current_exe: &Path) -> Result<PathBuf, St
     Ok(temp_home)
 }
 
+fn prepare_canary_shim(
+    temp_root: &Path,
+    temp_repo: &Path,
+    usr_local_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let repo_shim = temp_repo.join(SHIM_REL);
+    let Some(override_path) = usr_local_override else {
+        return Ok(repo_shim);
+    };
+    let override_str = override_path.to_str().ok_or_else(|| {
+        "verify: usr_local_bin override must be valid UTF-8 (fail-closed)".to_owned()
+    })?;
+    if override_str
+        .chars()
+        .any(|c| matches!(c, '"' | '\'' | '$' | '`' | '\\' | '\n' | '\r'))
+    {
+        return Err(format!(
+            "verify: usr_local_bin override '{override_str}' contains forbidden shell characters (fail-closed)"
+        ));
+    }
+
+    let raw = fs::read_to_string(&repo_shim).map_err(|err| {
+        format!(
+            "verify: failed to read snapshot shim '{}': {err}",
+            repo_shim.display()
+        )
+    })?;
+    let isolated_content = raw.replace(DEFAULT_USR_LOCAL_BIN, override_str);
+    let isolated_shim = temp_root.join("isolated-run-hook.sh");
+    fs::write(&isolated_shim, isolated_content).map_err(|err| {
+        format!(
+            "verify: failed to write isolated shim '{}': {err}",
+            isolated_shim.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&isolated_shim, fs::Permissions::from_mode(0o755)).map_err(|err| {
+            format!(
+                "verify: failed to chmod isolated shim '{}': {err}",
+                isolated_shim.display()
+            )
+        })?;
+    }
+    Ok(isolated_shim)
+}
+
 fn prepare_contour_b_snapshot(
     repo_root: &Path,
     temp_repo: &Path,
@@ -392,8 +458,6 @@ fn prepare_contour_b_snapshot(
             "user.email=verify@local",
             "-c",
             "commit.gpgsign=false",
-            "-c",
-            "core.autocrlf=false",
             "-c",
             "core.hooksPath=/dev/null",
             "commit",
@@ -532,12 +596,20 @@ fn copy_internal_symlink(
         .parent()
         .unwrap_or_else(|| Path::new(""));
     ensure_lexical_inside_repo(&parent_rel.join(&target), rel_path)?;
-    if let Ok(canon_target) = fs::canonicalize(src_path)
-        && !canon_target.starts_with(canon_root)
-    {
-        return Err(format!(
-            "contour B snapshot: symlink '{rel_path}' resolves outside repository root (fail-closed)"
-        ));
+    match fs::canonicalize(src_path) {
+        Ok(canon_target) => {
+            if !canon_target.starts_with(canon_root) {
+                return Err(format!(
+                    "contour B snapshot: symlink '{rel_path}' resolves outside repository root (fail-closed)"
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "contour B snapshot: failed to canonicalize symlink '{rel_path}' (fail-closed): {err}"
+            ));
+        }
     }
 
     let dst_path = temp_repo.join(rel_path);
@@ -654,15 +726,14 @@ fn ensure_lexical_inside_repo(combined: &Path, label: &str) -> Result<(), String
 }
 
 pub(super) fn sanitized_git_cmd(cwd: &Path, temp_home: Option<&Path>) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(cwd)
-        .arg("--no-pager")
-        .args(["-c", "core.fsmonitor=false"])
-        .args(["-c", "core.quotePath=false"]);
-    apply_sanitized_env(&mut cmd, temp_home);
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let mut cmd = git_cmd_sanitized(cwd);
+    cmd.args(["-c", "core.autocrlf=false"]);
+    for key in SANITIZED_ENV_REMOVALS {
+        cmd.env_remove(key);
+    }
+    if let Some(home) = temp_home {
+        cmd.env("HOME", OsStr::new(home.as_os_str()));
+    }
     cmd
 }
 
@@ -757,6 +828,29 @@ mod tests {
         assert_eq!(
             fs::read_link(dst_repo.join("src/link.txt"))?,
             PathBuf::from("target.txt")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rejects_symlink_loop_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let guard = TempDirGuard::create(None)?;
+        let src_repo = guard.path().join("src_repo");
+        let dst_repo = guard.path().join("dst_repo");
+        let temp_home = guard.path().join("home");
+        fs::create_dir_all(&src_repo)?;
+        fs::create_dir_all(&temp_home)?;
+
+        run_sanitized_git(&src_repo, Some(&temp_home), &["init", "-q", "-b", "main"])?;
+        symlink("loop_b", src_repo.join("loop_a"))?;
+        symlink("loop_a", src_repo.join("loop_b"))?;
+
+        let err = prepare_contour_b_snapshot(&src_repo, &dst_repo, &temp_home)
+            .err()
+            .ok_or("expected symlink loop (ELOOP) to fail closed")?;
+        assert!(
+            err.contains("canonicalize symlink"),
+            "expected canonicalize symlink error, got: {err}"
         );
         Ok(())
     }
