@@ -1156,3 +1156,774 @@ fn preflight_rejects_hardlinked_overwrite_and_detects_lefthook_wildcard_and_gith
 
     Ok(())
 }
+
+fn run_init_bin(
+    cwd: &Path,
+    args: &[&str],
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let mut full_args = vec!["init"];
+    full_args.extend_from_slice(args);
+    Ok(Command::new(env!("CARGO_BIN_EXE_quality-guard"))
+        .args(&full_args)
+        .current_dir(cwd)
+        .output()?)
+}
+
+fn assert_init_cli_fail_closed(output: &std::process::Output, label: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{label}: expected exit 2, got {:?}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "{label}: stdout must be empty on error, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).trim().is_empty(),
+        "{label}: stderr must contain error reason"
+    );
+}
+
+#[test]
+fn client_hooks_are_written_strictly_last_and_filtered_by_clients()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Default clients: client hooks appear strictly AFTER core, governance, and .githooks
+    let repo = TempRepo::new("client-order")?;
+    let report = init_repo(&repo.path, &InitOptions::default())?;
+    let client_paths = [
+        ".agents/hooks.json",
+        ".claude/settings.json",
+        ".opencode/plugins/quality-gate.ts",
+    ];
+    let first_client_idx = report
+        .created
+        .iter()
+        .position(|p| client_paths.contains(&p.as_str()))
+        .ok_or("expected client hooks to be created")?;
+    for required_before in [
+        ".quality-gate.json",
+        ".quality-gate/run-hook.sh",
+        "scripts/check.sh",
+        "REVIEW.md",
+        "AGENTS.md",
+        ".githooks/pre-commit",
+        ".githooks/commit-msg",
+    ] {
+        let idx = report
+            .created
+            .iter()
+            .position(|p| p == required_before)
+            .ok_or_else(|| format!("expected '{required_before}' in created"))?;
+        assert!(
+            idx < first_client_idx,
+            "'{required_before}' (idx={idx}) must be written before client hooks (first_client_idx={first_client_idx}); created={:?}",
+            report.created
+        );
+    }
+    for tail in &report.created[first_client_idx..] {
+        assert!(
+            client_paths.contains(&tail.as_str()),
+            "only client hooks may appear after first client hook, found '{tail}' in {:?}",
+            report.created
+        );
+    }
+
+    // 2. --clients agy creates only .agents/hooks.json
+    let agy_only = TempRepo::new("clients-agy")?;
+    let _ = init_repo(
+        &agy_only.path,
+        &InitOptions {
+            clients: Some("agy".to_owned()),
+            ..InitOptions::default()
+        },
+    )?;
+    assert!(agy_only.path.join(".agents/hooks.json").is_file());
+    assert!(!agy_only.path.join(".claude/settings.json").exists());
+    assert!(
+        !agy_only
+            .path
+            .join(".opencode/plugins/quality-gate.ts")
+            .exists()
+    );
+
+    // 3. --clients claude,opencode creates claude + opencode without .agents/hooks.json
+    let claude_oc = TempRepo::new("clients-claude-oc")?;
+    let _ = init_repo(
+        &claude_oc.path,
+        &InitOptions {
+            clients: Some("claude,opencode".to_owned()),
+            ..InitOptions::default()
+        },
+    )?;
+    assert!(!claude_oc.path.join(".agents/hooks.json").exists());
+    assert!(claude_oc.path.join(".claude/settings.json").is_file());
+    assert!(
+        claude_oc
+            .path
+            .join(".opencode/plugins/quality-gate.ts")
+            .is_file()
+    );
+
+    // 4. Unknown client via CLI -> exit 2, zero files written
+    let bad_cli = TempRepo::new("clients-bad-cli")?;
+    let out = run_init_bin(&bad_cli.path, &["--clients", "unknown"])?;
+    assert_init_cli_fail_closed(&out, "unknown --clients");
+    assert!(!bad_cli.path.join(".quality-gate.json").exists());
+    assert!(!bad_cli.path.join(".agents/hooks.json").exists());
+
+    Ok(())
+}
+
+#[test]
+fn agy_hooks_merges_named_group_upgrades_stale_path_and_executes_from_agents_dir()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = TempRepo::new("agy-hooks")?;
+    repo.write(
+        ".agents/hooks.json",
+        r#"{
+  "lint-checker": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          { "type": "command", "command": "echo lint", "timeout": 10 }
+        ]
+      }
+    ]
+  },
+  "quality-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "./.quality-gate/run-hook.sh --client agy --scope repo", "timeout": 15 }
+        ]
+      }
+    ],
+    "Stop": [
+      { "type": "command", "command": "./.quality-gate/run-hook.sh --client agy --scope repo", "timeout": 60 }
+    ]
+  }
+}
+"#,
+    )?;
+
+    let report = init_repo(
+        &repo.path,
+        &InitOptions {
+            clients: Some("agy".to_owned()),
+            ..InitOptions::default()
+        },
+    )?;
+    assert!(report.updated.contains(&".agents/hooks.json".to_owned()));
+
+    let parsed: serde_json::Value = serde_json::from_str(&repo.read(".agents/hooks.json")?)?;
+    // User group preserved intact
+    assert_eq!(
+        parsed["lint-checker"]["PreToolUse"][0]["matcher"],
+        "run_command"
+    );
+    assert_eq!(
+        parsed["lint-checker"]["PreToolUse"][0]["hooks"][0]["command"],
+        "echo lint"
+    );
+
+    // Managed "quality-gate" group updated to canonical schema
+    let qg = &parsed["quality-gate"];
+    assert_eq!(qg["PreToolUse"][0]["matcher"], "*");
+    assert_eq!(qg["PreToolUse"][0]["hooks"][0]["type"], "command");
+    assert_eq!(
+        qg["PreToolUse"][0]["hooks"][0]["command"],
+        "../.quality-gate/run-hook.sh --client agy --scope repo"
+    );
+    assert_eq!(qg["PreToolUse"][0]["hooks"][0]["timeout"], 15);
+
+    assert_eq!(qg["Stop"][0]["type"], "command");
+    assert_eq!(
+        qg["Stop"][0]["command"],
+        "../.quality-gate/run-hook.sh --client agy --scope repo"
+    );
+    assert_eq!(qg["Stop"][0]["timeout"], 135);
+
+    // Real execution of the command from `.agents/` working directory proves `../.quality-gate/run-hook.sh` resolves
+    let cmd_str = qg["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .ok_or("missing PreToolUse command")?;
+    run_agy_hook_from_agents_dir(&repo.path, cmd_str)?;
+
+    Ok(())
+}
+
+struct TempPathGuard {
+    path: PathBuf,
+    is_dir: bool,
+}
+
+impl TempPathGuard {
+    fn file(prefix: &str, content: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("qg-{prefix}-{}-{seq}.tmp", std::process::id()));
+        fs::write(&path, content)?;
+        Ok(Self {
+            path,
+            is_dir: false,
+        })
+    }
+
+    fn dir(prefix: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("qg-{prefix}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path, is_dir: true })
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.is_dir {
+            let _ = fs::remove_dir_all(&self.path);
+        } else {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn run_agy_hook_from_agents_dir(
+    repo_root: &Path,
+    cmd_str: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut parts = cmd_str.split_whitespace();
+    let script = parts.next().ok_or("empty command")?;
+    let args: Vec<&str> = parts.collect();
+
+    let fake_home = TempPathGuard::dir("agy-hook-home")?;
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_quality-guard"))
+        .parent()
+        .ok_or("missing binary parent")?;
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_entries = vec![bin_dir.to_path_buf()];
+    path_entries.extend(std::env::split_paths(&existing_path));
+    let joined_path = std::env::join_paths(path_entries)?;
+
+    let mut child = Command::new(script)
+        .args(&args)
+        .current_dir(repo_root.join(".agents"))
+        .env("HOME", &fake_home.path)
+        .env("PATH", joined_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        stdin.write_all(br#"{"hookEventName":"PreToolUse","toolName":"read_file","toolInput":{"Path":"README.md"}}"#)?;
+    }
+    let out = child.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "running command from .agents/ must succeed via ../.quality-gate/run-hook.sh; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout)?;
+    let agy_resp: serde_json::Value = serde_json::from_str(stdout.trim())?;
+    assert_eq!(
+        agy_resp["decision"], "allow",
+        "expected allow decision from ../.quality-gate/run-hook.sh for read_file, got: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn claude_settings_merges_five_events_and_root_edit_deny_without_write_rules()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = TempRepo::new("claude-settings")?;
+    repo.write(
+        ".claude/settings.json",
+        r#"{
+  "model": "sonnet",
+  "permissions": {
+    "allow": ["Bash(cargo test:*)"],
+    "deny": ["Bash(rm -rf /:*)"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "echo user-pre", "timeout": 5 }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          { "type": "command", "command": "echo notify" }
+        ]
+      }
+    ]
+  }
+}
+"#,
+    )?;
+
+    let opts = InitOptions {
+        clients: Some("claude".to_owned()),
+        ..InitOptions::default()
+    };
+    let r1 = init_repo(&repo.path, &opts)?;
+    assert!(r1.updated.contains(&".claude/settings.json".to_owned()));
+
+    let raw1 = repo.read(".claude/settings.json")?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw1)?;
+
+    // User top-level keys, permissions, and custom hooks preserved
+    assert_eq!(parsed["model"], "sonnet");
+    assert_eq!(
+        parsed["permissions"]["allow"],
+        serde_json::json!(["Bash(cargo test:*)"])
+    );
+    assert!(
+        parsed["permissions"]["deny"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "Bash(rm -rf /:*)"))
+    );
+    assert_eq!(
+        parsed["hooks"]["Notification"][0]["hooks"][0]["command"],
+        "echo notify"
+    );
+    assert!(
+        parsed["hooks"]["PreToolUse"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|entry| { entry["hooks"][0]["command"] == "echo user-pre" })),
+        "existing user PreToolUse hook must be preserved"
+    );
+
+    assert_claude_managed_hooks_and_deny(&parsed)?;
+
+    // Re-running init must not duplicate hooks or deny entries
+    let r2 = init_repo(&repo.path, &opts)?;
+    assert_eq!(r2.created, Vec::<String>::new());
+    assert_eq!(r2.updated, Vec::<String>::new());
+    assert_eq!(repo.read(".claude/settings.json")?, raw1);
+
+    Ok(())
+}
+
+fn assert_claude_managed_hooks_and_deny(
+    parsed: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // All 5 managed events present
+    for event in [
+        "PreToolUse",
+        "ConfigChange",
+        "PostToolUse",
+        "Stop",
+        "TaskCompleted",
+    ] {
+        let entries = parsed["hooks"][event]
+            .as_array()
+            .ok_or_else(|| format!("missing hooks.{event} array"))?;
+        let has_qg = entries.iter().any(|entry| {
+            entry["hooks"].as_array().is_some_and(|hooks| {
+                hooks.iter().any(|h| {
+                    h["command"].as_str().is_some_and(|c| {
+                        c.contains(".quality-gate/run-hook.sh --client claude --scope repo")
+                    })
+                })
+            })
+        });
+        assert!(
+            has_qg,
+            "hooks.{event} must contain quality-gate hook: {entries:?}"
+        );
+    }
+
+    // Stop timeout must be > 120
+    let stop_timeout = parsed["hooks"]["Stop"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find_map(|entry| {
+                entry["hooks"].as_array().and_then(|hooks| {
+                    hooks.iter().find_map(|h| {
+                        h["command"]
+                            .as_str()
+                            .filter(|c| c.contains(".quality-gate/run-hook.sh"))
+                            .and_then(|_| h["timeout"].as_u64())
+                    })
+                })
+            })
+        })
+        .ok_or("missing Stop timeout")?;
+    assert!(
+        stop_timeout > 120,
+        "Stop timeout must be > 120, got {stop_timeout}"
+    );
+
+    // permissions.deny has root-anchored Edit(/...) for every Level 1 project_glob and ZERO Write(...)
+    let deny_arr = parsed["permissions"]["deny"]
+        .as_array()
+        .ok_or("missing permissions.deny array")?;
+    let deny_strs: Vec<&str> = deny_arr
+        .iter()
+        .map(|v| v.as_str().ok_or("non-string in permissions.deny"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        !deny_strs.iter().any(|s| s.starts_with("Write(")),
+        "permissions.deny must NOT contain dead Write(...) rules: {deny_strs:?}"
+    );
+    let embedded = quality_guard::policy::EmbeddedPolicies::load()?;
+    for glob in &embedded.hard_invariants.project_globs {
+        let stripped = glob
+            .strip_prefix("**/")
+            .unwrap_or(glob)
+            .trim_start_matches('/');
+        let expected_rule = format!("Edit(/{stripped})");
+        assert!(
+            deny_strs.contains(&expected_rule.as_str()),
+            "permissions.deny missing root Edit rule '{expected_rule}' for project_glob '{glob}'"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn opencode_plugin_matches_template_and_preserves_sibling_plugins()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = TempRepo::new("opencode-plugin")?;
+    let custom_plugin = "export const CustomPlugin = async () => ({});\n";
+    repo.write(".opencode/plugins/custom.ts", custom_plugin)?;
+
+    let opts = InitOptions {
+        clients: Some("opencode".to_owned()),
+        ..InitOptions::default()
+    };
+    let r1 = init_repo(&repo.path, &opts)?;
+    assert!(
+        r1.created
+            .contains(&".opencode/plugins/quality-gate.ts".to_owned())
+    );
+
+    let expected = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/opencode/quality-gate.ts"),
+    )?;
+    assert_eq!(repo.read(".opencode/plugins/quality-gate.ts")?, expected);
+    assert_eq!(repo.read(".opencode/plugins/custom.ts")?, custom_plugin);
+
+    // Idempotent second run -> preserved
+    let r2 = init_repo(&repo.path, &opts)?;
+    assert_eq!(r2.created, Vec::<String>::new());
+    assert_eq!(r2.updated, Vec::<String>::new());
+    assert!(
+        r2.preserved
+            .contains(&".opencode/plugins/quality-gate.ts".to_owned())
+    );
+
+    Ok(())
+}
+
+const BAD_CLIENT_HOOK_JSON_CASES: &[(&str, &str, &str)] = &[
+    ("agy-broken", ".agents/hooks.json", "{ broken"),
+    (
+        "agy-dup",
+        ".agents/hooks.json",
+        r#"{"quality-gate":{},"quality-gate":{}}"#,
+    ),
+    ("agy-root-arr", ".agents/hooks.json", "[]"),
+    (
+        "agy-qg-not-obj",
+        ".agents/hooks.json",
+        r#"{"quality-gate": []}"#,
+    ),
+    (
+        "agy-stop-not-arr",
+        ".agents/hooks.json",
+        r#"{"quality-gate": {"Stop": {}}}"#,
+    ),
+    (
+        "agy-pre-not-arr",
+        ".agents/hooks.json",
+        r#"{"quality-gate": {"PreToolUse": {}}}"#,
+    ),
+    ("claude-broken", ".claude/settings.json", "{ broken"),
+    (
+        "claude-dup",
+        ".claude/settings.json",
+        r#"{"hooks":{},"hooks":{}}"#,
+    ),
+    ("claude-root-arr", ".claude/settings.json", "[]"),
+    (
+        "claude-perms-arr",
+        ".claude/settings.json",
+        r#"{"permissions": []}"#,
+    ),
+    (
+        "claude-deny-obj",
+        ".claude/settings.json",
+        r#"{"permissions": {"deny": {}}}"#,
+    ),
+    (
+        "claude-deny-non-str",
+        ".claude/settings.json",
+        r#"{"permissions": {"deny": [123]}}"#,
+    ),
+    (
+        "claude-hooks-arr",
+        ".claude/settings.json",
+        r#"{"hooks": []}"#,
+    ),
+    (
+        "claude-pre-obj",
+        ".claude/settings.json",
+        r#"{"hooks": {"PreToolUse": {}}}"#,
+    ),
+    (
+        "claude-pre-entry-str",
+        ".claude/settings.json",
+        r#"{"hooks": {"PreToolUse": ["not-an-object"]}}"#,
+    ),
+    (
+        "claude-pre-hooks-not-arr",
+        ".claude/settings.json",
+        r#"{"hooks": {"PreToolUse": [{"hooks": "not-an-array"}]}}"#,
+    ),
+    (
+        "claude-pre-hook-elem-int",
+        ".claude/settings.json",
+        r#"{"hooks": {"PreToolUse": [{"hooks": [123]}]}}"#,
+    ),
+];
+
+#[test]
+fn cli_init_preflight_fails_closed_on_client_hook_symlinks_dups_and_bad_types()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Broken JSON, duplicate keys, and wrong field types in .agents/hooks.json & .claude/settings.json
+    for (label, rel_path, bad_content) in BAD_CLIENT_HOOK_JSON_CASES {
+        let repo = TempRepo::new(label)?;
+        repo.write(rel_path, bad_content)?;
+        let out = run_init_bin(&repo.path, &[])?;
+        assert_init_cli_fail_closed(&out, label);
+        // Zero writes on preflight failure
+        assert!(
+            !repo.path.join(".quality-gate.json").exists(),
+            "{label}: .quality-gate.json must not be written on preflight error"
+        );
+        assert!(
+            !repo.path.join(".quality-gate/run-hook.sh").exists(),
+            "{label}: run-hook.sh must not be written on preflight error"
+        );
+        assert!(
+            !repo.path.join("scripts/check.sh").exists(),
+            "{label}: scripts/check.sh must not be written on preflight error"
+        );
+        assert_eq!(
+            repo.read(rel_path)?,
+            *bad_content,
+            "{label}: existing file must not be modified"
+        );
+    }
+
+    // 2. Symlinks on target files and ancestor directories
+    #[cfg(unix)]
+    assert_cli_init_rejects_client_hook_symlinks()?;
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_cli_init_rejects_client_hook_symlinks() -> Result<(), Box<dyn std::error::Error>> {
+    let outside = TempPathGuard::file("client-sym-outside", "{}\n")?;
+    let outside_dir = TempPathGuard::dir("client-sym-dir")?;
+
+    let file_targets = [
+        (".agents/hooks.json", "agy"),
+        (".claude/settings.json", "claude"),
+        (".opencode/plugins/quality-gate.ts", "opencode"),
+    ];
+    for (rel, client) in file_targets {
+        let repo = TempRepo::new("sym-file")?;
+        let full = repo.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        symlink(&outside.path, &full)?;
+        let out = run_init_bin(&repo.path, &["--clients", client])?;
+        assert_init_cli_fail_closed(&out, &format!("symlink file {rel}"));
+        assert!(!repo.path.join(".quality-gate.json").exists());
+    }
+
+    let dir_targets = [
+        (".agents", "agy"),
+        (".claude", "claude"),
+        (".opencode", "opencode"),
+    ];
+    for (rel_dir, client) in dir_targets {
+        let repo = TempRepo::new("sym-dir")?;
+        symlink(&outside_dir.path, repo.path.join(rel_dir))?;
+        let out = run_init_bin(&repo.path, &["--clients", client])?;
+        assert_init_cli_fail_closed(&out, &format!("symlink dir {rel_dir}"));
+        assert!(!repo.path.join(".quality-gate.json").exists());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn claude_settings_relocates_narrow_matcher_dedups_preserves_mention_and_0600_mode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = TempRepo::new("claude-regressions")?;
+    repo.write(
+        ".claude/settings.json",
+        r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "echo user-bash", "timeout": 5 },
+          { "type": "command", "command": ".quality-gate/run-hook.sh --client claude --scope repo", "timeout": 10 }
+        ]
+      },
+      {
+        "matcher": "Edit",
+        "hooks": [
+          { "type": "command", "command": "./.quality-gate/run-hook.sh --client claude --scope repo", "timeout": 10 }
+        ]
+      },
+      {
+        "matcher": "Write",
+        "hooks": [
+          { "type": "command", "command": "echo audit .quality-gate/run-hook.sh", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}
+"#,
+    )?;
+    #[cfg(unix)]
+    fs::set_permissions(
+        repo.path.join(".claude/settings.json"),
+        fs::Permissions::from_mode(0o600),
+    )?;
+
+    let opts = InitOptions {
+        clients: Some("claude".to_owned()),
+        ..InitOptions::default()
+    };
+    let _ = init_repo(&repo.path, &opts)?;
+    let parsed: serde_json::Value = serde_json::from_str(&repo.read(".claude/settings.json")?)?;
+    let pre = parsed["hooks"]["PreToolUse"]
+        .as_array()
+        .ok_or("missing PreToolUse")?;
+
+    // User Bash hook preserved without quality-gate attached to narrow Bash matcher
+    let bash_entry = pre
+        .iter()
+        .find(|e| e["matcher"] == "Bash")
+        .ok_or("user Bash entry lost")?;
+    assert_eq!(bash_entry["hooks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(bash_entry["hooks"][0]["command"], "echo user-bash");
+
+    // Stale standalone Edit wrapper removed
+    assert!(!pre.iter().any(|e| e["matcher"] == "Edit"));
+
+    // User hook merely mentioning .quality-gate/run-hook.sh in echo preserved intact
+    let write_entry = pre
+        .iter()
+        .find(|e| e["matcher"] == "Write")
+        .ok_or("user echo entry mentioning run-hook.sh was clobbered")?;
+    assert_eq!(
+        write_entry["hooks"][0]["command"],
+        "echo audit .quality-gate/run-hook.sh"
+    );
+
+    // Exactly one canonical wildcard matcher="*" quality-gate entry
+    let star_entries: Vec<_> = pre.iter().filter(|e| e["matcher"] == "*").collect();
+    assert_eq!(star_entries.len(), 1);
+    assert_eq!(
+        star_entries[0]["hooks"][0]["command"],
+        "./.quality-gate/run-hook.sh --client claude --scope repo"
+    );
+
+    // Existing 0600 permissions preserved and re-run is idempotent
+    #[cfg(unix)]
+    assert_eq!(file_mode(&repo.path.join(".claude/settings.json"))?, 0o600);
+    let r2 = init_repo(&repo.path, &opts)?;
+    assert_eq!(r2.updated, Vec::<String>::new());
+    #[cfg(unix)]
+    assert_eq!(file_mode(&repo.path.join(".claude/settings.json"))?, 0o600);
+
+    Ok(())
+}
+
+#[test]
+fn cli_init_e2e_creates_all_files_and_second_run_produces_zero_diff()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = TempRepo::new("cli-e2e")?;
+    let args = [
+        "--profile",
+        "brownfield-ratchet",
+        "--forge",
+        "github",
+        "--clients",
+        "agy,claude,opencode",
+    ];
+
+    let first = run_init_bin(&repo.path, &args)?;
+    assert!(
+        first.status.success(),
+        "first `quality-guard init` failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&first.stdout).trim().is_empty(),
+        "first `quality-guard init` must print summary to stdout"
+    );
+
+    let expected_files = [
+        ".quality-gate.json",
+        ".quality-gate/run-hook.sh",
+        "scripts/check.sh",
+        ".github/CODEOWNERS",
+        "REVIEW.md",
+        "AGENTS.md",
+        ".githooks/pre-commit",
+        ".githooks/commit-msg",
+        ".agents/hooks.json",
+        ".claude/settings.json",
+        ".opencode/plugins/quality-gate.ts",
+    ];
+    let mut snapshot = Vec::new();
+    for rel in expected_files {
+        let bytes = fs::read(repo.path.join(rel))
+            .map_err(|e| format!("missing expected file '{rel}': {e}"))?;
+        snapshot.push((rel, bytes));
+    }
+
+    let second = run_init_bin(&repo.path, &args)?;
+    assert!(
+        second.status.success(),
+        "second `quality-guard init` failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    for (rel, before_bytes) in snapshot {
+        let after_bytes = fs::read(repo.path.join(rel))?;
+        assert_eq!(
+            after_bytes, before_bytes,
+            "second `quality-guard init` must produce zero diff for '{rel}'"
+        );
+    }
+
+    Ok(())
+}

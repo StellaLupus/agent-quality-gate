@@ -558,7 +558,7 @@ fn recommend_profile(
     Profile::BrownfieldRatchet
 }
 
-const fn forge_label(forge: Forge) -> &'static str {
+pub(crate) const fn forge_label(forge: Forge) -> &'static str {
     match forge {
         Forge::Github => "github",
         Forge::Forgejo => "forgejo",
@@ -566,7 +566,7 @@ const fn forge_label(forge: Forge) -> &'static str {
     }
 }
 
-const fn profile_label(profile: Profile) -> &'static str {
+pub(crate) const fn profile_label(profile: Profile) -> &'static str {
     match profile {
         Profile::WrapFreeze => "wrap-freeze",
         Profile::BrownfieldRatchet => "brownfield-ratchet",

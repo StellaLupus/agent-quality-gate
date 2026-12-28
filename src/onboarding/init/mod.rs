@@ -1,8 +1,10 @@
 //! Idempotent, offline, fail-closed repository onboarding (`quality-guard init`).
 
 pub mod check_sh;
+pub mod client_hooks;
 pub mod governance;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,7 @@ use crate::policy::{
 };
 
 pub use check_sh::PLACEHOLDER_CHECK_MARKER;
+pub use client_hooks::OPENCODE_PLUGIN_TEMPLATE;
 pub use governance::{parse_codeowners_csv, parse_origin_owner};
 
 /// Embedded offline POSIX sh hook shim template (reused by `init` and `doctor`).
@@ -117,6 +120,7 @@ pub fn init_repo(cwd: &Path, opts: &InitOptions) -> Result<InitReport, String> {
         files: &walk.files,
         inspect_report: &inspect_report,
         embedded: &embedded,
+        clients: &clients,
         forge,
         profile,
         owners: owners.as_deref(),
@@ -125,7 +129,7 @@ pub fn init_repo(cwd: &Path, opts: &InitOptions) -> Result<InitReport, String> {
     let plan = build_init_plan(&ctx)?;
 
     // All preflight checks have passed — perform atomic writes now.
-    let (created, updated) = apply_planned_writes(&repo_root, plan.writes)?;
+    let (mut created, mut updated) = apply_planned_writes(&repo_root, plan.core_writes)?;
     let git_hooks_instruction = match plan.hooks_plan {
         GitHooksPlan::Install {
             use_worktree_config,
@@ -135,6 +139,13 @@ pub fn init_repo(cwd: &Path, opts: &InitOptions) -> Result<InitReport, String> {
         }
         GitHooksPlan::SkipWithInstruction(msg) => Some(msg),
     };
+
+    // Write client hook configs strictly last so a partial failure never leaves active hooks
+    // pointing at an uninitialized repository.
+    let (client_created, client_updated) =
+        apply_planned_writes(&repo_root, plan.client_hook_writes)?;
+    created.extend(client_created);
+    updated.extend(client_updated);
 
     Ok(InitReport {
         created,
@@ -148,11 +159,50 @@ pub fn init_repo(cwd: &Path, opts: &InitOptions) -> Result<InitReport, String> {
     })
 }
 
+/// Formats a human-readable summary of an [`InitReport`] for CLI stdout.
+#[must_use]
+pub fn format_init_text(report: &InitReport) -> String {
+    let mut out = String::new();
+    let clients_csv = report
+        .clients
+        .iter()
+        .map(|c| match c {
+            Client::Agy => "agy",
+            Client::Claude => "claude",
+            Client::OpenCode => "opencode",
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let forge = inspect::forge_label(report.forge);
+    let profile = inspect::profile_label(report.profile);
+    let _ = writeln!(
+        out,
+        "quality-guard init complete (forge={forge}, profile={profile}, clients={clients_csv})"
+    );
+    if !report.created.is_empty() {
+        let _ = writeln!(out, "Created: {}", report.created.join(", "));
+    }
+    if !report.updated.is_empty() {
+        let _ = writeln!(out, "Updated: {}", report.updated.join(", "));
+    }
+    if !report.preserved.is_empty() {
+        let _ = writeln!(out, "Preserved: {}", report.preserved.join(", "));
+    }
+    for warning in &report.warnings {
+        let _ = writeln!(out, "Warning: {warning}");
+    }
+    if let Some(instr) = &report.git_hooks_instruction {
+        let _ = writeln!(out, "Git hooks: {instr}");
+    }
+    out
+}
+
 struct InitPlanContext<'a> {
     repo_root: &'a Path,
     files: &'a [String],
     inspect_report: &'a inspect::InspectReport,
     embedded: &'a EmbeddedPolicies,
+    clients: &'a [Client],
     forge: Forge,
     profile: Profile,
     owners: Option<&'a [String]>,
@@ -160,14 +210,16 @@ struct InitPlanContext<'a> {
 }
 
 struct InitPlan {
-    writes: Vec<PlannedWrite>,
+    core_writes: Vec<PlannedWrite>,
+    client_hook_writes: Vec<PlannedWrite>,
     preserved: Vec<String>,
     warnings: Vec<String>,
     hooks_plan: GitHooksPlan,
 }
 
 fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
-    let mut writes: Vec<PlannedWrite> = Vec::new();
+    let mut core_writes: Vec<PlannedWrite> = Vec::new();
+    let mut client_hook_writes: Vec<PlannedWrite> = Vec::new();
     let mut preserved: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -177,7 +229,7 @@ fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
         ctx.profile,
         &ctx.inspect_report.stacks,
         ctx.embedded,
-        &mut writes,
+        &mut core_writes,
         &mut preserved,
     )?;
     plan_exact_file(
@@ -185,7 +237,7 @@ fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
         ".quality-gate/run-hook.sh",
         RUN_HOOK_SH_TEMPLATE.as_bytes(),
         0o755,
-        &mut writes,
+        &mut core_writes,
         &mut preserved,
     )?;
 
@@ -197,7 +249,7 @@ fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
     )?;
     warnings.extend(check_plan.warnings);
     if let Some(bytes) = check_plan.content {
-        writes.push(PlannedWrite {
+        core_writes.push(PlannedWrite {
             rel_path: "scripts/check.sh".to_owned(),
             bytes,
             mode: 0o755,
@@ -216,7 +268,7 @@ fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
     )?;
     for plan in gov_plans {
         if let Some(bytes) = plan.content {
-            writes.push(PlannedWrite {
+            core_writes.push(PlannedWrite {
                 rel_path: plan.rel_path,
                 bytes,
                 mode: 0o644,
@@ -229,17 +281,43 @@ fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
 
     let hooks_plan = plan_git_hooks(ctx.repo_root, ctx.files)?;
     if matches!(hooks_plan, GitHooksPlan::Install { .. }) {
-        plan_git_hook_scripts(ctx.repo_root, &mut writes, &mut preserved)?;
+        plan_git_hook_scripts(ctx.repo_root, &mut core_writes, &mut preserved)?;
     }
 
-    verify_planned_overwrites_not_hardlinked(ctx.repo_root, &writes)?;
+    plan_client_hooks(ctx, &mut client_hook_writes, &mut preserved)?;
+
+    verify_planned_overwrites_not_hardlinked(ctx.repo_root, &core_writes)?;
+    verify_planned_overwrites_not_hardlinked(ctx.repo_root, &client_hook_writes)?;
 
     Ok(InitPlan {
-        writes,
+        core_writes,
+        client_hook_writes,
         preserved,
         warnings,
         hooks_plan,
     })
+}
+
+fn plan_client_hooks(
+    ctx: &InitPlanContext<'_>,
+    client_hook_writes: &mut Vec<PlannedWrite>,
+    preserved: &mut Vec<String>,
+) -> Result<(), String> {
+    let client_plans =
+        client_hooks::prepare_client_hook_plans(ctx.repo_root, ctx.clients, ctx.embedded)?;
+    for plan in client_plans {
+        if let Some(bytes) = plan.content {
+            client_hook_writes.push(PlannedWrite {
+                rel_path: plan.rel_path,
+                bytes,
+                mode: plan.mode,
+                existed: plan.existed,
+            });
+        } else {
+            preserved.push(plan.rel_path);
+        }
+    }
+    Ok(())
 }
 
 fn verify_planned_overwrites_not_hardlinked(

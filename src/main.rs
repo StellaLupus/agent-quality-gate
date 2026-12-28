@@ -21,11 +21,10 @@ use quality_guard::git_diff::{
     DiffMode, DiffReport, check_commit_msg_file, check_diff, format_json_report,
     format_text_report, run_diff_fail_closed,
 };
+use quality_guard::onboarding::init::{InitOptions, format_init_text, init_repo};
 use quality_guard::onboarding::inspect::{format_inspect_json, format_inspect_text, inspect_repo};
-use quality_guard::onboarding::{
-    format_onboarding_json_error, run_doctor_stub, run_init_stub, run_verify_stub,
-};
-use quality_guard::policy::{GuardEnv, Scope};
+use quality_guard::onboarding::{format_onboarding_json_error, run_doctor_stub, run_verify_stub};
+use quality_guard::policy::{Forge, GuardEnv, Profile, Scope};
 use quality_guard::{Client, Decision, format_agy_json};
 
 const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
@@ -108,14 +107,47 @@ fn run_inspect_command(json: bool) -> ExitCode {
 }
 
 fn run_init_command(args: &InitArgs) -> ExitCode {
-    let _ = (
-        &args.profile,
-        &args.forge,
-        &args.clients,
-        &args.codeowners,
-        args.merge_governance,
-    );
-    run_onboarding_stub(false, run_init_stub)
+    let result = parse_init_options(args).and_then(|opts| {
+        let cwd = std::env::current_dir()
+            .map_err(|err| format!("failed to determine current directory (fail-closed): {err}"))?;
+        init_repo(&cwd, &opts).map(|report| format_init_text(&report))
+    });
+    match result {
+        Ok(output) => write_stdout_text(&output),
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
+    }
+}
+
+fn parse_init_options(args: &InitArgs) -> Result<InitOptions, String> {
+    let profile = match args.profile.as_deref() {
+        None => None,
+        Some("wrap-freeze") => Some(Profile::WrapFreeze),
+        Some("brownfield-ratchet") => Some(Profile::BrownfieldRatchet),
+        Some("greenfield-strict") => Some(Profile::GreenfieldStrict),
+        Some(other) => {
+            return Err(format!(
+                "unsupported --profile '{other}' (expected wrap-freeze, brownfield-ratchet, or greenfield-strict)"
+            ));
+        }
+    };
+    let forge = match args.forge.as_deref() {
+        None => None,
+        Some("github") => Some(Forge::Github),
+        Some("forgejo") => Some(Forge::Forgejo),
+        Some("gitverse") => Some(Forge::Gitverse),
+        Some(other) => {
+            return Err(format!(
+                "unsupported --forge '{other}' (expected github, forgejo, or gitverse)"
+            ));
+        }
+    };
+    Ok(InitOptions {
+        profile,
+        forge,
+        clients: args.clients.clone(),
+        codeowners: args.codeowners.clone(),
+        merge_governance: args.merge_governance,
+    })
 }
 
 fn run_onboarding_stub(json: bool, op: fn(&Path) -> Result<(), String>) -> ExitCode {
