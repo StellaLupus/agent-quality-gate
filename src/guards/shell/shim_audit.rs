@@ -8,19 +8,21 @@
 use std::io::Cursor;
 
 use brush_parser::ast::{
-    self, AndOr, AssignmentValue, Command as AstCommand, CommandPrefixOrSuffixItem,
+    self, AndOr, AssignmentName, AssignmentValue, Command as AstCommand, CommandPrefixOrSuffixItem,
     CompoundCommand, CompoundList, IoFileRedirectTarget, IoRedirect, Pipeline, RedirectList,
     SimpleCommand,
 };
-use brush_parser::word::{self, ParameterExpr, WordPiece, WordPieceWithSource};
+use brush_parser::word::{self, Parameter, ParameterExpr, WordPiece, WordPieceWithSource};
 use brush_parser::{Parser, ParserOptions};
 
 use super::mutators::cmd_basename;
 use super::preparse::{MAX_AST_DEPTH, MAX_SHELL_NESTING, check_preparse_limits};
+use super::words::decode_escape_sequence;
 
 const FORBIDDEN_AST_CMDS: &[&str] = &[
-    "local", "declare", "typeset", "shopt", "curl", "wget", "nc", "ncat", "netcat", "fetch", "ssh",
-    "scp", "ftp", "sftp", "telnet", "socat",
+    "local", "declare", "typeset", "shopt", "eval", "sh", "bash", "dash", "zsh", "ksh", "python",
+    "python3", "perl", "ruby", "node", "nohup", "timeout", "curl", "wget", "nc", "ncat", "netcat",
+    "fetch", "ssh", "scp", "ftp", "sftp", "telnet", "socat",
 ];
 
 struct AuditCtx<'a> {
@@ -121,29 +123,162 @@ fn audit_script_ast(src: &str, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
     }
 }
 
+fn audit_parameter(param: &Parameter, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
+    match param {
+        Parameter::NamedWithIndex { index, .. } => {
+            ctx.violations
+                .push("bashism: array subscript in parameter expansion".to_owned());
+            let _ = audit_raw_word(index, ctx, depth);
+        }
+        Parameter::NamedWithAllIndices { .. } => {
+            ctx.violations
+                .push("bashism: array expansion in parameter expansion".to_owned());
+        }
+        Parameter::Named(_) | Parameter::Positional(_) | Parameter::Special(_) => {}
+    }
+}
+
+fn param_expr_parameter(expr: &ParameterExpr) -> Option<(&Parameter, bool)> {
+    match expr {
+        ParameterExpr::Parameter {
+            parameter,
+            indirect,
+        }
+        | ParameterExpr::UseDefaultValues {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::AssignDefaultValues {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::IndicateErrorIfNullOrUnset {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::UseAlternativeValue {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::ParameterLength {
+            parameter,
+            indirect,
+        }
+        | ParameterExpr::RemoveSmallestSuffixPattern {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::RemoveLargestSuffixPattern {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::RemoveSmallestPrefixPattern {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::RemoveLargestPrefixPattern {
+            parameter,
+            indirect,
+            ..
+        } => Some((parameter, *indirect)),
+        other => bash_param_expr_parameter(other),
+    }
+}
+
+fn bash_param_expr_parameter(expr: &ParameterExpr) -> Option<(&Parameter, bool)> {
+    match expr {
+        ParameterExpr::Substring {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::Transform {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::UppercaseFirstChar {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::UppercasePattern {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::LowercaseFirstChar {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::LowercasePattern {
+            parameter,
+            indirect,
+            ..
+        }
+        | ParameterExpr::ReplaceSubstring {
+            parameter,
+            indirect,
+            ..
+        } => Some((parameter, *indirect)),
+        _ => None,
+    }
+}
+
 fn audit_param_expr(expr: &ParameterExpr, ctx: &mut AuditCtx<'_>, depth: AuditDepth) {
     if !check_depth(ctx, depth) {
         return;
     }
     let next = depth.next_ast();
-    if let ParameterExpr::Substring { offset, length, .. } = expr {
-        let _ = audit_raw_word(&offset.value, ctx, next);
-        if let Some(len) = length {
-            let _ = audit_raw_word(&len.value, ctx, next);
+    if let Some((param, indirect)) = param_expr_parameter(expr) {
+        if indirect {
+            ctx.violations
+                .push("bashism: indirect parameter expansion ${!var}".to_owned());
         }
-        return;
+        audit_parameter(param, ctx, next);
     }
-    if let ParameterExpr::ReplaceSubstring {
-        pattern,
-        replacement,
-        ..
-    } = expr
-    {
-        let _ = audit_raw_word(pattern, ctx, next);
-        if let Some(rep) = replacement {
-            let _ = audit_raw_word(rep, ctx, next);
+    match expr {
+        ParameterExpr::Substring { offset, length, .. } => {
+            ctx.violations
+                .push("bashism: substring parameter expansion".to_owned());
+            let _ = audit_raw_word(&offset.value, ctx, next);
+            if let Some(len) = length {
+                let _ = audit_raw_word(&len.value, ctx, next);
+            }
+            return;
         }
-        return;
+        ParameterExpr::ReplaceSubstring {
+            pattern,
+            replacement,
+            ..
+        } => {
+            ctx.violations
+                .push("bashism: pattern replacement parameter expansion".to_owned());
+            let _ = audit_raw_word(pattern, ctx, next);
+            if let Some(rep) = replacement {
+                let _ = audit_raw_word(rep, ctx, next);
+            }
+            return;
+        }
+        ParameterExpr::UppercaseFirstChar { .. }
+        | ParameterExpr::UppercasePattern { .. }
+        | ParameterExpr::LowercaseFirstChar { .. }
+        | ParameterExpr::LowercasePattern { .. }
+        | ParameterExpr::Transform { .. }
+        | ParameterExpr::VariableNames { .. }
+        | ParameterExpr::MemberKeys { .. } => {
+            ctx.violations
+                .push("bashism: non-POSIX parameter expansion".to_owned());
+        }
+        _ => {}
     }
     let nested = match expr {
         ParameterExpr::UseDefaultValues { default_value, .. }
@@ -165,13 +300,6 @@ fn audit_param_expr(expr: &ParameterExpr, ctx: &mut AuditCtx<'_>, depth: AuditDe
     if let Some(sub) = nested {
         let _ = audit_raw_word(sub, ctx, next);
     }
-}
-
-fn decode_escape_sequence(seq: &str) -> &str {
-    let Some(rest) = seq.strip_prefix('\\') else {
-        return seq;
-    };
-    if rest == "\n" { "" } else { rest }
 }
 
 fn audit_word_pieces(
@@ -196,8 +324,12 @@ fn audit_word_pieces(
                 ctx.violations
                     .push("bashism: ANSI-C quoting $'...'".to_owned());
             }
-            WordPiece::DoubleQuotedSequence(inner)
-            | WordPiece::GettextDoubleQuotedSequence(inner) => {
+            WordPiece::DoubleQuotedSequence(inner) => {
+                audit_word_pieces(inner, ctx, next, literal);
+            }
+            WordPiece::GettextDoubleQuotedSequence(inner) => {
+                ctx.violations
+                    .push("bashism: gettext quoting $\"...\"".to_owned());
                 audit_word_pieces(inner, ctx, next, literal);
             }
             WordPiece::CommandSubstitution(cmd) | WordPiece::BackquotedCommandSubstitution(cmd) => {
@@ -217,7 +349,14 @@ fn audit_raw_word(raw: &str, ctx: &mut AuditCtx<'_>, depth: AuditDepth) -> Strin
         return String::new();
     }
     let mut literal = String::with_capacity(raw.len());
-    match word::parse(raw, ctx.options) {
+    if let Err(err) = word::parse(raw, ctx.options) {
+        ctx.violations
+            .push(format!("failed to parse word `{raw}`: {err}"));
+        literal.push_str(raw);
+        return literal;
+    }
+    let bash_opts = ParserOptions::default();
+    match word::parse(raw, &bash_opts) {
         Ok(pieces) => audit_word_pieces(&pieces, ctx, depth.next_ast(), &mut literal),
         Err(err) => {
             ctx.violations
@@ -232,7 +371,11 @@ fn audit_redirect(redir: &IoRedirect, ctx: &mut AuditCtx<'_>, depth: AuditDepth)
     match redir {
         IoRedirect::File(_, _, target) => match target {
             IoFileRedirectTarget::Filename(w) | IoFileRedirectTarget::Duplicate(w) => {
-                let _ = audit_raw_word(&w.value, ctx, depth);
+                let target_lit = audit_raw_word(&w.value, ctx, depth);
+                if target_lit.starts_with("/dev/tcp/") || target_lit.starts_with("/dev/udp/") {
+                    ctx.violations
+                        .push(format!("forbidden network redirect: {target_lit}"));
+                }
             }
             IoFileRedirectTarget::ProcessSubstitution(_, sub) => {
                 ctx.violations
@@ -247,7 +390,8 @@ fn audit_redirect(redir: &IoRedirect, ctx: &mut AuditCtx<'_>, depth: AuditDepth)
         }
         IoRedirect::HereDocument(_, doc) => {
             if doc.requires_expansion {
-                match word::parse_heredoc(&doc.doc.value, ctx.options) {
+                let bash_opts = ParserOptions::default();
+                match word::parse_heredoc(&doc.doc.value, &bash_opts) {
                     Ok(pieces) => {
                         let mut ignored = String::new();
                         audit_word_pieces(&pieces, ctx, depth.next_ast(), &mut ignored);
@@ -376,14 +520,25 @@ fn audit_prefix_or_suffix_item(
     depth: AuditDepth,
 ) {
     match item {
-        CommandPrefixOrSuffixItem::AssignmentWord(assign, _) => match &assign.value {
-            AssignmentValue::Scalar(w) => {
-                let _ = audit_raw_word(&w.value, ctx, depth);
+        CommandPrefixOrSuffixItem::AssignmentWord(assign, _) => {
+            if assign.append {
+                ctx.violations
+                    .push("bashism: append assignment (+=)".to_owned());
             }
-            AssignmentValue::Array(_) => {
-                ctx.violations.push("bashism: array assignment".to_owned());
+            if let AssignmentName::ArrayElementName(_, subscript) = &assign.name {
+                ctx.violations
+                    .push("bashism: array element assignment".to_owned());
+                let _ = audit_raw_word(subscript, ctx, depth);
             }
-        },
+            match &assign.value {
+                AssignmentValue::Scalar(w) => {
+                    let _ = audit_raw_word(&w.value, ctx, depth);
+                }
+                AssignmentValue::Array(_) => {
+                    ctx.violations.push("bashism: array assignment".to_owned());
+                }
+            }
+        }
         CommandPrefixOrSuffixItem::Word(w) => {
             let decoded = audit_raw_word(&w.value, ctx, depth);
             if collect_word {

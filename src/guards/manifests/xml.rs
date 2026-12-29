@@ -12,6 +12,7 @@ use crate::policy::PolicyEngine;
 const XML_NODES_LIMIT: u32 = 100_000;
 const MAX_XML_DEPTH: usize = 256;
 const MAX_XML_NS_CHECKS: usize = 200_000;
+const MAX_XML_NS_BYTES: usize = 16 * 1024 * 1024;
 
 const DOTNET_PROTECTED_ELEMENTS: &[&str] = &[
     "import",
@@ -230,11 +231,25 @@ fn parse_xml<'a>(input: &'a str, label: &str, stage: &str) -> Result<Document<'a
 
 fn validate_xml_ns_budget(doc: &Document<'_>) -> Result<(), ManifestError> {
     let mut ns_checks = 0usize;
+    let mut ns_bytes = 0usize;
     for elem in doc.descendants().filter(Node::is_element) {
-        ns_checks = ns_checks.saturating_add(elem.namespaces().len());
+        if let Some(uri) = elem.tag_name().namespace() {
+            ns_bytes = ns_bytes.saturating_add(uri.len());
+        }
+        for ns in elem.namespaces() {
+            ns_checks = ns_checks.saturating_add(1);
+            ns_bytes = ns_bytes
+                .saturating_add(ns.uri().len())
+                .saturating_add(ns.name().map_or(0, str::len));
+        }
         if ns_checks > MAX_XML_NS_CHECKS {
             return Err(ManifestError::new(format!(
                 "XML namespace check budget exceeded limit {MAX_XML_NS_CHECKS} (fail-closed)"
+            )));
+        }
+        if ns_bytes > MAX_XML_NS_BYTES {
+            return Err(ManifestError::new(format!(
+                "XML namespace byte budget exceeded limit {MAX_XML_NS_BYTES} (fail-closed)"
             )));
         }
     }

@@ -423,24 +423,8 @@ fn detect_task_runners(repo_root: &Path, files: &[String]) -> Vec<String> {
 }
 
 fn detect_git_hook_manager(files: &[String]) -> String {
-    let has = |p: &str| files.binary_search_by(|f| f.as_str().cmp(p)).is_ok();
-    if has("prek.toml") || has(".prek.toml") {
-        return "prek".to_owned();
-    }
-    if has("lefthook.yml")
-        || has("lefthook.yaml")
-        || has(".lefthook.yml")
-        || has(".lefthook.yaml")
-        || has("lefthook-local.yml")
-        || has("lefthook-local.yaml")
-    {
-        return "lefthook".to_owned();
-    }
-    if has(".pre-commit-config.yaml") || has(".pre-commit-config.yml") {
-        return "pre-commit".to_owned();
-    }
-    if has("hk.pkl") {
-        return "hk".to_owned();
+    if let Some(mgr) = crate::onboarding::init::detect_external_hook_manager(files) {
+        return mgr.to_owned();
     }
     if files.iter().any(|f| f.starts_with(".husky/")) {
         return "husky".to_owned();

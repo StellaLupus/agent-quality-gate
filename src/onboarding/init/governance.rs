@@ -347,13 +347,16 @@ fn extract_existing_managed_codeowners(
         }
         let mut parts = trimmed.split_whitespace();
         let _pattern = parts.next();
-        let owners: Vec<&str> = parts.collect();
+        let owners: Vec<&str> = parts.take_while(|tok| !tok.starts_with('#')).collect();
         if !owners.is_empty() {
             let expr = owners.join(" ");
-            if expr != PLACEHOLDER_OWNER {
-                return Ok(Some(expr));
+            if expr == PLACEHOLDER_OWNER {
+                return Ok(None);
             }
-            return Ok(None);
+            for owner in &owners {
+                validate_codeowner_token(owner)?;
+            }
+            return Ok(Some(expr));
         }
     }
     Ok(None)

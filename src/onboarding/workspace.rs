@@ -379,12 +379,16 @@ pub fn parse_jsonc_value(input: &str) -> Result<serde_json::Value, String> {
 }
 
 /// Parses a diagnostic XML document (`checkstyle*.xml`, `pmd*.xml`, `spotbugs*.xml`) with
-/// `allow_dtd: true` and `nodes_limit: 100_000`.
+/// `allow_dtd: true` (for external `PUBLIC`/`SYSTEM` DOCTYPE headers) and `nodes_limit: 100_000`,
+/// while rejecting internal DTD subsets (`<!DOCTYPE ... [`) and `<!ENTITY` declarations fail-closed
+/// to prevent quadratic entity-expansion OOM.
 ///
 /// # Errors
 ///
-/// Returns an error if the XML is malformed or exceeds [`MAX_XML_NODES`].
+/// Returns an error if the XML defines internal DTD entities, is malformed, or exceeds
+/// [`MAX_XML_NODES`].
 pub fn parse_diagnostic_xml(input: &str) -> Result<roxmltree::Document<'_>, String> {
+    reject_xml_internal_dtd_entities(input)?;
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         nodes_limit: MAX_XML_NODES,
@@ -392,6 +396,67 @@ pub fn parse_diagnostic_xml(input: &str) -> Result<roxmltree::Document<'_>, Stri
     };
     roxmltree::Document::parse_with_options(input, options)
         .map_err(|err| format!("invalid XML: {err}"))
+}
+
+fn reject_xml_internal_dtd_entities(input: &str) -> Result<(), String> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<!--") {
+            let Some(end) = input[i + 4..].find("-->") else {
+                break;
+            };
+            i += 4 + end + 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            let Some(end) = input[i + 9..].find("]]>") else {
+                break;
+            };
+            i += 9 + end + 3;
+            continue;
+        }
+        if bytes
+            .get(i..i + 8)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"<!ENTITY"))
+        {
+            return Err(
+                "XML internal <!ENTITY> declaration is forbidden in diagnostic XML (fail-closed)"
+                    .to_owned(),
+            );
+        }
+        if bytes
+            .get(i..i + 9)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"<!DOCTYPE"))
+            && doctype_has_internal_subset(&input[i + 9..])
+        {
+            return Err(
+                "XML internal DTD subset ('<!DOCTYPE ... [...]>') is forbidden in diagnostic XML (fail-closed)"
+                    .to_owned(),
+            );
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn doctype_has_internal_subset(rest: &str) -> bool {
+    let mut quote: Option<u8> = None;
+    for &b in rest.as_bytes() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'[' => return true,
+            b'>' => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy)]

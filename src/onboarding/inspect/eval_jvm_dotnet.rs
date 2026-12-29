@@ -183,6 +183,12 @@ fn eval_jvm_linting(
             tools.insert(label.to_owned());
         }
     }
+    if ids
+        .iter()
+        .any(|id| id.starts_with("error_prone") || id.starts_with("errorprone"))
+    {
+        tools.insert("errorprone".to_owned());
+    }
 
     scan_jvm_tool_configs(ctx, &stack.root, &mut tools, &mut errors);
 
@@ -232,20 +238,22 @@ fn scan_jvm_tool_configs(
     });
     for xml_rel in xml_candidates {
         match read_optional_config(ctx.repo_root, &xml_rel) {
-            ConfigRead::Ok(raw) => {
-                if let Err(err) = workspace::parse_diagnostic_xml(&raw) {
-                    errors.push(format!("{xml_rel}: {err}"));
-                } else {
+            ConfigRead::Ok(raw) => match workspace::parse_diagnostic_xml(&raw) {
+                Err(err) => errors.push(format!("{xml_rel}: {err}")),
+                Ok(doc) => {
+                    let root_tag = doc.root_element().tag_name().name();
                     let (_, name) = split_dir_and_name(&xml_rel);
-                    if name.starts_with("checkstyle") {
+                    if name.starts_with("checkstyle") && root_tag.eq_ignore_ascii_case("module") {
                         tools.insert("checkstyle".to_owned());
-                    } else if name.starts_with("pmd") {
+                    } else if name.starts_with("pmd") && root_tag.eq_ignore_ascii_case("ruleset") {
                         tools.insert("pmd".to_owned());
-                    } else if name.starts_with("spotbugs") {
+                    } else if name.starts_with("spotbugs")
+                        && !root_tag.eq_ignore_ascii_case("BugCollection")
+                    {
                         tools.insert("spotbugs".to_owned());
                     }
                 }
-            }
+            },
             ConfigRead::Error(err) => errors.push(format!("{xml_rel}: {err}")),
             ConfigRead::Missing => {}
         }
@@ -295,6 +303,7 @@ const FLAG_HAS_CSHARPIER: u8 = 1 << 3;
 const FLAG_HAS_ARCH_TESTS: u8 = 1 << 4;
 const FLAG_TREAT_WARNINGS_DISABLED: u8 = 1 << 5;
 const FLAG_NULLABLE_DISABLED: u8 = 1 << 6;
+const FLAG_ANALYZERS_DISABLED: u8 = 1 << 7;
 
 #[derive(Default)]
 struct DotnetSignals {
@@ -360,16 +369,31 @@ fn inspect_dotnet_xml(doc: &roxmltree::Document<'_>, sig: &mut DotnetSignals) {
             } else if text.eq_ignore_ascii_case("disable") {
                 sig.set(FLAG_NULLABLE_DISABLED);
             }
-        } else if ((local.eq_ignore_ascii_case("EnableNETAnalyzers")
-            || local.eq_ignore_ascii_case("EnforceCodeStyleInBuild"))
-            && text.eq_ignore_ascii_case("true"))
-            || (local.eq_ignore_ascii_case("AnalysisLevel") && !text.is_empty())
+        } else if local.eq_ignore_ascii_case("EnableNETAnalyzers") {
+            if text.eq_ignore_ascii_case("true") {
+                sig.set(FLAG_HAS_ANALYZERS);
+            } else if text.eq_ignore_ascii_case("false") {
+                sig.set(FLAG_ANALYZERS_DISABLED);
+            }
+        } else if local.eq_ignore_ascii_case("EnforceCodeStyleInBuild")
+            && text.eq_ignore_ascii_case("true")
         {
             sig.set(FLAG_HAS_ANALYZERS);
+        } else if local.eq_ignore_ascii_case("AnalysisLevel") && !text.is_empty() {
+            if is_dotnet_analysis_disabled(text) {
+                sig.set(FLAG_ANALYZERS_DISABLED);
+            } else {
+                sig.set(FLAG_HAS_ANALYZERS);
+            }
         } else if local.eq_ignore_ascii_case("PackageReference") {
             inspect_dotnet_package_ref(node, sig);
         }
     }
+}
+
+fn is_dotnet_analysis_disabled(text: &str) -> bool {
+    text.eq_ignore_ascii_case("false")
+        || text.split('-').any(|seg| seg.eq_ignore_ascii_case("none"))
 }
 
 fn inspect_dotnet_package_ref(node: roxmltree::Node<'_, '_>, sig: &mut DotnetSignals) {
@@ -406,7 +430,11 @@ fn eval_dotnet_linting(scope: &str, sig: &DotnetSignals, layers: &mut Vec<LayerA
     } else if !sig.has(FLAG_NULLABLE_ENABLE) {
         reasons.push("missing <Nullable>enable</Nullable>".to_owned());
     }
-    if !sig.has(FLAG_HAS_ANALYZERS) {
+    if sig.has(FLAG_ANALYZERS_DISABLED) {
+        reasons.push(
+            "<EnableNETAnalyzers> or <AnalysisLevel> explicitly disables .NET analyzers".to_owned(),
+        );
+    } else if !sig.has(FLAG_HAS_ANALYZERS) {
         reasons.push(
             "missing .NET analyzers (EnableNETAnalyzers/AnalysisLevel or analyzer PackageReference)"
                 .to_owned(),

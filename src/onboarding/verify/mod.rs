@@ -31,15 +31,16 @@ const SHIM_REL: &str = ".quality-gate/run-hook.sh";
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8000;
 
-pub(super) const SANITIZED_ENV_REMOVALS: &[&str] = &[
+const SANITIZED_ENV_REMOVALS: &[&str] = &[
     "XDG_CONFIG_HOME",
     "CI",
     "QUALITY_GUARD_MODE",
+    "QUALITY_GUARD_SOURCE_ROOT",
     "LLM_LOOP_RUN",
     "AGY_AUTONOMOUS",
     "AGY_STOP_CHECK",
 ];
-pub(super) const SANITIZED_ENV_PREFIXES: &[&str] = &["GIT_"];
+const SANITIZED_ENV_PREFIXES: &[&str] = &["GIT_"];
 
 /// Hermetic path/check overrides for integration tests (never exposed via CLI or env).
 #[doc(hidden)]
@@ -98,9 +99,10 @@ impl TempDirGuard {
         for _ in 0..64 {
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
             let candidate = base.join(format!("qg-verify-{pid}-{seq}"));
-            match create_dir_0700(&candidate) {
+            match create_new_dir_0700(&candidate) {
                 Ok(()) => {
                     let mut guard = Self { path: candidate };
+                    enforce_dir_mode_0700(&guard.path)?;
                     if let Ok(canon) = fs::canonicalize(&guard.path) {
                         guard.path = canon;
                     }
@@ -129,17 +131,33 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn create_dir_0700(path: &Path) -> std::io::Result<()> {
+fn create_new_dir_0700(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        fs::DirBuilder::new().mode(0o700).create(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        Ok(())
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(path)
     }
     #[cfg(not(unix))]
     {
         fs::create_dir(path)
+    }
+}
+
+fn enforce_dir_mode_0700(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            format!(
+                "failed to enforce 0700 permissions on verify temp directory '{}': {err}",
+                path.display()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
     }
 }
 
@@ -188,8 +206,13 @@ pub fn verify_with_options(cwd: &Path, opts: &VerifyOptions) -> Result<VerifyRep
     let temp_home = prepare_temp_home(temp_guard.path(), &current_exe)?;
     let temp_repo = temp_guard.path().join("repo");
     prepare_contour_b_snapshot(&repo_root, &temp_repo, &temp_home)?;
-    let shim_path =
-        prepare_canary_shim(temp_guard.path(), &temp_repo, opts.usr_local_bin.as_deref())?;
+    let synthetic_usr_local = (!opts.check_usr_local_shadow && opts.usr_local_bin.is_none())
+        .then(|| temp_guard.path().join("no-usr-local-quality-guard"));
+    let effective_usr_local = opts
+        .usr_local_bin
+        .as_deref()
+        .or(synthetic_usr_local.as_deref());
+    let shim_path = prepare_canary_shim(temp_guard.path(), &temp_repo, effective_usr_local)?;
 
     let canary_ctx = canaries::CanaryContext {
         temp_root: temp_guard.path(),
@@ -428,6 +451,15 @@ fn prepare_contour_b_snapshot(
     reject_non_ignored_special_files(repo_root, true)
         .map_err(|err| format!("contour B snapshot: {err}"))?;
     let files = list_git_visible_files(repo_root)?;
+    for required in [CONFIG_REL, SHIM_REL] {
+        if fs::symlink_metadata(repo_root.join(required)).is_ok()
+            && !files.iter().any(|f| f == required)
+        {
+            return Err(format!(
+                "contour B snapshot: required file '{required}' is ignored by Git and cannot be snapshotted (fail-closed)"
+            ));
+        }
+    }
 
     fs::create_dir_all(temp_repo).map_err(|err| {
         format!(

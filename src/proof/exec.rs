@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -91,8 +92,8 @@ pub(crate) fn run_check_command_with_timeout_env(
         .spawn()
         .map_err(|err| format!("failed to spawn check command '{cmd}': {err}"))?;
 
-    let stdout_handle = child.stdout.take().map(spawn_bounded_reader);
-    let stderr_handle = child.stderr.take().map(spawn_bounded_reader);
+    let stdout_rx = child.stdout.take().map(spawn_bounded_reader);
+    let stderr_rx = child.stderr.take().map(spawn_bounded_reader);
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -118,12 +119,8 @@ pub(crate) fn run_check_command_with_timeout_env(
         }
     };
 
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stdout_bytes = drain_reader_by_deadline(stdout_rx, deadline, cmd, timeout)?;
+    let stderr_bytes = drain_reader_by_deadline(stderr_rx, deadline, cmd, timeout)?;
 
     if status.success() {
         return Ok(());
@@ -137,7 +134,28 @@ pub(crate) fn run_check_command_with_timeout_env(
     }
 }
 
-fn spawn_bounded_reader<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
+fn drain_reader_by_deadline(
+    rx: Option<mpsc::Receiver<Vec<u8>>>,
+    deadline: Instant,
+    cmd: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let Some(rx) = rx else {
+        return Ok(Vec::new());
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(bytes) => Ok(bytes),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "check command '{cmd}' timed out after {}ms while draining output pipes",
+            timeout.as_millis()
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+    }
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -153,8 +171,9 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(mut reader: R) -> thread::Join
                 }
             }
         }
-        buf
-    })
+        let _ = tx.send(buf);
+    });
+    rx
 }
 
 fn format_output_tail(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> String {
@@ -203,6 +222,28 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn run_check_command_with_timeout_bounds_pipe_drain_when_grandchild_holds_fd() {
+        let tmp = std::env::temp_dir();
+        let started = Instant::now();
+        // Child spawns a background grandchild that keeps stdout open, then exits immediately.
+        let res =
+            run_check_command_with_timeout(&tmp, "sleep 20 & exit 0", Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "pipe drain must not block until grandchild exits, took {elapsed:?}"
+        );
+        let err = res
+            .err()
+            .unwrap_or_else(|| "expected fail-closed timeout error".to_owned());
+        assert!(
+            err.contains("timed out") && err.contains("draining output pipes"),
+            "expected fail-closed pipe drain timeout, got: {err}"
+        );
+    }
+
     #[test]
     fn run_check_command_with_timeout_env_strips_git_prefixes_and_applies_overrides()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -219,11 +260,15 @@ mod tests {
             .env("GIT_WORK_TREE", "/tmp/fake-worktree")
             .env("QG_TEST_REMOVED", "must-be-removed")
             .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success(),
-            "child git env strip test failed: stdout={}, stderr={}",
-            String::from_utf8_lossy(&output.stdout),
+            "child git env strip test failed: stdout={stdout}, stderr={}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "expected child test to run 1 passed test, got stdout={stdout}"
         );
         Ok(())
     }

@@ -73,8 +73,11 @@
   ],
   "dotnet_project": [
     "treatwarningsaserrors",
+    "*treatwarningsaserrors",
     "warningsaserrors",
     "warningsnotaserrors",
+    "*warningsasmessages",
+    "warninglevel",
     "nowarn",
     "nullable",
     "enablenetanalyzers",

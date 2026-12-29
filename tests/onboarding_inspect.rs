@@ -1077,3 +1077,181 @@ plugins {
     );
     Ok(())
 }
+
+#[test]
+fn inspect_dotnet_disabled_analyzers_and_jvm_xml_roots_and_errorprone_prefix() -> TestResult {
+    // .NET AnalysisLevel=none / latest-none / EnableNETAnalyzers=false -> weak
+    for prop in [
+        "<AnalysisLevel>none</AnalysisLevel>",
+        "<AnalysisLevel>latest-none</AnalysisLevel>",
+        "<EnableNETAnalyzers>false</EnableNETAnalyzers>",
+    ] {
+        let repo = TempRepo::new("dn-disabled-analyzers")?;
+        repo.write(
+            "App.csproj",
+            &format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TreatWarningsAsErrors>true</TreatWarningsAsErrors><Nullable>enable</Nullable>{prop}</PropertyGroup></Project>\n"
+            ),
+        )?;
+        let rep = inspect_json(&repo.path)?;
+        assert_eq!(
+            find_layer(&rep, "linting", Some("dotnet:.")).and_then(|l| l["grade"].as_str()),
+            Some("weak"),
+            "{prop} must grade dotnet linting weak: {rep}"
+        );
+    }
+
+    // JVM: error_prone_core detected; checkstyle-suppressions.xml & BugCollection report ignored
+    let jvm = TempRepo::new("jvm-xml-roots")?;
+    jvm.write(
+        "pom.xml",
+        "<project><dependencies><dependency><groupId>com.google.errorprone</groupId><artifactId>error_prone_core</artifactId></dependency></dependencies></project>\n",
+    )?;
+    jvm.write("checkstyle-suppressions.xml", "<suppressions/>\n")?;
+    jvm.write("spotbugs-report.xml", "<BugCollection/>\n")?;
+    let rep = inspect_json(&jvm.path)?;
+    let lint = find_layer(&rep, "linting", Some("jvm:.")).ok_or("missing jvm linting")?;
+    assert_eq!(lint["grade"], "weak");
+    assert_eq!(lint["tools"], serde_json::json!(["errorprone"]));
+    Ok(())
+}
+
+#[test]
+fn inspect_golangci_defaults_rust_workspace_lints_clippy_dotfile_and_corrupt_manifests()
+-> TestResult {
+    // golangci-lint v2 (omitted default => standard) + v1 (omitted disable-all => standard)
+    let go_v2 = TempRepo::new("go-v2-default")?;
+    go_v2.write("go.mod", "module example.com/v2\n")?;
+    go_v2.write(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  enable: [gosec, gocognit]\nformatters:\n  enable: [gofmt]\n",
+    )?;
+    assert_eq!(
+        find_layer(&inspect_json(&go_v2.path)?, "linting", Some("go:."))
+            .and_then(|l| l["grade"].as_str()),
+        Some("strong")
+    );
+
+    let go_v1 = TempRepo::new("go-v1-default")?;
+    go_v1.write("go.mod", "module example.com/v1\n")?;
+    go_v1.write(
+        ".golangci.yml",
+        "linters:\n  enable: [gosec, gocyclo, gofmt]\n",
+    )?;
+    assert_eq!(
+        find_layer(&inspect_json(&go_v1.path)?, "linting", Some("go:."))
+            .and_then(|l| l["grade"].as_str()),
+        Some("strong")
+    );
+
+    // Rust: root [package] + [workspace.lints] WITHOUT [lints] workspace = true must NOT inherit
+    let rs_no_inh = TempRepo::new("rs-no-inherit")?;
+    rs_no_inh.write(
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[workspace]\nmembers = [\".\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n[workspace.lints.clippy]\nunwrap_used = \"deny\"\nexpect_used = \"deny\"\n",
+    )?;
+    rs_no_inh.write(".clippy.toml", "cognitive-complexity-threshold = 15\n")?;
+    let rs_rep = inspect_json(&rs_no_inh.path)?;
+    let rs_lint = find_layer(&rs_rep, "linting", Some("rust:.")).ok_or("missing rust linting")?;
+    assert_eq!(rs_lint["grade"], "weak");
+    assert!(
+        rs_lint["tools"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|v| v == ".clippy.toml")),
+        "expected .clippy.toml to be recognized: {rs_lint}"
+    );
+
+    // Corrupt Cargo.toml -> dead_code: weak (not missing); corrupt pyproject.toml -> boundaries: weak
+    let broken_rs = TempRepo::new("rs-corrupt-deadcode")?;
+    broken_rs.write("Cargo.toml", "[package\nbroken")?;
+    assert_eq!(
+        find_layer(&inspect_json(&broken_rs.path)?, "dead_code", Some("rust:."))
+            .and_then(|l| l["grade"].as_str()),
+        Some("weak")
+    );
+
+    let broken_py = TempRepo::new("py-corrupt-boundaries")?;
+    broken_py.write("pyproject.toml", "[tool.ruff\nbroken")?;
+    assert_eq!(
+        find_layer(
+            &inspect_json(&broken_py.path)?,
+            "boundaries",
+            Some("python:.")
+        )
+        .and_then(|l| l["grade"].as_str()),
+        Some("weak")
+    );
+    Ok(())
+}
+
+#[test]
+fn inspect_ts_workspace_subpackage_ui_oxlint_cd_directory_extends_and_lefthook_wildcard()
+-> TestResult {
+    // Workspace-folded subpackage with Tailwind + CSS, directory tsconfig extends, and lefthook-ci.yml
+    let mono = TempRepo::new("ts-ws-ui-extends")?;
+    mono.write("lefthook-ci.yml", "pre-commit:\n  commands: {}\n")?;
+    mono.write(
+        "package.json",
+        r#"{"name":"root","workspaces":["apps/*"],"devDependencies":{"@biomejs/biome":"1.9.0","oxlint":"0.15.0"}}"#,
+    )?;
+    mono.write(
+        "config/tsconfig.json",
+        r#"{"compilerOptions":{"strict":true,"noUncheckedIndexedAccess":true}}"#,
+    )?;
+    mono.write("tsconfig.json", r#"{"extends":"./config"}"#)?;
+    mono.write(
+        "apps/web/package.json",
+        r#"{"name":"web","dependencies":{"react":"19.0.0","tailwindcss":"4.0.0"}}"#,
+    )?;
+    mono.write("apps/web/src/app.css", ".x { color: red; }\n")?;
+    mono.write(
+        "scripts/check.sh",
+        "#!/usr/bin/env bash\n(cd -- '.' && oxlint --type-aware .)\n",
+    )?;
+    let rep = inspect_json(&mono.path)?;
+    assert_eq!(rep["existing"]["git_hook_manager"], "lefthook");
+    assert_eq!(
+        find_layer(&rep, "typing", Some("ts:.")).and_then(|l| l["grade"].as_str()),
+        Some("strong")
+    );
+    assert_eq!(
+        find_layer(&rep, "linting", Some("ts:.")).and_then(|l| l["grade"].as_str()),
+        Some("strong")
+    );
+    // Tailwind in folded workspace subpackage must prevent false missing stylelint
+    assert!(
+        find_layer(&rep, "ui_styles", Some("ts:.")).is_none(),
+        "Tailwind in folded subpackage must not flag missing ui_styles: {rep}"
+    );
+
+    // Multi-TS repo with `(cd -- 'web' && oxlint --type-aware .)` scopes strictly to ts:web
+    let multi = TempRepo::new("ts-multi-oxlint-cd")?;
+    for dir in ["web", "admin"] {
+        multi.write(
+            &format!("{dir}/package.json"),
+            r#"{"name":"p","devDependencies":{"@biomejs/biome":"1.9.0","oxlint":"0.15.0"}}"#,
+        )?;
+    }
+    multi.write(
+        "scripts/check.sh",
+        "#!/usr/bin/env bash\n(cd -- 'web' && qg_node_run npm oxlint --type-aware .)\n",
+    )?;
+    let mrep = inspect_json(&multi.path)?;
+    assert_eq!(
+        find_layer(&mrep, "linting", Some("ts:web")).and_then(|l| l["grade"].as_str()),
+        Some("strong")
+    );
+    assert_eq!(
+        find_layer(&mrep, "linting", Some("ts:admin")).and_then(|l| l["grade"].as_str()),
+        Some("weak")
+    );
+
+    // Duplicate mypy ([tool.mypy] + mypy.ini) deduplicates tools list
+    let py = TempRepo::new("py-dedup-mypy")?;
+    py.write("pyproject.toml", "[tool.mypy]\nstrict = true\n")?;
+    py.write("mypy.ini", "[mypy]\nstrict = true\n")?;
+    let py_rep = inspect_json(&py.path)?;
+    let py_typ = find_layer(&py_rep, "typing", Some("python:.")).ok_or("missing python typing")?;
+    assert_eq!(py_typ["tools"], serde_json::json!(["mypy"]));
+    Ok(())
+}

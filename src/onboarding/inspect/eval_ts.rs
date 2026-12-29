@@ -86,14 +86,45 @@ fn file_belongs_to_ts_stack(rel: &str, stack_root: &str, all_stacks: &[StackEntr
     })
 }
 
+fn file_name(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+fn ts_stack_has_file_prefix(ctx: &RepoContext<'_>, stack: &StackEntry, prefix: &str) -> bool {
+    ctx.files.iter().any(|f| {
+        file_belongs_to_ts_stack(f, &stack.root, ctx.stacks) && file_name(f).starts_with(prefix)
+    })
+}
+
+fn read_ts_subpackage_jsons(ctx: &RepoContext<'_>, stack: &StackEntry) -> Vec<Value> {
+    let root_pkg = join_stack_path(&stack.root, "package.json");
+    let mut out = Vec::new();
+    for f in ctx.files {
+        if f != &root_pkg
+            && file_name(f) == "package.json"
+            && file_belongs_to_ts_stack(f, &stack.root, ctx.stacks)
+            && let ConfigRead::Ok(raw) = read_optional_config(ctx.repo_root, f)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        {
+            out.push(val);
+        }
+    }
+    out
+}
+
 fn stack_has_ui(ctx: &RepoContext<'_>, stack: &StackEntry, pkg: Option<&Value>) -> bool {
     if pkg.is_some_and(package_json_value_has_ui) {
         return true;
     }
-    ctx.files.iter().any(|f| {
+    if ctx.files.iter().any(|f| {
         file_belongs_to_ts_stack(f, &stack.root, ctx.stacks)
             && UI_EXTS.iter().any(|ext| has_ext(f, ext))
-    })
+    }) {
+        return true;
+    }
+    read_ts_subpackage_jsons(ctx, stack)
+        .iter()
+        .any(package_json_value_has_ui)
 }
 
 fn eval_typing(
@@ -299,7 +330,11 @@ impl<'a> TsconfigResolver<'a> {
         let candidates = if has_ext(&resolved, "json") {
             vec![resolved]
         } else {
-            vec![format!("{resolved}.json"), resolved]
+            vec![
+                format!("{resolved}.json"),
+                format!("{resolved}/tsconfig.json"),
+                resolved,
+            ]
         };
         for cand in candidates {
             match self.resolve(&cand, depth + 1) {
@@ -443,30 +478,77 @@ fn eval_linting(
     });
 }
 
+fn extract_cd_dir(seg: &str) -> Option<String> {
+    let trimmed = seg
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim();
+    let mut parts = trimmed.split_whitespace();
+    if parts.next()? != "cd" {
+        return None;
+    }
+    let raw = match parts.next()? {
+        "--" => parts.next()?,
+        other => other,
+    };
+    let unquoted = raw.trim_matches(|c| matches!(c, '\'' | '"'));
+    let normalized = unquoted.trim_start_matches("./").trim_end_matches('/');
+    if normalized.is_empty() {
+        Some(".".to_owned())
+    } else {
+        Some(normalized.to_owned())
+    }
+}
+
+fn seg_targets_root(seg: &str, root: &str) -> bool {
+    seg.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')'))
+        .any(|tok| {
+            let trimmed = tok.trim_start_matches("./").trim_end_matches('/');
+            trimmed == root || trimmed.starts_with(&format!("{root}/"))
+        })
+}
+
 fn check_sh_has_oxlint_type_aware(ctx: &RepoContext<'_>, stack: &StackEntry) -> bool {
     let Some(script) = ctx.check_sh_content.as_deref() else {
         return false;
     };
-    let ts_stack_count = ctx.stacks.iter().filter(|s| s.lang == "ts").count();
-    if ts_stack_count == 1 && stack.root == "." {
-        return shell_has_token(script, "oxlint") && shell_has_token(script, "--type-aware");
-    }
-    if stack.root == "." {
-        return false;
-    }
-    script.lines().any(|raw_line| {
+    let other_ts_roots: Vec<&str> = ctx
+        .stacks
+        .iter()
+        .filter(|s| s.lang == "ts" && s.root != stack.root && s.root != ".")
+        .map(|s| s.root.as_str())
+        .collect();
+
+    for raw_line in script.lines() {
         let code = raw_line.split('#').next().unwrap_or("");
-        code.split([';', '&', '|']).any(|seg| {
-            shell_has_token(seg, "oxlint")
-                && shell_has_token(seg, "--type-aware")
-                && seg
-                    .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'))
-                    .any(|tok| {
-                        let trimmed = tok.trim_start_matches("./").trim_end_matches('/');
-                        trimmed == stack.root || trimmed.starts_with(&format!("{}/", stack.root))
-                    })
-        })
-    })
+        let mut current_dir: Option<String> = None;
+        for seg in code.split([';', '&', '|']) {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(dir) = extract_cd_dir(trimmed) {
+                current_dir = Some(dir);
+            } else if shell_has_token(trimmed, "oxlint") && shell_has_token(trimmed, "--type-aware")
+            {
+                let matches_stack = if stack.root == "." {
+                    current_dir.as_deref().is_none_or(|d| d == ".")
+                        && !other_ts_roots.iter().any(|r| seg_targets_root(trimmed, r))
+                } else {
+                    current_dir.as_deref() == Some(stack.root.as_str())
+                        || seg_targets_root(trimmed, &stack.root)
+                };
+                if matches_stack {
+                    return true;
+                }
+            }
+            if trimmed.ends_with(')') {
+                current_dir = None;
+            }
+        }
+    }
+    false
 }
 
 fn check_jsonc_tool(
@@ -588,9 +670,11 @@ fn eval_ui_styles(
     pkg: Option<&Value>,
     layers: &mut Vec<LayerAssessment>,
 ) {
+    let sub_pkgs = read_ts_subpackage_jsons(ctx, stack);
     let has_stylelint = pkg_has_dep(pkg, "stylelint")
-        || has_file_prefix(ctx, &stack.root, "stylelint.config.")
-        || has_file_prefix(ctx, &stack.root, ".stylelintrc");
+        || sub_pkgs.iter().any(|v| pkg_has_dep(Some(v), "stylelint"))
+        || ts_stack_has_file_prefix(ctx, stack, "stylelint.config.")
+        || ts_stack_has_file_prefix(ctx, stack, ".stylelintrc");
     if has_stylelint {
         layers.push(LayerAssessment {
             layer: "ui_styles".to_owned(),
@@ -602,8 +686,9 @@ fn eval_ui_styles(
         return;
     }
 
-    let is_tailwind =
-        pkg_has_dep(pkg, "tailwindcss") || has_file_prefix(ctx, &stack.root, "tailwind.config.");
+    let is_tailwind = pkg_has_dep(pkg, "tailwindcss")
+        || sub_pkgs.iter().any(|v| pkg_has_dep(Some(v), "tailwindcss"))
+        || ts_stack_has_file_prefix(ctx, stack, "tailwind.config.");
     if is_tailwind {
         return;
     }

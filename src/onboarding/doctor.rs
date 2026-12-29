@@ -649,23 +649,63 @@ fn skip_shell_script_flags(tokens: &[String]) -> Option<&str> {
             idx += 1;
             break;
         }
-        if tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1 {
+        if (tok.starts_with('-') || tok.starts_with('+')) && !tok.starts_with("--") && tok.len() > 1
+        {
+            let is_minus = tok.starts_with('-');
             let flags = &tok[1..];
-            if flags.contains('c') || flags.contains('s') {
+            if is_minus && (flags.contains('c') || flags.contains('s')) {
                 return None;
             }
-            if flags
-                .chars()
-                .all(|c| matches!(c, 'e' | 'u' | 'x' | 'f' | 'v' | 'a'))
-            {
-                idx += 1;
-                continue;
+            let mut takes_arg = false;
+            let mut chars = flags.chars().peekable();
+            while let Some(c) = chars.next() {
+                if matches!(c, 'o' | 'O') && chars.peek().is_none() {
+                    takes_arg = true;
+                } else if !matches!(
+                    c,
+                    'e' | 'u' | 'x' | 'f' | 'v' | 'a' | 'h' | 'm' | 'n' | 'B' | 'H' | 'P'
+                ) {
+                    return None;
+                }
             }
-            return None;
+            if takes_arg {
+                tokens.get(idx + 1)?;
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
         }
         break;
     }
     tokens.get(idx).map(String::as_str)
+}
+
+fn skip_env_flags_and_assignments(tokens: &[String], idx: &mut usize) -> Option<()> {
+    while let Some(tok) = tokens.get(*idx) {
+        if tok == "--" {
+            *idx += 1;
+            break;
+        }
+        if is_posix_env_assignment(tok)
+            || matches!(
+                tok.as_str(),
+                "-i" | "-0" | "--ignore-environment" | "--null"
+            )
+            || tok.starts_with("--unset=")
+            || tok.starts_with("--chdir=")
+        {
+            *idx += 1;
+        } else if matches!(tok.as_str(), "-u" | "-C" | "--unset" | "--chdir") {
+            tokens.get(*idx + 1)?;
+            *idx += 2;
+        } else if tok.starts_with('-') {
+            return None;
+        } else {
+            break;
+        }
+    }
+    Some(())
 }
 
 fn extract_local_check_script(cmd: &str) -> Option<(String, bool)> {
@@ -682,12 +722,7 @@ fn extract_local_check_script(cmd: &str) -> Option<(String, bool)> {
         .is_some_and(|tok| matches!(tok.as_str(), "env" | "/usr/bin/env"))
     {
         idx += 1;
-        while tokens
-            .get(idx)
-            .is_some_and(|tok| is_posix_env_assignment(tok))
-        {
-            idx += 1;
-        }
+        skip_env_flags_and_assignments(&tokens, &mut idx)?;
     }
     let first = tokens.get(idx)?.as_str();
     if let Some(rel) = first.strip_prefix("./") {
@@ -1311,17 +1346,25 @@ fn validate_claude_event_entries(
                 ));
             }
             if check_long_timeout
-                && let Some(timeout_val) = hook.get("timeout")
-                && !timeout_val.as_f64().is_some_and(|t| t > 120.0)
+                && !hook
+                    .get("timeout")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|t| t > 120.0)
             {
                 return Err(format!(
-                    "hooks.{event} timeout must be strictly > 120 seconds when set"
+                    "hooks.{event} timeout must be set and strictly > 120 seconds"
                 ));
             }
         }
+        let has_valid_hook = hooks.iter().any(is_valid_claude_hook_entry);
         let matcher_ok =
             !require_wildcard_matcher || entry.get("matcher").and_then(Value::as_str) == Some("*");
-        if matcher_ok && hooks.iter().any(is_valid_claude_hook_entry) {
+        if has_valid_hook && !matcher_ok {
+            return Err(format!(
+                "hooks.{event} run-hook.sh entry must use matcher '*'"
+            ));
+        }
+        if matcher_ok && has_valid_hook {
             found_valid = true;
         }
     }
@@ -1341,8 +1384,11 @@ fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
     };
     let mut has_pre_tool_use = false;
     let mut has_stop = false;
+    let mut has_config_change = false;
+    let mut has_post_tool_use = false;
+    let mut has_task_completed = false;
     for (event, val) in hooks_obj {
-        let require_wildcard = event == "PreToolUse";
+        let require_wildcard = matches!(event.as_str(), "PreToolUse" | "PostToolUse");
         let check_long_timeout = matches!(event.as_str(), "Stop" | "TaskCompleted");
         let Some(entries) = val.as_array() else {
             if json_contains_substring(val, "run-hook.sh") {
@@ -1354,13 +1400,14 @@ fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
             continue;
         };
         match validate_claude_event_entries(event, entries, require_wildcard, check_long_timeout) {
-            Ok(found) => {
-                if event == "PreToolUse" {
-                    has_pre_tool_use = found;
-                } else if event == "Stop" {
-                    has_stop = found;
-                }
-            }
+            Ok(found) => match event.as_str() {
+                "PreToolUse" => has_pre_tool_use = found,
+                "Stop" => has_stop = found,
+                "ConfigChange" => has_config_change = found,
+                "PostToolUse" => has_post_tool_use = found,
+                "TaskCompleted" => has_task_completed = found,
+                _ => {}
+            },
             Err(msg) => return (DoctorStatus::Fail, Some(msg)),
         }
     }
@@ -1382,6 +1429,34 @@ fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
             ),
         );
     }
+    let warnings = collect_claude_hook_warnings(
+        &map,
+        has_config_change,
+        has_post_tool_use,
+        has_task_completed,
+    );
+    if !warnings.is_empty() {
+        return (DoctorStatus::Warn, Some(warnings.join("; ")));
+    }
+    (DoctorStatus::Ok, None)
+}
+
+fn collect_claude_hook_warnings(
+    map: &serde_json::Map<String, Value>,
+    has_config_change: bool,
+    has_post_tool_use: bool,
+    has_task_completed: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (present, event) in [
+        (has_config_change, "ConfigChange"),
+        (has_post_tool_use, "PostToolUse"),
+        (has_task_completed, "TaskCompleted"),
+    ] {
+        if !present {
+            warnings.push(format!("missing recommended hooks.{event} entry"));
+        }
+    }
     let has_deprecated_write = map
         .get("permissions")
         .and_then(|p| p.get("deny"))
@@ -1392,12 +1467,11 @@ fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
                 .any(|rule| rule.starts_with("Write("))
         });
     if has_deprecated_write {
-        return (
-            DoctorStatus::Warn,
-            Some("permissions.deny contains deprecated Write(...) rule; use Edit(/...)".to_owned()),
+        warnings.push(
+            "permissions.deny contains deprecated Write(...) rule; use Edit(/...)".to_owned(),
         );
     }
-    (DoctorStatus::Ok, None)
+    warnings
 }
 
 fn verify_opencode_plugin(repo_root: &Path) -> (DoctorStatus, Option<String>) {
@@ -1490,14 +1564,66 @@ fn check_git_hooks(repo_root: &Path, files: &[String]) -> DoctorCheck {
     )
 }
 
+fn strip_shell_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut brace_depth: usize = 0;
+    let mut prev: Option<char> = None;
+    let mut chars = line.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if escaped {
+            escaped = false;
+            prev = Some(ch);
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            prev = Some(ch);
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            prev = Some(ch);
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            }
+            prev = Some(ch);
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '$' if chars.peek().is_some_and(|&(_, next)| next == '{') => {
+                let _ = chars.next();
+                brace_depth = brace_depth.saturating_add(1);
+                prev = Some('{');
+                continue;
+            }
+            '}' if brace_depth > 0 => brace_depth -= 1,
+            '#' if brace_depth == 0
+                && prev.is_none_or(|p| {
+                    p.is_ascii_whitespace() || matches!(p, ';' | '&' | '|' | '(' | ')')
+                }) =>
+            {
+                return &line[..idx];
+            }
+            _ => {}
+        }
+        prev = Some(ch);
+    }
+    line
+}
+
 fn has_uncommented_substring(content: &str, needle: &str) -> bool {
     content.lines().any(|line| {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            return false;
-        }
-        let code = trimmed.split('#').next().unwrap_or(trimmed);
-        code.contains(needle)
+        let code = strip_shell_comment(line).trim();
+        !code.is_empty() && code.contains(needle)
     })
 }
 

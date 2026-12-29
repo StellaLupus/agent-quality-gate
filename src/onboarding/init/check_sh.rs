@@ -23,7 +23,7 @@ pub(crate) struct CheckShPlan {
 
 /// Escapes `s` using strict POSIX single-quoting (`'` becomes `'\''`).
 #[must_use]
-pub(crate) fn posix_single_quote(s: &str) -> String {
+fn posix_single_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -38,7 +38,7 @@ pub(crate) fn posix_single_quote(s: &str) -> String {
 }
 
 /// Rejects ASCII control characters (`\n`, `\r`, `\0`, etc.) in paths or script names.
-pub(crate) fn validate_no_control_chars(label: &str, value: &str) -> Result<(), String> {
+fn validate_no_control_chars(label: &str, value: &str) -> Result<(), String> {
     if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(format!(
             "{label} '{value}' contains control characters (fail-closed)"
@@ -165,7 +165,7 @@ fn render_stacks_script(
         match stack.lang.as_str() {
             "python" => emit_python_stack(repo_root, files, stack, profile, tools, &mut out),
             "ts" => emit_ts_stack(repo_root, files, stack, profile, tools, &mut out),
-            "rust" => emit_rust_stack(stack, profile, tools, &mut out),
+            "rust" => emit_rust_stack(files, stack, profile, tools, &mut out),
             "go" => emit_go_stack(files, stack, profile, tools, &mut out),
             "jvm" => emit_jvm_stack(files, stack, tools, &mut out),
             "dotnet" => emit_dotnet_stack(stack, tools, &mut out),
@@ -173,6 +173,12 @@ fn render_stacks_script(
         }
     }
     out
+}
+
+fn pyproject_has_tool(doc: Option<&toml_edit::DocumentMut>, name: &str) -> bool {
+    doc.and_then(|d| d.get("tool"))
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|t| t.get(name).is_some())
 }
 
 fn emit_python_stack(
@@ -186,20 +192,18 @@ fn emit_python_stack(
     let qroot = posix_single_quote(&stack.root);
     let has_uv = has_stack_file(files, &stack.root, "uv.lock");
     let has_poetry = has_stack_file(files, &stack.root, "poetry.lock");
-    let pyproject = read_stack_file(repo_root, &stack.root, "pyproject.toml");
+    let pyproject = read_stack_file(repo_root, &stack.root, "pyproject.toml")
+        .and_then(|raw| raw.parse::<toml_edit::DocumentMut>().ok());
     let has_mypy = has_stack_file(files, &stack.root, "mypy.ini")
         || has_stack_file(files, &stack.root, ".mypy.ini")
-        || pyproject
-            .as_deref()
-            .is_some_and(|s| s.contains("[tool.mypy]"));
+        || pyproject_has_tool(pyproject.as_ref(), "mypy");
     let has_pyright = has_stack_file(files, &stack.root, "pyrightconfig.json")
-        || pyproject
-            .as_deref()
-            .is_some_and(|s| s.contains("[tool.pyright]"));
+        || pyproject_has_tool(pyproject.as_ref(), "pyright");
+    let has_basedpyright = pyproject_has_tool(pyproject.as_ref(), "basedpyright");
+    let has_ty = has_stack_file(files, &stack.root, "ty.toml")
+        || pyproject_has_tool(pyproject.as_ref(), "ty");
     let has_pytest = has_stack_file(files, &stack.root, "pytest.ini")
-        || pyproject
-            .as_deref()
-            .is_some_and(|s| s.contains("[tool.pytest"));
+        || pyproject_has_tool(pyproject.as_ref(), "pytest");
 
     tools.insert("ruff".to_owned());
     let ruff_cmd = python_tool_invoker("ruff", has_uv, has_poetry);
@@ -209,7 +213,7 @@ fn emit_python_stack(
         let _ = writeln!(out, "if [ \"${{#qg_files[@]}}\" -gt 0 ]; then");
         let _ = writeln!(
             out,
-            "  (cd {qroot} && {ruff_cmd} check \"${{qg_files[@]}}\")"
+            "  (cd -- {qroot} && {ruff_cmd} check -- \"${{qg_files[@]}}\")"
         );
         let _ = writeln!(out, "else");
         let _ = writeln!(
@@ -218,23 +222,21 @@ fn emit_python_stack(
         );
         let _ = writeln!(out, "fi");
     } else {
-        let _ = writeln!(out, "(cd {qroot} && {ruff_cmd} check .)");
+        let _ = writeln!(out, "(cd -- {qroot} && {ruff_cmd} check .)");
     }
 
-    if has_mypy {
-        tools.insert("mypy".to_owned());
-        let mypy_cmd = python_tool_invoker("mypy", has_uv, has_poetry);
-        let _ = writeln!(out, "(cd {qroot} && {mypy_cmd} .)");
-    }
-    if has_pyright {
-        tools.insert("pyright".to_owned());
-        let pyright_cmd = python_tool_invoker("pyright", has_uv, has_poetry);
-        let _ = writeln!(out, "(cd {qroot} && {pyright_cmd})");
-    }
-    if has_pytest {
-        tools.insert("pytest".to_owned());
-        let pytest_cmd = python_tool_invoker("pytest", has_uv, has_poetry);
-        let _ = writeln!(out, "(cd {qroot} && {pytest_cmd})");
+    for (enabled, tool, args) in [
+        (has_mypy, "mypy", " ."),
+        (has_pyright, "pyright", ""),
+        (has_basedpyright, "basedpyright", ""),
+        (has_ty, "ty", " check"),
+        (has_pytest, "pytest", ""),
+    ] {
+        if enabled {
+            tools.insert(tool.to_owned());
+            let cmd = python_tool_invoker(tool, has_uv, has_poetry);
+            let _ = writeln!(out, "(cd -- {qroot} && {cmd}{args})");
+        }
     }
 }
 
@@ -261,6 +263,8 @@ fn emit_ts_stack(
     let pm = detect_node_pm(files, &stack.root);
     let has_biome = has_stack_file(files, &stack.root, "biome.json")
         || has_stack_file(files, &stack.root, "biome.jsonc");
+    let has_oxlint = has_stack_file(files, &stack.root, ".oxlintrc.json")
+        || has_stack_file(files, &stack.root, "oxlintrc.json");
     let has_eslint = ESLINT_CONFIG_NAMES
         .iter()
         .any(|name| has_stack_file(files, &stack.root, name));
@@ -270,19 +274,25 @@ fn emit_ts_stack(
     if has_biome {
         tools.insert("biome".to_owned());
         emit_ts_linter(out, &qroot, pm, "biome", "check", profile);
-    } else if has_eslint {
+    }
+    if has_oxlint {
+        tools.insert("oxlint".to_owned());
+        let subcmd = if has_tsconfig { "--type-aware" } else { "" };
+        emit_ts_linter(out, &qroot, pm, "oxlint", subcmd, profile);
+    }
+    if has_eslint {
         tools.insert("eslint".to_owned());
         emit_ts_linter(out, &qroot, pm, "eslint", "", profile);
     }
 
     if has_tsconfig {
         tools.insert("tsc".to_owned());
-        let _ = writeln!(out, "(cd {qroot} && qg_node_run {pm} tsc --noEmit)");
+        let _ = writeln!(out, "(cd -- {qroot} && qg_node_run {pm} tsc --noEmit)");
     }
 
     if pkg_scripts.iter().any(|s| s == "test") {
         tools.insert(pm.to_owned());
-        let _ = writeln!(out, "(cd {qroot} && {pm} run test)");
+        let _ = writeln!(out, "(cd -- {qroot} && {pm} run test)");
     }
 }
 
@@ -307,7 +317,7 @@ fn emit_ts_linter(
         let _ = writeln!(out, "if [ \"${{#qg_files[@]}}\" -gt 0 ]; then");
         let _ = writeln!(
             out,
-            "  (cd {qroot} && qg_node_run {pm} {tool}{sub} \"${{qg_files[@]}}\")"
+            "  (cd -- {qroot} && qg_node_run {pm} {tool}{sub} -- \"${{qg_files[@]}}\")"
         );
         let _ = writeln!(out, "else");
         let _ = writeln!(
@@ -316,26 +326,30 @@ fn emit_ts_linter(
         );
         let _ = writeln!(out, "fi");
     } else {
-        let _ = writeln!(out, "(cd {qroot} && qg_node_run {pm} {tool}{sub} .)");
+        let _ = writeln!(out, "(cd -- {qroot} && qg_node_run {pm} {tool}{sub} .)");
     }
 }
 
 fn emit_rust_stack(
+    files: &[String],
     stack: &StackEntry,
     profile: Profile,
     tools: &mut BTreeSet<String>,
     out: &mut String,
 ) {
     let qroot = posix_single_quote(&stack.root);
+    let has_lock =
+        has_stack_file(files, &stack.root, "Cargo.lock") || has_root_file(files, "Cargo.lock");
+    let clippy_locked = if has_lock { " --locked" } else { "" };
     tools.insert("cargo".to_owned());
     if profile == Profile::GreenfieldStrict {
-        let _ = writeln!(out, "(cd {qroot} && cargo fmt --check)");
+        let _ = writeln!(out, "(cd -- {qroot} && cargo fmt --check)");
     }
     let _ = writeln!(
         out,
-        "(cd {qroot} && cargo clippy --all-targets -- -D warnings)"
+        "(cd -- {qroot} && cargo clippy{clippy_locked} --all-targets -- -D warnings)"
     );
-    let _ = writeln!(out, "(cd {qroot} && cargo test --locked)");
+    let _ = writeln!(out, "(cd -- {qroot} && cargo test --locked)");
 }
 
 fn emit_go_stack(
@@ -353,19 +367,19 @@ fn emit_go_stack(
         tools.insert("golangci-lint".to_owned());
         if profile == Profile::BrownfieldRatchet {
             let _ = writeln!(out, "if [ \"$qg_is_unborn\" -eq 1 ]; then");
-            let _ = writeln!(out, "  (cd {qroot} && golangci-lint run)");
+            let _ = writeln!(out, "  (cd -- {qroot} && golangci-lint run)");
             let _ = writeln!(out, "else");
             let _ = writeln!(
                 out,
-                "  (cd {qroot} && golangci-lint run --new-from-rev=\"$qg_base_ref\")"
+                "  (cd -- {qroot} && golangci-lint run --new-from-rev=\"$qg_base_ref\")"
             );
             let _ = writeln!(out, "fi");
         } else {
-            let _ = writeln!(out, "(cd {qroot} && golangci-lint run)");
+            let _ = writeln!(out, "(cd -- {qroot} && golangci-lint run)");
         }
     }
-    let _ = writeln!(out, "(cd {qroot} && go vet ./...)");
-    let _ = writeln!(out, "(cd {qroot} && go test ./...)");
+    let _ = writeln!(out, "(cd -- {qroot} && go vet ./...)");
+    let _ = writeln!(out, "(cd -- {qroot} && go test ./...)");
 }
 
 fn emit_jvm_stack(
@@ -376,23 +390,23 @@ fn emit_jvm_stack(
 ) {
     let qroot = posix_single_quote(&stack.root);
     if has_stack_file(files, &stack.root, "gradlew") {
-        let _ = writeln!(out, "(cd {qroot} && ./gradlew check)");
+        let _ = writeln!(out, "(cd -- {qroot} && ./gradlew check)");
     } else if has_stack_file(files, &stack.root, "mvnw") {
-        let _ = writeln!(out, "(cd {qroot} && ./mvnw verify)");
+        let _ = writeln!(out, "(cd -- {qroot} && ./mvnw verify)");
     } else if has_stack_file(files, &stack.root, "pom.xml") {
         tools.insert("mvn".to_owned());
-        let _ = writeln!(out, "(cd {qroot} && mvn verify)");
+        let _ = writeln!(out, "(cd -- {qroot} && mvn verify)");
     } else {
         tools.insert("gradle".to_owned());
-        let _ = writeln!(out, "(cd {qroot} && gradle check)");
+        let _ = writeln!(out, "(cd -- {qroot} && gradle check)");
     }
 }
 
 fn emit_dotnet_stack(stack: &StackEntry, tools: &mut BTreeSet<String>, out: &mut String) {
     let qroot = posix_single_quote(&stack.root);
     tools.insert("dotnet".to_owned());
-    let _ = writeln!(out, "(cd {qroot} && dotnet build --no-restore)");
-    let _ = writeln!(out, "(cd {qroot} && dotnet test --no-build)");
+    let _ = writeln!(out, "(cd -- {qroot} && dotnet build --no-restore)");
+    let _ = writeln!(out, "(cd -- {qroot} && dotnet test --no-build)");
 }
 
 fn detect_wrap_freeze_commands(
@@ -417,7 +431,7 @@ fn detect_wrap_freeze_commands(
             .find(|f| files.binary_search_by(|p| p.as_str().cmp(f)).is_ok())
     {
         let raw = workspace::read_repo_file_utf8(repo_root, Path::new(make_file))?;
-        let targets = parse_make_targets(&raw);
+        let targets = parse_make_targets(&raw, false);
         for name in pick_runner_targets(&targets, &["check", "lint", "test"]) {
             validate_no_control_chars("Makefile target", &name)?;
             tools.insert("make".to_owned());
@@ -430,7 +444,7 @@ fn detect_wrap_freeze_commands(
             .find(|f| files.binary_search_by(|p| p.as_str().cmp(f)).is_ok())
     {
         let raw = workspace::read_repo_file_utf8(repo_root, Path::new(just_file))?;
-        let targets = parse_make_targets(&raw);
+        let targets = parse_make_targets(&raw, true);
         for name in pick_runner_targets(&targets, &["check", "lint", "test"]) {
             validate_no_control_chars("justfile recipe", &name)?;
             tools.insert("just".to_owned());
@@ -451,19 +465,35 @@ fn pick_runner_targets(available: &[String], preferred: &[&str]) -> Vec<String> 
         .collect()
 }
 
-fn parse_make_targets(raw: &str) -> Vec<String> {
+fn parse_make_targets(raw: &str, is_justfile: bool) -> Vec<String> {
     let mut targets = Vec::new();
     for line in raw.lines() {
         if line.starts_with([' ', '\t', '#', '.']) {
             continue;
         }
-        if let Some((lhs, _)) = line.split_once(':') {
-            let name = lhs.split_whitespace().next().unwrap_or("");
-            if !name.is_empty()
-                && !name.contains('=')
-                && !targets.iter().any(|t: &String| t == name)
-            {
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        if rhs.starts_with('=') || lhs.contains('=') || lhs.trim_end().ends_with(['?', '+', '!']) {
+            continue;
+        }
+        if is_justfile {
+            let name = lhs
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('@');
+            if !name.is_empty() && !targets.iter().any(|t: &String| t == name) {
                 targets.push(name.to_owned());
+            }
+        } else {
+            for name in lhs.split_whitespace() {
+                if !name.is_empty()
+                    && !name.contains(['%', '$'])
+                    && !targets.iter().any(|t: &String| t == name)
+                {
+                    targets.push(name.to_owned());
+                }
             }
         }
     }
@@ -507,6 +537,8 @@ const ESLINT_CONFIG_NAMES: &[&str] = &[
     "eslint.config.mjs",
     "eslint.config.cjs",
     "eslint.config.ts",
+    "eslint.config.mts",
+    "eslint.config.cts",
     ".eslintrc",
     ".eslintrc.json",
     ".eslintrc.js",
@@ -647,15 +679,15 @@ trap 'rm -f -- "${qg_tmp_list:-}"' EXIT
 
 qg_is_unborn=0
 qg_base_ref="HEAD"
-if ! git rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
-  qg_is_unborn=1
-  qg_base_ref=""
-elif [ -n "${QUALITY_GATE_BASE_REF:-}" ]; then
+if [ -n "${QUALITY_GATE_BASE_REF:-}" ]; then
   qg_base_ref="$QUALITY_GATE_BASE_REF"
   if ! git rev-parse --verify --quiet --end-of-options "${qg_base_ref}^{commit}" >/dev/null 2>&1; then
     printf 'quality-gate: invalid QUALITY_GATE_BASE_REF: %s\n' "$qg_base_ref" >&2
     exit 2
   fi
+elif ! git rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+  qg_is_unborn=1
+  qg_base_ref=""
 else
   qg_upstream=""
   if qg_upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null); then
@@ -695,7 +727,7 @@ qg_collect_changed_files() {
   done < "$qg_tmp_list"
   rm -f -- "$qg_tmp_list"
   qg_tmp_list=""
-  local rel ext matched existing dup
+  local rel safe_rel ext matched existing dup
   if [ "${#raw_paths[@]}" -gt 0 ]; then
     for p in "${raw_paths[@]}"; do
       if [ "$stack_root" = "." ]; then
@@ -714,17 +746,18 @@ qg_collect_changed_files() {
         esac
       done
       [ "$matched" -eq 1 ] || continue
+      safe_rel="./$rel"
       dup=0
       if [ "${#qg_files[@]}" -gt 0 ]; then
         for existing in "${qg_files[@]}"; do
-          if [ "$existing" = "$rel" ]; then
+          if [ "$existing" = "$safe_rel" ]; then
             dup=1
             break
           fi
         done
       fi
       [ "$dup" -eq 0 ] || continue
-      qg_files+=("$rel")
+      qg_files+=("$safe_rel")
     done
   fi
 }

@@ -573,15 +573,20 @@ fn contour_a_and_b_hermetic_verify_sanitizes_poisoned_git_env_without_skip_check
         .env("LLM_LOOP_RUN", "1")
         .env("AGY_AUTONOMOUS", "1")
         .env("AGY_STOP_CHECK", "1")
+        .env("QUALITY_GUARD_SOURCE_ROOT", &repo)
         .env("GIT_DIR", "/nonexistent/git-dir")
         .env("GIT_INDEX_FILE", "/nonexistent/git-index")
         .env("GIT_WORK_TREE", "/nonexistent/git-worktree")
         .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "hermetic child verify under poisoned GIT_* env failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&output.stdout),
+        "hermetic child verify under poisoned GIT_* env failed: stdout={stdout}, stderr={}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "expected child verify test to run 1 passed test, got stdout={stdout}"
     );
     assert_eq!(count_entries(&verify_tmp), 0);
     Ok(())
@@ -1492,9 +1497,12 @@ fn verify_with_options_isolates_usr_local_bin_in_shim() -> TestResult {
         check_usr_local_shadow: false,
         temp_base_dir: Some(verify_tmp),
     };
+    let bad_err = verify_with_options(&repo, &bad_override_opts)
+        .err()
+        .ok_or("expected shell metacharacters in usr_local_bin override to fail closed")?;
     assert!(
-        verify_with_options(&repo, &bad_override_opts).is_err(),
-        "expected shell metacharacters in usr_local_bin override to fail closed"
+        bad_err.contains("forbidden shell characters"),
+        "expected forbidden shell characters error, got: {bad_err}"
     );
     Ok(())
 }
@@ -1519,11 +1527,15 @@ fn verify_with_options_handles_relative_temp_base_dir() -> TestResult {
         .env("QG_TEST_REPO_DIR", &repo)
         .env("QG_TEST_REL_TEMP_BASE", "rel-verify-tmp")
         .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "verify with relative temp_base_dir failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&output.stdout),
+        "verify with relative temp_base_dir failed: stdout={stdout}, stderr={}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "expected child relative temp_base_dir test to run 1 passed test, got stdout={stdout}"
     );
     assert_eq!(count_entries(&rel_base_dir), 0);
     Ok(())
@@ -1544,5 +1556,38 @@ fn child_verify_with_relative_temp_base_dir() -> TestResult {
     };
     let report = verify_with_options(&repo, &opts)?;
     assert_verify_steps(&report, false);
+    Ok(())
+}
+
+#[test]
+fn verify_isolates_shim_without_shadow_check_and_rejects_gitignored_config() -> TestResult {
+    let tmp = TempDir::new("verify-shim-isolate-gitignore")?;
+    let repo = tmp.path().join("repo");
+    let verify_tmp = tmp.path().join("verify-tmp");
+    fs::create_dir_all(&verify_tmp)?;
+    setup_initialized_repo(&repo, Some("#!/bin/sh\nexit 0\n"))?;
+
+    // 1. check_usr_local_shadow: false + usr_local_bin: None must still pass hermetically
+    let opts = VerifyOptions {
+        skip_check: true,
+        current_exe: Some(PathBuf::from(BIN_PATH)),
+        usr_local_bin: None,
+        check_usr_local_shadow: false,
+        temp_base_dir: Some(verify_tmp.clone()),
+    };
+    let rep = verify_with_options(&repo, &opts)?;
+    assert_verify_steps(&rep, false);
+    assert_eq!(count_entries(&verify_tmp), 0);
+
+    // 2. Gitignored untracked .quality-gate.json must fail closed in Contour B snapshot
+    fs::write(repo.join(".gitignore"), ".quality-gate.json\n")?;
+    let err = verify_with_options(&repo, &opts)
+        .err()
+        .ok_or("expected gitignored .quality-gate.json to fail closed in Contour B")?;
+    assert!(
+        err.contains("ignored by Git"),
+        "expected gitignored snapshot error, got: {err}"
+    );
+    assert_eq!(count_entries(&verify_tmp), 0);
     Ok(())
 }

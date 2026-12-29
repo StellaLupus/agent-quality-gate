@@ -224,11 +224,15 @@ fn write_repo_file_atomic_preserves_0755_under_umask_0077() -> TestResult {
         .arg("sh")
         .arg(&exe)
         .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "child umask 0077 test failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&output.stdout),
+        "child umask 0077 test failed: stdout={stdout}, stderr={}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "expected child test to actually execute 1 passed test, got stdout={stdout}"
     );
     Ok(())
 }
@@ -299,8 +303,36 @@ fn parse_diagnostic_xml_allows_doctype_and_enforces_nodes_limit() -> TestResult 
         huge.push_str("<a/>");
     }
     huge.push_str("</root>");
-    let err = parse_diagnostic_xml(&huge);
-    assert!(err.is_err(), "XML exceeding 100_000 nodes must fail");
+    let err = parse_diagnostic_xml(&huge)
+        .err()
+        .ok_or("XML exceeding 100_000 nodes must fail")?;
+    assert!(
+        err.contains("invalid XML"),
+        "expected XML parse error, got: {err}"
+    );
+
+    // Internal DTD subset and <!ENTITY> declarations must be rejected (quadratic OOM defense).
+    let entity_bomb = r#"<?xml version="1.0"?>
+<!DOCTYPE module [
+  <!ENTITY a "xxxxxxxxxx">
+]>
+<module name="Checker">&a;</module>"#;
+    let dtd_err = parse_diagnostic_xml(entity_bomb)
+        .err()
+        .ok_or("internal DTD <!ENTITY> must fail closed")?;
+    assert!(
+        dtd_err.contains("<!ENTITY>") || dtd_err.contains("internal DTD subset"),
+        "expected internal DTD/ENTITY rejection, got: {dtd_err}"
+    );
+
+    let internal_subset_only = "<!DOCTYPE module [ <!ELEMENT module EMPTY> ]><module/>";
+    let subset_err = parse_diagnostic_xml(internal_subset_only)
+        .err()
+        .ok_or("internal DTD subset without entity must fail closed")?;
+    assert!(
+        subset_err.contains("internal DTD subset"),
+        "expected internal DTD subset rejection, got: {subset_err}"
+    );
     Ok(())
 }
 

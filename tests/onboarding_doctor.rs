@@ -1109,3 +1109,74 @@ fn doctor_git_hooks_handles_trailing_slash_empty_path_shebang_comments_and_mode(
     fs::write(&git_cfg, orig_cfg)?;
     Ok(())
 }
+
+#[test]
+fn doctor_handles_shell_o_flags_env_flags_claude_posttool_and_githook_dollar_hash() -> TestResult {
+    let tmp = TempDir::new("doctor-audit-batch2")?;
+    let (repo, opts) = setup_healthy_repo(&tmp)?;
+
+    // 1. bash -euo pipefail / sh -o errexit / env -i -u FOO extract local placeholder script
+    fs::write(
+        repo.join("scripts/check.sh"),
+        "#!/usr/bin/env bash\n# quality-gate: placeholder-check\nexit 0\n",
+    )?;
+    for pattern in [
+        "bash -euo pipefail scripts/check.sh",
+        "sh -o errexit ./scripts/check.sh",
+        "env -i -u FOO -- ./scripts/check.sh",
+    ] {
+        let cfg = format!(
+            r#"{{"schema_version":1,"min_engine_version":"{}","proof_of_done":{{"require_fresh_check":true,"check_cmd_patterns":[{pat}]}}}}"#,
+            env!("CARGO_PKG_VERSION"),
+            pat = serde_json::to_string(pattern)?
+        );
+        fs::write(repo.join(".quality-gate.json"), cfg)?;
+        assert_eq!(
+            find_check(&doctor_with_options(&repo, &opts)?, "config")?.status,
+            DoctorStatus::Warn,
+            "pattern `{pattern}` must resolve scripts/check.sh"
+        );
+    }
+
+    // 2. Claude PostToolUse with narrow matcher -> fail; omitted Stop timeout -> fail;
+    //    missing ConfigChange/PostToolUse/TaskCompleted -> warn
+    let claude_path = repo.join(".claude/settings.json");
+    fs::write(
+        &claude_path,
+        r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":15}]}],"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":15}]}],"Stop":[{"hooks":[{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":135}]}]}}"#,
+    )?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "client_hooks")?.status,
+        DoctorStatus::Fail
+    );
+
+    fs::write(
+        &claude_path,
+        r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":15}]}],"Stop":[{"hooks":[{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo"}]}]}}"#,
+    )?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "client_hooks")?.status,
+        DoctorStatus::Fail
+    );
+
+    fs::write(
+        &claude_path,
+        r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":15}]}],"Stop":[{"hooks":[{"type":"command","command":"./.quality-gate/run-hook.sh --client claude --scope repo","timeout":135}]}]}}"#,
+    )?;
+    let warn_rep = doctor_with_options(&repo, &opts)?;
+    let ch = find_check(&warn_rep, "client_hooks")?;
+    assert_eq!(ch.status, DoctorStatus::Warn);
+    assert!(ch.message.contains("ConfigChange"), "{}", ch.message);
+
+    // 3. Git hook with `[ "$#" -ge 0 ] && exec quality-guard check-diff --staged` must stay Ok
+    write_executable(
+        &repo.join(".githooks/pre-commit"),
+        "#!/bin/sh\n[ \"$#\" -ge 0 ] && exec quality-guard check-diff --staged\n",
+        0o755,
+    )?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "git_hooks")?.status,
+        DoctorStatus::Ok
+    );
+    Ok(())
+}

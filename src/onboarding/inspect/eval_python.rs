@@ -39,7 +39,14 @@ pub(crate) fn evaluate(
         pyproj_err.as_deref(),
         layers,
     );
-    eval_boundaries(ctx, stack, &scope, pyproj_doc.as_ref(), layers);
+    eval_boundaries(
+        ctx,
+        stack,
+        &scope,
+        pyproj_doc.as_ref(),
+        pyproj_err.as_deref(),
+        layers,
+    );
 }
 
 fn load_toml_doc(
@@ -246,7 +253,7 @@ fn eval_typing(
             &mut reasons,
         );
         if let Some(ty_tbl) = tool.get("ty").and_then(toml_edit::Item::as_table_like) {
-            tools.push("ty".to_owned());
+            push_unique_tool(&mut tools, "ty");
             if ty_tbl.is_empty() {
                 reasons.push("[tool.ty] table is empty".to_owned());
             } else {
@@ -276,6 +283,12 @@ fn eval_typing(
     });
 }
 
+fn push_unique_tool(tools: &mut Vec<String>, name: &str) {
+    if !tools.iter().any(|existing| existing == name) {
+        tools.push(name.to_owned());
+    }
+}
+
 fn check_mypy_table(
     item: Option<&toml_edit::Item>,
     tools: &mut Vec<String>,
@@ -285,7 +298,7 @@ fn check_mypy_table(
     let Some(tbl) = item.and_then(toml_edit::Item::as_table_like) else {
         return;
     };
-    tools.push("mypy".to_owned());
+    push_unique_tool(tools, "mypy");
     let strict = tbl.get("strict").and_then(toml_edit::Item::as_bool) == Some(true);
     let disallow = tbl
         .get("disallow_untyped_defs")
@@ -310,7 +323,7 @@ fn check_pyright_table(
     let Some(tbl) = item.and_then(toml_edit::Item::as_table_like) else {
         return;
     };
-    tools.push(name.to_owned());
+    push_unique_tool(tools, name);
     let mode = tbl
         .get("typeCheckingMode")
         .and_then(toml_edit::Item::as_str);
@@ -334,7 +347,7 @@ fn check_external_typecheckers(
         let path = join_stack_path(&stack.root, name);
         match read_optional_config(ctx.repo_root, &path) {
             ConfigRead::Ok(raw) => {
-                tools.push("mypy".to_owned());
+                push_unique_tool(tools, "mypy");
                 if ini_has_strict_mypy(&raw) {
                     *strong = true;
                 } else {
@@ -352,7 +365,7 @@ fn check_external_typecheckers(
     match read_optional_config(ctx.repo_root, &pr_path) {
         ConfigRead::Ok(raw) => match workspace::parse_jsonc_value(&raw) {
             Ok(val) => {
-                tools.push("pyright".to_owned());
+                push_unique_tool(tools, "pyright");
                 let mode = val
                     .get("typeCheckingMode")
                     .and_then(serde_json::Value::as_str);
@@ -374,10 +387,10 @@ fn check_external_typecheckers(
     let ty_path = join_stack_path(&stack.root, "ty.toml");
     let (ty_doc, ty_err) = load_toml_doc(ctx, &ty_path);
     if let Some(err) = ty_err {
-        tools.push("ty".to_owned());
+        push_unique_tool(tools, "ty");
         reasons.push(err);
     } else if let Some(doc) = ty_doc {
-        tools.push("ty".to_owned());
+        push_unique_tool(tools, "ty");
         if doc.as_table().is_empty() {
             reasons.push(format!("{ty_path} is empty"));
         } else {
@@ -536,6 +549,7 @@ fn eval_boundaries(
     stack: &StackEntry,
     scope: &str,
     pyproj: Option<&toml_edit::DocumentMut>,
+    pyproj_err: Option<&str>,
     layers: &mut Vec<LayerAssessment>,
 ) {
     if let Some(assessment) = eval_importlinter_boundary(ctx, stack, scope, pyproj) {
@@ -563,6 +577,17 @@ fn eval_boundaries(
             reasons: vec![
                 "tach is deprecated; migrate module boundaries to import-linter".to_owned(),
             ],
+        });
+        return;
+    }
+
+    if let Some(err) = pyproj_err {
+        layers.push(LayerAssessment {
+            layer: "boundaries".to_owned(),
+            scope: scope.to_owned(),
+            grade: Grade::Weak,
+            tools: Vec::new(),
+            reasons: vec![err.to_owned()],
         });
         return;
     }

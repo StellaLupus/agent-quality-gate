@@ -681,8 +681,8 @@ fn brownfield_ratchet_check_sh_skips_zero_files_and_strips_stack_root_prefix()
     let lines: Vec<&str> = logged.lines().collect();
     assert_eq!(
         lines,
-        vec!["check", "app.py"],
-        "ruff must receive stripped path 'app.py' inside stack root, got: {lines:?}"
+        vec!["check", "--", "./app.py"],
+        "ruff must receive '--' and './app.py' inside stack root, got: {lines:?}"
     );
     Ok(())
 }
@@ -1100,8 +1100,8 @@ fn ratchet_check_sh_fails_closed_on_invalid_base_ref_and_does_not_drop_suffix_pa
     let logged = fs::read_to_string(&log_file)?;
     let lines: Vec<&str> = logged.lines().collect();
     assert!(
-        lines.contains(&"src/app.py") && lines.contains(&"app.py"),
-        "both src/app.py and app.py must be passed to ruff, got: {lines:?}"
+        lines.contains(&"--") && lines.contains(&"./src/app.py") && lines.contains(&"./app.py"),
+        "both ./src/app.py and ./app.py must be passed after '--' to ruff, got: {lines:?}"
     );
     Ok(())
 }
@@ -1961,5 +1961,173 @@ fn init_preserves_empty_and_trailing_slash_githooks_path() -> Result<(), Box<dyn
             .trim(),
         ""
     );
+    Ok(())
+}
+
+#[test]
+fn init_check_sh_toml_python_ts_oxlint_eslint_rust_locked_and_make_just_targets()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Python: commented `# [tool.mypy]` ignored; `[tool.ty]` and `[tool.basedpyright]` emitted
+    let py = TempRepo::new("init-py-toml")?;
+    py.write(
+        "pyproject.toml",
+        "# [tool.mypy]\n[project]\nname = \"demo\"\n[tool.ty]\n[tool.basedpyright]\n",
+    )?;
+    init_repo(&py.path, &InitOptions::default())?;
+    let py_sh = py.read("scripts/check.sh")?;
+    assert!(
+        !py_sh.contains("mypy"),
+        "commented mypy must not be emitted"
+    );
+    assert!(py_sh.contains("qg_py_run direct ty check"), "{py_sh}");
+    assert!(py_sh.contains("qg_py_run direct basedpyright"), "{py_sh}");
+    assert!(py_sh.contains("cd -- '.'"), "cd must use --: {py_sh}");
+
+    // 2. TS: biome + oxlint (--type-aware) + eslint.config.mts all emitted independently
+    let ts = TempRepo::new("init-ts-all-linters")?;
+    ts.write("package.json", r#"{"name":"web"}"#)?;
+    ts.write("biome.json", "{}\n")?;
+    ts.write(".oxlintrc.json", "{}\n")?;
+    ts.write("eslint.config.mts", "export default [];\n")?;
+    ts.write("tsconfig.json", "{}\n")?;
+    init_repo(&ts.path, &InitOptions::default())?;
+    let ts_sh = ts.read("scripts/check.sh")?;
+    assert!(ts_sh.contains("biome check"), "{ts_sh}");
+    assert!(ts_sh.contains("oxlint --type-aware"), "{ts_sh}");
+    assert!(ts_sh.contains("eslint"), "{ts_sh}");
+
+    // 3. Rust with Cargo.lock emits `cargo clippy --locked`
+    let rs = TempRepo::new("init-rs-locked")?;
+    rs.write(
+        "Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    )?;
+    rs.write("Cargo.lock", "version = 4\n")?;
+    init_repo(&rs.path, &InitOptions::default())?;
+    assert!(
+        rs.read("scripts/check.sh")?
+            .contains("cargo clippy --locked")
+    );
+
+    // 4. Wrap-freeze Makefile skips `:=` vars and handles multi-target `lint test:`; justfile handles `@check:`
+    let mk = TempRepo::new("init-make-targets")?;
+    mk.write("Makefile", "check := fake\nlint test:\n\t@echo ok\n")?;
+    init_repo(
+        &mk.path,
+        &InitOptions {
+            profile: Some(Profile::WrapFreeze),
+            ..InitOptions::default()
+        },
+    )?;
+    let mk_sh = mk.read("scripts/check.sh")?;
+    assert!(
+        !mk_sh.contains("make 'check'"),
+        ":= var is not target: {mk_sh}"
+    );
+    assert!(
+        mk_sh.contains("make 'lint'") && mk_sh.contains("make 'test'"),
+        "{mk_sh}"
+    );
+
+    let jf = TempRepo::new("init-just-quiet")?;
+    jf.write(
+        "justfile",
+        "check := \"not-a-recipe\"\n@check:\n    echo ok\n",
+    )?;
+    init_repo(
+        &jf.path,
+        &InitOptions {
+            profile: Some(Profile::WrapFreeze),
+            ..InitOptions::default()
+        },
+    )?;
+    assert!(jf.read("scripts/check.sh")?.contains("just 'check'"));
+    Ok(())
+}
+
+#[test]
+fn init_codeowners_strips_inline_comment_and_rejects_corrupt_managed_owner()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Inline comment in existing managed CODEOWNERS is stripped cleanly on re-init
+    let repo = TempRepo::new("co-inline-comment")?;
+    repo.write(
+        ".github/CODEOWNERS",
+        "# BEGIN quality-gate\n/.quality-gate.json @org/team # lead reviewer\n# END quality-gate\n",
+    )?;
+    init_repo(&repo.path, &InitOptions::default())?;
+    let co = repo.read(".github/CODEOWNERS")?;
+    assert!(co.contains("/.quality-gate.json @org/team\n"), "{co}");
+    assert!(
+        !co.contains("lead reviewer"),
+        "inline comment must not become owner: {co}"
+    );
+
+    // Invalid owner token in managed block fails closed on re-init
+    let bad = TempRepo::new("co-bad-owner")?;
+    bad.write(
+        ".github/CODEOWNERS",
+        "# BEGIN quality-gate\n/.quality-gate.json not-a-valid-owner\n# END quality-gate\n",
+    )?;
+    let err = init_repo(&bad.path, &InitOptions::default())
+        .err()
+        .ok_or("expected malformed existing managed CODEOWNERS token to fail closed")?;
+    assert!(
+        err.contains("invalid --codeowners token"),
+        "expected codeowners validation error, got: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ratchet_check_sh_prefixes_dash_filenames_and_validates_base_ref_on_unborn()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = TempRepo::new("ratchet-dash-and-unborn")?;
+    repo.write("pyproject.toml", "[project]\nname = \"demo\"\n")?;
+    repo.write("--exclude=evil.py", "x = 1\n")?;
+    let log_file = repo.path.join("ruff_args.log");
+    let fake_ruff = repo.path.join(".venv/bin/ruff");
+    fs::create_dir_all(fake_ruff.parent().ok_or("missing parent")?)?;
+    fs::write(
+        &fake_ruff,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n",
+            log_file.display()
+        ),
+    )?;
+    #[cfg(unix)]
+    fs::set_permissions(&fake_ruff, fs::Permissions::from_mode(0o755))?;
+
+    init_repo(
+        &repo.path,
+        &InitOptions {
+            profile: Some(Profile::BrownfieldRatchet),
+            ..InitOptions::default()
+        },
+    )?;
+
+    // 1. Invalid QUALITY_GATE_BASE_REF must fail closed even on unborn HEAD
+    let bad = Command::new("bash")
+        .arg("scripts/check.sh")
+        .current_dir(&repo.path)
+        .env("QUALITY_GATE_BASE_REF", "does-not-exist-ref")
+        .output()?;
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid QUALITY_GATE_BASE_REF"));
+
+    // 2. Dash-prefixed filename is passed after `--` as `./--exclude=evil.py`
+    let ok = Command::new("bash")
+        .arg("scripts/check.sh")
+        .current_dir(&repo.path)
+        .output()?;
+    assert!(
+        ok.status.success(),
+        "ratchet check.sh failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let logged: Vec<String> = fs::read_to_string(&log_file)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(logged, vec!["check", "--", "./--exclude=evil.py"]);
     Ok(())
 }

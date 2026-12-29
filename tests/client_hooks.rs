@@ -2548,9 +2548,12 @@ mod template_hooks {
             "command exec -a fake wget example\n",
             "cat <(echo hi)\n",
         ] {
+            let err = audit_posix_shim_script(bad_script).err();
             assert!(
-                audit_posix_shim_script(bad_script).is_err(),
-                "AST auditor must reject `{bad_script}`"
+                err.as_deref().is_some_and(|e| {
+                    e.contains("forbidden") || e.contains("bashism") || e.contains("parse error")
+                }),
+                "AST auditor must reject `{bad_script}` with audit reason, got: {err:?}"
             );
         }
 
@@ -2581,10 +2584,26 @@ mod template_hooks {
             "env -a fake curl https://example.com\n",
             "env --argv0 fake curl https://example.com\n",
             "exec -la fake curl https://example.com\n",
+            "a[$(curl https://example.com)]=1\n",
+            "echo \"${a[$(curl https://example.com)]}\"\n",
+            "x+=1\n",
+            "echo \"${x:0:1}\"\n",
+            "echo \"${x/a/b}\"\n",
+            "echo \"${!x}\"\n",
+            "echo $\"hello\"\n",
+            "eval \"curl https://example.com\"\n",
+            "sh -c \"curl https://example.com\"\n",
+            "python3 -c \"import urllib\"\n",
+            "nohup quality-guard\n",
+            "timeout 5 quality-guard\n",
+            "echo x > /dev/tcp/1.2.3.4/80\n",
         ] {
+            let err = audit_posix_shim_script(bad_script).err();
             assert!(
-                audit_posix_shim_script(bad_script).is_err(),
-                "AST auditor must reject `{bad_script}`"
+                err.as_deref().is_some_and(|e| {
+                    e.contains("forbidden") || e.contains("bashism") || e.contains("parse error")
+                }),
+                "AST auditor must reject `{bad_script}` with audit reason, got: {err:?}"
             );
         }
 

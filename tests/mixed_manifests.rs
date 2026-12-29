@@ -1977,3 +1977,68 @@ fn pom_xml_gate1_regressions_f4_f5_f7_f8_are_blocked() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn dotnet_warning_level_and_msbuild_treat_warnings_variants_are_protected() -> Result<(), String> {
+    let interactive = interactive_engine()?;
+    let strict = strict_engine()?;
+    let base = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>";
+    let cases = [
+        (
+            "WarningLevel=0",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><WarningLevel>0</WarningLevel></PropertyGroup></Project>",
+        ),
+        (
+            "CodeAnalysisTreatWarningsAsErrors=false",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><CodeAnalysisTreatWarningsAsErrors>false</CodeAnalysisTreatWarningsAsErrors></PropertyGroup></Project>",
+        ),
+        (
+            "MSBuildTreatWarningsAsErrors=false",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><MSBuildTreatWarningsAsErrors>false</MSBuildTreatWarningsAsErrors></PropertyGroup></Project>",
+        ),
+        (
+            "WarningsAsMessages=CA1000",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><WarningsAsMessages>CA1000</WarningsAsMessages></PropertyGroup></Project>",
+        ),
+    ];
+    for (label, after) in cases {
+        assert_blocked(
+            &check_manifest_diff(Path::new("App.csproj"), Some(base), after, &interactive),
+            DecisionKind::ForceAsk,
+            label,
+        );
+        assert_blocked(
+            &check_manifest_diff(Path::new("App.csproj"), Some(base), after, &strict),
+            DecisionKind::Deny,
+            label,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn xml_namespace_byte_budget_rejects_large_xmlns_amplification() -> Result<(), String> {
+    let interactive = interactive_engine()?;
+    let valid_pom = "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"/>";
+    let huge_uri = "a".repeat(256 * 1024);
+    let mut bomb = format!("<project xmlns:p=\"{huge_uri}\"><build>");
+    for _ in 0..80 {
+        bomb.push_str("<a/>");
+    }
+    bomb.push_str("</build></project>");
+
+    let decision = check_manifest_diff(Path::new("pom.xml"), Some(valid_pom), &bomb, &interactive);
+    assert_blocked(
+        &decision,
+        DecisionKind::Deny,
+        "large xmlns amplified across elements must Deny via byte budget",
+    );
+    assert!(
+        decision
+            .reason()
+            .is_some_and(|r| r.contains("XML namespace byte budget exceeded")),
+        "expected namespace byte budget error, got: {:?}",
+        decision.reason()
+    );
+    Ok(())
+}

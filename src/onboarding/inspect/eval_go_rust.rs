@@ -62,41 +62,52 @@ pub(crate) fn evaluate_go(
     eval_go_boundaries(ctx, stack, &scope, &enabled_linters, layers);
 }
 
+const GOLANGCI_STANDARD_DEFAULTS: [&str; 5] =
+    ["errcheck", "govet", "ineffassign", "staticcheck", "unused"];
+
+fn seed_golangci_defaults(is_v2: bool, linters: Option<&YamlNode>, out: &mut BTreeSet<String>) {
+    if is_v2 {
+        match linters
+            .and_then(|l| l.get("default"))
+            .and_then(YamlNode::as_str)
+        {
+            None | Some("standard") => {
+                out.extend(GOLANGCI_STANDARD_DEFAULTS.iter().map(|&s| s.to_owned()));
+            }
+            Some("all") => {
+                out.extend(GOLANGCI_STANDARD_DEFAULTS.iter().map(|&s| s.to_owned()));
+                out.insert("gosec".to_owned());
+                out.insert("gocognit".to_owned());
+            }
+            Some(_) => {}
+        }
+        return;
+    }
+
+    let enable_all = linters
+        .and_then(|l| l.get("enable-all"))
+        .and_then(YamlNode::as_bool)
+        == Some(true);
+    let disable_all = linters
+        .and_then(|l| l.get("disable-all"))
+        .and_then(YamlNode::as_bool)
+        == Some(true);
+    if enable_all {
+        out.extend(GOLANGCI_STANDARD_DEFAULTS.iter().map(|&s| s.to_owned()));
+        out.insert("gosec".to_owned());
+        out.insert("gocyclo".to_owned());
+    } else if !disable_all {
+        out.extend(GOLANGCI_STANDARD_DEFAULTS.iter().map(|&s| s.to_owned()));
+    }
+}
+
 fn extract_golangci_linters(doc: &YamlNode, out: &mut BTreeSet<String>, has_formatter: &mut bool) {
     let is_v2 = matches!(doc.get("version"), Some(YamlNode::Str(s)) if s == "2")
         || matches!(doc.get("version"), Some(YamlNode::Int(2)));
 
-    if let Some(linters) = doc.get("linters") {
-        if is_v2 && let Some(default_mode) = linters.get("default").and_then(YamlNode::as_str) {
-            if default_mode == "standard" {
-                for l in ["errcheck", "govet", "ineffassign", "staticcheck", "unused"] {
-                    out.insert(l.to_owned());
-                }
-            } else if default_mode == "all" {
-                for l in [
-                    "errcheck",
-                    "govet",
-                    "staticcheck",
-                    "unused",
-                    "gosec",
-                    "gocognit",
-                ] {
-                    out.insert(l.to_owned());
-                }
-            }
-        }
-        if !is_v2 && linters.get("enable-all").and_then(YamlNode::as_bool) == Some(true) {
-            for l in [
-                "errcheck",
-                "govet",
-                "staticcheck",
-                "unused",
-                "gosec",
-                "gocyclo",
-            ] {
-                out.insert(l.to_owned());
-            }
-        }
+    let linters = doc.get("linters");
+    seed_golangci_defaults(is_v2, linters, out);
+    if let Some(linters) = linters {
         if let Some(seq) = linters.get("enable").and_then(YamlNode::as_seq) {
             for item in seq {
                 if let Some(name) = item.as_str() {
@@ -314,7 +325,13 @@ pub(crate) fn evaluate_rust(
         cargo_err.as_deref(),
         layers,
     );
-    eval_rust_dead_code(ctx, &scope, cargo_doc.as_ref(), layers);
+    eval_rust_dead_code(
+        ctx,
+        &scope,
+        cargo_doc.as_ref(),
+        cargo_err.as_deref(),
+        layers,
+    );
     eval_rust_supply_chain(ctx, stack, &scope, layers);
 }
 
@@ -347,34 +364,7 @@ fn eval_rust_linting(
         reasons.push("Cargo.toml [lints.clippy] missing unwrap_used/expect_used/panic".to_owned());
     }
 
-    let clippy_path = join_stack_path(&stack.root, "clippy.toml");
-    let mut has_clippy_error = false;
-    match read_optional_config(ctx.repo_root, &clippy_path) {
-        ConfigRead::Ok(raw) => match raw.parse::<toml_edit::DocumentMut>() {
-            Ok(doc) => {
-                tools.push("clippy.toml".to_owned());
-                let has_limit = doc.get("cognitive-complexity-threshold").is_some()
-                    || doc.get("too-many-lines-threshold").is_some();
-                if !has_limit {
-                    reasons.push(
-                        "clippy.toml lacks cognitive-complexity-threshold or too-many-lines-threshold"
-                            .to_owned(),
-                    );
-                }
-            }
-            Err(err) => {
-                has_clippy_error = true;
-                reasons.push(format!("{clippy_path}: invalid TOML: {err}"));
-            }
-        },
-        ConfigRead::Error(err) => {
-            has_clippy_error = true;
-            reasons.push(format!("{clippy_path}: {err}"));
-        }
-        ConfigRead::Missing => {
-            reasons.push("missing clippy.toml complexity/line thresholds".to_owned());
-        }
-    }
+    let has_clippy_error = eval_rust_clippy_config(ctx, stack, &mut tools, &mut reasons);
 
     let grade = if reasons.is_empty() {
         Grade::Strong
@@ -392,6 +382,43 @@ fn eval_rust_linting(
     });
 }
 
+fn eval_rust_clippy_config(
+    ctx: &RepoContext<'_>,
+    stack: &StackEntry,
+    tools: &mut Vec<String>,
+    reasons: &mut Vec<String>,
+) -> bool {
+    for name in ["clippy.toml", ".clippy.toml"] {
+        let clippy_path = join_stack_path(&stack.root, name);
+        match read_optional_config(ctx.repo_root, &clippy_path) {
+            ConfigRead::Ok(raw) => match raw.parse::<toml_edit::DocumentMut>() {
+                Ok(doc) => {
+                    tools.push(name.to_owned());
+                    let has_limit = doc.get("cognitive-complexity-threshold").is_some()
+                        || doc.get("too-many-lines-threshold").is_some();
+                    if !has_limit {
+                        reasons.push(format!(
+                            "{name} lacks cognitive-complexity-threshold or too-many-lines-threshold"
+                        ));
+                    }
+                    return false;
+                }
+                Err(err) => {
+                    reasons.push(format!("{clippy_path}: invalid TOML: {err}"));
+                    return true;
+                }
+            },
+            ConfigRead::Error(err) => {
+                reasons.push(format!("{clippy_path}: {err}"));
+                return true;
+            }
+            ConfigRead::Missing => {}
+        }
+    }
+    reasons.push("missing clippy.toml complexity/line thresholds".to_owned());
+    false
+}
+
 fn inspect_cargo_lints(doc: &toml_edit::DocumentMut) -> (bool, bool) {
     let pkg_lints = doc.get("lints").and_then(toml_edit::Item::as_table_like);
     let ws_lints = doc
@@ -400,7 +427,8 @@ fn inspect_cargo_lints(doc: &toml_edit::DocumentMut) -> (bool, bool) {
         .and_then(|ws| ws.get("lints"))
         .and_then(toml_edit::Item::as_table_like);
 
-    let inherit_ws = pkg_lints.is_none()
+    let is_virtual_workspace = doc.get("package").is_none() && doc.get("workspace").is_some();
+    let inherit_ws = (pkg_lints.is_none() && is_virtual_workspace)
         || pkg_lints
             .and_then(|t| t.get("workspace"))
             .and_then(toml_edit::Item::as_bool)
@@ -455,6 +483,7 @@ fn eval_rust_dead_code(
     ctx: &RepoContext<'_>,
     scope: &str,
     cargo: Option<&toml_edit::DocumentMut>,
+    cargo_err: Option<&str>,
     layers: &mut Vec<LayerAssessment>,
 ) {
     let mut tools = Vec::new();
@@ -478,13 +507,15 @@ fn eval_rust_dead_code(
         tools.push("cargo-shear".to_owned());
     }
 
-    let (grade, reasons) = if tools.is_empty() {
+    let (grade, reasons) = if !tools.is_empty() {
+        (Grade::Strong, Vec::new())
+    } else if let Some(err) = cargo_err {
+        (Grade::Weak, vec![err.to_owned()])
+    } else {
         (
             Grade::Missing,
             vec!["missing cargo-machete or cargo-shear for unused Rust dependencies".to_owned()],
         )
-    } else {
-        (Grade::Strong, Vec::new())
     };
     layers.push(LayerAssessment {
         layer: "dead_code".to_owned(),

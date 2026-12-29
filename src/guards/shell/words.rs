@@ -500,7 +500,7 @@ fn has_assign_or_postfix_op(bytes: &[u8], mut i: usize) -> bool {
     }
 }
 
-fn decode_escape_sequence(seq: &str) -> &str {
+pub(super) fn decode_escape_sequence(seq: &str) -> &str {
     let Some(rest) = seq.strip_prefix('\\') else {
         return seq;
     };
