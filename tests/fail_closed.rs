@@ -701,6 +701,11 @@ fn onboarding_subcommands_reject_non_utf8_args_fail_closed() -> TestResult {
             b"",
         )?;
         assert_stderr_deny(&out, 2, &format!("{sub} non-utf8"))?;
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("non-UTF-8"),
+            "expected non-UTF-8 reason for {sub}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     for sub in ["inspect", "doctor"] {
@@ -741,8 +746,8 @@ fn upgrade_and_self_update_help_and_stderr_strict_cli() -> TestResult {
         );
     }
 
-    // --client agy, duplicates, `--`, extra args, `--help` with extra flags, and text stubs must exit 2 on stderr.
-    let suppressed_stderr_cases: [&[&str]; 21] = [
+    // --client agy, duplicates, `--`, extra args, `--help` with extra flags, and offline fail-closed invocations must exit 2 on stderr.
+    let suppressed_stderr_cases: [&[&str]; 22] = [
         &["upgrade", "--client", "agy"],
         &["upgrade", "--client=agy"],
         &["self-update", "--client", "agy"],
@@ -762,8 +767,9 @@ fn upgrade_and_self_update_help_and_stderr_strict_cli() -> TestResult {
         &["upgrade"],
         &["upgrade", "--dry-run"],
         &["self-update"],
-        &["self-update", "--check"],
         &["self-update", "--version", "0.2.0"],
+        &["self-update", "--check", "--version", "0.1.0"],
+        &["self-update", "--check", "--version", "not-a-semver"],
     ];
     for args in suppressed_stderr_cases {
         let output = run_bin(args, b"")?;
@@ -774,8 +780,8 @@ fn upgrade_and_self_update_help_and_stderr_strict_cli() -> TestResult {
 
 #[test]
 fn upgrade_and_self_update_json_errors_and_stubs() -> TestResult {
-    // --json errors and stub invocations on upgrade and self-update must emit JSON error envelope on stdout, empty stderr, exit 2.
-    let json_error_cases: [&[&str]; 20] = [
+    // --json errors and offline fail-closed invocations on upgrade and self-update must emit JSON error envelope on stdout, empty stderr, exit 2.
+    let json_error_cases: [&[&str]; 21] = [
         &["upgrade", "--json", "--help"],
         &["upgrade", "--json", "-h"],
         &["self-update", "--json", "--help"],
@@ -801,8 +807,15 @@ fn upgrade_and_self_update_json_errors_and_stubs() -> TestResult {
         &["upgrade", "--json"],
         &["upgrade", "--dry-run", "--json"],
         &["self-update", "--json"],
-        &["self-update", "--check", "--json"],
         &["self-update", "--version", "0.2.0", "--json"],
+        &["self-update", "--check", "--version", "0.1.0", "--json"],
+        &[
+            "self-update",
+            "--check",
+            "--version",
+            "not-a-semver",
+            "--json",
+        ],
     ];
     for args in json_error_cases {
         let output = run_bin(args, b"")?;
@@ -828,6 +841,11 @@ fn upgrade_and_self_update_reject_non_utf8_args_fail_closed() -> TestResult {
             b"",
         )?;
         assert_stderr_deny(&out, 2, &format!("{sub} non-utf8"))?;
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("non-UTF-8"),
+            "expected non-UTF-8 reason for {sub}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
 
         let out_json = run_bin_os(&[OsStr::new(sub), OsStr::new("--json"), bad], b"")?;
         let err = assert_onboarding_json_error(&out_json, &format!("{sub} --json non-utf8"))?;
