@@ -5,6 +5,7 @@ pub mod clients;
 pub mod decision;
 pub mod git_diff;
 pub mod guards;
+pub mod onboarding;
 pub mod policy;
 pub mod proof;
 

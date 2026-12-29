@@ -1,13 +1,17 @@
 //! Fail-closed CLI entrypoint for `quality-guard`.
 
+mod cli;
+
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::ExitCode;
 
-use clap::error::ErrorKind as ClapErrorKind;
-use clap::{Arg, ArgAction, Command as ClapCommand};
+use cli::{
+    CliCommand, CliParseOutcome, InitArgs, JsonErrorHint, collect_utf8_args, detect_client_hint,
+    detect_json_error_hint, parse_cli,
+};
 use quality_guard::audit::append_audit_event;
 use quality_guard::clients::{
     EXIT_CLAUDE_DENY, EXIT_OPENCODE_DENY, HookResponse, fail_closed_response,
@@ -17,186 +21,38 @@ use quality_guard::git_diff::{
     DiffMode, DiffReport, check_commit_msg_file, check_diff, format_json_report,
     format_text_report, run_diff_fail_closed,
 };
-use quality_guard::policy::{GuardEnv, Scope};
+use quality_guard::onboarding::doctor::{doctor_repo, format_doctor_json, format_doctor_text};
+use quality_guard::onboarding::format_onboarding_json_error;
+use quality_guard::onboarding::init::{InitOptions, format_init_text, init_repo};
+use quality_guard::onboarding::inspect::{format_inspect_json, format_inspect_text, inspect_repo};
+use quality_guard::onboarding::verify::{format_verify_text, verify_repo};
+use quality_guard::policy::{Forge, GuardEnv, Profile, Scope};
 use quality_guard::{Client, Decision, format_agy_json};
 
 const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
-
-enum CliCommand {
-    Hook { client: Client, scope: Scope },
-    CheckDiff { mode: DiffMode, json_format: bool },
-    CheckCommitMsg { file: String },
-}
-
-enum CliParseOutcome {
-    Command(CliCommand),
-    Display(String),
-    Deny(String),
-}
-
-fn build_cli() -> ClapCommand {
-    ClapCommand::new("quality-guard")
-        .version(env!("CARGO_PKG_VERSION"))
-        .no_binary_name(true)
-        .disable_help_subcommand(true)
-        .subcommand_required(true)
-        .subcommand(
-            ClapCommand::new("hook")
-                .about("Evaluate a hook payload from stdin.")
-                .arg(
-                    Arg::new("client")
-                        .long("client")
-                        .required(true)
-                        .value_parser(["agy", "claude", "opencode"])
-                        .action(ArgAction::Set),
-                )
-                .arg(
-                    Arg::new("scope")
-                        .long("scope")
-                        .required(false)
-                        .value_parser(["global", "repo"])
-                        .action(ArgAction::Set),
-                ),
-        )
-        .subcommand(
-            ClapCommand::new("check-diff")
-                .about("Evaluate offline Git diff against repository quality-gate policy.")
-                .arg(Arg::new("staged").long("staged").action(ArgAction::SetTrue))
-                .arg(
-                    Arg::new("base")
-                        .long("base")
-                        .value_name("REF")
-                        .allow_hyphen_values(true)
-                        .conflicts_with("staged")
-                        .action(ArgAction::Set),
-                )
-                .arg(
-                    Arg::new("format")
-                        .long("format")
-                        .value_parser(["text", "json"])
-                        .default_value("text")
-                        .action(ArgAction::Set),
-                ),
-        )
-        .subcommand(
-            ClapCommand::new("check-commit-msg")
-                .about("Check a commit message file for forbidden CI-skip markers.")
-                .arg(
-                    Arg::new("file")
-                        .required(true)
-                        .value_name("FILE")
-                        .action(ArgAction::Set),
-                ),
-        )
-}
-
-fn parse_cli(args: &[&str]) -> CliParseOutcome {
-    let matches = match build_cli().try_get_matches_from(args) {
-        Ok(parsed) => parsed,
-        Err(err) => return classify_clap_error(args, &err),
-    };
-
-    match matches.subcommand() {
-        Some(("hook", sub)) => parse_hook_subcommand(sub),
-        Some(("check-diff", sub)) => parse_check_diff_subcommand(sub),
-        Some(("check-commit-msg", sub)) => parse_check_commit_msg_subcommand(sub),
-        _ => CliParseOutcome::Deny("missing command (fail-closed)".to_owned()),
-    }
-}
-
-fn classify_clap_error(args: &[&str], err: &clap::Error) -> CliParseOutcome {
-    let is_standalone_version =
-        err.kind() == ClapErrorKind::DisplayVersion && matches!(args, ["--version" | "-V"]);
-    let is_allowed_help = err.kind() == ClapErrorKind::DisplayHelp
-        && matches!(
-            args,
-            ["--help" | "-h"] | ["check-diff" | "check-commit-msg", "--help" | "-h"]
-        );
-    if is_standalone_version || is_allowed_help {
-        return CliParseOutcome::Display(err.to_string());
-    }
-    if matches!(
-        err.kind(),
-        ClapErrorKind::DisplayVersion | ClapErrorKind::DisplayHelp
-    ) {
-        return CliParseOutcome::Deny(
-            "--help and --version are only allowed in their exact standalone forms (fail-closed)"
-                .to_owned(),
-        );
-    }
-    CliParseOutcome::Deny(err.to_string().trim_end().to_owned())
-}
-
-fn parse_hook_subcommand(sub: &clap::ArgMatches) -> CliParseOutcome {
-    let Some(client_str) = sub.get_one::<String>("client").map(String::as_str) else {
-        return CliParseOutcome::Deny("missing required --client flag".to_owned());
-    };
-    let Some(client) = Client::parse(client_str) else {
-        return CliParseOutcome::Deny(format!(
-            "unsupported client '{client_str}' (expected agy, claude, or opencode)"
-        ));
-    };
-    let scope = match sub.get_one::<String>("scope").map(String::as_str) {
-        Some("global") => Scope::Global,
-        Some("repo") | None => Scope::Repo,
-        Some(other) => {
-            return CliParseOutcome::Deny(format!(
-                "unsupported scope '{other}' (expected repo or global)"
-            ));
-        }
-    };
-    CliParseOutcome::Command(CliCommand::Hook { client, scope })
-}
-
-fn parse_check_diff_subcommand(sub: &clap::ArgMatches) -> CliParseOutcome {
-    let mode = if sub.get_flag("staged") {
-        DiffMode::Staged
-    } else if let Some(base_ref) = sub.get_one::<String>("base") {
-        DiffMode::Base(base_ref.clone())
-    } else {
-        DiffMode::WorkingTree
-    };
-    let json_format = sub
-        .get_one::<String>("format")
-        .is_some_and(|fmt| fmt == "json");
-    CliParseOutcome::Command(CliCommand::CheckDiff { mode, json_format })
-}
-
-fn parse_check_commit_msg_subcommand(sub: &clap::ArgMatches) -> CliParseOutcome {
-    let Some(file) = sub.get_one::<String>("file") else {
-        return CliParseOutcome::Deny("missing required commit message file path".to_owned());
-    };
-    CliParseOutcome::Command(CliCommand::CheckCommitMsg { file: file.clone() })
-}
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let fallback_client = catch_unwind(AssertUnwindSafe(|| detect_client_hint(&raw_args)))
         .ok()
         .flatten();
-    let json_hint = catch_unwind(AssertUnwindSafe(|| detect_json_format_hint(&raw_args)))
+    let json_hint = catch_unwind(AssertUnwindSafe(|| detect_json_error_hint(&raw_args)))
         .ok()
-        .unwrap_or(false);
+        .unwrap_or(JsonErrorHint::None);
 
     match catch_unwind(AssertUnwindSafe(|| {
         dispatch(&raw_args, fallback_client, json_hint)
     })) {
         Ok(code) => code,
-        Err(_) if json_hint => {
-            let report = DiffReport::hard_error(
-                "internal_panic",
-                "internal panic intercepted (fail-closed)",
-            );
-            emit_diff_report(&report, true)
-        }
-        Err(_) => emit_decision(
-            fallback_client,
-            &Decision::deny("internal panic intercepted (fail-closed)"),
-        ),
+        Err(_) => emit_panic_error(fallback_client, json_hint),
     }
 }
 
-fn dispatch(raw_args: &[OsString], fallback_client: Option<Client>, json_hint: bool) -> ExitCode {
+fn dispatch(
+    raw_args: &[OsString],
+    fallback_client: Option<Client>,
+    json_hint: JsonErrorHint,
+) -> ExitCode {
     let args = match collect_utf8_args(raw_args) {
         Ok(values) => values,
         Err(msg) => return emit_cli_error(fallback_client, json_hint, msg),
@@ -213,15 +69,118 @@ fn dispatch(raw_args: &[OsString], fallback_client: Option<Client>, json_hint: b
     match parse_cli(&args) {
         CliParseOutcome::Display(text) => write_stdout_text(&text),
         CliParseOutcome::Deny(reason) => emit_cli_error(fallback_client, json_hint, reason),
-        CliParseOutcome::Command(CliCommand::Hook { client, scope }) => {
-            run_hook_command(client, scope)
+        CliParseOutcome::Command(cmd) => dispatch_command(cmd),
+    }
+}
+
+fn dispatch_command(cmd: CliCommand) -> ExitCode {
+    match cmd {
+        CliCommand::Hook { client, scope } => run_hook_command(client, scope),
+        CliCommand::CheckDiff { mode, json_format } => run_check_diff_command(&mode, json_format),
+        CliCommand::CheckCommitMsg { file } => run_check_commit_msg_command(&file),
+        CliCommand::Inspect { json } => run_inspect_command(json),
+        CliCommand::Init(args) => run_init_command(&args),
+        CliCommand::Doctor { json } => run_doctor_command(json),
+        CliCommand::Verify { skip_check } => run_verify_command(skip_check),
+    }
+}
+
+fn run_inspect_command(json: bool) -> ExitCode {
+    let result = match std::env::current_dir() {
+        Ok(cwd) => inspect_repo(&cwd).and_then(|report| {
+            if json {
+                format_inspect_json(&report)
+            } else {
+                Ok(format_inspect_text(&report))
+            }
+        }),
+        Err(err) => Err(format!(
+            "failed to determine current directory (fail-closed): {err}"
+        )),
+    };
+    match result {
+        Ok(output) => write_stdout_text(&output),
+        Err(msg) if json => emit_onboarding_json_error(&msg),
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
+    }
+}
+
+fn run_init_command(args: &InitArgs) -> ExitCode {
+    let result = parse_init_options(args).and_then(|opts| {
+        let cwd = std::env::current_dir()
+            .map_err(|err| format!("failed to determine current directory (fail-closed): {err}"))?;
+        init_repo(&cwd, &opts).map(|report| format_init_text(&report))
+    });
+    match result {
+        Ok(output) => write_stdout_text(&output),
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
+    }
+}
+
+fn parse_init_options(args: &InitArgs) -> Result<InitOptions, String> {
+    let profile = match args.profile.as_deref() {
+        None => None,
+        Some("wrap-freeze") => Some(Profile::WrapFreeze),
+        Some("brownfield-ratchet") => Some(Profile::BrownfieldRatchet),
+        Some("greenfield-strict") => Some(Profile::GreenfieldStrict),
+        Some(other) => {
+            return Err(format!(
+                "unsupported --profile '{other}' (expected wrap-freeze, brownfield-ratchet, or greenfield-strict)"
+            ));
         }
-        CliParseOutcome::Command(CliCommand::CheckDiff { mode, json_format }) => {
-            run_check_diff_command(&mode, json_format)
+    };
+    let forge = match args.forge.as_deref() {
+        None => None,
+        Some("github") => Some(Forge::Github),
+        Some("forgejo") => Some(Forge::Forgejo),
+        Some("gitverse") => Some(Forge::Gitverse),
+        Some(other) => {
+            return Err(format!(
+                "unsupported --forge '{other}' (expected github, forgejo, or gitverse)"
+            ));
         }
-        CliParseOutcome::Command(CliCommand::CheckCommitMsg { file }) => {
-            run_check_commit_msg_command(&file)
-        }
+    };
+    Ok(InitOptions {
+        profile,
+        forge,
+        clients: args.clients.clone(),
+        codeowners: args.codeowners.clone(),
+        merge_governance: args.merge_governance,
+    })
+}
+
+fn run_doctor_command(json: bool) -> ExitCode {
+    let result = match std::env::current_dir() {
+        Ok(cwd) => doctor_repo(&cwd).and_then(|report| {
+            let exit_code = report.exit_code;
+            let text = if json {
+                format_doctor_json(&report)?
+            } else {
+                format_doctor_text(&report)
+            };
+            Ok((text, exit_code))
+        }),
+        Err(err) => Err(format!(
+            "failed to determine current directory (fail-closed): {err}"
+        )),
+    };
+    match result {
+        Ok((output, code)) => write_stdout_text_with_code(&output, code),
+        Err(msg) if json => emit_onboarding_json_error(&msg),
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
+    }
+}
+
+fn run_verify_command(skip_check: bool) -> ExitCode {
+    let result = match std::env::current_dir() {
+        Ok(cwd) => verify_repo(&cwd, skip_check).map(|report| format_verify_text(&report)),
+        Err(err) => Err(format!(
+            "failed to determine current directory (fail-closed): {err}"
+        )),
+    };
+    match result {
+        Ok(output) => write_stdout_text(&output),
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
     }
 }
 
@@ -295,12 +254,47 @@ fn run_check_commit_msg_command(file: &str) -> ExitCode {
     }
 }
 
-fn emit_cli_error(fallback_client: Option<Client>, json_hint: bool, reason: String) -> ExitCode {
-    if json_hint {
-        let report = DiffReport::hard_error("cli_error", reason);
-        return emit_diff_report(&report, true);
+fn emit_panic_error(fallback_client: Option<Client>, json_hint: JsonErrorHint) -> ExitCode {
+    match json_hint {
+        JsonErrorHint::CheckDiff => {
+            let report = DiffReport::hard_error(
+                "internal_panic",
+                "internal panic intercepted (fail-closed)",
+            );
+            emit_diff_report(&report, true)
+        }
+        JsonErrorHint::Onboarding => {
+            emit_onboarding_json_error("internal panic intercepted (fail-closed)")
+        }
+        JsonErrorHint::None => emit_decision(
+            fallback_client,
+            &Decision::deny("internal panic intercepted (fail-closed)"),
+        ),
     }
-    emit_decision(fallback_client, &Decision::deny(reason))
+}
+
+fn emit_cli_error(
+    fallback_client: Option<Client>,
+    json_hint: JsonErrorHint,
+    reason: String,
+) -> ExitCode {
+    match json_hint {
+        JsonErrorHint::CheckDiff => {
+            let report = DiffReport::hard_error("cli_error", reason);
+            emit_diff_report(&report, true)
+        }
+        JsonErrorHint::Onboarding => emit_onboarding_json_error(&reason),
+        JsonErrorHint::None => emit_decision(fallback_client, &Decision::deny(reason)),
+    }
+}
+
+fn emit_onboarding_json_error(message: &str) -> ExitCode {
+    let payload = format_onboarding_json_error(message);
+    let mut stdout = std::io::stdout().lock();
+    if stdout.write_all(payload.as_bytes()).is_err() || stdout.flush().is_err() {
+        return ExitCode::from(EXIT_CLAUDE_DENY);
+    }
+    ExitCode::from(EXIT_CLAUDE_DENY)
 }
 
 fn emit_diff_report(report: &DiffReport, json_format: bool) -> ExitCode {
@@ -325,99 +319,6 @@ fn emit_diff_report(report: &DiffReport, json_format: bool) -> ExitCode {
     ExitCode::from(exit_code)
 }
 
-fn collect_utf8_args(raw_args: &[OsString]) -> Result<Vec<&str>, String> {
-    let mut args = Vec::with_capacity(raw_args.len());
-    for raw in raw_args {
-        let Some(text) = raw.to_str() else {
-            return Err("non-UTF-8 CLI argument (fail-closed)".to_owned());
-        };
-        args.push(text);
-    }
-    Ok(args)
-}
-
-fn detect_client_hint(args: &[OsString]) -> Option<Client> {
-    if matches!(
-        args.first().and_then(|arg| arg.to_str()),
-        Some("check-diff" | "check-commit-msg")
-    ) {
-        return None;
-    }
-
-    let mut found: Option<Client> = None;
-    let mut idx = 0;
-
-    while let Some(raw) = args.get(idx) {
-        let Some(arg) = raw.to_str() else {
-            idx += 1;
-            continue;
-        };
-
-        if arg == "--scope" {
-            idx += 2;
-            continue;
-        }
-        if arg == "--client" {
-            if let Some(text) = args.get(idx + 1).and_then(|item| item.to_str())
-                && !record_client_hint(&mut found, text)
-            {
-                return None;
-            }
-            idx += 2;
-            continue;
-        }
-        if let Some(text) = arg.strip_prefix("--client=")
-            && !record_client_hint(&mut found, text)
-        {
-            return None;
-        }
-        idx += 1;
-    }
-
-    found
-}
-
-fn detect_json_format_hint(args: &[OsString]) -> bool {
-    if args.first().and_then(|arg| arg.to_str()) != Some("check-diff") {
-        return false;
-    }
-    let mut idx = 1;
-    let mut found_json = false;
-    while let Some(raw) = args.get(idx) {
-        let Some(arg) = raw.to_str() else {
-            idx += 1;
-            continue;
-        };
-        if arg == "--base" {
-            idx += 2;
-            continue;
-        }
-        if arg == "--format" {
-            if let Some(val) = args.get(idx + 1).and_then(|v| v.to_str()) {
-                found_json = val == "json";
-            }
-            idx += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--format=") {
-            found_json = val == "json";
-        }
-        idx += 1;
-    }
-    found_json
-}
-
-fn record_client_hint(found: &mut Option<Client>, raw: &str) -> bool {
-    let Some(parsed) = Client::parse(raw) else {
-        return true;
-    };
-    if let Some(existing) = *found {
-        return existing == parsed;
-    }
-    *found = Some(parsed);
-    true
-}
-
 fn read_stdin_bounded() -> Result<Vec<u8>, String> {
     let mut buffer = Vec::new();
     let stdin = std::io::stdin();
@@ -432,6 +333,10 @@ fn read_stdin_bounded() -> Result<Vec<u8>, String> {
 }
 
 fn write_stdout_text(text: &str) -> ExitCode {
+    write_stdout_text_with_code(text, 0)
+}
+
+fn write_stdout_text_with_code(text: &str, code: u8) -> ExitCode {
     let mut stdout = std::io::stdout().lock();
     let needs_newline = !text.ends_with('\n');
     if stdout.write_all(text.as_bytes()).is_err()
@@ -440,7 +345,7 @@ fn write_stdout_text(text: &str) -> ExitCode {
     {
         return ExitCode::from(EXIT_CLAUDE_DENY);
     }
-    ExitCode::SUCCESS
+    ExitCode::from(code)
 }
 
 fn emit_decision(client: Option<Client>, decision: &Decision) -> ExitCode {

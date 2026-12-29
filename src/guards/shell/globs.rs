@@ -706,11 +706,11 @@ fn match_single_glob_against_level2(
             }
         }
     }
-    for manifest in ["Cargo.toml", "pyproject.toml", "package.json"] {
-        if glob_overlaps_policy_pattern(matcher, norm_pattern, &format!("**/{manifest}"), opts) {
+    for &pat in MIXED_MANIFEST_GLOB_PATTERNS {
+        if glob_overlaps_policy_pattern(matcher, norm_pattern, pat, opts) {
             return level2_or_hardlink_deny(
                 spec.raw_pattern,
-                manifest,
+                pat,
                 "mixed manifest",
                 spec.hardlink,
                 engine,
@@ -719,6 +719,16 @@ fn match_single_glob_against_level2(
     }
     Decision::allow()
 }
+
+const MIXED_MANIFEST_GLOB_PATTERNS: &[&str] = &[
+    "**/Cargo.toml",
+    "**/pyproject.toml",
+    "**/package.json",
+    "**/*.csproj",
+    "**/*.fsproj",
+    "**/*.vbproj",
+    "**/pom.xml",
+];
 
 fn level2_or_hardlink_deny(
     raw_pattern: &str,

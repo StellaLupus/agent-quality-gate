@@ -2,7 +2,7 @@
 
 use globset::GlobBuilder;
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::PolicyError;
 use super::embedded::{EmbeddedPolicies, build_glob_set};
@@ -12,7 +12,7 @@ use super::json_strict::parse_json_no_duplicates;
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
 /// Supported Git forge identifiers in `.quality-gate.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Forge {
     Github,
@@ -21,7 +21,7 @@ pub enum Forge {
 }
 
 /// Repository quality profile in `.quality-gate.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Profile {
     WrapFreeze,
@@ -30,7 +30,7 @@ pub enum Profile {
 }
 
 /// Guard enforcement mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GuardMode {
     #[default]
@@ -39,7 +39,7 @@ pub enum GuardMode {
 }
 
 /// Test-tampering guard enforcement mode (only `strict` is permitted in v0.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TestTamperGuard {
     #[default]
@@ -47,7 +47,7 @@ pub enum TestTamperGuard {
 }
 
 /// Stack entry declaring a language root in `.quality-gate.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StackEntry {
     pub lang: String,
@@ -55,7 +55,7 @@ pub struct StackEntry {
 }
 
 /// Project-level protection configuration under `protect` in `.quality-gate.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProtectConfig {
     pub extra_globs: Vec<String>,
@@ -67,7 +67,7 @@ pub struct ProtectConfig {
 }
 
 /// Proof-of-done configuration under `proof_of_done` in `.quality-gate.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProofOfDoneConfig {
     pub require_fresh_check: bool,
@@ -76,7 +76,7 @@ pub struct ProofOfDoneConfig {
 }
 
 /// Canonical `.quality-gate.json` configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub schema_version: u32,

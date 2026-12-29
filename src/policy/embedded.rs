@@ -39,6 +39,8 @@ pub struct MixedManifests {
     pub pyproject_toml: Vec<String>,
     pub cargo_toml: Vec<String>,
     pub package_json: Vec<String>,
+    pub dotnet_project: Vec<String>,
+    pub pom_xml: Vec<String>,
 }
 
 /// Inline suppression rules, allowed tool vocabulary, and justification policy.

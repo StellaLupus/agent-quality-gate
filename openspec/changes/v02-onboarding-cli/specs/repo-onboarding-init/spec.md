@@ -1,0 +1,51 @@
+# Repo Onboarding Init Specification
+
+## Purpose
+
+Определяет идемпотентную оффлайн-инициализацию защиты в целевом Git-репозитории (`quality-guard init`), создающую и по согласию пользователя объединяющую `.quality-gate.json` (`0.2.0`, Strict by Default), оффлайн-шим, детерминированный профильный `scripts/check.sh`, 3 нативных формата `CODEOWNERS`, `REVIEW.md`, `AGENTS.md`, git-хуки и клиентские адаптеры последним шагом.
+
+## ADDED Requirements
+
+### Requirement: Идемпотентная Strict-by-Default генерация `.quality-gate.json` и оффлайн-шима
+Команда `quality-guard init` MUST принимать опциональные `--profile`, `--forge`, `--clients`, `--codeowners` и `--merge-governance`, при отсутствии `.quality-gate.json` создавать его без послаблений (`min_engine_version` бинаря, `max_new_suppressions: 0`, пустые исключения, `test_tamper_guard: "strict"`, `proof_of_done.require_fresh_check: true`), сохранять совместимый конфиг, отказывать при `min_engine_version` выше бинаря и ставить `.quality-gate/run-hook.sh` (`0755` независимо от `umask`).
+
+#### Scenario: Первичная инициализация Strict-by-Default с включённым Proof-of-Done и повторный запуск
+- **WHEN** `quality-guard init --profile brownfield-ratchet --forge forgejo --clients agy,claude` запускается в чистом репозитории (в том числе при `umask 0077` и наличии каталога `openspec/`, для которого в `protect.extra_globs` предлагаются только `openspec/config.yaml`, `openspec/config.yml` и `openspec/schemas/**`, но не `openspec/specs/**`), а затем запускается повторно с теми же флагами
+- **THEN** первый запуск создаёт валидный `.quality-gate.json` с текущей `min_engine_version`, `require_fresh_check: true`, `check_cmd_patterns: ["./scripts/check.sh", "bash scripts/check.sh"]` и нулём послаблений плюс `.quality-gate/run-hook.sh` с правами `0755`, а повторный запуск завершается с кодом `0` и нулевым диффом
+
+#### Scenario: Сохранение совместимого конфига и fail-closed отказ на битом конфиге, даунгрейде или невалидном `--codeowners`
+- **WHEN** `quality-guard init` запускается в репозитории с совместимым валидным `.quality-gate.json`, либо где существующий `.quality-gate.json` повреждён, дублирует ключи или требует `min_engine_version` выше текущего бинаря, либо передан невалидный `--codeowners` (с пробелами, `#`, `*`, `?`, пустым сегментом или без `@` для не-email токена)
+- **THEN** совместимый валидный `.quality-gate.json` сохраняется без затирания пользовательских полей (`exit 0`), а при ошибке схемы, попытке даунгрейда старым бинарём или невалидном `--codeowners` команда завершается fail-closed с кодом `2` до записи файлов
+
+### Requirement: Детерминированная профильная генерация `scripts/check.sh` и настройка `.githooks`
+При отсутствии `scripts/check.sh` `init` MUST генерировать его (`0755`) детерминированно по файлам репо и `--profile` (без потери линтеров из-за `PATH` и без `command -v`, с runtime-резолвером `.venv/bin`/`uv run --no-sync`/`./node_modules/.bin`/`./gradlew`, пропуском линтера на `0` файлов в `brownfield-ratchet` и `exit 0` заглушкой для пустого репо) без перезаписи своего скрипта; `.githooks/*` ставятся с POSIX-поиском бинаря при отсутствии внешнего менеджера/`core.hooksPath`.
+
+#### Scenario: Детерминированный `scripts/check.sh` по профилям, пустой репо и чистый пропуск на `0` файлов в `brownfield-ratchet`
+- **WHEN** `quality-guard init --profile brownfield-ratchet` (или `wrap-freeze` / `greenfield-strict`) запускается в репозитории без `scripts/check.sh` (со сконфигурированным стеком, с пустым репозиторием без стеков, либо со своим пользовательским `scripts/check.sh`)
+- **THEN** для стекового проекта скрипт включает все сконфигурированные проверки с экранированием путей и runtime-раннерами (в `brownfield-ratchet` фильтруя `--diff-filter=ACMRT` относительно `stack.root` и не вызывая линтер с `0` аргументов), для пустого репо генерирует проходящую заглушку (`exit 0` с маркером предупреждения), `init` предупреждает о неустановленных локально бинарях, а существующий `scripts/check.sh` никогда не перезаписывается
+
+#### Scenario: Совместимость с активными менеджерами git-хуков, `core.hooksPath` и linked worktrees
+- **WHEN** `quality-guard init` запускается в репозитории с `prek.toml`, `lefthook*.yml`/`yaml`, `.pre-commit-config.yaml`/`yml`, `hk.pkl`, непустым сторонним эффективным `core.hooksPath` или в linked worktree без `extensions.worktreeConfig`, в отличие от обычного репозитория без них
+- **THEN** в первом случае `core.hooksPath` не перезаписывается и печатается инструкция интеграции, а в обычном репозитории создаются fail-closed `.githooks/pre-commit` (`check-diff --staged`) и `.githooks/commit-msg` (`check-commit-msg "$1"`) (`0755`) с цепочкой поиска `quality-guard` и `core.hooksPath = .githooks`
+
+### Requirement: Нативный синтаксис `CODEOWNERS` трёх форджей, `REVIEW.md`/`AGENTS.md` и флаг `--merge-governance`
+Отсутствующие `CODEOWNERS` (`github` — глобы с `/`, не перекрывая существующий корневой/`docs/CODEOWNERS`; `forgejo` — Go-регулярки без `/`; `gitverse` — пути; владелец из `--codeowners`, иначе `@CHANGE-ME-OWNER` + подсказка из `origin`), `REVIEW.md` и `AGENTS.md` MUST создаваться с маркерами блока `quality-gate` (покрывая и `build.gradle*`); чужие файлы без этих маркеров сохраняются без `--merge-governance` и дополняются блоком (`exit 2` на битых маркерах) при `--merge-governance`.
+
+#### Scenario: Нативный Go-regex `CODEOWNERS` для Forgejo, подсказка из `origin`, повторный `--codeowners` и шаблон `REVIEW.md`
+- **WHEN** `quality-guard init --forge forgejo` запускается без `--codeowners` в UI-репозитории без `CODEOWNERS`, `REVIEW.md` и `AGENTS.md` при `remote.origin.url = ssh://git@forgejo.local:2222/my-org/web.git`, а затем запускается `quality-guard init --forge forgejo --codeowners @my-org/core`
+- **THEN** первый запуск создаёт `.forgejo/CODEOWNERS` с якорёнными Go-регулярками без `/` (`^\.forgejo/`, `(^|/)scripts/check[^/]*\.sh$`, `(^|/)build\.gradle(\.kts)?$`), `@CHANGE-ME-OWNER`, подсказкой `@my-org` и маркерами `# BEGIN/END quality-gate`, плюс `AGENTS.md` и `REVIEW.md` (`Nit <= 5`, `file:line`, 5 гейтов Уровня 4 и `ui-design`), а второй запуск идемпотентно заменяет `@CHANGE-ME-OWNER` на `@my-org/core` внутри собственного блока без требования `--merge-governance`
+
+#### Scenario: Уважение чужих `REVIEW.md`, `AGENTS.md`, `CODEOWNERS` (включая корневой на GitHub) и отказ на битых маркерах
+- **WHEN** в репозитории уже существуют пользовательские `REVIEW.md`, `AGENTS.md` и `CODEOWNERS` (включая корневой `CODEOWNERS` на `github`) без маркеров `quality-gate` (либо с незакрытым/дублирующимся маркером `BEGIN quality-gate`), и запускается `quality-guard init` без `--merge-governance`, а затем с `--merge-governance`
+- **THEN** без `--merge-governance` чужие файлы остаются побайтово нетронутыми (и `.github/CODEOWNERS` не создаётся поверх существующего корневого `CODEOWNERS`); с `--merge-governance` валидные файлы дополняются блоком (`<!-- BEGIN/END quality-gate -->` в Markdown, `# BEGIN/END quality-gate` в конец `CODEOWNERS`), а при битых маркерах команда завершается с кодом `2`
+
+### Requirement: Финальный merge именованной группы `.agents/hooks.json` и `Edit(/...)` в `.claude/settings.json`
+Команда `init` MUST записывать клиентские конфиги выбранных `--clients` строго последним шагом атомарно: в `.agents/hooks.json` — верхнеуровневую именованную группу `"quality-gate"` (`PreToolUse` с `"matcher": "*"` и плоский массив `Stop` с `"timeout": 135`, команда `"../.quality-gate/run-hook.sh --client agy --scope repo"`), в `.claude/settings.json` — события хуков и корневые `Edit(/...)` в `permissions.deny` (без мёртвых `Write(...)`), для `opencode` — `.opencode/plugins/quality-gate.ts`.
+
+#### Scenario: Слияние именованных групп `.agents/hooks.json` и `.claude/settings.json` без потери пользовательских правил
+- **WHEN** в репозитории уже есть `.agents/hooks.json` с группой `"lint-checker"` и `.claude/settings.json` с пользовательскими хуками и `permissions`, и запускается `quality-guard init --clients agy,claude,opencode`
+- **THEN** группа `"lint-checker"` и пользовательские правила Claude сохраняются, в `.agents/hooks.json` записывается группа `"quality-gate"` (`PreToolUse` `"matcher": "*"`, плоский `Stop` `"timeout": 135`, путь `../.quality-gate/run-hook.sh`), в `.claude/settings.json` добавляются хуки и корневые `Edit(/...)` по путям самозащиты Уровня 1 без дублирования при повторах, а `.opencode/plugins/quality-gate.ts` создаётся рядом с прочими плагинами
+
+#### Scenario: Fail-closed отказ на симлинках, битом JSON, несовместимых типах полей или невалидном `--clients`
+- **WHEN** `quality-guard init` вызывается вне Git-репозитория, с неизвестным клиентом в `--clients`, целевой путь или его предок внутри репозитория является симлинком, либо существующий `.agents/hooks.json` / `.claude/settings.json` содержит синтаксическую ошибку, дублирующиеся ключи или неверный тип полей (`"permissions": []`, `"Stop": {}`)
+- **THEN** команда завершается fail-closed с кодом `2` и причиной в stderr на фазе preflight до записи файлов и не затирает существующие пользовательские конфиги

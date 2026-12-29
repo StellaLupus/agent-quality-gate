@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::git_diff::plumbing::{HeadState, git_cmd, head_or_empty_tree};
+use crate::git_diff::plumbing::{
+    HeadState, git_cmd, git_cmd_sanitized, head_or_empty_tree, head_or_empty_tree_sanitized,
+};
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -23,9 +25,28 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Returns an error if Git commands fail, paths cannot be stat'd/read, or a FIFO/special
 /// file is encountered in the working tree.
 pub fn compute_worktree_sha256(repo_root: &Path) -> Result<String, String> {
+    compute_worktree_sha256_inner(repo_root, false)
+}
+
+/// Variant of [`compute_worktree_sha256`] that strips inherited `GIT_*` environment variables
+/// before invoking Git, used by `verify` Contour A under potentially poisoned environments.
+///
+/// # Errors
+///
+/// Returns an error if Git commands fail, paths cannot be stat'd/read, or a FIFO/special
+/// file is encountered in the working tree.
+pub(crate) fn compute_worktree_sha256_sanitized(repo_root: &Path) -> Result<String, String> {
+    compute_worktree_sha256_inner(repo_root, true)
+}
+
+fn compute_worktree_sha256_inner(repo_root: &Path, strip_git_env: bool) -> Result<String, String> {
     let mut hasher = Sha256::new();
 
-    let head = head_or_empty_tree(repo_root)?;
+    let head = if strip_git_env {
+        head_or_empty_tree_sanitized(repo_root)?
+    } else {
+        head_or_empty_tree(repo_root)?
+    };
     match &head {
         HeadState::Commit(sha) => update_tagged(&mut hasher, b"HEAD:COMMIT", sha.as_bytes()),
         HeadState::Unborn { empty_tree_oid } => {
@@ -35,6 +56,7 @@ pub fn compute_worktree_sha256(repo_root: &Path) -> Result<String, String> {
 
     let cached_diff = run_git_bytes(
         repo_root,
+        strip_git_env,
         &[
             "diff",
             "--raw",
@@ -51,11 +73,16 @@ pub fn compute_worktree_sha256(repo_root: &Path) -> Result<String, String> {
     )?;
     update_tagged(&mut hasher, b"CACHED_DIFF", &cached_diff);
 
-    let ls_files_v = run_git_bytes(repo_root, &["ls-files", "-v", "--cached", "-z"])?;
+    let ls_files_v = run_git_bytes(
+        repo_root,
+        strip_git_env,
+        &["ls-files", "-v", "--cached", "-z"],
+    )?;
     update_tagged(&mut hasher, b"LS_FILES_V", &ls_files_v);
 
     let diff_files = run_git_bytes(
         repo_root,
+        strip_git_env,
         &[
             "diff-files",
             "--raw",
@@ -70,6 +97,7 @@ pub fn compute_worktree_sha256(repo_root: &Path) -> Result<String, String> {
     let mut tracked_paths = parse_diff_files_paths(&diff_files)?;
     let untracked_out = run_git_bytes(
         repo_root,
+        strip_git_env,
         &[
             "ls-files",
             "--others",
@@ -95,32 +123,16 @@ pub fn compute_worktree_sha256(repo_root: &Path) -> Result<String, String> {
         hash_worktree_entry(&mut hasher, repo_root, &rel_bytes)?;
     }
 
-    reject_non_ignored_special_files(repo_root)?;
+    reject_non_ignored_special_files(repo_root, strip_git_env)?;
 
     Ok(encode_hex(&hasher.finalize()))
 }
 
-fn reject_non_ignored_special_files(repo_root: &Path) -> Result<(), String> {
-    let ignored_out = run_git_bytes(
-        repo_root,
-        &[
-            "ls-files",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-            "--full-name",
-            "-z",
-        ],
-    )?;
-    let mut ignored: HashSet<Vec<u8>> = HashSet::new();
-    for raw in ignored_out.split(|&b| b == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        let trimmed = raw.strip_suffix(b"/").unwrap_or(raw);
-        ignored.insert(trimmed.to_vec());
-    }
+pub(crate) fn reject_non_ignored_special_files(
+    repo_root: &Path,
+    strip_git_env: bool,
+) -> Result<(), String> {
+    let skip_entries = collect_ignored_and_gitlink_paths(repo_root, strip_git_env)?;
 
     let mut stack: Vec<(PathBuf, Vec<u8>)> = vec![(repo_root.to_path_buf(), Vec::new())];
     while let Some((dir, rel_prefix)) = stack.pop() {
@@ -143,7 +155,7 @@ fn reject_non_ignored_special_files(repo_root: &Path) -> Result<(), String> {
                 continue;
             }
             let rel_bytes = join_rel_bytes(&rel_prefix, name_bytes);
-            if ignored.contains(&rel_bytes) {
+            if skip_entries.contains(&rel_bytes) {
                 continue;
             }
             let path = entry.path();
@@ -168,6 +180,41 @@ fn reject_non_ignored_special_files(repo_root: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn collect_ignored_and_gitlink_paths(
+    repo_root: &Path,
+    strip_git_env: bool,
+) -> Result<HashSet<Vec<u8>>, String> {
+    let ignored_out = run_git_bytes(
+        repo_root,
+        strip_git_env,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--full-name",
+            "-z",
+        ],
+    )?;
+    let mut skip: HashSet<Vec<u8>> = HashSet::new();
+    for raw in ignored_out.split(|&b| b == 0) {
+        if !raw.is_empty() {
+            let trimmed = raw.strip_suffix(b"/").unwrap_or(raw);
+            skip.insert(trimmed.to_vec());
+        }
+    }
+    let stage_out = run_git_bytes(repo_root, strip_git_env, &["ls-files", "--stage", "-z"])?;
+    for raw in stage_out.split(|&b| b == 0) {
+        if raw.starts_with(b"160000 ")
+            && let Some(tab_pos) = raw.iter().position(|&b| b == b'\t')
+        {
+            skip.insert(raw[tab_pos + 1..].to_vec());
+        }
+    }
+    Ok(skip)
 }
 
 fn join_rel_bytes(prefix: &[u8], name: &[u8]) -> Vec<u8> {
@@ -340,8 +387,16 @@ fn update_tagged(hasher: &mut Sha256, tag: &[u8], data: &[u8]) {
     hasher.update(data);
 }
 
-fn run_git_bytes(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = git_cmd(repo_root)
+fn worktree_git_cmd(repo_root: &Path, strip_git_env: bool) -> std::process::Command {
+    if strip_git_env {
+        git_cmd_sanitized(repo_root)
+    } else {
+        git_cmd(repo_root)
+    }
+}
+
+fn run_git_bytes(repo_root: &Path, strip_git_env: bool, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = worktree_git_cmd(repo_root, strip_git_env)
         .args(args)
         .output()
         .map_err(|err| format!("failed to execute git {args:?}: {err}"))?;
@@ -365,4 +420,57 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
         out.push(char::from(HEX[usize::from(b & 0x0f)]));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn compute_worktree_sha256_sanitized_rejects_corrupt_loose_head_ref()
+    -> Result<(), Box<dyn std::error::Error>> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "qg-worktree-corrupt-ref-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let _guard = TempDirGuard(dir.clone());
+
+        let init = Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()?;
+        assert!(init.success(), "git init failed");
+
+        let ref_path = dir.join(".git/refs/heads/main");
+        if let Some(parent) = ref_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Valid 40-hex OID pointing to a missing object: symbolic-ref HEAD still succeeds,
+        // so only verify_symref_is_truly_unborn catches the corrupt loose ref.
+        fs::write(&ref_path, "1111111111111111111111111111111111111111\n")?;
+
+        let err = compute_worktree_sha256_sanitized(&dir)
+            .err()
+            .ok_or("expected corrupt loose ref to fail closed")?;
+        assert!(
+            err.contains("corrupt ref"),
+            "expected corrupt ref error, got: {err}"
+        );
+        Ok(())
+    }
 }

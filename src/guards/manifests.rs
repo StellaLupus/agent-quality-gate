@@ -1,5 +1,8 @@
 //! Structural `(before, after)` AST-diff guard for mixed manifest files
-//! (`**/pyproject.toml`, `**/Cargo.toml`, `**/package.json`).
+//! (`**/pyproject.toml`, `**/Cargo.toml`, `**/package.json`, `**/*.csproj`, `**/*.fsproj`,
+//! `**/*.vbproj`, `**/pom.xml`).
+
+mod xml;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -229,6 +232,13 @@ pub fn classify_manifest_diff_by_kind_optional(
         ));
     };
 
+    if kind == MixedManifestKind::DotnetProject {
+        return xml::classify_dotnet_project_diff(before, after_raw, engine);
+    }
+    if kind == MixedManifestKind::PomXml {
+        return xml::classify_pom_xml_diff(before, after_raw, engine);
+    }
+
     let before_tree = match before {
         Some(raw) => match parse_manifest(kind, raw, "before") {
             Ok(tree) => tree,
@@ -324,6 +334,8 @@ fn manifest_label(kind: MixedManifestKind) -> &'static str {
         MixedManifestKind::CargoToml => "Cargo.toml",
         MixedManifestKind::PyprojectToml => "pyproject.toml",
         MixedManifestKind::PackageJson => "package.json",
+        MixedManifestKind::DotnetProject => "*proj",
+        MixedManifestKind::PomXml => "pom.xml",
     }
 }
 
@@ -333,6 +345,8 @@ fn protected_patterns(kind: MixedManifestKind, engine: &PolicyEngine) -> &[Strin
         MixedManifestKind::CargoToml => &manifests.cargo_toml,
         MixedManifestKind::PyprojectToml => &manifests.pyproject_toml,
         MixedManifestKind::PackageJson => &manifests.package_json,
+        MixedManifestKind::DotnetProject => &manifests.dotnet_project,
+        MixedManifestKind::PomXml => &manifests.pom_xml,
     }
 }
 
@@ -346,6 +360,9 @@ fn parse_manifest(
             parse_toml_canonical(input, manifest_label(kind), stage)
         }
         MixedManifestKind::PackageJson => parse_json_canonical(input, stage),
+        MixedManifestKind::DotnetProject | MixedManifestKind::PomXml => Err(ManifestError::new(
+            "XML mixed manifests must be dispatched to xml diff handler (fail-closed)",
+        )),
     }
 }
 

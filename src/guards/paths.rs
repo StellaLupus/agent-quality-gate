@@ -65,6 +65,8 @@ pub enum MixedManifestKind {
     CargoToml,
     PyprojectToml,
     PackageJson,
+    DotnetProject,
+    PomXml,
 }
 
 /// Repository and working directory context for path evaluation.
@@ -92,7 +94,8 @@ impl<'a> PathContext<'a> {
 }
 
 /// Classifies a path string as a mixed manifest (`**/Cargo.toml`, `**/pyproject.toml`,
-/// `**/package.json`, case-insensitive with `\` normalized to `/`).
+/// `**/package.json`, `**/*.csproj`, `**/*.fsproj`, `**/*.vbproj`, `**/pom.xml`,
+/// case-insensitive with `\` normalized to `/`).
 #[must_use]
 pub fn classify_mixed_manifest(path: &str) -> Option<MixedManifestKind> {
     let normalized = normalize_separators(path);
@@ -103,9 +106,18 @@ pub fn classify_mixed_manifest(path: &str) -> Option<MixedManifestKind> {
         Some(MixedManifestKind::PyprojectToml)
     } else if file_name.eq_ignore_ascii_case("package.json") {
         Some(MixedManifestKind::PackageJson)
+    } else if is_dotnet_project_filename(file_name) {
+        Some(MixedManifestKind::DotnetProject)
+    } else if file_name.eq_ignore_ascii_case("pom.xml") {
+        Some(MixedManifestKind::PomXml)
     } else {
         None
     }
+}
+
+fn is_dotnet_project_filename(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".csproj") || lower.ends_with(".fsproj") || lower.ends_with(".vbproj")
 }
 
 /// Structural protection tier for a repository-relative path.
