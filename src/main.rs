@@ -25,6 +25,8 @@ use quality_guard::onboarding::doctor::{doctor_repo, format_doctor_json, format_
 use quality_guard::onboarding::format_onboarding_json_error;
 use quality_guard::onboarding::init::{InitOptions, format_init_text, init_repo};
 use quality_guard::onboarding::inspect::{format_inspect_json, format_inspect_text, inspect_repo};
+use quality_guard::onboarding::self_update::run_self_update_cli;
+use quality_guard::onboarding::upgrade::run_upgrade_cli;
 use quality_guard::onboarding::verify::{format_verify_text, verify_repo};
 use quality_guard::policy::{Forge, GuardEnv, Profile, Scope};
 use quality_guard::{Client, Decision, format_agy_json};
@@ -82,6 +84,12 @@ fn dispatch_command(cmd: CliCommand) -> ExitCode {
         CliCommand::Init(args) => run_init_command(&args),
         CliCommand::Doctor { json } => run_doctor_command(json),
         CliCommand::Verify { skip_check } => run_verify_command(skip_check),
+        CliCommand::Upgrade { dry_run, json } => run_upgrade_command(dry_run, json),
+        CliCommand::SelfUpdate {
+            check,
+            version,
+            json,
+        } => run_self_update_command(check, version.as_deref(), json),
     }
 }
 
@@ -180,6 +188,28 @@ fn run_verify_command(skip_check: bool) -> ExitCode {
     };
     match result {
         Ok(output) => write_stdout_text(&output),
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
+    }
+}
+
+fn run_upgrade_command(dry_run: bool, json: bool) -> ExitCode {
+    let result = match std::env::current_dir() {
+        Ok(cwd) => run_upgrade_cli(&cwd, dry_run, json),
+        Err(err) => Err(format!(
+            "failed to determine current directory (fail-closed): {err}"
+        )),
+    };
+    match result {
+        Ok(output) => write_stdout_text(&output),
+        Err(msg) if json => emit_onboarding_json_error(&msg),
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
+    }
+}
+
+fn run_self_update_command(check: bool, version: Option<&str>, json: bool) -> ExitCode {
+    match run_self_update_cli(check, version, json) {
+        Ok(output) => write_stdout_text(&output),
+        Err(msg) if json => emit_onboarding_json_error(&msg),
         Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
     }
 }

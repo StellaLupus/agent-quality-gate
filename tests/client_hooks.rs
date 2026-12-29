@@ -2965,6 +2965,92 @@ mod template_hooks {
         Ok(())
     }
 
+    #[test]
+    fn shim_and_git_hooks_include_dual_mode_install_command() -> TestResult {
+        const INSTALL_CMD: &str = "curl -fsSL --proto '=https' --proto-default https --tlsv1.2 github.com/StellaLupus/agent-quality-gate/releases/latest/download/install.sh | sh";
+
+        let shim_src = fs::read_to_string(repo_file(SHIM_REL_PATH))?;
+        assert!(
+            shim_src.contains(INSTALL_CMD),
+            "{SHIM_REL_PATH} must include exact zero-auth install command `{INSTALL_CMD}`"
+        );
+        audit_posix_shim_script(&shim_src)
+            .map_err(|err| format!("audit_posix_shim_script failed: {err}"))?;
+
+        let tmp = TempDir::new("shim-install-hint")?;
+        let (shim, _fake_usr_local) = prepare_isolated_shim(tmp.path())?;
+        let empty_home = tmp.path().join("empty_home");
+        fs::create_dir_all(&empty_home)?;
+        let h = empty_home.to_string_lossy().into_owned();
+
+        let agy_out = run_shim_json(
+            &shim,
+            &["--client", "agy"],
+            &json!({}),
+            tmp.path(),
+            Some(&h),
+        )?;
+        let agy_parsed = parse_agy_stdout(&agy_out)?;
+        assert_eq!(agy_parsed["decision"], "deny");
+        let agy_reason = agy_parsed["reason"]
+            .as_str()
+            .ok_or("agy deny missing reason")?;
+        assert!(
+            agy_reason.contains(INSTALL_CMD),
+            "agy missing-binary reason must contain `{INSTALL_CMD}`, got: {agy_reason}"
+        );
+
+        let claude_out = run_shim_json(
+            &shim,
+            &["--client", "claude"],
+            &json!({}),
+            tmp.path(),
+            Some(&h),
+        )?;
+        let claude_err = assert_claude_deny(&claude_out)?;
+        assert!(
+            claude_err.contains(INSTALL_CMD),
+            "claude missing-binary stderr must contain `{INSTALL_CMD}`, got: {claude_err}"
+        );
+
+        let opencode_out = run_shim_json(
+            &shim,
+            &["--client", "opencode"],
+            &json!({}),
+            tmp.path(),
+            Some(&h),
+        )?;
+        let opencode_err = assert_opencode_deny(&opencode_out)?;
+        assert!(
+            opencode_err.contains(INSTALL_CMD),
+            "opencode missing-binary stderr must contain `{INSTALL_CMD}`, got: {opencode_err}"
+        );
+
+        // Generated .githooks/{pre-commit,commit-msg} must also contain the exact install command.
+        let repo = tmp.path().join("git_repo");
+        fs::create_dir_all(&repo)?;
+        super::run_git(&repo, &["init", "-q"])?;
+        super::run_git(&repo, &["config", "user.name", "Test"])?;
+        super::run_git(&repo, &["config", "user.email", "test@example.com"])?;
+        quality_guard::onboarding::init::init_repo(
+            &repo,
+            &quality_guard::onboarding::init::InitOptions::default(),
+        )
+        .map_err(|err| format!("init_repo failed: {err}"))?;
+
+        for hook in [".githooks/pre-commit", ".githooks/commit-msg"] {
+            let hook_src = fs::read_to_string(repo.join(hook))?;
+            assert!(
+                hook_src.contains(INSTALL_CMD),
+                "{hook} must include exact zero-auth install command `{INSTALL_CMD}`"
+            );
+            audit_posix_shim_script(&hook_src)
+                .map_err(|err| format!("audit_posix_shim_script failed on {hook}: {err}"))?;
+        }
+
+        Ok(())
+    }
+
     const OPENCODE_NODE_DRIVER: &str = r#"
 import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.env.PLUGIN_MJS).href);

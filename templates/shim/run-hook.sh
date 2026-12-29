@@ -9,6 +9,7 @@ client_set=0
 scope=""
 scope_set=0
 invalid_arg=""
+install_hint="curl -fsSL --proto '=https' --proto-default https --tlsv1.2 github.com/StellaLupus/agent-quality-gate/releases/latest/download/install.sh | sh"
 
 fail_closed() {
     reason="$1"
@@ -143,7 +144,7 @@ else
 fi
 
 if [ -z "$bin" ]; then
-    fail_closed "quality-guard binary not found (install quality-guard into /usr/local/bin or ~/.local/bin)"
+    fail_closed "quality-guard binary not found (install: ${install_hint})"
 fi
 
 case "$client" in
@@ -151,7 +152,7 @@ case "$client" in
         rc=0
         out=$("$bin" hook --client agy --scope "$scope" 2>/dev/null) || rc=$?
         if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
-            fail_closed "quality-guard binary failed or returned empty output (install quality-guard into /usr/local/bin or ~/.local/bin)"
+            fail_closed "quality-guard binary failed or returned empty output (install: ${install_hint})"
         fi
         printf '%s\n' "$out"
         exit 0
@@ -174,9 +175,9 @@ case "$client" in
             exit 0
         fi
         if [ -s "$err_file" ]; then
-            cat -- "$err_file" >&2 || printf 'quality-guard failed with exit code %s (install quality-guard into /usr/local/bin or ~/.local/bin)\n' "$rc" >&2
+            cat -- "$err_file" >&2 || printf 'quality-guard failed with exit code %s (install: %s)\n' "$rc" "$install_hint" >&2
         else
-            printf 'quality-guard failed with exit code %s (install quality-guard into /usr/local/bin or ~/.local/bin)\n' "$rc" >&2
+            printf 'quality-guard failed with exit code %s (install: %s)\n' "$rc" "$install_hint" >&2
         fi
         rm -f -- "$err_file"
         exit 2
@@ -190,7 +191,7 @@ case "$client" in
         if [ -n "$err" ]; then
             printf '%s\n' "$err" >&2
         else
-            printf 'quality-guard failed with exit code %s (install quality-guard into /usr/local/bin or ~/.local/bin)\n' "$rc" >&2
+            printf 'quality-guard failed with exit code %s (install: %s)\n' "$rc" "$install_hint" >&2
         fi
         exit 1
         ;;

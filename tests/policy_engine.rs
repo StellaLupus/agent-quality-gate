@@ -440,6 +440,10 @@ fn min_engine_version_semver_validation() -> Result<(), String> {
                     || msg.to_ascii_lowercase().contains("update"),
                 "missing upgrade hint in: {msg}"
             );
+            assert!(
+                msg.contains("quality-guard self-update"),
+                "missing `quality-guard self-update` hint in: {msg}"
+            );
         }
     }
 

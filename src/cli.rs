@@ -8,13 +8,15 @@ use quality_guard::Client;
 use quality_guard::git_diff::DiffMode;
 use quality_guard::policy::Scope;
 
-const NON_HOOK_SUBCOMMANDS: [&str; 6] = [
+const NON_HOOK_SUBCOMMANDS: [&str; 8] = [
     "check-diff",
     "check-commit-msg",
     "inspect",
     "init",
     "doctor",
     "verify",
+    "upgrade",
+    "self-update",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,13 +30,36 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CliCommand {
-    Hook { client: Client, scope: Scope },
-    CheckDiff { mode: DiffMode, json_format: bool },
-    CheckCommitMsg { file: String },
-    Inspect { json: bool },
+    Hook {
+        client: Client,
+        scope: Scope,
+    },
+    CheckDiff {
+        mode: DiffMode,
+        json_format: bool,
+    },
+    CheckCommitMsg {
+        file: String,
+    },
+    Inspect {
+        json: bool,
+    },
     Init(InitArgs),
-    Doctor { json: bool },
-    Verify { skip_check: bool },
+    Doctor {
+        json: bool,
+    },
+    Verify {
+        skip_check: bool,
+    },
+    Upgrade {
+        dry_run: bool,
+        json: bool,
+    },
+    SelfUpdate {
+        check: bool,
+        version: Option<String>,
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +95,15 @@ pub(crate) fn parse_cli(args: &[&str]) -> CliParseOutcome {
         }),
         Some(("verify", sub)) => CliParseOutcome::Command(CliCommand::Verify {
             skip_check: sub.get_flag("skip-check"),
+        }),
+        Some(("upgrade", sub)) => CliParseOutcome::Command(CliCommand::Upgrade {
+            dry_run: sub.get_flag("dry-run"),
+            json: sub.get_flag("json"),
+        }),
+        Some(("self-update", sub)) => CliParseOutcome::Command(CliCommand::SelfUpdate {
+            check: sub.get_flag("check"),
+            version: sub.get_one::<String>("version").cloned(),
+            json: sub.get_flag("json"),
         }),
         _ => CliParseOutcome::Deny("missing command (fail-closed)".to_owned()),
     }
@@ -131,7 +165,7 @@ pub(crate) fn detect_client_hint(args: &[OsString]) -> Option<Client> {
 pub(crate) fn detect_json_error_hint(args: &[OsString]) -> JsonErrorHint {
     match args.first().and_then(|arg| arg.to_str()) {
         Some("check-diff") if has_check_diff_json_format(args) => JsonErrorHint::CheckDiff,
-        Some("inspect" | "doctor")
+        Some("inspect" | "doctor" | "upgrade" | "self-update")
             if args
                 .iter()
                 .skip(1)
@@ -194,6 +228,8 @@ fn build_cli() -> ClapCommand {
         .subcommand(build_init_subcommand())
         .subcommand(build_doctor_subcommand())
         .subcommand(build_verify_subcommand())
+        .subcommand(build_upgrade_subcommand())
+        .subcommand(build_self_update_subcommand())
 }
 
 fn build_hook_subcommand() -> ClapCommand {
@@ -301,6 +337,30 @@ fn build_verify_subcommand() -> ClapCommand {
                 .long("skip-check")
                 .action(ArgAction::SetTrue),
         )
+}
+
+fn build_upgrade_subcommand() -> ClapCommand {
+    ClapCommand::new("upgrade")
+        .about("Offline upgrade of quality-gate managed repository files.")
+        .arg(
+            Arg::new("dry-run")
+                .long("dry-run")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
+}
+
+fn build_self_update_subcommand() -> ClapCommand {
+    ClapCommand::new("self-update")
+        .about("Check for or install a verified quality-guard binary release.")
+        .arg(Arg::new("check").long("check").action(ArgAction::SetTrue))
+        .arg(
+            Arg::new("version")
+                .long("version")
+                .value_name("SEMVER")
+                .action(ArgAction::Set),
+        )
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
 }
 
 fn classify_clap_error(args: &[&str], err: &clap::Error) -> CliParseOutcome {

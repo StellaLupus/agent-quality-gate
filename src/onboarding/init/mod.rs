@@ -692,6 +692,8 @@ fn configure_git_hooks_path(repo_root: &Path, use_worktree_config: bool) -> Resu
     Ok(())
 }
 
+const INSTALL_CMD_HINT: &str = "curl -fsSL --proto '=https' --proto-default https --tlsv1.2 github.com/StellaLupus/agent-quality-gate/releases/latest/download/install.sh | sh";
+
 fn render_git_hook_script(hook_name: &str, exec_args: &str) -> String {
     format!(
         "#!/bin/sh\n\
@@ -699,7 +701,7 @@ fn render_git_hook_script(hook_name: &str, exec_args: &str) -> String {
          # Offline POSIX sh {hook_name} hook for quality-guard (zero network calls, fail-closed).\n\n\
          {GIT_HOOK_BINARY_LOOKUP}\n\
          if [ -z \"$bin\" ]; then\n\
-             printf 'quality-guard {hook_name} hook: quality-guard binary not found (install into /usr/local/bin or ~/.local/bin)\\n' >&2\n\
+             printf \"quality-guard {hook_name} hook: quality-guard binary not found (install: {INSTALL_CMD_HINT})\\n\" >&2\n\
              exit 2\n\
          fi\n\n\
          exec \"$bin\" {exec_args}\n"

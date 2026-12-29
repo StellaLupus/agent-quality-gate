@@ -715,6 +715,131 @@ fn onboarding_subcommands_reject_non_utf8_args_fail_closed() -> TestResult {
 }
 
 #[test]
+fn upgrade_and_self_update_help_and_stderr_strict_cli() -> TestResult {
+    // Exact 2-arg --help / -h on upgrade and self-update must exit 0 with stdout usage.
+    for args in [
+        &["upgrade", "--help"][..],
+        &["upgrade", "-h"][..],
+        &["self-update", "--help"][..],
+        &["self-update", "-h"][..],
+    ] {
+        let output = run_bin(args, b"")?;
+        assert!(
+            output.status.success(),
+            "{args:?} must exit 0, got {:?}",
+            output.status
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{args:?} must keep stderr empty, got {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = std::str::from_utf8(&output.stdout)?;
+        assert!(
+            stdout.contains("Usage:"),
+            "{args:?} stdout must contain Usage:, got: {stdout:?}"
+        );
+    }
+
+    // --client agy, duplicates, `--`, extra args, `--help` with extra flags, and text stubs must exit 2 on stderr.
+    let suppressed_stderr_cases: [&[&str]; 21] = [
+        &["upgrade", "--client", "agy"],
+        &["upgrade", "--client=agy"],
+        &["self-update", "--client", "agy"],
+        &["self-update", "--client=agy"],
+        &["upgrade", "--dry-run", "--dry-run"],
+        &["self-update", "--check", "--check"],
+        &["self-update", "--version", "0.2.0", "--version", "0.2.1"],
+        &["self-update", "--version"],
+        &["upgrade", "--dry-run", "--help"],
+        &["self-update", "--check", "--help"],
+        &["upgrade", "--"],
+        &["self-update", "--"],
+        &["upgrade", "--unknown"],
+        &["self-update", "--unknown"],
+        &["upgrade", "extra"],
+        &["self-update", "extra"],
+        &["upgrade"],
+        &["upgrade", "--dry-run"],
+        &["self-update"],
+        &["self-update", "--check"],
+        &["self-update", "--version", "0.2.0"],
+    ];
+    for args in suppressed_stderr_cases {
+        let output = run_bin(args, b"")?;
+        assert_stderr_deny(&output, 2, &format!("{args:?}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn upgrade_and_self_update_json_errors_and_stubs() -> TestResult {
+    // --json errors and stub invocations on upgrade and self-update must emit JSON error envelope on stdout, empty stderr, exit 2.
+    let json_error_cases: [&[&str]; 20] = [
+        &["upgrade", "--json", "--help"],
+        &["upgrade", "--json", "-h"],
+        &["self-update", "--json", "--help"],
+        &["self-update", "--json", "-h"],
+        &["upgrade", "--json", "--client", "agy"],
+        &["self-update", "--json", "--client", "agy"],
+        &["upgrade", "--json", "--"],
+        &["self-update", "--json", "--"],
+        &["upgrade", "--json", "--unknown"],
+        &["self-update", "--json", "--unknown"],
+        &["upgrade", "--json", "--dry-run", "--dry-run"],
+        &["self-update", "--json", "--check", "--check"],
+        &[
+            "self-update",
+            "--json",
+            "--version",
+            "0.2.0",
+            "--version",
+            "0.2.1",
+        ],
+        &["upgrade", "--json", "--json"],
+        &["self-update", "--json", "--json"],
+        &["upgrade", "--json"],
+        &["upgrade", "--dry-run", "--json"],
+        &["self-update", "--json"],
+        &["self-update", "--check", "--json"],
+        &["self-update", "--version", "0.2.0", "--json"],
+    ];
+    for args in json_error_cases {
+        let output = run_bin(args, b"")?;
+        assert_onboarding_json_error(&output, &format!("{args:?}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn upgrade_and_self_update_reject_non_utf8_args_fail_closed() -> TestResult {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bad = OsStr::from_bytes(b"\xff");
+    for sub in ["upgrade", "self-update"] {
+        let out = run_bin_os(
+            &[
+                OsStr::new(sub),
+                OsStr::new("--client"),
+                OsStr::new("agy"),
+                bad,
+            ],
+            b"",
+        )?;
+        assert_stderr_deny(&out, 2, &format!("{sub} non-utf8"))?;
+
+        let out_json = run_bin_os(&[OsStr::new(sub), OsStr::new("--json"), bad], b"")?;
+        let err = assert_onboarding_json_error(&out_json, &format!("{sub} --json non-utf8"))?;
+        assert!(
+            err.contains("non-UTF-8"),
+            "expected non-UTF-8 reason for {sub} --json, got: {err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn check_commit_msg_binary_e2e_enforces_ci_skip_and_scissors() -> TestResult {
     let dir =
         std::env::temp_dir().join(format!("qg-fail-closed-commit-msg-{}", std::process::id()));
