@@ -11,8 +11,9 @@ use crate::guards::paths::{
 use crate::guards::shell::check_shell_command;
 use crate::policy::{GuardEnv, GuardMode, PolicyEngine, Scope};
 use crate::proof::{
-    MAX_STOP_RETRIES, StopRetryState, check_diff_stop_gate, is_worktree_dirty, load_stop_retries,
+    MAX_STOP_RETRIES, StopRetryState, check_diff_stop_gate, load_stop_retries,
     record_claude_post_tool_use, reset_stop_retries, save_stop_retries, verify_claude_receipt,
+    worktree_requires_fresh_check,
 };
 use crate::{Client, Decision, DecisionKind, escape_json_string};
 
@@ -559,7 +560,7 @@ fn evaluate_claude_stop_or_task(
     if !require_fresh {
         return Ok(());
     }
-    if !is_worktree_dirty(&repo_root)? {
+    if !worktree_requires_fresh_check(&repo_root, &engine)? {
         return Ok(());
     }
     verify_claude_receipt(&repo_root, engine.env())

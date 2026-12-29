@@ -12,7 +12,8 @@ use quality_guard::guards::paths::PathContext;
 use quality_guard::policy::{GuardEnv, PolicyEngine};
 use quality_guard::proof::{
     Receipt, StopRetryState, compute_worktree_sha256, load_stop_retries, matches_check_cmd,
-    read_receipt, reset_stop_retries, save_stop_retries, write_receipt,
+    read_receipt, reset_stop_retries, save_stop_retries, worktree_requires_fresh_check,
+    write_receipt,
 };
 
 fn make_env(state_home: Option<&Path>) -> GuardEnv {
@@ -1173,8 +1174,8 @@ fn e2e_dirty_tree_trigger_clean_vs_dirty_and_merge_head() -> Result<(), String> 
         "claude TaskCompleted clean tree",
     );
 
-    // Dirty tree (untracked file) -> requires fresh check -> blocked.
-    fs::write(repo.join("notes.txt"), "draft\n").map_err(|e| e.to_string())?;
+    // Dirty tree (untracked code file) -> requires fresh check -> blocked.
+    fs::write(repo.join("notes.py"), "draft = 1\n").map_err(|e| e.to_string())?;
     assert_agy_continue(
         &run_hook_bin(
             "agy",
@@ -1192,7 +1193,7 @@ fn e2e_dirty_tree_trigger_clean_vs_dirty_and_merge_head() -> Result<(), String> 
     );
 
     // After git commit (clean tree again) -> passes.
-    run_git(&repo, &["add", "notes.txt"])?;
+    run_git(&repo, &["add", "notes.py"])?;
     run_git(&repo, &["commit", "-q", "-m", "add notes"])?;
     assert_agy_ok(
         &run_hook_bin(
@@ -2042,6 +2043,397 @@ fn e2e_agy_transcript_effective_cwd_and_relative_path_f11() -> Result<(), String
             &stop_with("c-f11-ok", &sub, "rel-transcript.jsonl"),
         )?,
         "F11 subdir cwd + explicit repo_root Cwd + relative transcriptPath",
+    );
+    Ok(())
+}
+
+fn assert_all_stop_hooks_allow(repo: &Path, home: &Path, label: &str) -> Result<(), String> {
+    assert_agy_ok(
+        &run_hook_bin(
+            "agy",
+            "repo",
+            repo,
+            Some(home),
+            &[],
+            &agy_stop_payload(&format!("c-allow-{label}"), 0, false),
+        )?,
+        &format!("agy Stop allow ({label})"),
+    );
+    assert_claude_allow(
+        &run_hook_bin(
+            "claude",
+            "repo",
+            repo,
+            Some(home),
+            &[],
+            &claude_stop_payload(&format!("s-allow-{label}"), false),
+        )?,
+        &format!("claude Stop allow ({label})"),
+    );
+    let c_task = serde_json::json!({
+        "hook_event_name": "TaskCompleted",
+        "session_id": format!("s-allow-{label}"),
+        "task_id": "t-1"
+    })
+    .to_string();
+    assert_claude_allow(
+        &run_hook_bin("claude", "repo", repo, Some(home), &[], &c_task)?,
+        &format!("claude TaskCompleted allow ({label})"),
+    );
+    Ok(())
+}
+
+fn assert_all_stop_hooks_block(repo: &Path, home: &Path, label: &str) -> Result<(), String> {
+    assert_agy_continue(
+        &run_hook_bin(
+            "agy",
+            "repo",
+            repo,
+            Some(home),
+            &[],
+            &agy_stop_payload(&format!("c-block-{label}"), 0, false),
+        )?,
+        &format!("agy Stop block ({label})"),
+    )?;
+    assert_claude_block(
+        &run_hook_bin(
+            "claude",
+            "repo",
+            repo,
+            Some(home),
+            &[],
+            &claude_stop_payload(&format!("s-block-{label}"), false),
+        )?,
+        &format!("claude Stop block ({label})"),
+    );
+    let c_task = serde_json::json!({
+        "hook_event_name": "TaskCompleted",
+        "session_id": format!("s-block-{label}"),
+        "task_id": "t-1"
+    })
+    .to_string();
+    assert_claude_block(
+        &run_hook_bin("claude", "repo", repo, Some(home), &[], &c_task)?,
+        &format!("claude TaskCompleted block ({label})"),
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_stop_skips_fresh_check_for_clean_prose_and_openspec_yaml() -> Result<(), String> {
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","proof_of_done":{"require_fresh_check":true}}"#;
+    let (tmp, home) = init_proof_repo("e2e-stop-prose-skip", cfg)?;
+    let repo = tmp.path().join("repo");
+
+    // 1. Untracked clean prose files (case-insensitive extensions) + OpenSpec change metadata.
+    let files = [
+        ("README.md", "# Title\n"),
+        ("docs/notes.txt", "plain notes\n"),
+        ("docs/guide.MD", "# Guide\n"),
+        ("docs/spec.rst", "Spec\n====\n"),
+        ("docs/intro.adoc", "= Intro\n"),
+        ("docs/deep/doc.markdown", "Markdown\n"),
+        (
+            "openspec/changes/v03-plan/.openspec.yaml",
+            "schema: spec-driven\n",
+        ),
+        ("openspec/changes/v03-plan/proposal.md", "# Proposal\n"),
+        ("openspec/changes/v03-plan/tasks.md", "- [ ] 1.1 Do it\n"),
+        (
+            "openspec/changes/archive/2026-12-30-v03/.openspec.yaml",
+            "schema: spec-driven\n",
+        ),
+        (
+            "openspec/changes/archive/2026-12-30-v03/proposal.md",
+            "# Archived\n",
+        ),
+    ];
+    for (rel, body) in files {
+        let p = repo.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&p, body).map_err(|e| e.to_string())?;
+    }
+    assert_all_stop_hooks_allow(&repo, &home, "untracked-prose-and-openspec")?;
+
+    // Commit them so we can test modify, delete, and rename.
+    run_git(&repo, &["add", "."])?;
+    run_git(&repo, &["commit", "-q", "-m", "add prose and openspec"])?;
+
+    // 2. Modified clean prose + .openspec.yaml.
+    fs::write(repo.join("README.md"), "# Updated\n").map_err(|e| e.to_string())?;
+    fs::write(
+        repo.join("openspec/changes/v03-plan/.openspec.yaml"),
+        "schema: spec-driven\ncreated: 2026-12-30\n",
+    )
+    .map_err(|e| e.to_string())?;
+    assert_all_stop_hooks_allow(&repo, &home, "modified-prose-and-openspec")?;
+
+    // 3. Deleted clean prose file.
+    run_git(&repo, &["rm", "-q", "docs/spec.rst"])?;
+    assert_all_stop_hooks_allow(&repo, &home, "deleted-prose")?;
+
+    // 4. Renamed clean prose file (R status in porcelain v1 -z).
+    run_git(&repo, &["mv", "docs/notes.txt", "docs/notes-renamed.txt"])?;
+    assert_all_stop_hooks_allow(&repo, &home, "renamed-prose")?;
+
+    Ok(())
+}
+
+#[test]
+fn e2e_stop_requires_fresh_check_for_protected_manifests_yaml_json_code_and_merge_head()
+-> Result<(), String> {
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":["docs/protected-note.md"]},"proof_of_done":{"require_fresh_check":true}}"#;
+    let (tmp, home) = init_proof_repo("e2e-stop-prose-block", cfg)?;
+    let repo = tmp.path().join("repo");
+
+    let blocking_paths = [
+        // Protected markdown/governance files
+        "AGENTS.md",
+        "REVIEW.md",
+        "SKILL.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "openspec/config.yaml",
+        "docs/protected-note.md",
+        // .txt build/dependency manifests
+        "requirements.txt",
+        "requirements-dev.txt",
+        "constraints.txt",
+        "constraints-prod.txt",
+        "runtime.txt",
+        "CMakeLists.txt",
+        "requirements/base.txt",
+        "constraints/prod.txt",
+        // Arbitrary yaml/yml/json
+        "openspec/changes/a/b/.openspec.yaml",
+        "docs/data.yaml",
+        "docs/config.json",
+        // New untracked directory with code (--untracked-files=all)
+        "new_dir/lib.rs",
+    ];
+
+    for rel in blocking_paths {
+        let p = repo.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&p, "content\n").map_err(|e| e.to_string())?;
+        assert_all_stop_hooks_block(&repo, &home, rel)?;
+        fs::remove_file(&p).map_err(|e| e.to_string())?;
+    }
+
+    // Active MERGE_HEAD with only clean prose modified -> must still block.
+    fs::write(repo.join("README.md"), "# Prose during merge\n").map_err(|e| e.to_string())?;
+    let head_sha = run_git(&repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+    fs::write(repo.join(".git/MERGE_HEAD"), format!("{head_sha}\n")).map_err(|e| e.to_string())?;
+    assert_all_stop_hooks_block(&repo, &home, "merge-head-with-prose")?;
+    fs::remove_file(repo.join(".git/MERGE_HEAD")).map_err(|e| e.to_string())?;
+    fs::remove_file(repo.join("README.md")).map_err(|e| e.to_string())?;
+
+    // Corrupt MERGE_HEAD -> fail-closed block across the Stop gate pipeline.
+    fs::write(repo.join(".git/MERGE_HEAD"), "not-a-sha\n").map_err(|e| e.to_string())?;
+    assert_all_stop_hooks_block(&repo, &home, "corrupt-merge-head")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_stop_requires_fresh_check_for_symlinks_typechange_and_submodules() -> Result<(), String> {
+    use std::os::unix::fs::symlink;
+
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","proof_of_done":{"require_fresh_check":true}}"#;
+    let (tmp, home) = init_proof_repo("e2e-stop-special-modes", cfg)?;
+    let repo = tmp.path().join("repo");
+
+    fs::create_dir_all(repo.join("docs/real_dir")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(repo.join("docs/other_dir")).map_err(|e| e.to_string())?;
+    fs::write(repo.join("README.md"), "# Base\n").map_err(|e| e.to_string())?;
+    fs::write(repo.join("docs/real_dir/note.md"), "# Real dir note\n")
+        .map_err(|e| e.to_string())?;
+    fs::write(
+        repo.join("docs/other_dir/note.md"),
+        "# Redirected dir note\n",
+    )
+    .map_err(|e| e.to_string())?;
+    symlink("../README.md", repo.join("docs/committed-link.md")).map_err(|e| e.to_string())?;
+    symlink("../README.md", repo.join("docs/typechange.md")).map_err(|e| e.to_string())?;
+    run_git(&repo, &["add", "README.md", "docs"])?;
+    // Ignore untracked /docs/real_dir after tracking docs/real_dir/note.md so replacing
+    // docs/real_dir with a symlink reports ONLY docs/real_dir/note.md and isolates verify_no_symlink_ancestors.
+    fs::write(repo.join(".gitignore"), "/docs/real_dir\n").map_err(|e| e.to_string())?;
+    run_git(&repo, &["add", ".gitignore"])?;
+    run_git(&repo, &["commit", "-q", "-m", "add symlinks and dirs"])?;
+
+    // 1. Untracked .md symlink in working tree -> blocks.
+    symlink("../README.md", repo.join("docs/new-link.md")).map_err(|e| e.to_string())?;
+    assert_all_stop_hooks_block(&repo, &home, "untracked-md-symlink")?;
+    fs::remove_file(repo.join("docs/new-link.md")).map_err(|e| e.to_string())?;
+
+    // 2. Symlink ancestor directory for an otherwise regular .md file -> caught solely by verify_no_symlink_ancestors.
+    fs::remove_dir_all(repo.join("docs/real_dir")).map_err(|e| e.to_string())?;
+    symlink("other_dir", repo.join("docs/real_dir")).map_err(|e| e.to_string())?;
+    let sym_anc_status = run_git(
+        &repo,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    assert_eq!(sym_anc_status, " D docs/real_dir/note.md\0");
+    assert_all_stop_hooks_block(&repo, &home, "symlink-ancestor-dir")?;
+    fs::remove_file(repo.join("docs/real_dir")).map_err(|e| e.to_string())?;
+    run_git(&repo, &["checkout", "--", "docs/real_dir/note.md"])?;
+
+    // 3. Status T (typechange 120000 -> 100644) -> blocks.
+    fs::remove_file(repo.join("docs/typechange.md")).map_err(|e| e.to_string())?;
+    fs::write(repo.join("docs/typechange.md"), "now regular\n").map_err(|e| e.to_string())?;
+    assert_all_stop_hooks_block(&repo, &home, "typechange-T")?;
+    run_git(&repo, &["checkout", "--", "docs/typechange.md"])?;
+
+    // 4. Deleted symlink (120000 in HEAD) -> blocks.
+    run_git(&repo, &["rm", "-q", "docs/committed-link.md"])?;
+    assert_all_stop_hooks_block(&repo, &home, "deleted-symlink-120000")?;
+    run_git(&repo, &["reset", "-q", "--hard", "HEAD"])?;
+
+    // 5. Submodule (mode 160000) staged in index and deleted from HEAD -> blocks.
+    let head_sha = run_git(&repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+    run_git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head_sha},docs/submod.md"),
+        ],
+    )?;
+    assert_all_stop_hooks_block(&repo, &home, "staged-submodule-160000")?;
+
+    run_git(&repo, &["commit", "-q", "-m", "add submodule entry"])?;
+    run_git(&repo, &["rm", "--cached", "-q", "docs/submod.md"])?;
+    assert_all_stop_hooks_block(&repo, &home, "deleted-submodule-160000-in-head")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_stop_requires_fresh_check_for_rename_and_copy_orig_paths() -> Result<(), String> {
+    use std::os::unix::fs::symlink;
+
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","proof_of_done":{"require_fresh_check":true}}"#;
+    let (tmp, home) = init_proof_repo("e2e-stop-rename-copy-orig", cfg)?;
+    let repo = tmp.path().join("repo");
+
+    fs::create_dir_all(repo.join("docs")).map_err(|e| e.to_string())?;
+    fs::write(repo.join("README.md"), "# Base\n").map_err(|e| e.to_string())?;
+    fs::write(repo.join("AGENTS.md"), "# Repo rules\n").map_err(|e| e.to_string())?;
+    symlink("../README.md", repo.join("docs/rename-link.md")).map_err(|e| e.to_string())?;
+    run_git(
+        &repo,
+        &["add", "README.md", "AGENTS.md", "docs/rename-link.md"],
+    )?;
+    run_git(&repo, &["commit", "-q", "-m", "add base files"])?;
+
+    // 1. Renamed code file -> clean regular .md (R100): isolates orig_path (src/app.py).
+    run_git(&repo, &["mv", "src/app.py", "docs/moved-app.md"])?;
+    let code_ren_status = run_git(&repo, &["status", "--porcelain=v1", "-z"])?;
+    assert!(
+        code_ren_status.starts_with("R  docs/moved-app.md\0src/app.py\0"),
+        "expected R status for code-to-md rename, got: {code_ren_status:?}"
+    );
+    assert_all_stop_hooks_block(&repo, &home, "renamed-code-orig-path")?;
+    run_git(&repo, &["reset", "-q", "--hard", "HEAD"])?;
+
+    // 2. Renamed protected file -> clean regular .md (R100): isolates orig_path (AGENTS.md).
+    run_git(&repo, &["mv", "AGENTS.md", "docs/moved-agents.md"])?;
+    let prot_ren_status = run_git(&repo, &["status", "--porcelain=v1", "-z"])?;
+    assert!(
+        prot_ren_status.starts_with("R  docs/moved-agents.md\0AGENTS.md\0"),
+        "expected R status for protected-to-md rename, got: {prot_ren_status:?}"
+    );
+    assert_all_stop_hooks_block(&repo, &home, "renamed-protected-orig-path")?;
+    run_git(&repo, &["reset", "-q", "--hard", "HEAD"])?;
+
+    // 3. Copied clean prose file (C status with status.renames=copies when source is also modified):
+    // verifies two-path C parsing in real Git and allows when both paths are clean prose.
+    run_git(&repo, &["config", "status.renames", "copies"])?;
+    let base_md = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\n";
+    fs::write(repo.join("docs/base.md"), base_md).map_err(|e| e.to_string())?;
+    run_git(&repo, &["add", "docs/base.md"])?;
+    run_git(&repo, &["commit", "-q", "-m", "add base prose for copy"])?;
+    fs::write(repo.join("docs/copied-base.md"), base_md).map_err(|e| e.to_string())?;
+    fs::write(repo.join("docs/base.md"), format!("{base_md}Line 9\n"))
+        .map_err(|e| e.to_string())?;
+    run_git(&repo, &["add", "docs/base.md", "docs/copied-base.md"])?;
+    let copy_status = run_git(&repo, &["status", "--porcelain=v1", "-z"])?;
+    assert!(
+        copy_status.contains("C  docs/copied-base.md\0docs/base.md\0"),
+        "expected C status for prose copy, got: {copy_status:?}"
+    );
+    assert_all_stop_hooks_allow(&repo, &home, "copied-clean-prose")?;
+    run_git(&repo, &["reset", "-q", "--hard", "HEAD"])?;
+    run_git(&repo, &["config", "--unset", "status.renames"])?;
+
+    // 4. Renamed symlink (R100, mode 120000 in HEAD and index) -> blocks.
+    run_git(
+        &repo,
+        &["mv", "docs/rename-link.md", "docs/renamed-link.md"],
+    )?;
+    let link_ren_status = run_git(&repo, &["status", "--porcelain=v1", "-z"])?;
+    assert!(
+        link_ren_status.starts_with("R  docs/renamed-link.md\0docs/rename-link.md\0"),
+        "expected R status for symlink rename, got: {link_ren_status:?}"
+    );
+    assert_all_stop_hooks_block(&repo, &home, "renamed-symlink-120000")?;
+    Ok(())
+}
+
+#[test]
+fn worktree_requires_fresh_check_unit_edge_cases_and_git_error_fail_closed() -> Result<(), String> {
+    let tmp = TempDir::new("wt-req-fresh-edges")?;
+    let home = tmp.path().join("home");
+    let non_git = tmp.path().join("not-a-repo");
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&non_git).map_err(|e| e.to_string())?;
+    let env = make_env(Some(&home));
+    let engine = interactive_engine(&env)?;
+
+    // Non-git directory -> git status error -> Err (fail-closed).
+    assert!(
+        worktree_requires_fresh_check(&non_git, &engine).is_err(),
+        "expected git error to fail closed with Err"
+    );
+
+    // Unborn HEAD repo: clean prose -> Ok(false); dotfile `.md` (empty stem) -> Ok(true).
+    let unborn = init_git_repo("wt-req-unborn")?;
+    fs::write(unborn.path().join("README.md"), "# Hello\n").map_err(|e| e.to_string())?;
+    assert!(!worktree_requires_fresh_check(unborn.path(), &engine)?);
+
+    fs::write(unborn.path().join(".md"), "empty stem\n").map_err(|e| e.to_string())?;
+    assert!(worktree_requires_fresh_check(unborn.path(), &engine)?);
+    fs::remove_file(unborn.path().join(".md")).map_err(|e| e.to_string())?;
+
+    // Invalid openspec/changes/archive/.openspec.yaml (missing <change> segment) -> Ok(true).
+    fs::create_dir_all(unborn.path().join("openspec/changes/archive"))
+        .map_err(|e| e.to_string())?;
+    fs::write(
+        unborn
+            .path()
+            .join("openspec/changes/archive/.openspec.yaml"),
+        "schema: spec-driven\n",
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(worktree_requires_fresh_check(unborn.path(), &engine)?);
+
+    // Corrupt MERGE_HEAD directly in worktree_requires_fresh_check -> Err (fail-closed).
+    fs::write(unborn.path().join(".git/MERGE_HEAD"), "not-a-sha\n").map_err(|e| e.to_string())?;
+    assert!(
+        worktree_requires_fresh_check(unborn.path(), &engine).is_err(),
+        "expected corrupt MERGE_HEAD to fail closed with Err"
     );
     Ok(())
 }

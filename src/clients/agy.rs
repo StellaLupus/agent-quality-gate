@@ -9,8 +9,8 @@ use crate::guards::shell::check_shell_command;
 use crate::policy::{GuardEnv, PolicyEngine, Scope};
 use crate::proof::{
     DEFAULT_STOP_CHECK_TIMEOUT, MAX_STOP_RETRIES, StopRetryState, check_diff_stop_gate,
-    is_worktree_dirty, load_stop_retries, reset_stop_retries, run_check_command_with_timeout,
-    save_stop_retries, select_check_command, verify_agy_transcript,
+    load_stop_retries, reset_stop_retries, run_check_command_with_timeout, save_stop_retries,
+    select_check_command, verify_agy_transcript, worktree_requires_fresh_check,
 };
 use crate::{Client, Decision, escape_json_string, format_agy_json};
 
@@ -294,7 +294,7 @@ fn evaluate_agy_stop(
     if !project.proof_of_done.require_fresh_check {
         return Ok(());
     }
-    if !is_worktree_dirty(&repo_root)? {
+    if !worktree_requires_fresh_check(&repo_root, &engine)? {
         return Ok(());
     }
 

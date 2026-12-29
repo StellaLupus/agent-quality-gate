@@ -1,15 +1,22 @@
 //! Stop-hook and `TaskCompleted` stateless `check-diff` gate, dirty-worktree detection,
 //! and Claude Code `PostToolUse` receipt helpers.
 
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::audit::current_timestamp_ms;
-use crate::git_diff::plumbing::{git_cmd, load_merge_heads};
+use crate::audit::state_dir::verify_no_symlink_ancestors;
+use crate::git_diff::plumbing::{
+    git_cmd, head_or_empty_tree, load_merge_heads, ls_files_stage_entry, ls_tree_entries,
+};
 use crate::git_diff::{DiffMode, DiffReport, Finding, check_diff};
-use crate::guards::paths::{PathContext, resolve_path};
+use crate::guards::paths::{
+    PathContext, RepoPathTier, classify_mixed_manifest, classify_repo_rel_path, resolve_path,
+};
 use crate::policy::{GuardEnv, GuardMode, PolicyEngine};
 
 use super::worktree::encode_hex;
@@ -26,8 +33,19 @@ const MAX_REASON_FINDINGS: usize = 5;
 ///
 /// Returns an error if `git status` fails or `MERGE_HEAD` is inaccessible/corrupt.
 pub fn is_worktree_dirty(repo_root: &Path) -> Result<bool, String> {
-    let status_out = git_cmd(repo_root)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+    let stdout = run_git_status_porcelain_z(repo_root, &["--untracked-files=normal"])?;
+    if !stdout.is_empty() {
+        return Ok(true);
+    }
+
+    load_merge_heads(repo_root).map(|mh| mh.is_some())
+}
+
+fn run_git_status_porcelain_z(repo_root: &Path, extra_args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut cmd = git_cmd(repo_root);
+    cmd.args(["status", "--porcelain=v1", "-z"])
+        .args(extra_args);
+    let status_out = cmd
         .output()
         .map_err(|err| format!("failed to run git status (fail-closed): {err}"))?;
     if !status_out.status.success() {
@@ -38,11 +56,226 @@ pub fn is_worktree_dirty(repo_root: &Path) -> Result<bool, String> {
             stderr.trim()
         ));
     }
-    if !status_out.stdout.is_empty() {
+    Ok(status_out.stdout)
+}
+
+/// Returns `true` when `repo_root` requires a fresh repository check before `Stop` / `TaskCompleted`.
+///
+/// Returns `Ok(false)` only when `MERGE_HEAD` is absent and either the working tree is clean
+/// or every changed/untracked/deleted/renamed path (`git status --porcelain=v1 -z --untracked-files=all`)
+/// satisfies all four safety invariants:
+/// 1. Allowed clean prose (`.md`, `.markdown`, `.txt` excluding build/dependency manifests,
+///    `.rst`, `.adoc`, case-insensitive, non-empty stem) or `OpenSpec` change metadata
+///    (`openspec/changes/<change>/.openspec.yaml` or `openspec/changes/archive/<change>/.openspec.yaml`).
+/// 2. Not a mixed manifest (`classify_mixed_manifest(path).is_none()`) and `RepoPathTier::Clean`.
+/// 3. No symlink ancestors on disk and, when present on disk, a regular non-symlink file.
+/// 4. If present in `HEAD` (non-unborn) or the Git index, its Git mode is a regular file
+///    (`100644` or `100755`), rejecting symlinks (`120000`) and submodules (`160000`).
+///
+/// Any Git execution error, non-UTF-8 output, or corrupt `HEAD`/`MERGE_HEAD` fails closed (`Err`).
+///
+/// # Errors
+///
+/// Returns an error if Git commands fail, return non-UTF-8 output, or `HEAD`/`MERGE_HEAD` is corrupt.
+pub fn worktree_requires_fresh_check(
+    repo_root: &Path,
+    engine: &PolicyEngine,
+) -> Result<bool, String> {
+    if load_merge_heads(repo_root)?.is_some() {
         return Ok(true);
     }
 
-    load_merge_heads(repo_root).map(|mh| mh.is_some())
+    let stdout = run_git_status_porcelain_z(
+        repo_root,
+        &["--untracked-files=all", "--ignore-submodules=none"],
+    )?;
+    if stdout.is_empty() {
+        return Ok(false);
+    }
+
+    let Some(paths) = parse_porcelain_v1_z_paths(&stdout)? else {
+        return Ok(true);
+    };
+    if paths.is_empty() {
+        return Ok(false);
+    }
+
+    for path in &paths {
+        if !is_skippable_prose_or_openspec_path(path, repo_root, engine)? {
+            return Ok(true);
+        }
+    }
+
+    let head_state = head_or_empty_tree(repo_root)?;
+    if let Some(head_sha) = head_state.commit_sha() {
+        let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let head_entries = ls_tree_entries(repo_root, head_sha, &path_refs)?;
+        for path in &paths {
+            if let Some(entry) = head_entries.get(path.as_str())
+                && !is_regular_git_file_mode(&entry.mode)
+            {
+                return Ok(true);
+            }
+        }
+    }
+
+    for path in &paths {
+        if let Some((mode, _)) = ls_files_stage_entry(repo_root, path)?
+            && !is_regular_git_file_mode(&mode)
+        {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+fn parse_porcelain_v1_z_paths(stdout: &[u8]) -> Result<Option<Vec<String>>, String> {
+    if !stdout.ends_with(&[0]) {
+        return Ok(None);
+    }
+    let trimmed = &stdout[..stdout.len() - 1];
+    let parts: Vec<&[u8]> = trimmed.split(|&b| b == 0).collect();
+
+    let mut paths = Vec::new();
+    let mut idx = 0;
+    while idx < parts.len() {
+        let entry = std::str::from_utf8(parts[idx])
+            .map_err(|err| format!("non-UTF-8 entry in git status -z (fail-closed): {err}"))?;
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            return Ok(None);
+        }
+        let x = bytes[0];
+        let y = bytes[1];
+        if !is_allowed_porcelain_status_byte(x)
+            || !is_allowed_porcelain_status_byte(y)
+            || (x == b'D' && y == b'D')
+            || (x == b'A' && y == b'A')
+        {
+            return Ok(None);
+        }
+
+        let path = &entry[3..];
+        if path.is_empty() {
+            return Ok(None);
+        }
+        paths.push(path.to_owned());
+        idx += 1;
+
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let Some(orig_raw) = parts.get(idx) else {
+                return Ok(None);
+            };
+            let orig_path = std::str::from_utf8(orig_raw).map_err(|err| {
+                format!("non-UTF-8 orig path in git status -z (fail-closed): {err}")
+            })?;
+            if orig_path.is_empty() {
+                return Ok(None);
+            }
+            paths.push(orig_path.to_owned());
+            idx += 1;
+        }
+    }
+
+    Ok(Some(paths))
+}
+
+fn is_skippable_prose_or_openspec_path(
+    path: &str,
+    repo_root: &Path,
+    engine: &PolicyEngine,
+) -> Result<bool, String> {
+    if !is_allowed_prose_or_openspec_path(path) {
+        return Ok(false);
+    }
+    if classify_mixed_manifest(path).is_some() {
+        return Ok(false);
+    }
+    let tier = classify_repo_rel_path(path, false, engine).map_err(|err| err.to_string())?;
+    if tier != RepoPathTier::Clean {
+        return Ok(false);
+    }
+
+    let full_path = repo_root.join(path);
+    if verify_no_symlink_ancestors(repo_root, &full_path).is_err() {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(&full_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Ok(false);
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => return Ok(false),
+    }
+
+    Ok(true)
+}
+
+fn is_allowed_prose_or_openspec_path(path: &str) -> bool {
+    if path.is_empty() || path.contains('\\') {
+        return false;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return false;
+    }
+    if is_openspec_change_metadata(&segments) {
+        return true;
+    }
+    is_clean_prose_segments(&segments)
+}
+
+fn is_openspec_change_metadata(segments: &[&str]) -> bool {
+    match segments {
+        ["openspec", "changes", change, ".openspec.yaml"] => *change != "archive",
+        ["openspec", "changes", "archive", _change, ".openspec.yaml"] => true,
+        _ => false,
+    }
+}
+
+fn is_clean_prose_segments(segments: &[&str]) -> bool {
+    let Some((file_name, dir_segments)) = segments.split_last() else {
+        return false;
+    };
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    match ext.to_ascii_lowercase().as_str() {
+        "md" | "markdown" | "rst" | "adoc" => true,
+        "txt" => !is_txt_manifest_path(file_name, dir_segments),
+        _ => false,
+    }
+}
+
+fn is_txt_manifest_path(file_name: &str, dir_segments: &[&str]) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if lower == "cmakelists.txt"
+        || lower == "runtime.txt"
+        || lower.contains("requirements")
+        || lower.contains("constraints")
+    {
+        return true;
+    }
+    dir_segments.iter().any(|seg| {
+        seg.eq_ignore_ascii_case("requirements") || seg.eq_ignore_ascii_case("constraints")
+    })
+}
+
+fn is_allowed_porcelain_status_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'M' | b'A' | b'D' | b'R' | b'C' | b'?')
+}
+
+fn is_regular_git_file_mode(mode: &str) -> bool {
+    matches!(mode, "100644" | "100755")
 }
 
 /// Runs the stateless `check-diff` gate (`2B`) for `Stop` and `TaskCompleted`.
@@ -272,4 +505,45 @@ pub fn verify_claude_receipt(repo_root: &Path, env: &GuardEnv) -> Result<(), Str
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_porcelain_v1_z_handles_rename_copy_and_rejects_unknown_or_truncated()
+    -> Result<(), String> {
+        let rc = b"R  docs/new.md\0docs/old.md\0C  docs/copy.md\0src/app.py\0";
+        assert_eq!(
+            parse_porcelain_v1_z_paths(rc)?,
+            Some(vec![
+                "docs/new.md".to_owned(),
+                "docs/old.md".to_owned(),
+                "docs/copy.md".to_owned(),
+                "src/app.py".to_owned(),
+            ])
+        );
+
+        for rejected in [
+            &b"T  docs/link.md\0"[..],
+            &b" T docs/link.md\0"[..],
+            &b"UU docs/a.md\0"[..],
+            &b"DD docs/a.md\0"[..],
+            &b"AA docs/a.md\0"[..],
+            &b"!! docs/a.md\0"[..],
+            &b"X  docs/a.md\0"[..],
+            &b"R  docs/only-new.md\0"[..],
+            &b"C  docs/only-new.md\0"[..],
+            &b" M docs/no-nul"[..],
+        ] {
+            assert_eq!(
+                parse_porcelain_v1_z_paths(rejected)?,
+                None,
+                "expected None for {:?}",
+                String::from_utf8_lossy(rejected)
+            );
+        }
+        Ok(())
+    }
 }
