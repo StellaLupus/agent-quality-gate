@@ -2244,6 +2244,20 @@ fn init_renames_aggregator_on_external_ci_gate() -> Result<(), Box<dyn std::erro
     assert!(wf2.contains("  quality-gate:\n"));
     assert!(wf2.contains("    name: quality-gate\n"));
     assert!(r2.warnings.iter().any(|w| w.contains("quality-gate")));
+
+    // F11: inspect_repo must recognize external `name: ci-gate` and grade ci_security as Strong
+    let inspected = quality_guard::onboarding::inspect::inspect_repo(&repo_name.path)?;
+    let ci_layer = inspected
+        .layers
+        .iter()
+        .find(|l| l.layer == "ci_security")
+        .ok_or("missing ci_security layer")?;
+    assert_eq!(
+        ci_layer.grade,
+        quality_guard::onboarding::inspect::Grade::Strong,
+        "ci_security must be Strong when external workflow defines `name: ci-gate`, got reasons: {:?}",
+        ci_layer.reasons
+    );
     Ok(())
 }
 

@@ -27,10 +27,10 @@ pub fn normalize_mirror_url(raw: &str) -> Result<(String, bool), String> {
     if raw.is_empty()
         || raw
             .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '?' || ch == '#')
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '?' || ch == '#' || ch == '\\')
     {
         return Err(format!(
-            "invalid QUALITY_GUARD_MIRROR_URL '{raw}': must not be empty or contain spaces, control chars, '?' or '#'"
+            "invalid QUALITY_GUARD_MIRROR_URL '{raw}': must not be empty or contain spaces, control chars, '?', '#', or '\\'"
         ));
     }
 
@@ -188,43 +188,68 @@ pub(crate) fn fetch_artifact(
     }
     let full_url = format!("{base_url}/{rel_path}");
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let args = build_curl_args(&full_url, out_path, is_http, max_bytes);
-    let output = Command::new(curl_bin)
+    let args = build_curl_args(&full_url, Path::new("-"), is_http, max_bytes);
+    let mut child = Command::new(curl_bin)
         .args(&args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|err| format!("failed to execute {curl_bin} for '{full_url}': {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(format!(
-            "{curl_bin} failed for '{full_url}' ({}): {}",
-            output.status,
-            stderr.trim()
+            "failed to capture {curl_bin} stdout for '{full_url}'"
         ));
+    };
+
+    // Drain stderr concurrently (bounded to 8 KiB retained) to prevent pipe-buffer deadlock.
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let _ = std::io::copy(&mut stderr.by_ref().take(8192), &mut captured);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            captured
+        })
+    });
+
+    let copy_res = stream_bounded_to_file(stdout, out_path, max_bytes, rel_path);
+    if let Err(err) = copy_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(handle) = stderr_handle {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(out_path);
+        return Err(err);
     }
-    let meta = fs::metadata(out_path).map_err(|err| {
-        format!(
-            "failed to stat downloaded file '{}': {err}",
-            out_path.display()
-        )
-    })?;
-    if meta.len() > max_bytes {
+
+    let status = child
+        .wait()
+        .map_err(|err| format!("failed to wait on {curl_bin} for '{full_url}': {err}"))?;
+    let stderr_bytes = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let _ = fs::remove_file(out_path);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!(
-            "downloaded artifact '{rel_path}' exceeds maximum size of {max_bytes} bytes"
+            "{curl_bin} failed for '{full_url}' ({status}): {}",
+            stderr.trim()
         ));
     }
     Ok(())
 }
 
-fn copy_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), String> {
-    let mut reader = File::open(src).map_err(|err| {
-        format!(
-            "failed to open local mirror artifact '{}': {err}",
-            src.display()
-        )
-    })?;
+fn stream_bounded_to_file<R: std::io::Read>(
+    reader: R,
+    dst: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(), String> {
+    let mut limited = reader.take(max_bytes.saturating_add(1));
     let mut writer = File::create(dst).map_err(|err| {
         format!(
             "failed to create download target '{}': {err}",
@@ -234,17 +259,20 @@ fn copy_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), String> {
     let mut buf = [0u8; 8192];
     let mut total: u64 = 0;
     loop {
-        let read = reader
-            .read(&mut buf)
-            .map_err(|err| format!("failed to read '{}': {err}", src.display()))?;
-        if read == 0 {
-            break;
-        }
+        let read = match limited.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to read downloaded artifact '{label}': {err}"
+                ));
+            }
+        };
         total = total.saturating_add(read as u64);
         if total > max_bytes {
             return Err(format!(
-                "artifact '{}' exceeds maximum allowed size of {max_bytes} bytes",
-                src.display()
+                "downloaded artifact '{label}' exceeds maximum size of {max_bytes} bytes"
             ));
         }
         let slice = buf
@@ -255,4 +283,50 @@ fn copy_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), String> {
             .map_err(|err| format!("failed to write '{}': {err}", dst.display()))?;
     }
     Ok(())
+}
+
+fn copy_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), String> {
+    let reader = File::open(src).map_err(|err| {
+        format!(
+            "failed to open local mirror artifact '{}': {err}",
+            src.display()
+        )
+    })?;
+    stream_bounded_to_file(reader, dst, max_bytes, &src.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stream_bounded_to_file;
+    use std::fs;
+    use std::io::Cursor;
+
+    #[test]
+    fn stream_bounded_to_file_accepts_exact_limit_and_rejects_overflow() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("qg-fetch-stream-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let ok_path = dir.join("exact.bin");
+        let over_path = dir.join("over.bin");
+
+        let exact = vec![b'a'; 16];
+        stream_bounded_to_file(Cursor::new(&exact), &ok_path, 16, "exact")?;
+        assert_eq!(fs::read(&ok_path).map_err(|e| e.to_string())?, exact);
+
+        let over = vec![b'b'; 17];
+        let err = stream_bounded_to_file(Cursor::new(&over), &over_path, 16, "over")
+            .err()
+            .ok_or_else(|| "expected overflow error".to_owned())?;
+        assert!(
+            err.contains("exceeds maximum size of 16 bytes"),
+            "got: {err}"
+        );
+        let written_len = fs::metadata(&over_path).map_err(|e| e.to_string())?.len();
+        assert!(
+            written_len <= 16,
+            "must write at most max_bytes, got {written_len}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

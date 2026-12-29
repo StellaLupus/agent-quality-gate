@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
 
-use crate::guards::paths::{PathContext, resolve_path};
+#[cfg(unix)]
+use crate::guards::paths::resolve_path_literal;
+use crate::guards::paths::{PathContext, ResolvedPath, resolve_path};
 use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
@@ -48,20 +50,26 @@ pub(super) fn check_direct_invocation(
     state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    if is_literal_word(cmd_word) && is_quality_guard_literal_name(cmd_basename(&cmd_word.literal)) {
-        if cmd_word.literal.contains(['/', '\\']) {
-            let path_verdict = check_script_target(cmd_word, state);
+    let is_literal = is_literal_word(cmd_word);
+    let is_literal_qg_name =
+        is_literal && is_quality_guard_literal_name(cmd_basename(&cmd_word.literal));
+    if !is_literal_qg_name && word_overlaps_basenames(cmd_word, QUALITY_GUARD_NAMES) {
+        return Decision::deny(format!(
+            "dynamic or globbed quality-guard invocation '{}' is denied (Level 1)",
+            cmd_word.literal
+        ));
+    }
+    let has_sep = cmd_word.literal.contains(['/', '\\']);
+    if is_literal_qg_name
+        || (is_literal && has_sep && literal_resolves_to_quality_guard(&cmd_word.literal, state))
+    {
+        if has_sep {
+            let path_verdict = check_script_target_with_mode(cmd_word, state, false);
             if path_verdict.kind() == DecisionKind::Deny {
                 return path_verdict;
             }
         }
         return check_quality_guard_subcommand(args, engine);
-    }
-    if word_overlaps_basenames(cmd_word, QUALITY_GUARD_NAMES) {
-        return Decision::deny(format!(
-            "dynamic or globbed quality-guard invocation '{}' is denied (Level 1)",
-            cmd_word.literal
-        ));
     }
     if is_script_like_word(cmd_word) {
         return check_script_target(cmd_word, state);
@@ -88,6 +96,14 @@ pub(super) fn check_source_builtin(args: &[EvaluatedWord], state: &EvalState<'_>
 
 /// Checks whether an executed/sourced script path touches `.quality-gate`, `run-hook.sh`, or has a dynamic basename.
 pub(super) fn check_script_target(word: &EvaluatedWord, state: &EvalState<'_>) -> Decision {
+    check_script_target_with_mode(word, state, true)
+}
+
+fn check_script_target_with_mode(
+    word: &EvaluatedWord,
+    state: &EvalState<'_>,
+    deny_quality_guard_bin: bool,
+) -> Decision {
     if word.has_dynamic && word.literal == "/dev/fd/procsub" {
         return Decision::deny(
             "process substitution script target cannot be verified statically (Level 1)",
@@ -114,8 +130,7 @@ pub(super) fn check_script_target(word: &EvaluatedWord, state: &EvalState<'_>) -
         Err(deny) => return deny,
     };
 
-    if !word.has_dynamic
-        && !Path::new(&word.literal).is_absolute()
+    if (word.has_dynamic || !Path::new(&word.literal).is_absolute())
         && cwd_touches_quality_gate(state)
     {
         return Decision::deny(format!(
@@ -131,7 +146,7 @@ pub(super) fn check_script_target(word: &EvaluatedWord, state: &EvalState<'_>) -
     }
 
     if is_literal_word(word) {
-        return check_literal_script_fs(&word.literal, state);
+        return check_literal_script_fs(&word.literal, state, deny_quality_guard_bin);
     }
     Decision::allow()
 }
@@ -366,10 +381,10 @@ fn is_safe_pure_extension_filter(
     {
         return false;
     }
-    dir_lacks_run_hook_ci(&resolved_dir.canonical)
+    dir_lacks_run_hook_ci(&resolved_dir.canonical, base, eff_ctx)
 }
 
-fn dir_lacks_run_hook_ci(dir: &Path) -> bool {
+fn dir_lacks_run_hook_ci(dir: &Path, base: &str, eff_ctx: PathContext<'_>) -> bool {
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == ErrorKind::NotFound => return true,
@@ -379,10 +394,26 @@ fn dir_lacks_run_hook_ci(dir: &Path) -> bool {
         let Ok(entry) = entry_res else {
             return false;
         };
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case("run-hook.sh"))
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return false;
+        };
+        if name.eq_ignore_ascii_case("run-hook.sh") {
+            return false;
+        }
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if base != "*" && !glob_matches_ci(base, name) {
+            continue;
+        }
+        let entry_path = entry.path();
+        if ft.is_symlink() {
+            if symlink_entry_is_protected(&entry_path, eff_ctx) {
+                return false;
+            }
+        } else if is_quality_guard_literal_name(name)
+            || is_same_as_current_exe(&entry_path) != Ok(false)
         {
             return false;
         }
@@ -390,33 +421,136 @@ fn dir_lacks_run_hook_ci(dir: &Path) -> bool {
     true
 }
 
-fn check_literal_script_fs(target: &str, state: &EvalState<'_>) -> Decision {
+fn symlink_entry_is_protected(entry_path: &Path, eff_ctx: PathContext<'_>) -> bool {
+    let Ok(canon) = fs::canonicalize(entry_path) else {
+        return true;
+    };
+    let Ok(resolved) = resolve_path(entry_path, eff_ctx) else {
+        return true;
+    };
+    is_protected_self_exec_path(&canon)
+        || is_protected_self_exec_path(&resolved.canonical)
+        || is_same_as_current_exe(&canon) != Ok(false)
+}
+
+fn is_protected_self_exec_path(path: &Path) -> bool {
+    if path_has_quality_gate_segment(path) {
+        return true;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("run-hook.sh") || is_quality_guard_literal_name(n))
+}
+
+#[cfg(unix)]
+fn is_same_as_current_exe(path: &Path) -> Result<bool, ()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return Err(());
+    };
+    let Ok(exe_meta) = fs::metadata(&exe) else {
+        return Err(());
+    };
+    match fs::metadata(path) {
+        Ok(target_meta) => {
+            Ok(exe_meta.dev() == target_meta.dev() && exe_meta.ino() == target_meta.ino())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn is_same_as_current_exe(_path: &Path) -> Result<bool, ()> {
+    Ok(false)
+}
+
+fn resolved_is_quality_guard(canonical: &Path) -> Result<bool, ()> {
+    if canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_quality_guard_literal_name)
+    {
+        return Ok(true);
+    }
+    is_same_as_current_exe(canonical)
+}
+
+fn resolve_target_variants(
+    target: &str,
+    eff_ctx: PathContext<'_>,
+) -> Result<Vec<ResolvedPath>, ()> {
+    let target_path = Path::new(target);
+    let mut variants = Vec::with_capacity(2);
+    let normalized = resolve_path(target_path, eff_ctx).map_err(|_| ())?;
+    variants.push(normalized);
+    #[cfg(unix)]
+    if target.contains('\\') {
+        let literal = resolve_path_literal(target_path, eff_ctx).map_err(|_| ())?;
+        variants.push(literal);
+    }
+    Ok(variants)
+}
+
+fn literal_resolves_to_quality_guard(target: &str, state: &EvalState<'_>) -> bool {
+    let target_path = Path::new(target);
+    if state.cwd_unknown && !target_path.is_absolute() {
+        return false;
+    }
+    let eff_ctx = PathContext::new(state.ctx.repo_root, Some(&state.cwd));
+    let Ok(variants) = resolve_target_variants(target, eff_ctx) else {
+        return false;
+    };
+    let mut any_qg = false;
+    for resolved in &variants {
+        match resolved_is_quality_guard(&resolved.canonical) {
+            Ok(true) => any_qg = true,
+            Ok(false) => {}
+            Err(()) => return false,
+        }
+    }
+    any_qg
+}
+
+fn check_literal_script_fs(
+    target: &str,
+    state: &EvalState<'_>,
+    deny_quality_guard_bin: bool,
+) -> Decision {
     let target_path = Path::new(target);
     if state.cwd_unknown && !target_path.is_absolute() {
         return Decision::allow();
     }
     let eff_ctx = PathContext::new(state.ctx.repo_root, Some(&state.cwd));
-    let Ok(resolved) = resolve_path(target_path, eff_ctx) else {
+    let Ok(variants) = resolve_target_variants(target, eff_ctx) else {
         return Decision::deny(format!(
             "failed to resolve script path '{target}' (fail-closed, Level 1)"
         ));
     };
-    if path_has_quality_gate_segment(&resolved.lexical)
-        || path_has_quality_gate_segment(&resolved.canonical)
-    {
-        return Decision::deny(format!(
-            "script execution '{target}' resolves inside '.quality-gate' (Level 1)"
-        ));
-    }
-    if resolved
-        .canonical
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("run-hook.sh"))
-    {
-        return Decision::deny(format!(
-            "script execution '{target}' resolves to 'run-hook.sh' (Level 1)"
-        ));
+    for resolved in &variants {
+        if path_has_quality_gate_segment(&resolved.lexical)
+            || path_has_quality_gate_segment(&resolved.canonical)
+        {
+            return Decision::deny(format!(
+                "script execution '{target}' resolves inside '.quality-gate' (Level 1)"
+            ));
+        }
+        if resolved
+            .canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("run-hook.sh"))
+        {
+            return Decision::deny(format!(
+                "script execution '{target}' resolves to 'run-hook.sh' (Level 1)"
+            ));
+        }
+        if deny_quality_guard_bin && resolved_is_quality_guard(&resolved.canonical) != Ok(false) {
+            return Decision::deny(format!(
+                "script execution '{target}' resolves to 'quality-guard' binary (Level 1)"
+            ));
+        }
     }
     Decision::allow()
 }
@@ -538,21 +672,11 @@ fn replace_extglob_with_star(seg: &str) -> String {
             && bytes[i + 1] == b'('
         {
             out.push('*');
-            let mut depth = 1usize;
-            i += 2;
-            while i < bytes.len() && depth > 0 {
-                match bytes[i] {
-                    b'(' => depth += 1,
-                    b')' => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-                i += 1;
-            }
-        } else {
-            let ch = seg[i..].chars().next().unwrap_or('?');
-            out.push(ch);
-            i += ch.len_utf8();
+            break;
         }
+        let ch = seg[i..].chars().next().unwrap_or('?');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }

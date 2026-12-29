@@ -194,6 +194,7 @@ fn mirror_url_normalization_and_curl_args() -> TestResult {
         "https://mirror.local/releases#frag",
         "https://mirror.local/re leases",
         "https://mirror.local/releases\n",
+        r"https://mirror.local\releases",
     ] {
         assert!(
             normalize_mirror_url(bad).is_err(),
@@ -804,4 +805,92 @@ fn windows_two_step_swap_reports_backup_path_when_rollback_fails() {
         );
         assert!(!err.contains("(rolled back)"), "got: {err}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_preflight_fails_closed_on_usr_local_bin_stat_errors_like_enotdir() -> TestResult {
+    let tmp = TempDir::new("self-update-enotdir")?;
+    let empty_mirror = tmp.path().join("empty_mirror");
+    let exe = tmp.path().join("bin/quality-guard");
+    write_mock_binary(&exe, "quality-guard 0.2.0", 0)?;
+
+    // Regular file at `<tmp>/not-a-dir`, so `<tmp>/not-a-dir/quality-guard` yields ENOTDIR.
+    let not_a_dir = tmp.path().join("not-a-dir");
+    fs::write(&not_a_dir, "file")?;
+
+    let mut opts = base_options(&exe, &empty_mirror, tmp.path());
+    opts.usr_local_bin = Some(not_a_dir.join("quality-guard"));
+    let err = self_update_with_options(false, Some("0.3.0"), &opts)
+        .err()
+        .ok_or("expected ENOTDIR on usr_local_bin to fail closed")?;
+    assert!(
+        err.contains("failed to stat") && err.contains("fail-closed"),
+        "expected fail-closed stat error, got: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn offline_check_with_explicit_version_does_not_create_temp_dir() -> TestResult {
+    let tmp = TempDir::new("self-update-lazy-tmp")?;
+    let empty_mirror = tmp.path().join("empty_mirror");
+    let exe = tmp.path().join("bin/quality-guard");
+    write_mock_binary(&exe, "quality-guard 0.2.0", 0)?;
+
+    // Point temp_base_dir at a regular file so any TempDirGuard::create call MUST fail.
+    let blocker = tmp.path().join("not-a-dir");
+    fs::write(&blocker, "blocker")?;
+
+    let mut opts = base_options(&exe, &empty_mirror, tmp.path());
+    opts.temp_base_dir = Some(blocker);
+
+    let report_avail = self_update_with_options(true, Some("0.3.0"), &opts)?;
+    assert_eq!(report_avail.status, SelfUpdateStatus::UpdateAvailable);
+
+    let report_same = self_update_with_options(true, Some("0.2.0"), &opts)?;
+    assert_eq!(report_same.status, SelfUpdateStatus::UpToDate);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn curl_streaming_limit_kills_oversized_stream_and_cleans_temp_file() -> TestResult {
+    let tmp = TempDir::new("self-update-curl-stream")?;
+    let stub_bin = tmp.path().join("stub-bin");
+    fs::create_dir_all(&stub_bin)?;
+    let curl_stub = stub_bin.join("curl");
+    // Emit 1 KiB (> MAX_VERSION_BYTES = 256) to stdout without Content-Length.
+    fs::write(&curl_stub, "#!/bin/sh\nprintf '%01024d' 0\nexit 0\n")?;
+    fs::set_permissions(&curl_stub, fs::Permissions::from_mode(0o755))?;
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{base_path}", stub_bin.display());
+    let work_tmp = tmp.path().join("work_tmp");
+    fs::create_dir_all(&work_tmp)?;
+
+    let out = Command::new(env!("CARGO_BIN_EXE_quality-guard"))
+        .args(["self-update", "--check"])
+        .env("PATH", test_path)
+        .env("TMPDIR", &work_tmp)
+        .env(
+            "QUALITY_GUARD_MIRROR_URL",
+            "https://mirror.example.test/releases",
+        )
+        .output()?;
+    assert!(
+        !out.status.success(),
+        "oversized curl stream must fail closed; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("exceeds maximum size of 256 bytes"),
+        "expected streaming size-limit error, got: {stderr}"
+    );
+    assert!(
+        fs::read_dir(&work_tmp)?.next().is_none(),
+        "temp directory must be cleaned up after streaming overflow"
+    );
+    Ok(())
 }

@@ -145,13 +145,14 @@ pub fn self_update_with_options(
     let explicit_ver = version
         .map(|raw| parse_strict_semver(raw, true))
         .transpose()?;
-    let temp_guard = TempDirGuard::create(opts.temp_base_dir.as_deref())?;
+    let mut temp_guard: Option<TempDirGuard> = None;
     let mut http_warned = false;
     let target_ver = if let Some(ver) = explicit_ver {
         ver
     } else {
         maybe_warn_http(opts, &base_url, is_http, &mut http_warned);
-        resolve_latest_version(&base_url, is_http, temp_guard.path(), opts)?
+        let guard = get_or_create_temp_dir(&mut temp_guard, opts.temp_base_dir.as_deref())?;
+        resolve_latest_version(&base_url, is_http, guard.path(), opts)?
     };
 
     match target_ver.cmp(&current_ver) {
@@ -183,12 +184,13 @@ pub fn self_update_with_options(
     let plan = install_plan
         .ok_or_else(|| "internal error: missing install plan for mutating update".to_owned())?;
     maybe_warn_http(opts, &base_url, is_http, &mut http_warned);
+    let guard = get_or_create_temp_dir(&mut temp_guard, opts.temp_base_dir.as_deref())?;
     download_verify_and_install(
         &base_url,
         is_http,
         &triple,
         &target_ver,
-        temp_guard.path(),
+        guard.path(),
         &plan,
         opts,
     )?;
@@ -199,6 +201,17 @@ pub fn self_update_with_options(
         &target_ver,
         true,
     ))
+}
+
+fn get_or_create_temp_dir<'a>(
+    slot: &'a mut Option<TempDirGuard>,
+    base_dir: Option<&std::path::Path>,
+) -> Result<&'a TempDirGuard, String> {
+    if slot.is_none() {
+        *slot = Some(TempDirGuard::create(base_dir)?);
+    }
+    slot.as_ref()
+        .ok_or_else(|| "internal error: missing temp directory guard".to_owned())
 }
 
 fn build_report(

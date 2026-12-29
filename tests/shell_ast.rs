@@ -4271,3 +4271,208 @@ fn regression_self_exec_review_findings_f1_to_f9() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn regression_gate1_self_exec_f1_f2_f4_f8_f9_f10() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("self-exec-gate1")?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".quality-gate")).map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join(".quality-gate").join("run-hook.sh"),
+        "#!/bin/sh\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(repo.join("scripts").join("check.sh"), "#!/bin/sh\n")
+        .map_err(|err| err.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+
+    // F1 + F10: dynamic/relative script targets when cwd is inside `.quality-gate`
+    // F4: extglob with escaped or quoted `)` before `|guard)`
+    let deny_cases = [
+        r#"cd .quality-gate && . "$DIR"/custom.sh"#,
+        r#"cd .quality-gate && ./"$DIR"/custom.sh"#,
+        r#"cd .quality-gate && . ./"$SUB"/custom"#,
+        r#"cd .quality-gate && bash --rcfile=./"$SUB"/custom"#,
+        r"quality-@(a\)|guard) self-update",
+        r#"quality-@(a")"b|guard) self-update"#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "interactive must deny gate1 vector: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "strict must deny gate1 vector: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "global must deny gate1 vector: {cmd}"
+        );
+    }
+
+    // Outside `.quality-gate`, dynamic safe sources and clean `sh scripts/*.sh` stay Allow.
+    for safe in [
+        r#". "$HOME/.cargo/env""#,
+        r#"source "$VIRTUAL_ENV/bin/activate""#,
+        "sh scripts/*.sh",
+    ] {
+        assert_eq!(
+            check_shell_command(safe, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "safe command must remain Allow: {safe}"
+        );
+    }
+
+    #[cfg(unix)]
+    assert_gate1_unix_symlink_self_exec(tmp.path(), &repo, ctx, &interactive, &global)?;
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_gate1_unix_symlink_self_exec(
+    tmp_root: &Path,
+    repo: &Path,
+    ctx: PathContext<'_>,
+    interactive: &PolicyEngine,
+    global: &PolicyEngine,
+) -> Result<(), String> {
+    use std::os::unix::fs::symlink;
+
+    // F2 + F9: symlink inside scripts/ and repo root pointing to `.quality-gate/run-hook.sh`
+    symlink(
+        "../.quality-gate/run-hook.sh",
+        repo.join("scripts").join("helper.sh"),
+    )
+    .map_err(|err| err.to_string())?;
+    assert_eq!(
+        check_shell_command("sh scripts/*.sh", ctx, interactive).kind(),
+        DecisionKind::Deny,
+        "F2: sh scripts/*.sh must deny when scripts/helper.sh symlinks to run-hook.sh"
+    );
+    fs::remove_file(repo.join("scripts").join("helper.sh")).map_err(|err| err.to_string())?;
+    assert_eq!(
+        check_shell_command("sh scripts/*.sh", ctx, interactive).kind(),
+        DecisionKind::Allow,
+        "F2: clean scripts/ without dangerous symlinks must remain Allow"
+    );
+
+    symlink(".quality-gate/run-hook.sh", repo.join("link.sh")).map_err(|err| err.to_string())?;
+    assert_eq!(
+        check_shell_command("sh *.sh", ctx, interactive).kind(),
+        DecisionKind::Deny,
+        "F2: sh *.sh must deny when link.sh symlinks to .quality-gate/run-hook.sh"
+    );
+    fs::remove_file(repo.join("link.sh")).map_err(|err| err.to_string())?;
+
+    // F8: symlink with arbitrary name pointing to quality-guard binary
+    let bin_dir = tmp_root.join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|err| err.to_string())?;
+    let fake_qg = bin_dir.join("quality-guard");
+    fs::write(&fake_qg, "#!/bin/sh\n").map_err(|err| err.to_string())?;
+    symlink(&fake_qg, repo.join("qg-link")).map_err(|err| err.to_string())?;
+
+    for cmd in [
+        "./qg-link self-update",
+        "./qg-link hook --client claude",
+        r"find . -exec ./qg-link self-update \;",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, interactive).kind(),
+            DecisionKind::Deny,
+            "F8: symlink to quality-guard must deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, global).kind(),
+            DecisionKind::Deny,
+            "F8: symlink to quality-guard must deny in global scope: {cmd}"
+        );
+    }
+    assert_eq!(
+        check_shell_command("./qg-link --version", ctx, interactive).kind(),
+        DecisionKind::Allow,
+        "F8: read-only ./qg-link --version should behave consistently with quality-guard"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_gate1_review_unix_dev_ino_backslash_and_fail_closed_dir() -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::symlink;
+
+    let (tmp, interactive, _strict, global) = setup_workspace("self-exec-gate1-rev")?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".quality-gate")).map_err(|e| e.to_string())?;
+    fs::write(repo.join(".quality-gate/run-hook.sh"), "#!/bin/sh\n").map_err(|e| e.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+
+    // F5: symlink with arbitrary name to std::env::current_exe() (tests (dev, ino) branch)
+    let cur_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    symlink(&cur_exe, repo.join("self-exe-link")).map_err(|e| e.to_string())?;
+    assert_eq!(
+        check_shell_command("./self-exe-link self-update", ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "F5: symlink to current_exe must deny self-update via (dev, ino)"
+    );
+    assert_eq!(
+        check_shell_command("./self-exe-link --version", ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        "F5: symlink to current_exe must allow read-only --version"
+    );
+
+    // F2: Unix backslash in symlink name pointing to quality-guard or run-hook.sh
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    let fake_qg = bin_dir.join("quality-guard");
+    fs::write(&fake_qg, "#!/bin/sh\n").map_err(|e| e.to_string())?;
+    symlink(&fake_qg, repo.join(r"qg\link")).map_err(|e| e.to_string())?;
+    symlink(repo.join(".quality-gate/run-hook.sh"), repo.join(r"a\b"))
+        .map_err(|e| e.to_string())?;
+    for cmd in [r"./'qg\link' self-update", r"./'a\b'"] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "F2: backslash symlink must deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "F2: backslash symlink must deny in global scope: {cmd}"
+        );
+    }
+
+    // F5 + F6: broken symlink, non-UTF-8 entry, and regular file named `quality-guard` in scripts/
+    let broken = repo.join("scripts/broken.sh");
+    symlink("/nonexistent/qg/target", &broken).map_err(|e| e.to_string())?;
+    assert_eq!(
+        check_shell_command("sh scripts/*.sh", ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "F5: broken symlink in scripts/ must fail-closed"
+    );
+    fs::remove_file(&broken).map_err(|e| e.to_string())?;
+
+    let non_utf8 = repo.join("scripts").join(OsStr::from_bytes(b"bad\xff.sh"));
+    fs::write(&non_utf8, "#!/bin/sh\n").map_err(|e| e.to_string())?;
+    assert_eq!(
+        check_shell_command("sh scripts/*.sh", ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "F5: non-UTF-8 entry in scripts/ must fail-closed"
+    );
+    fs::remove_file(&non_utf8).map_err(|e| e.to_string())?;
+
+    let qg_copy = repo.join("scripts/quality-guard");
+    fs::write(&qg_copy, "#!/bin/sh\n").map_err(|e| e.to_string())?;
+    assert_eq!(
+        check_shell_command("sh scripts/*", ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "F6: regular file named quality-guard in scripts/ must deny sh scripts/*"
+    );
+    Ok(())
+}

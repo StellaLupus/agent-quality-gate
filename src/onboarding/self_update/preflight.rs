@@ -202,21 +202,8 @@ fn validate_platform_target(current_exe: &Path, opts: &SelfUpdateOptions) -> Res
         .as_deref()
         .unwrap_or_else(|| Path::new(DEFAULT_USR_LOCAL_BIN));
 
-    if let Ok(usr_meta) = fs::symlink_metadata(usr_local) {
-        let same_as_usr_local = same_file_identity(&usr_meta, &exe_meta);
-        if !same_as_usr_local {
-            return Err(
-                "system binary /usr/local/bin/quality-guard shadows current executable; \
-                 run `sudo /usr/local/bin/quality-guard self-update`"
-                    .to_owned(),
-            );
-        }
-        if euid != 0 {
-            return Err("updating /usr/local/bin/quality-guard requires root; \
-                 run `sudo /usr/local/bin/quality-guard self-update`"
-                .to_owned());
-        }
-        return Ok(0o755);
+    if let Some(mode) = check_usr_local_shadowing(usr_local, &exe_meta, euid)? {
+        return Ok(mode);
     }
 
     if euid == 0 {
@@ -232,6 +219,36 @@ fn validate_platform_target(current_exe: &Path, opts: &SelfUpdateOptions) -> Res
     }
 
     Ok(0o555)
+}
+
+#[cfg(unix)]
+fn check_usr_local_shadowing(
+    usr_local: &Path,
+    exe_meta: &fs::Metadata,
+    euid: u32,
+) -> Result<Option<u32>, String> {
+    match fs::symlink_metadata(usr_local) {
+        Ok(usr_meta) => {
+            if !same_file_identity(&usr_meta, exe_meta) {
+                return Err(
+                    "system binary /usr/local/bin/quality-guard shadows current executable; \
+                     run `sudo /usr/local/bin/quality-guard self-update`"
+                        .to_owned(),
+                );
+            }
+            if euid != 0 {
+                return Err("updating /usr/local/bin/quality-guard requires root; \
+                     run `sudo /usr/local/bin/quality-guard self-update`"
+                    .to_owned());
+            }
+            Ok(Some(0o755))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "failed to stat '{}' (fail-closed): {err}",
+            usr_local.display()
+        )),
+    }
 }
 
 #[cfg(not(unix))]

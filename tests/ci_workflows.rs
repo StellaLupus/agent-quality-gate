@@ -239,6 +239,8 @@ fn assert_ci_security_job(forge: Forge, doc: &YamlNode, rendered: &str) -> TestR
             .ok_or("gitleaks run")?;
         assert!(gl_run.contains("rev-list --count"));
         assert!(gl_run.contains("--log-opts="));
+        assert!(gl_run.contains("--connect-timeout 10 --max-time 60"));
+        assert!(gl_run.contains("-o \"$gl_archive\" -- \"$gl_url\""));
         assert!(!rendered.contains("GITLEAKS_LICENSE"));
     } else {
         let sec_run = ci_sec
@@ -296,6 +298,9 @@ fn all_three_templates_satisfy_yaml_security_and_structural_invariants() -> Test
             "awk ",
             "sha256sum -c -",
             "tar -xzof",
+            "--connect-timeout 10 --max-time 60",
+            "-o \"$sums_file\" -- \"$sums_url\"",
+            "-o \"$archive_file\" -- \"$archive_url\"",
             "--proto '=https' --proto-redir '=https' --tlsv1.2",
             "--proto '=http,https' --proto-redir '=http,https'",
         ] {
@@ -996,17 +1001,42 @@ fn policy_guard_e2e_sha256sums_crlf_star_dups_bad_hex_and_mirror_validation() ->
         &fixture_dir.join("SHA256SUMS"),
         &format!("{sha}  {archive_name}\n"),
     )?;
+    assert_mirror_url_validation(&repo, &script, &test_path, &base_sha)
+}
+
+#[cfg(unix)]
+fn assert_mirror_url_validation(
+    repo: &Path,
+    script: &str,
+    test_path: &str,
+    base_sha: &str,
+) -> TestResult {
     for bad_url in [
         "https://mirror.example/releases?token=x",
         "https://mirror.example/releases#frag",
         "https://user:pass@mirror.example/releases",
         "https://mirror.example/bad path",
+        "https://:8080/releases",
+        r"https://mirror.example\releases",
     ] {
         assert_eq!(
-            run_dl_case(&repo, &script, &test_path, bad_url, &base_sha)?,
-            Some(1)
+            run_dl_case(repo, script, test_path, bad_url, base_sha)?,
+            Some(1),
+            "bad mirror URL must be rejected: {bad_url}"
         );
     }
+
+    // F13: trailing slashes before `/download` (e.g. `releases///download/`) must be stripped cleanly
+    assert_eq!(
+        run_dl_case(
+            repo,
+            script,
+            test_path,
+            "https://mirror.example/releases///download/",
+            base_sha
+        )?,
+        Some(0)
+    );
     Ok(())
 }
 

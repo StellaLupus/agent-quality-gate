@@ -78,7 +78,12 @@ jobs:
               base_url="${base_url%/}"
             done
             case "$base_url" in
-              */download) base_url="${base_url%/download}" ;;
+              */download)
+                base_url="${base_url%/download}"
+                while [ "${base_url%/}" != "$base_url" ]; do
+                  base_url="${base_url%/}"
+                done
+                ;;
             esac
             case "$base_url" in
               https://*)
@@ -96,14 +101,14 @@ jobs:
             esac
             url_auth="${url_rest%%/*}"
             case "$base_url" in
-              *[[:space:]]*|*[[:cntrl:]]*|*\?*|*#*)
-                printf 'policy-guard: invalid mirror URL (forbidden whitespace, control, query, or fragment): %s\n' "$base_url" >&2
+              *[[:space:]]*|*[[:cntrl:]]*|*\?*|*#*|*\\*)
+                printf 'policy-guard: invalid mirror URL (forbidden whitespace, control, query, fragment, or backslash): %s\n' "$base_url" >&2
                 exit 1
                 ;;
             esac
             case "$url_auth" in
-              ""|*@*)
-                printf 'policy-guard: invalid mirror URL authority (empty or contains credentials): %s\n' "$base_url" >&2
+              ""|*@*|:*)
+                printf 'policy-guard: invalid mirror URL authority (empty host or contains credentials): %s\n' "$base_url" >&2
                 exit 1
                 ;;
             esac
@@ -112,12 +117,12 @@ jobs:
             sums_file="${tmp_dir}/SHA256SUMS"
             archive_file="${tmp_dir}/${archive_name}"
             if [ "$tls_mode" = "https" ]; then
-              curl -fsSL --retry 3 --retry-delay 2 --proto '=https' --proto-redir '=https' --tlsv1.2 "$sums_url" -o "$sums_file"
-              curl -fsSL --retry 3 --retry-delay 2 --proto '=https' --proto-redir '=https' --tlsv1.2 "$archive_url" -o "$archive_file"
+              curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$sums_file" -- "$sums_url"
+              curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$archive_file" -- "$archive_url"
             else
               printf 'warning: downloading quality-guard over plain HTTP mirror: %s\n' "$base_url" >&2
-              curl -fsSL --retry 3 --retry-delay 2 --proto '=http,https' --proto-redir '=http,https' "$sums_url" -o "$sums_file"
-              curl -fsSL --retry 3 --retry-delay 2 --proto '=http,https' --proto-redir '=http,https' "$archive_url" -o "$archive_file"
+              curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 --proto '=http,https' --proto-redir '=http,https' -o "$sums_file" -- "$sums_url"
+              curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 --proto '=http,https' --proto-redir '=http,https' -o "$archive_file" -- "$archive_url"
             fi
             expected_sha="$(awk -v target="$archive_name" '{ sub(/\r$/, ""); f = $2; sub(/^\*/, "", f); if (NF == 2 && f == target) { c++; h = $1 } } END { if (c == 1 && length(h) == 64 && h ~ /^[0-9a-fA-F]+$/) print h }' "$sums_file")"
             if [ -z "$expected_sha" ]; then
