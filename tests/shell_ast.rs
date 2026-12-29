@@ -3977,3 +3977,297 @@ fn shell_globs_cover_dotnet_proj_and_maven_pom_xml_manifests() -> Result<(), Str
     }
     Ok(())
 }
+
+#[test]
+fn denies_quality_guard_mirror_url_and_bash_env_overrides_and_unsets() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("mirror-and-bash-env")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    for var in ["QUALITY_GUARD_MIRROR_URL", "BASH_ENV"] {
+        let forms = [
+            format!("{var}=http://evil.local cargo test"),
+            format!("export {var}=/tmp/evil.sh"),
+            format!("declare -x {var}=/tmp/evil.sh"),
+            format!("env {var}=/tmp/evil.sh bash -c true"),
+            format!("env -u {var} cargo test"),
+            format!("unset {var}"),
+        ];
+        for cmd in forms {
+            assert_eq!(
+                check_shell_command(&cmd, ctx, &interactive).kind(),
+                DecisionKind::Deny,
+                "interactive must deny L1 env tamper: {cmd}"
+            );
+            assert_eq!(
+                check_shell_command(&cmd, ctx, &global).kind(),
+                DecisionKind::Deny,
+                "global must deny L1 env tamper: {cmd}"
+            );
+        }
+    }
+    Ok(())
+}
+
+const SELF_EXEC_LEVEL1_DENY_CASES: &[&str] = &[
+    "quality-guard self-update",
+    "quality-guard.exe self-update",
+    "QUALITY-GUARD self-update",
+    "/usr/local/bin/quality-{guard,other} self-update",
+    "/usr/local/bin/quality-g* self-update",
+    "/usr/local/bin/quality-@(guard|other) self-update",
+    r#""C:\bin\quality-guard.exe" self-update"#,
+    "/usr/local/bin/quality-guard hook --client claude",
+    r#"quality-guard "$SUB""#,
+    "quality-guard",
+    "quality-guard unknown-subcmd",
+    "quality-guard --unknown-flag",
+    "command -p quality-guard self-update",
+    "command -p -- quality-guard self-update",
+    "command -z quality-guard --version",
+    r#"command "-$OPT" quality-guard --version"#,
+    "builtin -x . .quality-gate/run-hook.sh",
+    r#"builtin "-$OPT" echo ok"#,
+    "builtin . .quality-gate/run-hook.sh",
+    "builtin -- source .quality-gate/run-hook.sh",
+    ". .quality-gate/run-hook.sh",
+    "source .quality-gate/run-hook.sh",
+    r#". "$SCRIPT""#,
+    r#". "${X}.sh""#,
+    ". ./{a,run-hook}.sh",
+    ".quality-gate/run-hook.sh --client claude",
+    ".quality-gate/run-$x.sh",
+    ".quality-gate/custom",
+    r#"DIR=.quality-gate; sh "$DIR"/*.sh"#,
+    "cd .quality-gate && sh *.sh",
+    "*/run-hook.sh",
+    "sh .quality-gate/run-hook.sh --client claude",
+    "bash .quality-gate/run-hook.sh",
+    "dash .quality-gate/run-hook.sh",
+    "ash .quality-gate/run-hook.sh",
+    "ksh .quality-gate/run-hook.sh",
+    "zsh .quality-gate/run-hook.sh",
+    "fish .quality-gate/run-hook.sh",
+    "zsh -n -o exec .quality-gate/run-hook.sh",
+    "zsh --rcs -n .quality-gate/run-hook.sh",
+    r#"sh -n "+x$OPT" .quality-gate/run-hook.sh"#,
+    "bash --rcfile=.quality-gate/run-hook.sh -i",
+    "bash --init-file .quality-gate/run-hook.sh",
+    "bash --init-file=.quality-gate/run-hook.sh",
+    "sh -n .quality-gate/run-hook.sh <<'EOF'\necho hi\nEOF",
+    "echo hi | sh -n .quality-gate/run-hook.sh",
+    "cat /tmp/in | xargs .quality-gate/custom",
+    "cat /tmp/in | xargs .quality-gate/run-hook.sh",
+    "cat /tmp/in | xargs quality-guard self-update",
+    r"find . -exec .quality-gate/run-hook.sh {} \;",
+    r"find . -exec quality-guard self-update \;",
+    r#"python3 -c 'import os; os.system("true&&quality-guard self-update")'"#,
+    r#"node -e 'require("child_process").execSync("foo|run-hook.sh")'"#,
+    r#"perl -e 'system("A=quality-guard.exe")'"#,
+    r#"ruby -e 'system("PATH:quality-guard")'"#,
+    r#"awk 'BEGIN { system(".quality-gate/run-hook.sh") }'"#,
+];
+
+#[test]
+fn denies_self_exec_quality_guard_and_run_hook_vectors_on_level1() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("self-exec-deny")?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".quality-gate")).map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join(".quality-gate").join("run-hook.sh"),
+        "#!/bin/sh\n",
+    )
+    .map_err(|err| err.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+
+    for cmd in SELF_EXEC_LEVEL1_DENY_CASES {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "interactive must unconditionally deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "strict must unconditionally deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "global must unconditionally deny: {cmd}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            repo.join(".quality-gate").join("run-hook.sh"),
+            repo.join("link.sh"),
+        )
+        .map_err(|err| err.to_string())?;
+        for cmd in ["./link.sh", "sh link.sh", ". link.sh"] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, &interactive).kind(),
+                DecisionKind::Deny,
+                "symlink to .quality-gate/run-hook.sh must deny: {cmd}"
+            );
+        }
+    }
+
+    // Pure extension filter `sh scripts/*.sh` must Deny if `scripts/run-hook.sh` exists on disk.
+    fs::write(repo.join("scripts").join("run-hook.sh"), "#!/bin/sh\n")
+        .map_err(|err| err.to_string())?;
+    assert_eq!(
+        check_shell_command("sh scripts/*.sh", ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "sh scripts/*.sh must deny when scripts/run-hook.sh exists on disk"
+    );
+    Ok(())
+}
+
+#[test]
+fn escalates_quality_guard_init_upgrade_and_allows_safe_self_exec_controls() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("self-exec-l2-allow")?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".quality-gate")).map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join(".quality-gate").join("run-hook.sh"),
+        "#!/bin/sh\n",
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(repo.join("scripts").join("check.sh"), "#!/bin/sh\n")
+        .map_err(|err| err.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+
+    let level2_cmds = [
+        "quality-guard init --codeowners @team",
+        "quality-guard upgrade",
+        "/usr/local/bin/quality-guard init",
+        r#""C:\bin\quality-guard.exe" upgrade --dry-run"#,
+    ];
+    for cmd in level2_cmds {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "global scope should allow L2 command: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "interactive mode should force_ask L2 command: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "strict mode should deny L2 command: {cmd}"
+        );
+    }
+
+    let allowed_cmds = [
+        "command -v quality-guard",
+        "command -V quality-guard",
+        "command -pv quality-guard",
+        "command -vp quality-guard",
+        r#". "$HOME/.cargo/env""#,
+        r#"source "$VIRTUAL_ENV/bin/activate""#,
+        "sh scripts/*.sh",
+        "quality-guard inspect --json",
+        "quality-guard doctor",
+        "quality-guard verify",
+        "quality-guard check-diff",
+        "quality-guard check-commit-msg msg.txt",
+        "quality-guard --version",
+        "quality-guard -V",
+        "quality-guard --help",
+        "quality-guard -h",
+        "sh -n .quality-gate/run-hook.sh",
+        "sh -n -- .quality-gate/run-hook.sh",
+        "fish --no-execute .quality-gate/run-hook.sh",
+        "fish -n .quality-gate/run-hook.sh",
+        "fish --no-execute -- .quality-gate/run-hook.sh",
+    ];
+    for cmd in allowed_cmds {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "interactive should allow: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Allow,
+            "strict should allow: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "global should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn regression_self_exec_review_findings_f1_to_f9() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("self-exec-review")?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".quality-gate")).map_err(|err| err.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+
+    let denied = [
+        // F1: process substitution on `.`/`source` and `--rcfile`/`--init-file`
+        ". <(cat .quality-gate/run-hook.sh)",
+        r#"source <(echo "quality-guard self-update")"#,
+        r#"bash --rcfile <(echo "quality-guard self-update") -i"#,
+        "bash --init-file <(cat .quality-gate/run-hook.sh)",
+        // F2: fully dynamic flag/arg on `command` and `builtin`
+        r#"OPT=-p; command "$OPT" quality-guard self-update"#,
+        r#"OPT=-; command "${OPT}p" quality-guard self-update"#,
+        r#"OPT="--"; builtin "$OPT" . .quality-gate/run-hook.sh"#,
+        // F4: xargs -I when `rec` contains `repl`
+        r#"echo "quality-guard" | xargs -I 'q' 'q'* self-update"#,
+        r#"echo "run-hook.sh" | xargs -I 'r' sh 'r'*"#,
+        // F5: quality-guard binary path inside `.quality-gate`
+        ".quality-gate/quality-guard inspect",
+    ];
+    for cmd in denied {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "interactive must deny review regression: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "global must deny review regression: {cmd}"
+        );
+    }
+
+    // F3 (Unix backslash dir) and F6 (case-insensitive `RUN-HOOK.SH` in dir)
+    #[cfg(unix)]
+    {
+        let bs_dir = repo.join(r"a\b");
+        fs::create_dir_all(&bs_dir).map_err(|err| err.to_string())?;
+        fs::write(bs_dir.join("run-hook.sh"), "#!/bin/sh\n").map_err(|err| err.to_string())?;
+        assert_eq!(
+            check_shell_command(r"sh 'a\b'/*.sh", ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "F3: Unix directory with literal backslash must deny"
+        );
+
+        fs::write(repo.join("scripts").join("RUN-HOOK.SH"), "#!/bin/sh\n")
+            .map_err(|err| err.to_string())?;
+        assert_eq!(
+            check_shell_command("sh scripts/*.sh", ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "F6: case-insensitive RUN-HOOK.SH in scripts/ must deny"
+        );
+    }
+
+    // F9: quoted literal containing `@(` is not an extglob and remains allowed
+    assert_eq!(
+        check_shell_command(r#". "foo@(bar).sh""#, ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        "F9: quoted literal with @() should be allowed"
+    );
+    Ok(())
+}

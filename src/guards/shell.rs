@@ -7,6 +7,7 @@ mod indirect;
 mod interpreters;
 mod mutators;
 mod preparse;
+mod self_exec;
 mod shim_audit;
 mod words;
 mod wrappers;
@@ -705,11 +706,7 @@ fn visit_prefix_or_suffix(
         CommandPrefixOrSuffixItem::ProcessSubstitution(_, sub) => {
             let mut sub_state = state.clone();
             let d = visit_compound_list(&sub.list, &mut sub_state, engine);
-            words.push(EvaluatedWord {
-                literal: "/dev/fd/procsub".to_owned(),
-                has_dynamic: true,
-                embedded_commands: Vec::new(),
-            });
+            words.push(EvaluatedWord::dynamic_procsub());
             d
         }
     }

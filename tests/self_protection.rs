@@ -1032,3 +1032,46 @@ fn v02_dotnet_jvm_infra_and_clone_detector_globs_are_level2_protected() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn scripts_install_sh_is_level2_protected_at_any_depth() -> Result<(), String> {
+    let tmp = TempDir::new("scripts-install-l2")?;
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let strict = strict_engine(&env)?;
+    let global = global_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for rel in [
+        "scripts/install.sh",
+        "sub/scripts/install.sh",
+        "scripts\\install.sh",
+    ] {
+        assert_eq!(
+            check_path(Path::new(rel), PathOp::Write, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "interactive should force_ask for '{rel}'"
+        );
+        assert_eq!(
+            check_path(Path::new(rel), PathOp::Write, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "strict should deny for '{rel}'"
+        );
+        assert_eq!(
+            check_path(Path::new(rel), PathOp::Write, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "global should allow Level 2 path '{rel}'"
+        );
+        assert_eq!(
+            classify_repo_rel_path(rel, false, &interactive).map_err(|e| e.to_string())?,
+            RepoPathTier::Protected,
+            "classify_repo_rel_path should mark '{rel}' as Protected"
+        );
+    }
+    Ok(())
+}

@@ -13,6 +13,7 @@
     "**/Taskfile.*.yaml",
     "**/noxfile.py",
     "**/scripts/check*.sh",
+    "**/scripts/install.sh",
     "**/scripts/check.py",
     "**/scripts/check-ci.py",
     "**/scripts/lib/**",

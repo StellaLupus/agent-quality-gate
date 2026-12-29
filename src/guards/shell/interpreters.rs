@@ -6,6 +6,7 @@ use crate::{Decision, DecisionKind};
 
 use super::globs::check_shell_path_target;
 use super::mutators::{check_path_slice, cmd_basename};
+use super::self_exec::{check_inline_self_exec_token, check_script_target, is_pure_syntax_check};
 use super::words::EvaluatedWord;
 use super::wrappers::apply_local_chdir;
 use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell, eval_nested_shell_mut};
@@ -139,16 +140,17 @@ pub(super) fn check_nested_shell(
 
     let prefer_attached = cmd == "zsh";
     let (verdict, saw_attached_o) =
-        eval_posix_shell_pass(args, heredocs, pipe, prefer_attached, state, engine);
+        eval_posix_shell_pass(cmd, args, heredocs, pipe, prefer_attached, state, engine);
     if verdict.kind() == DecisionKind::Deny || !saw_attached_o || cmd == "zsh" {
         return verdict;
     }
     let (alt_verdict, _) =
-        eval_posix_shell_pass(args, heredocs, pipe, !prefer_attached, state, engine);
+        eval_posix_shell_pass(cmd, args, heredocs, pipe, !prefer_attached, state, engine);
     strictest(verdict, alt_verdict)
 }
 
 fn eval_posix_shell_pass(
+    cmd: &str,
     args: &[EvaluatedWord],
     heredocs: &[HeredocInput],
     pipe: &PipeInput,
@@ -160,6 +162,7 @@ fn eval_posix_shell_pass(
     let mut saw_s = false;
     let mut saw_attached_o = false;
     let mut positional: Option<&EvaluatedWord> = None;
+    let mut rc_verdict = Decision::allow();
     let mut after_dash = false;
     let mut idx = 0;
 
@@ -172,7 +175,19 @@ fn eval_posix_shell_pass(
                 continue;
             }
             if matches!(s, "--rcfile" | "--init-file") {
+                if let Some(rc_word) = args.get(idx + 1) {
+                    rc_verdict = strictest(rc_verdict, check_script_target(rc_word, state));
+                }
                 idx += 2;
+                continue;
+            }
+            if let Some(rc_val) = s
+                .strip_prefix("--rcfile=")
+                .or_else(|| s.strip_prefix("--init-file="))
+            {
+                let rc_word = slice_flag_value_word(&args[idx], rc_val);
+                rc_verdict = strictest(rc_verdict, check_script_target(&rc_word, state));
+                idx += 1;
                 continue;
             }
             if s.starts_with("--") {
@@ -191,19 +206,23 @@ fn eval_posix_shell_pass(
         break;
     }
 
-    let mut verdict = Decision::allow();
+    let mut verdict = rc_verdict;
+    if verdict.kind() == DecisionKind::Deny {
+        return (verdict, saw_attached_o);
+    }
     if saw_c && let Some(script) = positional {
         verdict = strictest(verdict, eval_nested_shell(&script.literal, state, engine));
         if verdict.kind() == DecisionKind::Deny {
             return (verdict, saw_attached_o);
         }
-    } else if !saw_c && positional.is_some_and(|w| w.has_dynamic) {
-        return (
-            Decision::deny(
-                "dynamic script path passed to shell interpreter cannot be verified statically (fail-closed)",
-            ),
-            saw_attached_o,
+    } else if !saw_c && let Some(script_word) = positional {
+        verdict = strictest(
+            verdict,
+            check_shell_positional_script(cmd, args, script_word, heredocs, pipe, state),
         );
+        if verdict.kind() == DecisionKind::Deny {
+            return (verdict, saw_attached_o);
+        }
     }
 
     for doc in heredocs {
@@ -263,10 +282,14 @@ fn check_fish_shell(
         idx += 1;
     }
 
-    if !saw_c && positional.is_some_and(|w| w.has_dynamic) {
-        return Decision::deny(
-            "dynamic script path passed to fish interpreter cannot be verified statically (fail-closed)",
+    if !saw_c && let Some(script_word) = positional {
+        verdict = strictest(
+            verdict,
+            check_shell_positional_script("fish", args, script_word, heredocs, pipe, state),
         );
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
     }
     for doc in heredocs {
         verdict = strictest(verdict, eval_nested_shell(&doc.literal, state, engine));
@@ -983,6 +1006,43 @@ fn check_interpreter_stdin(
     verdict
 }
 
+fn check_shell_positional_script(
+    cmd: &str,
+    args: &[EvaluatedWord],
+    script_word: &EvaluatedWord,
+    heredocs: &[HeredocInput],
+    pipe: &PipeInput,
+    state: &EvalState<'_>,
+) -> Decision {
+    if !is_pure_syntax_check(cmd, args, heredocs, pipe) {
+        let d = check_script_target(script_word, state);
+        if d.kind() == DecisionKind::Deny {
+            return d;
+        }
+    }
+    if script_word.has_dynamic {
+        return Decision::deny(format!(
+            "dynamic script path passed to {cmd} interpreter cannot be verified statically (fail-closed)"
+        ));
+    }
+    Decision::allow()
+}
+
+fn slice_flag_value_word(flag_word: &EvaluatedWord, val: &str) -> EvaluatedWord {
+    let glob_val = flag_word
+        .glob_pattern
+        .split_once('=')
+        .map_or(val, |(_, rhs)| rhs);
+    EvaluatedWord {
+        literal: val.to_owned(),
+        glob_pattern: glob_val.to_owned(),
+        has_dynamic: flag_word.has_dynamic,
+        basename_has_dynamic: flag_word.basename_has_dynamic,
+        glob_flags: flag_word.glob_flags,
+        embedded_commands: Vec::new(),
+    }
+}
+
 pub(super) fn scan_code_for_paths(
     code: &str,
     state: &EvalState<'_>,
@@ -993,10 +1053,31 @@ pub(super) fn scan_code_for_paths(
         c.is_whitespace()
             || matches!(
                 c,
-                '\'' | '"' | '`' | '(' | ')' | ',' | ';' | '[' | ']' | '{' | '}' | '>' | '<'
+                '\'' | '"'
+                    | '`'
+                    | '('
+                    | ')'
+                    | ','
+                    | ';'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '>'
+                    | '<'
+                    | '&'
+                    | '|'
+                    | '='
+                    | ':'
             )
     }) {
-        if raw_token.is_empty() || !looks_like_path_token(raw_token) {
+        if raw_token.is_empty() {
+            continue;
+        }
+        if let Some(deny) = check_inline_self_exec_token(raw_token) {
+            return deny;
+        }
+        if !looks_like_path_token(raw_token) {
             continue;
         }
         if raw_token.len() > 4096 {

@@ -14,6 +14,7 @@ use super::interpreters::{
     check_eval, check_js_interpreter, check_nested_shell, check_perl_or_ruby, check_python,
     scan_code_for_paths,
 };
+use super::self_exec::{check_direct_invocation, check_source_builtin};
 use super::words::EvaluatedWord;
 use super::wrappers::unwrap_wrappers;
 use super::{
@@ -202,12 +203,13 @@ pub(super) fn check_command_invocation(
             check_eval(args, &mut local_state, engine)
         }
     } else {
-        dispatch_command(cmd, args, heredocs, pipe, &local_state, engine)
+        dispatch_command(cmd_word, cmd, args, heredocs, pipe, &local_state, engine)
     };
     strictest(wrapper_decision, inner_decision)
 }
 
 fn dispatch_command(
+    cmd_word: &EvaluatedWord,
     cmd: &str,
     args: &[EvaluatedWord],
     heredocs: &[HeredocInput],
@@ -215,7 +217,13 @@ fn dispatch_command(
     state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    match cmd {
+    let self_exec_decision = check_direct_invocation(cmd_word, args, state, engine);
+    if self_exec_decision.kind() == DecisionKind::Deny {
+        return self_exec_decision;
+    }
+
+    let cmd_decision = match cmd {
+        "." | "source" => check_source_builtin(args, state),
         "git" => check_git_command(args, heredocs, pipe, state, engine),
         "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh" | "fish" => {
             check_nested_shell(cmd, args, heredocs, pipe, state, engine)
@@ -242,7 +250,8 @@ fn dispatch_command(
         "node" | "bun" | "deno" => check_js_interpreter(cmd, args, heredocs, pipe, state, engine),
         _ if is_python_cmd(cmd) => check_python(args, heredocs, pipe, state, engine),
         _ => Decision::allow(),
-    }
+    };
+    strictest(self_exec_decision, cmd_decision)
 }
 
 pub(super) fn cp_has_hardlink_flag(args: &[EvaluatedWord]) -> bool {
@@ -2270,7 +2279,7 @@ pub(super) fn check_path_slice(
 }
 
 pub(super) fn cmd_basename(raw: &str) -> &str {
-    raw.rsplit('/').next().unwrap_or(raw)
+    raw.rsplit(['/', '\\']).next().unwrap_or(raw)
 }
 
 fn is_python_cmd(cmd: &str) -> bool {

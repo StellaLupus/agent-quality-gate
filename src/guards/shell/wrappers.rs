@@ -41,7 +41,8 @@ pub(super) fn unwrap_wrappers<'a>(
         let cmd = cmd_basename(&first.literal);
         let rest_words = words.get(1..).unwrap_or(&[]);
         let (next_words, step_decision, step_mutates) = match cmd {
-            "command" | "builtin" => (skip_simple_flags(rest_words, &[]), Decision::allow(), true),
+            "command" => unwrap_command_builtin(true, rest_words),
+            "builtin" => unwrap_command_builtin(false, rest_words),
             "nohup" | "setsid" => (skip_simple_flags(rest_words, &[]), Decision::allow(), false),
             "time" => {
                 let (rest, d) = unwrap_time(rest_words, state, engine);
@@ -90,6 +91,62 @@ pub(super) fn unwrap_wrappers<'a>(
         );
     }
     (words, verdict, mutates_parent_shell)
+}
+
+fn unwrap_command_builtin(
+    is_command: bool,
+    args: &[EvaluatedWord],
+) -> (&[EvaluatedWord], Decision, bool) {
+    let ctx = if is_command { "command" } else { "builtin" };
+    let mut idx = 0;
+    let mut is_lookup = false;
+
+    while idx < args.len() {
+        if let Err(deny) = reject_dynamic_flag(&args[idx], ctx) {
+            return (&[], deny, false);
+        }
+        let s = args[idx].literal.as_str();
+        if !s.starts_with('-') {
+            break;
+        }
+        if s == "--" {
+            if is_lookup {
+                return (&[], Decision::allow(), false);
+            }
+            return (args.get(idx + 1..).unwrap_or(&[]), Decision::allow(), true);
+        }
+        if s == "-" {
+            break;
+        }
+        if !is_command || s.starts_with("--") {
+            return (
+                &[],
+                Decision::deny(format!("unknown {ctx} flag '{s}' is denied (fail-closed)")),
+                false,
+            );
+        }
+        for ch in s[1..].chars() {
+            match ch {
+                'p' => {}
+                'v' | 'V' => is_lookup = true,
+                _ => {
+                    return (
+                        &[],
+                        Decision::deny(format!(
+                            "unknown command flag '-{ch}' is denied (fail-closed)"
+                        )),
+                        false,
+                    );
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    if is_lookup {
+        return (&[], Decision::allow(), false);
+    }
+    (args.get(idx..).unwrap_or(&[]), Decision::allow(), true)
 }
 
 fn unwrap_time<'a>(
