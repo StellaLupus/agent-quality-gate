@@ -18,12 +18,12 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const BIN_PATH: &str = env!("CARGO_BIN_EXE_quality-guard");
 const CHECKOUT_SHA: &str = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1";
-const INSTALL_ACTION_SHA: &str = "taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87";
+const INSTALL_ACTION_SHA: &str = "taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908";
 const RUST_TOOLCHAIN_SHA: &str = "dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1";
 const UPLOAD_ARTIFACT_SHA: &str =
-    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02";
+    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9";
 const DOWNLOAD_ARTIFACT_SHA: &str =
-    "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093";
+    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333";
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
 fn all_forges() -> [Forge; 3] {
