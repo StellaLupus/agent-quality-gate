@@ -1034,3 +1034,75 @@ fn guard_env_state_home_requires_explicit_absolute_home() {
         Some(PathBuf::from("/tmp/isolated-home"))
     );
 }
+
+#[test]
+fn rejects_malformed_extra_globs_and_accepts_flat_relative_globs() -> Result<(), String> {
+    let env = GuardEnv::default();
+    let embedded = EmbeddedPolicies::load().map_err(|err| err.to_string())?;
+
+    let invalid_globs = [
+        ("empty", ""),
+        ("leading space", " skills/**"),
+        ("trailing space", "skills/** "),
+        ("brace alternation", "openspec/{config*,schemas/**}"),
+        ("open brace", "openspec/{config.yaml"),
+        ("close brace", "openspec/config.yaml}"),
+        ("backslash", r"skills\\**"),
+        ("backslash path", r"openspec\\config.yaml"),
+        ("leading slash", "/skills/**"),
+        ("unc leading double slash", "//server/share/**"),
+        ("windows drive forward slash", "C:/foo"),
+        ("windows drive lowercase", "c:/foo"),
+        ("windows drive bare", "D:foo"),
+        ("trailing slash", "skills/"),
+        ("nested trailing slash", "openspec/schemas/"),
+        ("empty segment double slash", "skills//foo"),
+        ("empty segment triple slash", "a///b"),
+        ("leading dot segment", "./skills/**"),
+        ("leading parent segment", "../foo"),
+        ("inner dot segment", "skills/./a"),
+        ("inner parent segment", "skills/../a"),
+        ("bare dot", "."),
+        ("bare dotdot", ".."),
+    ];
+
+    for (label, glob) in invalid_globs {
+        let json = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","protect":{{"extra_globs":["{glob}"]}}}}"#
+        );
+        assert_denied(
+            PolicyEngine::from_project_json(Some(&json), &env),
+            &format!("from_project_json extra_globs {label} ({glob})"),
+        );
+        assert_denied(
+            validate_candidate_project_config(&json, None, &embedded),
+            &format!("validate_candidate_project_config extra_globs {label} ({glob})"),
+        );
+    }
+
+    let valid_json = r#"{
+        "schema_version": 1,
+        "min_engine_version": "0.1.0",
+        "protect": {
+            "extra_globs": [
+                "openspec/config.yaml",
+                "openspec/config.yml",
+                "openspec/schemas/**",
+                "skills/**",
+                "plugins/**",
+                "**/Cargo.lock",
+                ".hidden/file.txt",
+                "foo..bar/baz.txt"
+            ]
+        }
+    }"#;
+    let engine =
+        PolicyEngine::from_project_json(Some(valid_json), &env).map_err(|err| err.to_string())?;
+    assert_eq!(
+        engine.project().map(|p| p.protect.extra_globs.len()),
+        Some(8)
+    );
+    let _ = validate_candidate_project_config(valid_json, None, &embedded)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}

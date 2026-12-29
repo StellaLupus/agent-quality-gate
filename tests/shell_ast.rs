@@ -4476,3 +4476,33 @@ fn regression_gate1_review_unix_dev_ino_backslash_and_fail_closed_dir() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn denies_quality_gate_fail_on_protected_env_override_and_unset() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("qg-fail-on-protected-env")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let cases = [
+        "QUALITY_GATE_FAIL_ON_PROTECTED=0 git commit -m \"feat: ok\"",
+        "QUALITY_GATE_FAIL_ON_PROTECTED=false",
+        "export QUALITY_GATE_FAIL_ON_PROTECTED=0",
+        "declare -x QUALITY_GATE_FAIL_ON_PROTECTED=0",
+        "env QUALITY_GATE_FAIL_ON_PROTECTED=0 git commit -m \"feat: ok\"",
+        "env -u QUALITY_GATE_FAIL_ON_PROTECTED git commit -m \"feat: ok\"",
+        "unset QUALITY_GATE_FAIL_ON_PROTECTED",
+    ];
+    for cmd in cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "interactive must unconditionally deny: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "global must unconditionally deny: {cmd}"
+        );
+    }
+    Ok(())
+}

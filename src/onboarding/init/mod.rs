@@ -718,52 +718,135 @@ fn configure_git_hooks_path(repo_root: &Path, use_worktree_config: bool) -> Resu
 const INSTALL_CMD_HINT: &str = "curl -fsSL --proto '=https' --proto-default https --tlsv1.2 github.com/StellaLupus/agent-quality-gate/releases/latest/download/install.sh | sh";
 
 pub(crate) fn render_git_hook_script(hook_name: &str, exec_args: &str) -> String {
+    if hook_name == "pre-commit" {
+        return format!(
+            "#!/bin/sh\n\
+             set -eu\n\n\
+             # Offline POSIX sh {hook_name} hook for quality-guard (zero network calls, fail-closed).\n\n\
+             {GIT_HOOK_BINARY_LOOKUP}\n\n\
+             if [ -z \"$bin\" ]; then\n\
+             \tprintf \"quality-guard {hook_name} hook: quality-guard binary not found (install: {INSTALL_CMD_HINT})\\n\" >&2\n\
+             \texit 2\n\
+             fi\n\n\
+             {PRE_COMMIT_B_REFINED_BODY}\n"
+        );
+    }
     format!(
         "#!/bin/sh\n\
          set -eu\n\n\
          # Offline POSIX sh {hook_name} hook for quality-guard (zero network calls, fail-closed).\n\n\
-         {GIT_HOOK_BINARY_LOOKUP}\n\
+         {GIT_HOOK_BINARY_LOOKUP}\n\n\
          if [ -z \"$bin\" ]; then\n\
-             printf \"quality-guard {hook_name} hook: quality-guard binary not found (install: {INSTALL_CMD_HINT})\\n\" >&2\n\
-             exit 2\n\
+         \tprintf \"quality-guard {hook_name} hook: quality-guard binary not found (install: {INSTALL_CMD_HINT})\\n\" >&2\n\
+         \texit 2\n\
          fi\n\n\
          exec \"$bin\" {exec_args}\n"
     )
 }
 
+const PRE_COMMIT_B_REFINED_BODY: &str = r#"is_truthy() {
+	val="$1"
+	while :; do
+		case "$val" in
+		[[:blank:]]*)
+			val="${val#?}"
+			;;
+		*[[:blank:]])
+			val="${val%?}"
+			;;
+		*)
+			break
+			;;
+		esac
+	done
+	case "$val" in
+	1 | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss] | [Oo][Nn])
+		return 0
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+rc=0
+"$bin" check-diff --staged || rc=$?
+if [ "$rc" -eq 0 ]; then
+	exit 0
+fi
+if [ "$rc" -ne 3 ]; then
+	exit "$rc"
+fi
+
+if is_truthy "${QUALITY_GATE_FAIL_ON_PROTECTED:-}"; then
+	exit 3
+fi
+if is_truthy "${CI:-}"; then
+	exit 3
+fi
+if is_truthy "${LLM_LOOP_RUN:-}"; then
+	exit 3
+fi
+if is_truthy "${AGY_AUTONOMOUS:-}"; then
+	exit 3
+fi
+
+if [ -n "${QUALITY_GUARD_MODE+1}" ]; then
+	mode_val="${QUALITY_GUARD_MODE}"
+	while :; do
+		case "$mode_val" in
+		[[:blank:]]*)
+			mode_val="${mode_val#?}"
+			;;
+		*[[:blank:]])
+			mode_val="${mode_val%?}"
+			;;
+		*)
+			break
+			;;
+		esac
+	done
+	case "$mode_val" in
+	[Ii][Nn][Tt][Ee][Rr][Aa][Cc][Tt][Ii][Vv][Ee])
+		;;
+	*)
+		exit 3
+		;;
+	esac
+fi
+
+printf 'quality-guard pre-commit: warning: protected or review-required changes staged (exit 3); verify CODEOWNERS review in PR\n' >&2
+exit 0"#;
+
 const GIT_HOOK_BINARY_LOOKUP: &str = r#"bin=""
 home_dir="${HOME:-}"
 case "$home_dir" in
-    /*) ;;
-    *) home_dir="" ;;
+/*)
+	;;
+*)
+	home_dir=""
+	;;
 esac
 
 if [ -f "/usr/local/bin/quality-guard" ] && [ -x "/usr/local/bin/quality-guard" ]; then
-    bin="/usr/local/bin/quality-guard"
+	bin="/usr/local/bin/quality-guard"
 elif [ -n "$home_dir" ] && [ -f "${home_dir}/.local/bin/quality-guard" ] && [ -x "${home_dir}/.local/bin/quality-guard" ]; then
-    bin="${home_dir}/.local/bin/quality-guard"
+	bin="${home_dir}/.local/bin/quality-guard"
 else
-    old_ifs="${IFS:-}"
-    has_ifs="${IFS+1}"
-    IFS=:
-    set -f
-    for path_dir in ${PATH:-}; do
-        case "$path_dir" in
-            /*)
-                if [ -f "${path_dir}/quality-guard" ] && [ -x "${path_dir}/quality-guard" ]; then
-                    bin="${path_dir}/quality-guard"
-                    break
-                fi
-                ;;
-        esac
-    done
-    set +f
-    if [ -n "$has_ifs" ]; then
-        IFS="$old_ifs"
-    else
-        unset IFS
-    fi
-    if [ -z "$bin" ] && [ -n "$home_dir" ] && [ -f "${home_dir}/.cache/agent-quality-gate/bin/quality-guard" ] && [ -x "${home_dir}/.cache/agent-quality-gate/bin/quality-guard" ]; then
-        bin="${home_dir}/.cache/agent-quality-gate/bin/quality-guard"
-    fi
+	path_rem="${PATH:-}:"
+	while [ -n "$path_rem" ]; do
+		path_dir="${path_rem%%:*}"
+		path_rem="${path_rem#*:}"
+		case "$path_dir" in
+		/*)
+			if [ -f "${path_dir}/quality-guard" ] && [ -x "${path_dir}/quality-guard" ]; then
+				bin="${path_dir}/quality-guard"
+				break
+			fi
+			;;
+		esac
+	done
+	if [ -z "$bin" ] && [ -n "$home_dir" ] && [ -f "${home_dir}/.cache/agent-quality-gate/bin/quality-guard" ] && [ -x "${home_dir}/.cache/agent-quality-gate/bin/quality-guard" ]; then
+		bin="${home_dir}/.cache/agent-quality-gate/bin/quality-guard"
+	fi
 fi"#;
