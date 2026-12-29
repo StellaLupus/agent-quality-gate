@@ -1,7 +1,7 @@
 //! Six adversarial canary groups executed inside the isolated `/tmp` snapshot.
 
 use std::fs;
-use std::io::{ErrorKind, Read, Write as _};
+use std::io::{self, ErrorKind, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -17,6 +17,8 @@ use super::{VerifyStep, apply_sanitized_env, sanitized_git_cmd};
 const CANARY_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+const ETXTBSY_MAX_ATTEMPTS: usize = 10;
+const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 pub(super) struct CanaryContext<'a> {
     pub(super) temp_root: &'a Path,
@@ -515,17 +517,41 @@ fn run_bin(
     run_command_with_timeout(cmd, stdin_bytes, &format!("quality-guard {args:?}"))
 }
 
+fn retry_on_executable_file_busy<T, F>(
+    max_attempts: usize,
+    retry_delay: Duration,
+    mut op: F,
+) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    let max_attempts = max_attempts.max(1);
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if err.kind() == ErrorKind::ExecutableFileBusy && attempt < max_attempts => {
+                attempt += 1;
+                if !retry_delay.is_zero() {
+                    thread::sleep(retry_delay);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn run_command_with_timeout(
     mut cmd: Command,
     stdin_bytes: &[u8],
     label: &str,
 ) -> Result<CmdOutput, String> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("{label}: failed to spawn: {err}"))?;
+        .stderr(Stdio::piped());
+    let mut child =
+        retry_on_executable_file_busy(ETXTBSY_MAX_ATTEMPTS, ETXTBSY_RETRY_DELAY, || cmd.spawn())
+            .map_err(|err| format!("{label}: failed to spawn: {err}"))?;
 
     let stdout_rx = child.stdout.take().map(spawn_bounded_reader);
     let stderr_rx = child.stderr.take().map(spawn_bounded_reader);
@@ -680,4 +706,63 @@ fn assert_opencode_deny(out: &CmdOutput, label: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn retries_transient_executable_file_busy_until_success() -> TestResult {
+        let mut attempts = 0usize;
+        let value = retry_on_executable_file_busy(5, Duration::ZERO, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::new(
+                    ErrorKind::ExecutableFileBusy,
+                    "text file busy",
+                ))
+            } else {
+                Ok(42u32)
+            }
+        })?;
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn returns_non_busy_errors_immediately_without_retry() -> TestResult {
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
+            let mut attempts = 0usize;
+            let err = retry_on_executable_file_busy(5, Duration::ZERO, || -> io::Result<()> {
+                attempts += 1;
+                Err(io::Error::new(kind, "non-busy error"))
+            })
+            .err()
+            .ok_or("expected non-busy error to propagate immediately")?;
+            assert_eq!(err.kind(), kind);
+            assert_eq!(attempts, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fails_closed_after_exhausting_executable_file_busy_retries() -> TestResult {
+        let mut attempts = 0usize;
+        let err = retry_on_executable_file_busy(4, Duration::ZERO, || -> io::Result<()> {
+            attempts += 1;
+            Err(io::Error::new(
+                ErrorKind::ExecutableFileBusy,
+                "persistent text file busy",
+            ))
+        })
+        .err()
+        .ok_or("expected persistent ETXTBSY to fail closed")?;
+        assert_eq!(err.kind(), ErrorKind::ExecutableFileBusy);
+        assert_eq!(attempts, 4);
+        Ok(())
+    }
 }
