@@ -19,6 +19,11 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const BIN_PATH: &str = env!("CARGO_BIN_EXE_quality-guard");
 const CHECKOUT_SHA: &str = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1";
 const INSTALL_ACTION_SHA: &str = "taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87";
+const RUST_TOOLCHAIN_SHA: &str = "dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1";
+const UPLOAD_ARTIFACT_SHA: &str =
+    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02";
+const DOWNLOAD_ARTIFACT_SHA: &str =
+    "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093";
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
 fn all_forges() -> [Forge; 3] {
@@ -712,6 +717,15 @@ fn optional_actionlint_and_zizmor_pass_on_all_rendered_templates_when_installed(
         fs::write(&p, render_ci_workflow(forge, "0.2.0", false))?;
         files.push(p);
     }
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for wf in [
+        ".github/workflows/policy-guard.yml",
+        ".github/workflows/release.yml",
+    ] {
+        let p = repo_root.join(wf);
+        assert!(p.is_file(), "missing workflow file: {}", p.display());
+        files.push(p);
+    }
 
     if let Ok(out) = Command::new("actionlint").args(&files).output() {
         assert!(
@@ -954,10 +968,12 @@ fn policy_guard_e2e_sha256sums_crlf_star_dups_bad_hex_and_mirror_validation() ->
     let sha = build_stub_release_fixture(&fixture_dir, &archive_name)?;
 
     let stub_bin = tmp.path().join("stub-bin");
+    let url_log = tmp.path().join("curl-urls.log");
     write_executable(
         &stub_bin.join("curl"),
         &format!(
-            "#!/bin/sh\nout=\"\"; url=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) url=\"$1\"; shift ;; esac\ndone\nname=\"${{url##*/}}\"\ncp \"{}/${{name}}\" \"$out\"\n",
+            "#!/bin/sh\nout=\"\"; url=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) url=\"$1\"; shift ;; esac\ndone\nprintf '%s\\n' \"$url\" >> '{}'\nname=\"${{url##*/}}\"\ncp \"{}/${{name}}\" \"$out\"\n",
+            url_log.display(),
             fixture_dir.display()
         ),
     )?;
@@ -1001,42 +1017,61 @@ fn policy_guard_e2e_sha256sums_crlf_star_dups_bad_hex_and_mirror_validation() ->
         &fixture_dir.join("SHA256SUMS"),
         &format!("{sha}  {archive_name}\n"),
     )?;
-    assert_mirror_url_validation(&repo, &script, &test_path, &base_sha)
+    assert_mirror_url_validation(&repo, &test_path, &base_sha, &url_log, &archive_name)
 }
 
 #[cfg(unix)]
 fn assert_mirror_url_validation(
     repo: &Path,
-    script: &str,
     test_path: &str,
     base_sha: &str,
+    url_log: &Path,
+    archive_name: &str,
 ) -> TestResult {
-    for bad_url in [
-        "https://mirror.example/releases?token=x",
-        "https://mirror.example/releases#frag",
-        "https://user:pass@mirror.example/releases",
-        "https://mirror.example/bad path",
-        "https://:8080/releases",
-        r"https://mirror.example\releases",
-    ] {
+    let expected_prefix = "https://mirror.example/releases/download/v99.99.99/";
+    for forge in all_forges() {
+        let script = extract_policy_guard_run_script(forge)?;
+        for bad_url in [
+            "https://mirror.example/releases?token=x",
+            "https://mirror.example/releases#frag",
+            "https://user:pass@mirror.example/releases",
+            "https://mirror.example/bad path",
+            "https://:8080/releases",
+            r"https://mirror.example\releases",
+        ] {
+            assert_eq!(
+                run_dl_case(repo, &script, test_path, bad_url, base_sha)?,
+                Some(1),
+                "{forge:?}: bad mirror URL must be rejected: {bad_url}"
+            );
+        }
+
+        // F1 / F13: trailing slashes before `/download` (e.g. `releases///download/`) must normalize cleanly
+        fs::write(url_log, "")?;
         assert_eq!(
-            run_dl_case(repo, script, test_path, bad_url, base_sha)?,
-            Some(1),
-            "bad mirror URL must be rejected: {bad_url}"
+            run_dl_case(
+                repo,
+                &script,
+                test_path,
+                "https://mirror.example/releases///download/",
+                base_sha
+            )?,
+            Some(0),
+            "{forge:?}: normalized mirror URL should succeed"
+        );
+        let urls: Vec<String> = fs::read_to_string(url_log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                format!("{expected_prefix}SHA256SUMS"),
+                format!("{expected_prefix}{archive_name}"),
+            ],
+            "{forge:?}: unexpected normalized download URLs"
         );
     }
-
-    // F13: trailing slashes before `/download` (e.g. `releases///download/`) must be stripped cleanly
-    assert_eq!(
-        run_dl_case(
-            repo,
-            script,
-            test_path,
-            "https://mirror.example/releases///download/",
-            base_sha
-        )?,
-        Some(0)
-    );
     Ok(())
 }
 
@@ -1173,5 +1208,472 @@ fn forgejo_ci_security_e2e_offline_linters_require_flag_and_orphan_rejection() -
         )?,
         Some(1)
     );
+    Ok(())
+}
+
+fn read_repo_workflow(rel_path: &str) -> Result<(String, YamlNode), Box<dyn std::error::Error>> {
+    let full = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+    let raw =
+        fs::read_to_string(&full).map_err(|e| format!("failed to read {}: {e}", full.display()))?;
+    let doc = parse_yaml_bounded(&raw)?;
+    Ok((raw, doc))
+}
+
+fn extract_job_run_script(
+    doc: &YamlNode,
+    job_name: &str,
+    step_substr: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let job = doc
+        .get("jobs")
+        .and_then(|j| j.get(job_name))
+        .ok_or_else(|| format!("missing job '{job_name}'"))?;
+    let step = find_step(job, step_substr)
+        .ok_or_else(|| format!("missing step '{step_substr}' in job '{job_name}'"))?;
+    let run = step
+        .get("run")
+        .and_then(YamlNode::as_str)
+        .ok_or_else(|| format!("missing run: in step '{step_substr}'"))?;
+    Ok(run.to_owned())
+}
+
+fn assert_policy_guard_steps(job: &YamlNode) -> TestResult {
+    let steps = job
+        .get("steps")
+        .and_then(YamlNode::as_seq)
+        .ok_or("missing steps")?;
+    for step in steps {
+        let step_if = step
+            .get("if")
+            .and_then(YamlNode::as_str)
+            .ok_or("policy-guard step missing if:")?;
+        assert!(step_if.contains(ZERO_SHA) && step_if.contains("refs/tags/"));
+        if let Some(uses) = step.get("uses").and_then(YamlNode::as_str) {
+            assert_eq!(uses, CHECKOUT_SHA);
+            let with = step.get("with").ok_or("checkout missing with:")?;
+            assert_eq!(with.get("fetch-depth"), Some(&YamlNode::Int(0)));
+            assert_eq!(
+                with.get("persist-credentials"),
+                Some(&YamlNode::Bool(false))
+            );
+        }
+        if let Some(run) = step.get("run").and_then(YamlNode::as_str) {
+            assert!(!run.contains("${{"));
+            let syntax = Command::new("sh").args(["-n", "-c", run]).output()?;
+            assert!(
+                syntax.status.success(),
+                "policy-guard.yml sh -n failed: {}",
+                String::from_utf8_lossy(&syntax.stderr)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repo_policy_guard_workflow_satisfies_structural_and_security_invariants() -> TestResult {
+    let (_raw, doc) = read_repo_workflow(".github/workflows/policy-guard.yml")?;
+    assert_eq!(
+        doc.get("name").and_then(YamlNode::as_str),
+        Some("Policy Guard")
+    );
+    assert_eq!(
+        doc.get("permissions").and_then(YamlNode::as_map),
+        Some(&[][..])
+    );
+
+    let on = doc.get("on").ok_or("missing on:")?;
+    assert!(on.get("pull_request").is_some());
+    assert!(on.get("merge_group").is_some());
+    assert!(on.get("push").is_some());
+    let ver_input = on
+        .get("workflow_call")
+        .and_then(|w| w.get("inputs"))
+        .and_then(|i| i.get("version"))
+        .ok_or("missing workflow_call.inputs.version")?;
+    assert_eq!(
+        ver_input.get("type").and_then(YamlNode::as_str),
+        Some("string")
+    );
+    assert_eq!(ver_input.get("required"), Some(&YamlNode::Bool(false)));
+    assert_eq!(
+        ver_input.get("default").and_then(YamlNode::as_str),
+        Some("")
+    );
+
+    let job = doc
+        .get("jobs")
+        .and_then(|j| j.get("policy-guard"))
+        .ok_or("missing jobs.policy-guard")?;
+    assert_eq!(
+        job.get("if").and_then(YamlNode::as_str),
+        Some(
+            "!endsWith(github.repository, '/agent-quality-gate') || github.workflow != 'Policy Guard'"
+        )
+    );
+    assert_eq!(
+        job.get("permissions")
+            .and_then(|p| p.get("contents"))
+            .and_then(YamlNode::as_str),
+        Some("read")
+    );
+    assert_policy_guard_steps(job)?;
+
+    let run = extract_job_run_script(&doc, "policy-guard", "policy-guard")?;
+    for required in [
+        "INPUT_VERSION",
+        "/latest/download/VERSION",
+        "sha256sum -c -",
+        "tar -xzof",
+        "--proto '=https' --proto-redir '=https' --tlsv1.2",
+        "GITHUB_STEP_SUMMARY",
+    ] {
+        assert!(
+            run.contains(required),
+            "policy-guard.yml missing {required}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_policy_guard_wf_version(
+    repo: &Path,
+    script: &str,
+    test_path: &str,
+    input_ver: &str,
+    mirror_url: &str,
+    base_sha: &str,
+) -> Result<Option<i32>, Box<dyn std::error::Error>> {
+    run_pg_exit_code(
+        repo,
+        script,
+        &[
+            ("PATH", test_path),
+            ("INPUT_VERSION", input_ver),
+            ("QUALITY_GUARD_MIRROR_URL", mirror_url),
+            ("EVENT_NAME", "pull_request"),
+            ("PR_BASE_SHA", base_sha),
+        ],
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_policy_guard_workflow_e2e_version_resolution() -> TestResult {
+    let (_raw, doc) = read_repo_workflow(".github/workflows/policy-guard.yml")?;
+    let script = extract_job_run_script(&doc, "policy-guard", "policy-guard")?;
+    let tmp = TempDir::new("pg-wf-ver")?;
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    write_file(&repo.join("README.md"), "a\n")?;
+    run_git(&repo, &["add", "-A"])?;
+    run_git(&repo, &["commit", "-q", "-m", "base"])?;
+    let base_sha = run_git(&repo, &["rev-parse", "HEAD"])?;
+
+    let arch_out = Command::new("uname").arg("-m").output()?;
+    let target = match String::from_utf8(arch_out.stdout)?.trim() {
+        "x86_64" | "amd64" => "x86_64-unknown-linux-musl",
+        "aarch64" | "arm64" => "aarch64-unknown-linux-musl",
+        _ => return Ok(()),
+    };
+    let archive_name = format!("quality-guard-{target}.tar.gz");
+    let fixture_dir = tmp.path().join("mirror");
+    let sha = build_stub_release_fixture(&fixture_dir, &archive_name)?;
+    write_file(
+        &fixture_dir.join("SHA256SUMS"),
+        &format!("{sha}  {archive_name}\n"),
+    )?;
+    write_file(&fixture_dir.join("VERSION"), "99.99.99\n")?;
+
+    let stub_bin = tmp.path().join("stub-bin");
+    let url_log = tmp.path().join("urls.log");
+    write_executable(
+        &stub_bin.join("curl"),
+        &format!(
+            "#!/bin/sh\nout=\"\"; url=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) url=\"$1\"; shift ;; esac\ndone\nprintf '%s\\n' \"$url\" >> '{}'\nname=\"${{url##*/}}\"\ncp \"{}/${{name}}\" \"$out\"\n",
+            url_log.display(),
+            fixture_dir.display()
+        ),
+    )?;
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{base_path}", stub_bin.display());
+    let mirror = "https://mirror.example/releases";
+
+    for input_ver in ["v99.99.99", "99.99.99"] {
+        assert_eq!(
+            run_policy_guard_wf_version(&repo, &script, &test_path, input_ver, mirror, &base_sha)?,
+            Some(0)
+        );
+    }
+    for bad_ver in ["0.2.0-rc1", "vv0.2.0", "0.2", "../evil"] {
+        assert_eq!(
+            run_policy_guard_wf_version(&repo, &script, &test_path, bad_ver, mirror, &base_sha)?,
+            Some(1)
+        );
+    }
+
+    fs::write(&url_log, "")?;
+    assert_eq!(
+        run_policy_guard_wf_version(
+            &repo,
+            &script,
+            &test_path,
+            "",
+            "https://mirror.example/releases/",
+            &base_sha
+        )?,
+        Some(0)
+    );
+    assert!(
+        fs::read_to_string(&url_log)?
+            .contains("https://mirror.example/releases/latest/download/VERSION")
+    );
+
+    write_file(&fixture_dir.join("VERSION"), "99.99.99-rc1\n")?;
+    assert_eq!(
+        run_policy_guard_wf_version(&repo, &script, &test_path, "", mirror, &base_sha)?,
+        Some(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn repo_release_workflow_satisfies_structural_and_security_invariants() -> TestResult {
+    let (raw, doc) = read_repo_workflow(".github/workflows/release.yml")?;
+    assert_eq!(doc.get("name").and_then(YamlNode::as_str), Some("Release"));
+    assert_eq!(
+        doc.get("permissions").and_then(YamlNode::as_map),
+        Some(&[][..])
+    );
+    assert!(!raw.contains("rust-cache"));
+    assert!(!raw.contains("actions/cache"));
+
+    let tags = doc
+        .get("on")
+        .and_then(|o| o.get("push"))
+        .and_then(|p| p.get("tags"))
+        .and_then(YamlNode::as_seq)
+        .ok_or("missing on.push.tags")?;
+    assert_eq!(tags, &[YamlNode::Str("v[0-9]*.[0-9]*.[0-9]*".to_owned())]);
+
+    let allowed_uses = [
+        CHECKOUT_SHA,
+        RUST_TOOLCHAIN_SHA,
+        UPLOAD_ARTIFACT_SHA,
+        DOWNLOAD_ARTIFACT_SHA,
+    ];
+    let jobs = doc
+        .get("jobs")
+        .and_then(YamlNode::as_map)
+        .ok_or("missing jobs")?;
+    for (job_key, job_val) in jobs {
+        let key = job_key.as_str().ok_or("non-string job key")?;
+        let expected_contents = if key == "publish" { "write" } else { "read" };
+        assert_eq!(
+            job_val
+                .get("permissions")
+                .and_then(|p| p.get("contents"))
+                .and_then(YamlNode::as_str),
+            Some(expected_contents),
+            "release.yml job '{key}' must have permissions.contents = {expected_contents}"
+        );
+        for step in job_val
+            .get("steps")
+            .and_then(YamlNode::as_seq)
+            .ok_or("missing steps")?
+        {
+            if let Some(uses) = step.get("uses").and_then(YamlNode::as_str) {
+                assert!(
+                    allowed_uses.contains(&uses),
+                    "release.yml/{key}: unapproved uses '{uses}'"
+                );
+                if uses == CHECKOUT_SHA {
+                    assert_eq!(
+                        step.get("with").and_then(|w| w.get("persist-credentials")),
+                        Some(&YamlNode::Bool(false))
+                    );
+                }
+            }
+            if let Some(run) = step.get("run").and_then(YamlNode::as_str) {
+                assert!(!run.contains("${{"));
+                let syntax = Command::new("sh").args(["-n", "-c", run]).output()?;
+                assert!(
+                    syntax.status.success(),
+                    "release.yml/{key}: sh -n failed: {}",
+                    String::from_utf8_lossy(&syntax.stderr)
+                );
+            }
+        }
+    }
+
+    assert_release_matrix_and_publish_structure(&doc)
+}
+
+fn assert_release_matrix_and_publish_structure(doc: &YamlNode) -> TestResult {
+    let build = doc
+        .get("jobs")
+        .and_then(|j| j.get("build"))
+        .ok_or("missing jobs.build")?;
+    let strategy = build.get("strategy").ok_or("missing build.strategy")?;
+    assert_eq!(strategy.get("fail-fast"), Some(&YamlNode::Bool(true)));
+    let include = strategy
+        .get("matrix")
+        .and_then(|m| m.get("include"))
+        .and_then(YamlNode::as_seq)
+        .ok_or("missing build.strategy.matrix.include")?;
+    let targets: Vec<&str> = include
+        .iter()
+        .filter_map(|row| row.get("target").and_then(YamlNode::as_str))
+        .collect();
+    assert_eq!(
+        targets,
+        vec![
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+        ]
+    );
+
+    let publish = doc
+        .get("jobs")
+        .and_then(|j| j.get("publish"))
+        .ok_or("missing jobs.publish")?;
+    let dl_step = publish
+        .get("steps")
+        .and_then(YamlNode::as_seq)
+        .and_then(|s| {
+            s.iter()
+                .find(|st| st.get("uses").and_then(YamlNode::as_str) == Some(DOWNLOAD_ARTIFACT_SHA))
+        })
+        .ok_or("publish missing download-artifact step")?;
+    let dl_with = dl_step
+        .get("with")
+        .ok_or("download-artifact missing with")?;
+    assert_eq!(
+        dl_with.get("path").and_then(YamlNode::as_str),
+        Some("dist-artifacts")
+    );
+    assert_eq!(dl_with.get("merge-multiple"), Some(&YamlNode::Bool(true)));
+
+    let pub_run = extract_job_run_script(doc, "publish", "Publish")?;
+    for required in [
+        "gh release create",
+        "--verify-tag",
+        "--title",
+        "--generate-notes",
+        "SHA256SUMS",
+        "dist-artifacts",
+    ] {
+        assert!(
+            pub_run.contains(required),
+            "publish step missing {required}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_release_workflow_e2e_validate_tag() -> TestResult {
+    let (_raw, doc) = read_repo_workflow(".github/workflows/release.yml")?;
+    let validate_script = extract_job_run_script(&doc, "validate-tag", "Validate")?;
+    let tmp = TempDir::new("rel-e2e-tag")?;
+    let work = tmp.path().join("repo");
+    fs::create_dir_all(&work)?;
+
+    write_file(
+        &work.join("Cargo.toml"),
+        "[package]\nname = \"quality-guard\"\nrust-version = \"1.98\"\nversion = \"0.2.0\"\n\n[dependencies]\nfoo = { version = \"0.2.1\" }\n",
+    )?;
+
+    for (tag, expected_code) in [
+        ("v0.2.0", Some(0)),
+        ("v0.2.0-rc1", Some(1)),
+        ("v0.2.1", Some(1)),
+        ("v1.98", Some(1)),
+        ("0.2.0", Some(1)),
+    ] {
+        let out = Command::new("bash")
+            .args(["-c", &validate_script])
+            .current_dir(&work)
+            .env("RELEASE_TAG", tag)
+            .output()?;
+        assert_eq!(
+            out.status.code(),
+            expected_code,
+            "validate-tag for {tag}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_release_workflow_e2e_publish_sha256sums() -> TestResult {
+    let (_raw, doc) = read_repo_workflow(".github/workflows/release.yml")?;
+    let pub_script = extract_job_run_script(&doc, "publish", "Publish")?;
+    let tmp = TempDir::new("rel-e2e-pub")?;
+    let work = tmp.path().join("repo");
+    let dist = work.join("dist-artifacts");
+    fs::create_dir_all(&dist)?;
+    for archive in [
+        "quality-guard-x86_64-unknown-linux-musl.tar.gz",
+        "quality-guard-aarch64-unknown-linux-musl.tar.gz",
+        "quality-guard-aarch64-apple-darwin.tar.gz",
+        "quality-guard-x86_64-pc-windows-msvc.tar.gz",
+    ] {
+        write_file(&dist.join(archive), &format!("dummy-{archive}\n"))?;
+    }
+    write_file(&work.join("scripts/install.sh"), "#!/bin/sh\necho ok\n")?;
+
+    let gh_log = tmp.path().join("gh.log");
+    let stub_bin = tmp.path().join("stub-gh");
+    write_executable(
+        &stub_bin.join("gh"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
+            gh_log.display()
+        ),
+    )?;
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let pub_out = Command::new("bash")
+        .args(["-c", &pub_script])
+        .current_dir(&work)
+        .env("PATH", format!("{}:{base_path}", stub_bin.display()))
+        .env("RELEASE_TAG", "v0.2.0")
+        .env("GH_TOKEN", "dummy-token")
+        .output()?;
+    assert!(
+        pub_out.status.success(),
+        "publish script failed: {}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+    assert_eq!(fs::read_to_string(dist.join("VERSION"))?, "0.2.0\n");
+    assert!(dist.join("install.sh").is_file());
+
+    let sums = fs::read_to_string(dist.join("SHA256SUMS"))?;
+    let lines: Vec<&str> = sums.lines().collect();
+    assert_eq!(lines.len(), 5, "SHA256SUMS must have 5 entries");
+    for line in &lines {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next().ok_or("missing hash")?;
+        let fname = parts.next().ok_or("missing filename")?;
+        assert_eq!(hash.len(), 64);
+        assert!(
+            !fname.contains('/'),
+            "SHA256SUMS filename must be a clean basename without '/': {fname}"
+        );
+    }
+    let verify_sums = Command::new("sha256sum")
+        .args(["-c", "SHA256SUMS"])
+        .current_dir(&dist)
+        .output()?;
+    assert!(verify_sums.status.success());
+
+    let gh_args = fs::read_to_string(&gh_log)?;
+    assert!(gh_args.contains("release create v0.2.0 --verify-tag --title v0.2.0 --generate-notes"));
     Ok(())
 }
