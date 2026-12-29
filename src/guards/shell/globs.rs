@@ -1075,7 +1075,7 @@ fn compile_shell_glob_case_sensitive(pattern: &str) -> Result<GlobMatcher, globs
         .map(|g| g.compile_matcher())
 }
 
-fn contains_extglob(s: &str) -> bool {
+pub(super) fn contains_extglob(s: &str) -> bool {
     s.contains("@(") || s.contains("+(") || s.contains("!(") || s.contains("?(") || s.contains("*(")
 }
 
@@ -1085,7 +1085,7 @@ pub(super) fn contains_glob_meta(s: &str) -> bool {
 
 /// Iteratively expands balanced `{a,b}` and `{start..end[..step]}` brace groups
 /// (bounded to `MAX_BRACE_EXPANSIONS`).
-fn expand_braces(input: &str) -> Result<Vec<String>, Decision> {
+pub(super) fn expand_braces(input: &str) -> Result<Vec<String>, Decision> {
     let mut worklist = vec![input.to_owned()];
     let mut results = Vec::new();
 

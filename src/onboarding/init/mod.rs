@@ -1,6 +1,7 @@
 //! Idempotent, offline, fail-closed repository onboarding (`quality-guard init`).
 
 pub mod check_sh;
+pub mod ci;
 pub mod client_hooks;
 pub mod governance;
 
@@ -52,11 +53,11 @@ pub struct InitReport {
 }
 
 #[derive(Debug, Clone)]
-struct PlannedWrite {
-    rel_path: String,
-    bytes: Vec<u8>,
-    mode: u32,
-    existed: bool,
+pub(crate) struct PlannedWrite {
+    pub(crate) rel_path: String,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) mode: u32,
+    pub(crate) existed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +285,7 @@ fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
         plan_git_hook_scripts(ctx.repo_root, &mut core_writes, &mut preserved)?;
     }
 
+    plan_ci_workflow_into(ctx, &mut core_writes, &mut preserved, &mut warnings)?;
     plan_client_hooks(ctx, &mut client_hook_writes, &mut preserved)?;
 
     verify_planned_overwrites_not_hardlinked(ctx.repo_root, &core_writes)?;
@@ -296,6 +298,27 @@ fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
         warnings,
         hooks_plan,
     })
+}
+
+fn plan_ci_workflow_into(
+    ctx: &InitPlanContext<'_>,
+    core_writes: &mut Vec<PlannedWrite>,
+    preserved: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let ci_plan = ci::plan_ci_workflow(ctx.repo_root, ctx.forge, env!("CARGO_PKG_VERSION"))?;
+    warnings.extend(ci_plan.warnings);
+    if let Some(bytes) = ci_plan.content {
+        core_writes.push(PlannedWrite {
+            rel_path: ci_plan.rel_path,
+            bytes,
+            mode: 0o644,
+            existed: ci_plan.existed,
+        });
+    } else {
+        preserved.push(ci_plan.rel_path);
+    }
+    Ok(())
 }
 
 fn plan_client_hooks(
@@ -320,7 +343,7 @@ fn plan_client_hooks(
     Ok(())
 }
 
-fn verify_planned_overwrites_not_hardlinked(
+pub(crate) fn verify_planned_overwrites_not_hardlinked(
     repo_root: &Path,
     writes: &[PlannedWrite],
 ) -> Result<(), String> {
@@ -374,7 +397,7 @@ fn plan_git_hook_scripts(
     )
 }
 
-fn apply_planned_writes(
+pub(crate) fn apply_planned_writes(
     repo_root: &Path,
     writes: Vec<PlannedWrite>,
 ) -> Result<(Vec<String>, Vec<String>), String> {
@@ -484,7 +507,7 @@ fn build_default_project_config(
     }
 }
 
-fn plan_exact_file(
+pub(crate) fn plan_exact_file(
     repo_root: &Path,
     rel_path: &str,
     desired: &[u8],
@@ -524,7 +547,7 @@ fn plan_exact_file(
     }
 }
 
-fn check_unix_mode(meta: &fs::Metadata, expected_mode: u32) -> bool {
+pub(crate) fn check_unix_mode(meta: &fs::Metadata, expected_mode: u32) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -692,14 +715,16 @@ fn configure_git_hooks_path(repo_root: &Path, use_worktree_config: bool) -> Resu
     Ok(())
 }
 
-fn render_git_hook_script(hook_name: &str, exec_args: &str) -> String {
+const INSTALL_CMD_HINT: &str = "curl -fsSL --proto '=https' --proto-default https --tlsv1.2 github.com/StellaLupus/agent-quality-gate/releases/latest/download/install.sh | sh";
+
+pub(crate) fn render_git_hook_script(hook_name: &str, exec_args: &str) -> String {
     format!(
         "#!/bin/sh\n\
          set -eu\n\n\
          # Offline POSIX sh {hook_name} hook for quality-guard (zero network calls, fail-closed).\n\n\
          {GIT_HOOK_BINARY_LOOKUP}\n\
          if [ -z \"$bin\" ]; then\n\
-             printf 'quality-guard {hook_name} hook: quality-guard binary not found (install into /usr/local/bin or ~/.local/bin)\\n' >&2\n\
+             printf \"quality-guard {hook_name} hook: quality-guard binary not found (install: {INSTALL_CMD_HINT})\\n\" >&2\n\
              exit 2\n\
          fi\n\n\
          exec \"$bin\" {exec_args}\n"

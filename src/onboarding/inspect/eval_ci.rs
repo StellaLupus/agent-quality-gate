@@ -131,7 +131,9 @@ fn inspect_workflow_yaml(
         return;
     };
     for (job_key, job_val) in jobs {
-        if job_key.as_str() == Some("ci-gate") {
+        if job_key.as_str() == Some("ci-gate")
+            || job_val.get("name").and_then(YamlNode::as_str) == Some("ci-gate")
+        {
             *has_ci_gate = true;
         }
         let Some(steps) = job_val.get("steps").and_then(YamlNode::as_seq) else {

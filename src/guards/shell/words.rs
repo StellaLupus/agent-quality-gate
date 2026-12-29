@@ -20,12 +20,145 @@ enum WordContext {
     Heredoc,
 }
 
+/// Unquoted glob and brace/extglob syntax flags for an evaluated shell word.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct WordGlobFlags {
+    pub has_unquoted_glob: bool,
+    pub has_brace_or_extglob: bool,
+}
+
 /// Result of statically evaluating a shell word or heredoc body.
 #[derive(Debug, Clone, Default)]
 pub(super) struct EvaluatedWord {
     pub literal: String,
+    pub glob_pattern: String,
     pub has_dynamic: bool,
+    pub basename_has_dynamic: bool,
+    pub glob_flags: WordGlobFlags,
     pub embedded_commands: Vec<String>,
+}
+
+impl EvaluatedWord {
+    /// Creates an `EvaluatedWord` from a static literal string (escaping glob metacharacters).
+    pub(super) fn from_static_literal(literal: String) -> Self {
+        let mut glob_pattern = String::with_capacity(literal.len());
+        push_escaped_glob_literal(&literal, &mut glob_pattern);
+        Self {
+            literal,
+            glob_pattern,
+            has_dynamic: false,
+            basename_has_dynamic: false,
+            glob_flags: WordGlobFlags::default(),
+            embedded_commands: Vec::new(),
+        }
+    }
+
+    /// Creates an `EvaluatedWord` representing a dynamic process substitution descriptor.
+    pub(super) fn dynamic_procsub() -> Self {
+        Self {
+            literal: "/dev/fd/procsub".to_owned(),
+            glob_pattern: "/dev/fd/procsub".to_owned(),
+            has_dynamic: true,
+            basename_has_dynamic: false,
+            glob_flags: WordGlobFlags::default(),
+            embedded_commands: Vec::new(),
+        }
+    }
+
+    /// Returns a copy with `repl` replaced by static literal `rec` (used by `xargs -I`).
+    pub(super) fn replace_literal(&self, repl: &str, rec: &str) -> Self {
+        let mut escaped_repl = String::with_capacity(repl.len());
+        push_escaped_glob_literal(repl, &mut escaped_repl);
+        let mut escaped_rec = String::with_capacity(rec.len());
+        push_escaped_glob_literal(rec, &mut escaped_rec);
+
+        let glob_pattern =
+            replace_glob_pattern_single_pass(&self.glob_pattern, &escaped_repl, repl, &escaped_rec);
+        Self {
+            literal: self.literal.replace(repl, rec),
+            glob_pattern,
+            has_dynamic: self.has_dynamic,
+            basename_has_dynamic: self.basename_has_dynamic,
+            glob_flags: self.glob_flags,
+            embedded_commands: Vec::new(),
+        }
+    }
+}
+
+fn replace_glob_pattern_single_pass(
+    src: &str,
+    escaped_repl: &str,
+    raw_repl: &str,
+    escaped_rec: &str,
+) -> String {
+    if raw_repl.is_empty() {
+        return src.to_owned();
+    }
+    if escaped_repl == raw_repl {
+        return src.replace(raw_repl, escaped_rec);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(escaped_repl) {
+            out.push_str(escaped_rec);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(raw_repl) {
+            out.push_str(escaped_rec);
+            rest = after;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+pub(super) fn push_escaped_glob_literal(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        if matches!(ch, '*' | '?' | '[' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+}
+
+fn has_brace_or_extglob_syntax(s: &str) -> bool {
+    s.contains('{')
+        || s.contains('}')
+        || s.contains("@(")
+        || s.contains("+(")
+        || s.contains("!(")
+        || s.contains("?(")
+        || s.contains("*(")
+}
+
+fn push_literal_text(s: &str, is_unquoted: bool, out: &mut EvaluatedWord) {
+    out.literal.push_str(s);
+    if s.contains(['/', '\\']) {
+        out.basename_has_dynamic = false;
+    }
+    if is_unquoted {
+        out.glob_pattern.push_str(s);
+        if s.contains(['*', '?', '[']) {
+            out.glob_flags.has_unquoted_glob = true;
+        }
+        if has_brace_or_extglob_syntax(s) {
+            out.glob_flags.has_brace_or_extglob = true;
+        }
+    } else {
+        push_escaped_glob_literal(s, &mut out.glob_pattern);
+    }
+}
+
+fn mark_dynamic(out: &mut EvaluatedWord) {
+    out.has_dynamic = true;
+    out.basename_has_dynamic = true;
+    if !out.glob_pattern.ends_with('*') {
+        out.glob_pattern.push('*');
+    }
 }
 
 /// Parses and recursively inspects a shell word via `brush_parser::word::parse`.
@@ -78,11 +211,7 @@ pub(super) fn evaluate_heredoc(
     engine: &PolicyEngine,
 ) -> Result<EvaluatedWord, Decision> {
     if !requires_expansion {
-        return Ok(EvaluatedWord {
-            literal: raw.to_owned(),
-            has_dynamic: false,
-            embedded_commands: Vec::new(),
-        });
+        return Ok(EvaluatedWord::from_static_literal(raw.to_owned()));
     }
     let pieces = word::parse_heredoc(raw, options).map_err(|err| {
         Decision::deny(format!(
@@ -119,16 +248,17 @@ fn walk_pieces(
                         "unparsed '${...}' expansion or command substitution (fail-closed)",
                     ));
                 }
-                out.literal.push_str(text);
+                push_literal_text(text, ctx == WordContext::Unquoted, out);
             }
             WordPiece::SingleQuotedText(text) => {
-                out.literal.push_str(text);
+                push_literal_text(text, false, out);
             }
             WordPiece::AnsiCQuotedText(raw) => {
-                out.literal.push_str(&decode_ansi_c(raw)?);
+                let decoded = decode_ansi_c(raw)?;
+                push_literal_text(&decoded, false, out);
             }
             WordPiece::EscapeSequence(seq) => {
-                out.literal.push_str(decode_escape_sequence(seq));
+                push_literal_text(decode_escape_sequence(seq), false, out);
             }
             WordPiece::DoubleQuotedSequence(inner)
             | WordPiece::GettextDoubleQuotedSequence(inner) => {
@@ -145,15 +275,15 @@ fn walk_pieces(
                 expand_tilde(tilde, engine, out);
             }
             WordPiece::CommandSubstitution(cmd) | WordPiece::BackquotedCommandSubstitution(cmd) => {
-                out.has_dynamic = true;
+                mark_dynamic(out);
                 out.embedded_commands.push(cmd.clone());
             }
             WordPiece::ArithmeticExpression(expr) => {
-                out.has_dynamic = true;
+                mark_dynamic(out);
                 inspect_arith_word(&expr.value, ctx, options, engine, depth + 1, out)?;
             }
             WordPiece::ParameterExpansion(param_expr) => {
-                out.has_dynamic = true;
+                mark_dynamic(out);
                 walk_parameter_expr(param_expr, ctx, options, engine, depth + 1, out)?;
             }
         }
@@ -165,22 +295,23 @@ fn expand_tilde(tilde: &TildeExpr, engine: &PolicyEngine, out: &mut EvaluatedWor
     match tilde {
         TildeExpr::Home => {
             if let Some(home) = engine.env().home_dirs.first() {
-                out.literal.push_str(&home.to_string_lossy());
+                let home_str = home.to_string_lossy();
+                push_literal_text(&home_str, false, out);
             } else {
-                out.literal.push('~');
+                push_literal_text("~", false, out);
             }
         }
         TildeExpr::UserHome(user) => {
-            out.has_dynamic = true;
             out.literal.push('~');
             out.literal.push_str(user);
+            mark_dynamic(out);
         }
         TildeExpr::WorkingDir
         | TildeExpr::OldWorkingDir
         | TildeExpr::NthDirFromTopOfDirStack { .. }
         | TildeExpr::NthDirFromBottomOfDirStack { .. } => {
-            out.has_dynamic = true;
             out.literal.push('~');
+            mark_dynamic(out);
         }
     }
 }

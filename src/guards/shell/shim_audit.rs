@@ -20,13 +20,14 @@ use super::preparse::{MAX_AST_DEPTH, MAX_SHELL_NESTING, check_preparse_limits};
 use super::words::decode_escape_sequence;
 
 const FORBIDDEN_AST_CMDS: &[&str] = &[
-    "local", "declare", "typeset", "shopt", "eval", "sh", "bash", "dash", "zsh", "ksh", "python",
-    "python3", "perl", "ruby", "node", "nohup", "timeout", "curl", "wget", "nc", "ncat", "netcat",
-    "fetch", "ssh", "scp", "ftp", "sftp", "telnet", "socat",
+    "[[", "function", "local", "declare", "typeset", "shopt", "eval", "sh", "bash", "dash", "zsh",
+    "ksh", "python", "python3", "perl", "ruby", "node", "nohup", "timeout", "curl", "wget", "nc",
+    "ncat", "netcat", "fetch", "ssh", "scp", "ftp", "sftp", "telnet", "socat",
 ];
 
 struct AuditCtx<'a> {
     options: &'a ParserOptions,
+    allow_curl: bool,
     violations: Vec<String>,
 }
 
@@ -59,6 +60,23 @@ impl AuditDepth {
 /// Returns an error describing all detected POSIX syntax errors, bashisms, or forbidden
 /// network commands.
 pub fn audit_posix_shim_script(source: &str) -> Result<(), String> {
+    audit_posix_script_inner(source, false)
+}
+
+/// Audits a POSIX `sh` script (such as `scripts/install.sh`) using `brush-parser` in strict
+/// `posix_mode + sh_mode`.
+///
+/// Rejects syntax errors, bashisms, `eval`, nested shells, interpreters, `nohup`, `timeout`,
+/// and non-`curl` network tools while permitting `curl`.
+///
+/// # Errors
+///
+/// Returns an error describing all detected POSIX syntax errors, bashisms, or forbidden commands.
+pub fn audit_posix_shell_script(source: &str) -> Result<(), String> {
+    audit_posix_script_inner(source, true)
+}
+
+fn audit_posix_script_inner(source: &str, allow_curl: bool) -> Result<(), String> {
     if let Err(decision) = check_preparse_limits(source) {
         let reason = decision
             .reason()
@@ -73,9 +91,26 @@ pub fn audit_posix_shim_script(source: &str) -> Result<(), String> {
     };
     let mut ctx = AuditCtx {
         options: &options,
+        allow_curl,
         violations: Vec::new(),
     };
     audit_script_ast(source, &mut ctx, AuditDepth::default());
+    if ctx.violations.is_empty() {
+        let bash_options = ParserOptions::default();
+        if let Ok(program) =
+            Parser::new(Cursor::new(source.as_bytes()), &bash_options).parse_program()
+        {
+            let mut bash_ctx = AuditCtx {
+                options: &bash_options,
+                allow_curl,
+                violations: Vec::new(),
+            };
+            for complete in &program.complete_commands {
+                audit_compound_list(complete, &mut bash_ctx, AuditDepth::default());
+            }
+            ctx.violations.extend(bash_ctx.violations);
+        }
+    }
     if ctx.violations.is_empty() {
         Ok(())
     } else {
@@ -717,7 +752,7 @@ fn audit_simple_command(simple: &SimpleCommand, ctx: &mut AuditCtx<'_>, depth: A
         return;
     };
     let base = cmd_basename(first);
-    if FORBIDDEN_AST_CMDS.contains(&base) {
+    if FORBIDDEN_AST_CMDS.contains(&base) && !(ctx.allow_curl && base == "curl") {
         ctx.violations
             .push(format!("forbidden command invoked: {first}"));
     }

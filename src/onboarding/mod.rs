@@ -1,8 +1,11 @@
-//! Repository onboarding commands (`inspect`, `init`, `doctor`, `verify`) and workspace helpers.
+//! Repository onboarding and maintenance commands (`inspect`, `init`, `doctor`, `verify`,
+//! `upgrade`, `self-update`) and workspace helpers.
 
 pub mod doctor;
 pub mod init;
 pub mod inspect;
+pub mod self_update;
+pub mod upgrade;
 pub mod verify;
 pub mod workspace;
 

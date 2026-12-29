@@ -15,6 +15,7 @@ use super::mutators::{
     is_mutator_or_shell, matches_long_flag, reject_dynamic_flag, split_long_flag_eq,
 };
 use super::preparse::MAX_SHELL_CMD_BYTES;
+use super::self_exec;
 use super::words::EvaluatedWord;
 use super::wrappers::{apply_local_chdir, unwrap_wrappers};
 use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell, level2_if_active};
@@ -85,9 +86,13 @@ pub(super) fn check_xargs(
         || has_dyn_heredoc
         || matches!(piped, PipedPayload::Opaque)
         || static_texts.is_empty();
-    if let Some(deny) =
-        check_xargs_dynamic_cmd(&flags, unwrapped, has_unverified_stdin, has_dyn_heredoc)
-    {
+    if let Some(deny) = check_xargs_dynamic_cmd(
+        &flags,
+        unwrapped,
+        has_unverified_stdin,
+        has_dyn_heredoc,
+        &local_state,
+    ) {
         return deny;
     }
 
@@ -102,7 +107,7 @@ pub(super) fn check_xargs(
         );
     };
     let inner_cmd = cmd_basename(&first.literal);
-    if !is_mutator_or_shell(inner_cmd) {
+    if !(is_mutator_or_shell(inner_cmd) || self_exec::is_self_exec_target(first, &local_state)) {
         return verdict;
     }
 
@@ -125,6 +130,7 @@ fn check_xargs_dynamic_cmd(
     unwrapped: &[EvaluatedWord],
     has_unverified_stdin: bool,
     has_dyn_heredoc: bool,
+    local_state: &EvalState<'_>,
 ) -> Option<Decision> {
     let prefix_len = flags.inner.len().saturating_sub(unwrapped.len());
     if has_unverified_stdin
@@ -158,7 +164,7 @@ fn check_xargs_dynamic_cmd(
     }
     let inner_cmd = cmd_basename(&first.literal);
     if has_dyn_heredoc
-        && is_xargs_dynamic_target(inner_cmd, &first.literal, flags.replace_str.as_deref())
+        && is_xargs_dynamic_target(inner_cmd, first, flags.replace_str.as_deref(), local_state)
     {
         return Some(Decision::deny(
             "xargs with dynamic heredoc/here-string is denied (fail-closed)",
@@ -210,8 +216,15 @@ fn check_xargs_mutator_target(
     )
 }
 
-fn is_xargs_dynamic_target(inner_cmd: &str, first_lit: &str, replace_str: Option<&str>) -> bool {
-    is_mutator_or_shell(inner_cmd) || replace_str.is_some_and(|repl| first_lit.contains(repl))
+fn is_xargs_dynamic_target(
+    inner_cmd: &str,
+    first: &EvaluatedWord,
+    replace_str: Option<&str>,
+    local_state: &EvalState<'_>,
+) -> bool {
+    is_mutator_or_shell(inner_cmd)
+        || self_exec::is_self_exec_target(first, local_state)
+        || replace_str.is_some_and(|repl| first.literal.contains(repl))
 }
 
 fn check_xargs_static_target_paths(
@@ -373,14 +386,8 @@ fn eval_xargs_replace_candidate(
     if let Err(deny) = check_xargs_subst_size(inner, repl, rec) {
         return deny;
     }
-    let substituted: Vec<EvaluatedWord> = inner
-        .iter()
-        .map(|w| EvaluatedWord {
-            literal: w.literal.replace(repl, rec),
-            has_dynamic: w.has_dynamic,
-            embedded_commands: Vec::new(),
-        })
-        .collect();
+    let substituted: Vec<EvaluatedWord> =
+        inner.iter().map(|w| w.replace_literal(repl, rec)).collect();
     let no_pipe = PipeInput::default();
     let mut st = state.clone();
     check_command_invocation(&substituted, &[], &no_pipe, &mut st, engine)
@@ -477,11 +484,7 @@ fn check_xargs_appended_stdin(
 
     // 1) Whole stdin string as single final arg (handles `-c`, `-e`, `-m` with spaces).
     let mut whole = inner.to_vec();
-    whole.push(EvaluatedWord {
-        literal: trimmed.to_owned(),
-        has_dynamic: false,
-        embedded_commands: Vec::new(),
-    });
+    whole.push(EvaluatedWord::from_static_literal(trimmed.to_owned()));
     let mut st_whole = state.clone();
     verdict = strictest(
         verdict,
@@ -496,11 +499,7 @@ fn check_xargs_appended_stdin(
     if !tokens.is_empty() {
         let mut split_argv = inner.to_vec();
         for tok in &tokens {
-            split_argv.push(EvaluatedWord {
-                literal: tok.clone(),
-                has_dynamic: false,
-                embedded_commands: Vec::new(),
-            });
+            split_argv.push(EvaluatedWord::from_static_literal(tok.clone()));
         }
         let mut st_split = state.clone();
         verdict = strictest(
@@ -1172,7 +1171,7 @@ fn check_find_exec(
             return Decision::deny("dynamic command in find -exec is denied (fail-closed)");
         }
         let inner_cmd = cmd_basename(&first.literal);
-        if is_mutator_or_shell(inner_cmd) {
+        if is_mutator_or_shell(inner_cmd) || self_exec::is_self_exec_target(first, &unwrap_state) {
             *has_mutating_action = true;
             let hardlink = inner_cmd == "ln"
                 || (inner_cmd == "cp" && cp_has_hardlink_flag(unwrapped.get(1..).unwrap_or(&[])));

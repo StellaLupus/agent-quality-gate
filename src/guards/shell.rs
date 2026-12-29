@@ -7,6 +7,7 @@ mod indirect;
 mod interpreters;
 mod mutators;
 mod preparse;
+mod self_exec;
 mod shim_audit;
 mod words;
 mod wrappers;
@@ -26,7 +27,7 @@ use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
 pub use preparse::{MAX_AST_DEPTH, MAX_SHELL_CMD_BYTES, MAX_SHELL_NESTING};
-pub use shim_audit::audit_posix_shim_script;
+pub use shim_audit::{audit_posix_shell_script, audit_posix_shim_script};
 
 use env_vars::check_env_var_name;
 use globs::{check_shell_path_target, contains_glob_meta};
@@ -705,11 +706,7 @@ fn visit_prefix_or_suffix(
         CommandPrefixOrSuffixItem::ProcessSubstitution(_, sub) => {
             let mut sub_state = state.clone();
             let d = visit_compound_list(&sub.list, &mut sub_state, engine);
-            words.push(EvaluatedWord {
-                literal: "/dev/fd/procsub".to_owned(),
-                has_dynamic: true,
-                embedded_commands: Vec::new(),
-            });
+            words.push(EvaluatedWord::dynamic_procsub());
             d
         }
     }

@@ -1,0 +1,295 @@
+name: Policy Guard
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: ['**']
+  workflow_call:
+    inputs:
+      version:
+        description: "Optional quality-guard SemVer (e.g. 0.2.0 or v0.2.0). Empty resolves latest/download/VERSION."
+        type: string
+        required: false
+        default: ""
+
+permissions: {}
+
+jobs:
+  policy-guard:
+    name: policy-guard
+    if: "!endsWith(github.repository, '/agent-quality-gate') || github.workflow != 'Policy Guard'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        if: github.event_name != 'push' || (github.event.after != '0000000000000000000000000000000000000000' && !startsWith(github.ref, 'refs/tags/'))
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run policy-guard
+        if: github.event_name != 'push' || (github.event.after != '0000000000000000000000000000000000000000' && !startsWith(github.ref, 'refs/tags/'))
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
+          PUSH_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CFG_FAIL_ON_PROTECTED: ${{ vars.QUALITY_GATE_FAIL_ON_PROTECTED }}
+          CFG_MIRROR_URL: ${{ vars.QUALITY_GUARD_MIRROR_URL }}
+        run: |
+          set -eu
+          mirror_url="${QUALITY_GUARD_MIRROR_URL:-${CFG_MIRROR_URL:-https://github.com/StellaLupus/agent-quality-gate/releases}}"
+          fail_on_protected="${QUALITY_GATE_FAIL_ON_PROTECTED:-${CFG_FAIL_ON_PROTECTED:-}}"
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          trap 'rm -rf "$tmp_dir"; exit 129' HUP
+          trap 'rm -rf "$tmp_dir"; exit 130' INT
+          trap 'rm -rf "$tmp_dir"; exit 143' TERM
+
+          base_url=""
+          tls_mode=""
+          normalize_mirror_url() {
+            if [ -n "$base_url" ]; then
+              return 0
+            fi
+            base_url="$mirror_url"
+            while [ "${base_url%/}" != "$base_url" ]; do
+              base_url="${base_url%/}"
+            done
+            case "$base_url" in
+              */download)
+                base_url="${base_url%/download}"
+                while [ "${base_url%/}" != "$base_url" ]; do
+                  base_url="${base_url%/}"
+                done
+                ;;
+            esac
+            case "$base_url" in
+              https://*)
+                url_rest="${base_url#https://}"
+                tls_mode="https"
+                ;;
+              http://*)
+                url_rest="${base_url#http://}"
+                tls_mode="http"
+                ;;
+              *)
+                printf 'policy-guard: unsupported mirror URL scheme: %s\n' "$base_url" >&2
+                exit 1
+                ;;
+            esac
+            url_auth="${url_rest%%/*}"
+            case "$base_url" in
+              *[[:space:]]*|*[[:cntrl:]]*|*\?*|*#*|*\\*)
+                printf 'policy-guard: invalid mirror URL (forbidden whitespace, control, query, fragment, or backslash): %s\n' "$base_url" >&2
+                exit 1
+                ;;
+            esac
+            case "$url_auth" in
+              ""|*@*|:*)
+                printf 'policy-guard: invalid mirror URL authority (empty host or contains credentials): %s\n' "$base_url" >&2
+                exit 1
+                ;;
+            esac
+          }
+
+          fetch_url() {
+            out_path="$1"
+            req_url="$2"
+            if [ "$tls_mode" = "https" ]; then
+              curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$out_path" -- "$req_url"
+            else
+              printf 'warning: downloading quality-guard over plain HTTP mirror: %s\n' "$base_url" >&2
+              curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 --proto '=http,https' --proto-redir '=http,https' -o "$out_path" -- "$req_url"
+            fi
+          }
+
+          raw_ver="${INPUT_VERSION:-}"
+          if [ -n "$raw_ver" ]; then
+            target_ver="${raw_ver#v}"
+          else
+            normalize_mirror_url
+            ver_file="${tmp_dir}/VERSION"
+            fetch_url "$ver_file" "${base_url}/latest/download/VERSION"
+            target_ver="$(tr -d '\r' < "$ver_file" | awk 'NF { c++; v = $0 } END { if (c == 1) print v }')"
+          fi
+          if ! printf '%s\n' "$target_ver" | awk 'NR == 1 && /^[0-9]+\.[0-9]+\.[0-9]+$/ { ok = 1 } NR > 1 { ok = 0 } END { exit(ok ? 0 : 1) }'; then
+            printf 'policy-guard: invalid target version: %s\n' "$target_ver" >&2
+            exit 1
+          fi
+
+          expected_ver="quality-guard ${target_ver}"
+          qg_bin=""
+          for candidate in "$(command -v quality-guard 2>/dev/null || true)" "/usr/local/bin/quality-guard"; do
+            if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ]; then
+              got_ver="$("$candidate" --version </dev/null 2>/dev/null || true)"
+              if [ "$got_ver" = "$expected_ver" ]; then
+                qg_bin="$candidate"
+                break
+              fi
+            fi
+          done
+
+          if [ -z "$qg_bin" ]; then
+            arch="$(uname -m)"
+            case "$arch" in
+              x86_64|amd64) target="x86_64-unknown-linux-musl" ;;
+              aarch64|arm64) target="aarch64-unknown-linux-musl" ;;
+              *)
+                printf 'policy-guard: unsupported architecture: %s\n' "$arch" >&2
+                exit 1
+                ;;
+            esac
+            archive_name="quality-guard-${target}.tar.gz"
+            normalize_mirror_url
+            sums_url="${base_url}/download/v${target_ver}/SHA256SUMS"
+            archive_url="${base_url}/download/v${target_ver}/${archive_name}"
+            sums_file="${tmp_dir}/SHA256SUMS"
+            archive_file="${tmp_dir}/${archive_name}"
+            fetch_url "$sums_file" "$sums_url"
+            fetch_url "$archive_file" "$archive_url"
+            expected_sha="$(awk -v target="$archive_name" '{ sub(/\r$/, ""); f = $2; sub(/^\*/, "", f); if (NF == 2 && f == target) { c++; h = $1 } } END { if (c == 1 && length(h) == 64 && h ~ /^[0-9a-fA-F]+$/) print h }' "$sums_file")"
+            if [ -z "$expected_sha" ]; then
+              printf 'policy-guard: failed to verify unique SHA-256 entry for %s\n' "$archive_name" >&2
+              exit 1
+            fi
+            printf '%s  %s\n' "$expected_sha" "$archive_file" | sha256sum -c - >/dev/null
+            extract_dir="${tmp_dir}/extract"
+            mkdir -p "$extract_dir"
+            tar -xzof "$archive_file" -C "$extract_dir" quality-guard
+            qg_bin="${extract_dir}/quality-guard"
+            if [ ! -f "$qg_bin" ] || [ -L "$qg_bin" ]; then
+              printf 'policy-guard: extracted quality-guard is missing or not a regular file\n' >&2
+              exit 1
+            fi
+            chmod 0700 "$qg_bin"
+          fi
+
+          zero_sha="0000000000000000000000000000000000000000"
+          base_ref=""
+          single_commit_root=0
+
+          case "${EVENT_NAME:-}" in
+            pull_request)
+              if [ -n "${PR_BASE_REF:-}" ] && git rev-parse --verify --quiet "refs/remotes/origin/${PR_BASE_REF}^{commit}" >/dev/null; then
+                base_ref="refs/remotes/origin/${PR_BASE_REF}"
+              elif [ -n "${PR_BASE_SHA:-}" ] && [ "${PR_BASE_SHA}" != "$zero_sha" ] && git rev-parse --verify --quiet "${PR_BASE_SHA}^{commit}" >/dev/null; then
+                base_ref="${PR_BASE_SHA}"
+              else
+                printf 'policy-guard: unable to resolve reachable pull_request base\n' >&2
+                exit 1
+              fi
+              ;;
+            merge_group)
+              if [ -n "${MERGE_GROUP_BASE_SHA:-}" ] && [ "${MERGE_GROUP_BASE_SHA}" != "$zero_sha" ] && git rev-parse --verify --quiet "${MERGE_GROUP_BASE_SHA}^{commit}" >/dev/null; then
+                base_ref="${MERGE_GROUP_BASE_SHA}"
+              else
+                printf 'policy-guard: unable to resolve reachable merge_group base SHA\n' >&2
+                exit 1
+              fi
+              ;;
+            push)
+              default_ref=""
+              if [ -n "${DEFAULT_BRANCH:-}" ]; then
+                default_ref="refs/heads/${DEFAULT_BRANCH}"
+              fi
+              if [ -n "${DEFAULT_BRANCH:-}" ] && [ "${PUSH_REF:-}" != "$default_ref" ] && git rev-parse --verify --quiet "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}" >/dev/null; then
+                base_ref="refs/remotes/origin/${DEFAULT_BRANCH}"
+                if ! git merge-base "$base_ref" HEAD >/dev/null 2>&1; then
+                  printf 'policy-guard: branch has no common ancestor with %s (orphan branch rejected)\n' "$base_ref" >&2
+                  exit 1
+                fi
+              else
+                if [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "${PUSH_BEFORE_SHA}" != "$zero_sha" ]; then
+                  if git rev-parse --verify --quiet "${PUSH_BEFORE_SHA}^{commit}" >/dev/null; then
+                    base_ref="${PUSH_BEFORE_SHA}"
+                  else
+                    printf 'policy-guard: push before SHA is not reachable locally (fail-closed)\n' >&2
+                    exit 1
+                  fi
+                else
+                  if git rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null; then
+                    base_ref="HEAD~1"
+                  else
+                    is_shallow="$(git rev-parse --is-shallow-repository 2>/dev/null || echo true)"
+                    if [ "$is_shallow" != "false" ]; then
+                      printf 'policy-guard: shallow clone rejected when resolving root commit\n' >&2
+                      exit 1
+                    fi
+                    single_commit_root=1
+                  fi
+                fi
+              fi
+              ;;
+            *)
+              printf 'policy-guard: unsupported event_name: %s\n' "${EVENT_NAME:-}" >&2
+              exit 1
+              ;;
+          esac
+
+          report_file="${tmp_dir}/report.txt"
+          rc=0
+          if [ "$single_commit_root" -eq 1 ]; then
+            msg_file="${tmp_dir}/commit-msg.txt"
+            git log -1 --format=%B HEAD > "$msg_file"
+            "$qg_bin" check-commit-msg "$msg_file" 2>>"$report_file" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              head_sha="$(git rev-parse HEAD)"
+              obj_fmt="$(git rev-parse --show-object-format)"
+              src_objects="$(git rev-parse --git-path objects)"
+              case "$src_objects" in
+                /*) ;;
+                *) src_objects="${PWD}/${src_objects}" ;;
+              esac
+              tmp_repo="${tmp_dir}/unborn-repo"
+              git init -q --template="" --object-format="$obj_fmt" "$tmp_repo"
+              mkdir -p "${tmp_repo}/.git/objects/info"
+              printf '%s\n' "$src_objects" > "${tmp_repo}/.git/objects/info/alternates"
+              git -C "$tmp_repo" read-tree "$head_sha"
+              (cd "$tmp_repo" && "$qg_bin" check-diff --staged --format text) 2>>"$report_file" || rc=$?
+            fi
+          else
+            "$qg_bin" check-diff --base "$base_ref" --format text 2>"$report_file" || rc=$?
+          fi
+
+          if [ -s "$report_file" ]; then
+            cat "$report_file" >&2
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                printf '### Policy Guard Report (exit %s)\n\n' "$rc"
+                sed 's/^/    /' "$report_file"
+                printf '\n'
+              } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+            fi
+          fi
+
+          case "$rc" in
+            0)
+              exit 0
+              ;;
+            3)
+              case "$fail_on_protected" in
+                1|true|TRUE|True)
+                  printf 'policy-guard: protected changes blocked by QUALITY_GATE_FAIL_ON_PROTECTED=%s\n' "$fail_on_protected" >&2
+                  exit 1
+                  ;;
+                *)
+                  printf '::warning title=Policy Guard::Protected or review-required changes detected (exit 3); see Step Summary and CODEOWNERS review.\n'
+                  exit 0
+                  ;;
+              esac
+              ;;
+            *)
+              exit 1
+              ;;
+          esac

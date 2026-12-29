@@ -212,7 +212,7 @@ fn validate_min_engine_version(required_raw: &str, current_raw: &str) -> Result<
     })?;
     if current < required {
         return Err(PolicyError::new(format!(
-            "quality-guard version {current} is older than required min_engine_version {required}; please upgrade quality-guard"
+            "quality-guard version {current} is older than required min_engine_version {required}; run `quality-guard self-update` (or install with `curl -fsSL --proto '=https' --proto-default https --tlsv1.2 github.com/StellaLupus/agent-quality-gate/releases/latest/download/install.sh | sh`)"
         )));
     }
     Ok(())
