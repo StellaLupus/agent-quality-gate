@@ -2131,3 +2131,290 @@ fn ratchet_check_sh_prefixes_dash_filenames_and_validates_base_ref_on_unborn()
     assert_eq!(logged, vec!["check", "--", "./--exclude=evil.py"]);
     Ok(())
 }
+
+#[test]
+fn init_generates_managed_ci_workflow_for_all_three_forges_before_client_hooks_and_inspect_grades_strong()
+-> Result<(), Box<dyn std::error::Error>> {
+    use quality_guard::onboarding::init::ci::{MANAGED_CI_MARKER, ci_workflow_rel_path};
+    use quality_guard::onboarding::inspect::{Grade, inspect_repo};
+
+    let client_paths = [
+        ".agents/hooks.json",
+        ".claude/settings.json",
+        ".opencode/plugins/quality-gate.ts",
+    ];
+
+    for forge in [Forge::Github, Forge::Forgejo, Forge::Gitverse] {
+        let repo = TempRepo::new("init-ci-forge")?;
+        let opts = InitOptions {
+            forge: Some(forge),
+            ..InitOptions::default()
+        };
+        let first = init_repo(&repo.path, &opts)?;
+        let wf_rel = ci_workflow_rel_path(forge);
+
+        let wf_idx = first
+            .created
+            .iter()
+            .position(|p| p == wf_rel)
+            .ok_or_else(|| {
+                format!(
+                    "{forge:?}: expected '{wf_rel}' in created: {:?}",
+                    first.created
+                )
+            })?;
+        let first_client_idx = first
+            .created
+            .iter()
+            .position(|p| client_paths.contains(&p.as_str()))
+            .ok_or("expected client hooks to be created")?;
+        assert!(
+            wf_idx < first_client_idx,
+            "{forge:?}: '{wf_rel}' (idx={wf_idx}) must be written before client hooks (idx={first_client_idx})"
+        );
+
+        #[cfg(unix)]
+        assert_eq!(file_mode(&repo.path.join(wf_rel))?, 0o644);
+
+        let content = repo.read(wf_rel)?;
+        assert_eq!(content.lines().next(), Some(MANAGED_CI_MARKER));
+        assert!(content.contains(env!("CARGO_PKG_VERSION")));
+        assert!(content.contains("  policy-guard:\n"));
+        assert!(content.contains("  ci-security:\n"));
+        assert!(content.contains("  ci-gate:\n"));
+        assert!(!content.contains("./scripts/check.sh"));
+
+        let inspected = inspect_repo(&repo.path)?;
+        let ci_layer = inspected
+            .layers
+            .iter()
+            .find(|l| l.layer == "ci_security")
+            .ok_or("missing ci_security layer in inspect report")?;
+        assert_eq!(
+            ci_layer.grade,
+            Grade::Strong,
+            "{forge:?}: inspect must grade ci_security as Strong after init; reasons={:?}",
+            ci_layer.reasons
+        );
+
+        // Repeat init must be idempotent and keep ci-gate (not rename its own ci-gate)
+        let second = init_repo(&repo.path, &opts)?;
+        assert!(second.created.is_empty(), "{forge:?}: {:?}", second.created);
+        assert!(second.updated.is_empty(), "{forge:?}: {:?}", second.updated);
+        assert_eq!(repo.read(wf_rel)?, content);
+    }
+    Ok(())
+}
+
+#[test]
+fn init_renames_aggregator_on_external_ci_gate() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. External workflow with job key `ci-gate`
+    let repo_key = TempRepo::new("init-ci-ext-key")?;
+    repo_key.write(
+        ".github/workflows/ci.yml",
+        "name: CI\non: [push]\njobs:\n  ci-gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+    )?;
+    let r1 = init_repo(
+        &repo_key.path,
+        &InitOptions {
+            forge: Some(Forge::Github),
+            ..InitOptions::default()
+        },
+    )?;
+    let wf1 = repo_key.read(".github/workflows/quality-gate.yml")?;
+    assert!(wf1.contains("  quality-gate:\n"));
+    assert!(wf1.contains("    name: quality-gate\n"));
+    assert!(!wf1.contains("  ci-gate:\n"));
+    assert!(r1.warnings.iter().any(|w| w.contains("quality-gate")));
+
+    // 2. External workflow with job `name: ci-gate` under a different key
+    let repo_name = TempRepo::new("init-ci-ext-name")?;
+    repo_name.write(
+        ".forgejo/workflows/main.yaml",
+        "name: Main\non: [push]\njobs:\n  aggregate:\n    name: ci-gate\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+    )?;
+    let r2 = init_repo(
+        &repo_name.path,
+        &InitOptions {
+            forge: Some(Forge::Forgejo),
+            ..InitOptions::default()
+        },
+    )?;
+    let wf2 = repo_name.read(".forgejo/workflows/quality-gate.yml")?;
+    assert!(wf2.contains("  quality-gate:\n"));
+    assert!(wf2.contains("    name: quality-gate\n"));
+    assert!(r2.warnings.iter().any(|w| w.contains("quality-gate")));
+    Ok(())
+}
+
+#[test]
+fn init_preserves_unmanaged_ci_workflow_and_rejects_links() -> Result<(), Box<dyn std::error::Error>>
+{
+    // 1. Unmanaged user quality-gate.yml (with CRLF) is preserved byte-for-byte with warning
+    let repo_unmanaged = TempRepo::new("init-ci-unmanaged")?;
+    let user_wf =
+        "name: Custom Gate\r\non: [push]\r\njobs:\r\n  custom:\r\n    runs-on: ubuntu-latest\r\n";
+    repo_unmanaged.write(".github/workflows/quality-gate.yml", user_wf)?;
+    let r3 = init_repo(
+        &repo_unmanaged.path,
+        &InitOptions {
+            forge: Some(Forge::Github),
+            ..InitOptions::default()
+        },
+    )?;
+    assert_eq!(
+        fs::read(
+            repo_unmanaged
+                .path
+                .join(".github/workflows/quality-gate.yml")
+        )?,
+        user_wf.as_bytes()
+    );
+    assert!(
+        r3.preserved
+            .contains(&".github/workflows/quality-gate.yml".to_owned())
+    );
+    assert!(r3.warnings.iter().any(|w| w.contains("preserved")));
+
+    // 2. Managed quality-gate.yml with CRLF header IS recognized as managed and updated
+    let repo_crlf_managed = TempRepo::new("init-ci-crlf-managed")?;
+    repo_crlf_managed.write(
+        ".github/workflows/quality-gate.yml",
+        "# managed-by: quality-guard\r\nname: Old\r\n",
+    )?;
+    let r4 = init_repo(
+        &repo_crlf_managed.path,
+        &InitOptions {
+            forge: Some(Forge::Github),
+            ..InitOptions::default()
+        },
+    )?;
+    assert!(
+        r4.updated
+            .contains(&".github/workflows/quality-gate.yml".to_owned())
+    );
+
+    // 3. Symlink and hardlink on quality-gate.yml fail closed on preflight with zero writes
+    #[cfg(unix)]
+    {
+        let outside = TempPathGuard::file("ci-sym-outside", "name: ext\n")?;
+        let repo_sym = TempRepo::new("init-ci-sym")?;
+        fs::create_dir_all(repo_sym.path.join(".github/workflows"))?;
+        symlink(
+            &outside.path,
+            repo_sym.path.join(".github/workflows/quality-gate.yml"),
+        )?;
+        assert!(init_repo(&repo_sym.path, &InitOptions::default()).is_err());
+        assert!(!repo_sym.path.join(".quality-gate.json").exists());
+
+        let repo_hl = TempRepo::new("init-ci-hardlink")?;
+        repo_hl.write(
+            ".github/workflows/quality-gate.yml",
+            "name: Custom\non: [push]\n",
+        )?;
+        fs::hard_link(
+            repo_hl.path.join(".github/workflows/quality-gate.yml"),
+            repo_hl.path.join("hl.yml"),
+        )?;
+        assert!(init_repo(&repo_hl.path, &InitOptions::default()).is_err());
+        assert!(!repo_hl.path.join(".quality-gate.json").exists());
+
+        let outside_dir = TempPathGuard::dir("ci-sym-wf-dir")?;
+        let repo_dir_sym = TempRepo::new("init-ci-dir-sym")?;
+        fs::create_dir_all(repo_dir_sym.path.join(".github"))?;
+        symlink(
+            &outside_dir.path,
+            repo_dir_sym.path.join(".github/workflows"),
+        )?;
+        assert!(init_repo(&repo_dir_sym.path, &InitOptions::default()).is_err());
+        assert!(!repo_dir_sym.path.join(".quality-gate.json").exists());
+    }
+    Ok(())
+}
+
+fn assert_codeowners_patterns(
+    forge: Forge,
+    rel_path: &str,
+    expected_patterns: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let repo = TempRepo::new("co-l2")?;
+    init_repo(
+        &repo.path,
+        &InitOptions {
+            forge: Some(forge),
+            codeowners: Some("@org/core".to_owned()),
+            ..InitOptions::default()
+        },
+    )?;
+    let content = repo.read(rel_path)?;
+    for pat in expected_patterns {
+        assert!(
+            content.contains(&format!("{pat} @org/core\n")),
+            "{forge:?} CODEOWNERS missing '{pat}':\n{content}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn governance_codeowners_includes_level2_runners_hooks_and_install_sh_in_three_forges()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_codeowners_patterns(
+        Forge::Github,
+        ".github/CODEOWNERS",
+        &[
+            "/scripts/install.sh",
+            "**/Makefile",
+            "**/GNUmakefile",
+            "**/justfile",
+            "**/.justfile",
+            "**/Taskfile*",
+            "**/prek.toml",
+            "**/lefthook*",
+            "**/.pre-commit-config.yaml",
+            "**/.gitleaks.toml",
+            "**/CLAUDE.md",
+            "**/GEMINI.md",
+            "**/SKILL.md",
+        ],
+    )?;
+    assert_codeowners_patterns(
+        Forge::Forgejo,
+        ".forgejo/CODEOWNERS",
+        &[
+            r"(^|/)scripts/install\.sh$",
+            r"(^|/)Makefile$",
+            r"(^|/)GNUmakefile$",
+            r"(^|/)justfile$",
+            r"(^|/)\.justfile$",
+            r"(^|/)Taskfile[^/]*$",
+            r"(^|/)prek\.toml$",
+            r"(^|/)lefthook[^/]*$",
+            r"(^|/)\.pre-commit-config\.yaml$",
+            r"(^|/)\.gitleaks\.toml$",
+            r"(^|/)CLAUDE\.md$",
+            r"(^|/)GEMINI\.md$",
+            r"(^|/)SKILL\.md$",
+        ],
+    )?;
+    assert_codeowners_patterns(
+        Forge::Gitverse,
+        ".gitverse/CODEOWNERS",
+        &[
+            "scripts/install.sh",
+            "Makefile",
+            "GNUmakefile",
+            "justfile",
+            ".justfile",
+            "Taskfile*",
+            "prek.toml",
+            "lefthook*",
+            ".pre-commit-config.yaml",
+            ".gitleaks.toml",
+            "CLAUDE.md",
+            "GEMINI.md",
+            "SKILL.md",
+        ],
+    )?;
+    Ok(())
+}

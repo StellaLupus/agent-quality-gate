@@ -1591,3 +1591,33 @@ fn verify_isolates_shim_without_shadow_check_and_rejects_gitignored_config() -> 
     assert_eq!(count_entries(&verify_tmp), 0);
     Ok(())
 }
+
+#[test]
+fn e2e_init_generates_ci_workflow_and_inspect_grades_ci_security_strong_across_forges() -> TestResult
+{
+    for (forge_arg, wf_rel) in [
+        ("github", ".github/workflows/quality-gate.yml"),
+        ("forgejo", ".forgejo/workflows/quality-gate.yml"),
+        ("gitverse", ".gitverse/workflows/quality-gate.yml"),
+    ] {
+        let tmp = TempDir::new(&format!("e2e-ci-{forge_arg}"))?;
+        let repo = tmp.path().join("repo");
+        init_git_repo(&repo)?;
+
+        run_init_cli(&repo, &["--forge", forge_arg, "--codeowners", "@org/team"])?;
+        assert!(repo.join(wf_rel).is_file(), "missing {wf_rel}");
+
+        let inspected = run_inspect_json(&repo)?;
+        let layers = inspected["layers"].as_array().ok_or("missing layers")?;
+        let ci_sec = layers
+            .iter()
+            .find(|l| l["layer"].as_str() == Some("ci_security"))
+            .ok_or("missing ci_security layer")?;
+        assert_eq!(
+            ci_sec["grade"].as_str(),
+            Some("strong"),
+            "{forge_arg}: inspect --json must grade ci_security as strong, got: {ci_sec}"
+        );
+    }
+    Ok(())
+}

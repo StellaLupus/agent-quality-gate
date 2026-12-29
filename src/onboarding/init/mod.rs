@@ -1,6 +1,7 @@
 //! Idempotent, offline, fail-closed repository onboarding (`quality-guard init`).
 
 pub mod check_sh;
+pub mod ci;
 pub mod client_hooks;
 pub mod governance;
 
@@ -284,6 +285,7 @@ fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
         plan_git_hook_scripts(ctx.repo_root, &mut core_writes, &mut preserved)?;
     }
 
+    plan_ci_workflow_into(ctx, &mut core_writes, &mut preserved, &mut warnings)?;
     plan_client_hooks(ctx, &mut client_hook_writes, &mut preserved)?;
 
     verify_planned_overwrites_not_hardlinked(ctx.repo_root, &core_writes)?;
@@ -296,6 +298,27 @@ fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
         warnings,
         hooks_plan,
     })
+}
+
+fn plan_ci_workflow_into(
+    ctx: &InitPlanContext<'_>,
+    core_writes: &mut Vec<PlannedWrite>,
+    preserved: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let ci_plan = ci::plan_ci_workflow(ctx.repo_root, ctx.forge, env!("CARGO_PKG_VERSION"))?;
+    warnings.extend(ci_plan.warnings);
+    if let Some(bytes) = ci_plan.content {
+        core_writes.push(PlannedWrite {
+            rel_path: ci_plan.rel_path,
+            bytes,
+            mode: 0o644,
+            existed: ci_plan.existed,
+        });
+    } else {
+        preserved.push(ci_plan.rel_path);
+    }
+    Ok(())
 }
 
 fn plan_client_hooks(
@@ -524,7 +547,7 @@ fn plan_exact_file(
     }
 }
 
-fn check_unix_mode(meta: &fs::Metadata, expected_mode: u32) -> bool {
+pub(super) fn check_unix_mode(meta: &fs::Metadata, expected_mode: u32) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
