@@ -83,8 +83,8 @@ pub(crate) fn replace_binary_atomically(
             current_exe,
             &staging_path,
             std::process::id(),
-            fs::rename,
-            fs::remove_file,
+            |from, to| fs::rename(from, to),
+            |path| fs::remove_file(path),
         )?;
         guard.disarm();
         Ok(())
