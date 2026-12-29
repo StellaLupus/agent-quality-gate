@@ -53,11 +53,11 @@ pub struct InitReport {
 }
 
 #[derive(Debug, Clone)]
-struct PlannedWrite {
-    rel_path: String,
-    bytes: Vec<u8>,
-    mode: u32,
-    existed: bool,
+pub(crate) struct PlannedWrite {
+    pub(crate) rel_path: String,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) mode: u32,
+    pub(crate) existed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -343,7 +343,7 @@ fn plan_client_hooks(
     Ok(())
 }
 
-fn verify_planned_overwrites_not_hardlinked(
+pub(crate) fn verify_planned_overwrites_not_hardlinked(
     repo_root: &Path,
     writes: &[PlannedWrite],
 ) -> Result<(), String> {
@@ -397,7 +397,7 @@ fn plan_git_hook_scripts(
     )
 }
 
-fn apply_planned_writes(
+pub(crate) fn apply_planned_writes(
     repo_root: &Path,
     writes: Vec<PlannedWrite>,
 ) -> Result<(Vec<String>, Vec<String>), String> {
@@ -507,7 +507,7 @@ fn build_default_project_config(
     }
 }
 
-fn plan_exact_file(
+pub(crate) fn plan_exact_file(
     repo_root: &Path,
     rel_path: &str,
     desired: &[u8],
@@ -547,7 +547,7 @@ fn plan_exact_file(
     }
 }
 
-pub(super) fn check_unix_mode(meta: &fs::Metadata, expected_mode: u32) -> bool {
+pub(crate) fn check_unix_mode(meta: &fs::Metadata, expected_mode: u32) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -717,7 +717,7 @@ fn configure_git_hooks_path(repo_root: &Path, use_worktree_config: bool) -> Resu
 
 const INSTALL_CMD_HINT: &str = "curl -fsSL --proto '=https' --proto-default https --tlsv1.2 github.com/StellaLupus/agent-quality-gate/releases/latest/download/install.sh | sh";
 
-fn render_git_hook_script(hook_name: &str, exec_args: &str) -> String {
+pub(crate) fn render_git_hook_script(hook_name: &str, exec_args: &str) -> String {
     format!(
         "#!/bin/sh\n\
          set -eu\n\n\

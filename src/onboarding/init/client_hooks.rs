@@ -17,7 +17,7 @@ use crate::policy::{
 pub const OPENCODE_PLUGIN_TEMPLATE: &str =
     include_str!("../../../templates/opencode/quality-gate.ts");
 
-const MAX_CLIENT_HOOK_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_CLIENT_HOOK_BYTES: u64 = 1024 * 1024;
 pub(crate) const AGY_HOOKS_REL: &str = ".agents/hooks.json";
 pub(crate) const CLAUDE_SETTINGS_REL: &str = ".claude/settings.json";
 pub(crate) const OPENCODE_PLUGIN_REL: &str = ".opencode/plugins/quality-gate.ts";
@@ -256,7 +256,7 @@ fn has_exact_single_canonical_qg_hook(ev_arr: &[Value], canonical_entry: &Value)
     canonical_count == 1 && other_qg_count == 0
 }
 
-fn is_quality_gate_claude_hook(hook: &Value) -> bool {
+pub(crate) fn is_quality_gate_claude_hook(hook: &Value) -> bool {
     let Some(cmd) = hook.get("command").and_then(Value::as_str) else {
         return false;
     };
