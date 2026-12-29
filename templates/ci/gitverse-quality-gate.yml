@@ -43,13 +43,10 @@ jobs:
           expected_ver="quality-guard ${QUALITY_GUARD_VERSION}"
 
           tmp_dir="$(mktemp -d)"
-          cleanup() {
-            rm -rf "$tmp_dir"
-          }
-          trap cleanup EXIT
-          trap 'cleanup; exit 129' HUP
-          trap 'cleanup; exit 130' INT
-          trap 'cleanup; exit 143' TERM
+          trap 'rm -rf "$tmp_dir"' EXIT
+          trap 'rm -rf "$tmp_dir"; exit 129' HUP
+          trap 'rm -rf "$tmp_dir"; exit 130' INT
+          trap 'rm -rf "$tmp_dir"; exit 143' TERM
 
           qg_bin=""
           for candidate in "$(command -v quality-guard 2>/dev/null || true)" "/usr/local/bin/quality-guard"; do

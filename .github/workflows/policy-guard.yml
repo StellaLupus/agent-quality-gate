@@ -51,13 +51,10 @@ jobs:
           fail_on_protected="${QUALITY_GATE_FAIL_ON_PROTECTED:-${CFG_FAIL_ON_PROTECTED:-}}"
 
           tmp_dir="$(mktemp -d)"
-          cleanup() {
-            rm -rf "$tmp_dir"
-          }
-          trap cleanup EXIT
-          trap 'cleanup; exit 129' HUP
-          trap 'cleanup; exit 130' INT
-          trap 'cleanup; exit 143' TERM
+          trap 'rm -rf "$tmp_dir"' EXIT
+          trap 'rm -rf "$tmp_dir"; exit 129' HUP
+          trap 'rm -rf "$tmp_dir"; exit 130' INT
+          trap 'rm -rf "$tmp_dir"; exit 143' TERM
 
           base_url=""
           tls_mode=""
