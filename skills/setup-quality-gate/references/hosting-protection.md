@@ -62,7 +62,7 @@ Local hooks and `PreToolUse` prevent accidental agent tampering; server-side bra
 Across all three forges, the managed Contour 4 workflow exposes a single aggregating check named **`ci-gate`** that requires both `policy-guard` and `ci-security` (`gitleaks`/`zizmor`/`actionlint`) to pass.
 
 - Always require **`ci-gate`** in branch protection (not `policy-guard` alone, which would allow PRs with failing `ci-security` to merge).
-- Only use **`quality-gate`** as the required status check if `quality-guard init` reported a collision with an existing external `ci-gate` job and renamed the aggregator to `quality-gate`.
+- If `quality-guard init` reported a collision with an existing external `ci-gate` job and renamed the aggregator to `quality-gate`, require **`quality-gate` alongside existing `ci-gate`** (not instead of it).
 
 ## 3. GitHub (Rulesets & Branch Protection)
 
@@ -74,7 +74,7 @@ Prefer **Repository Rulesets** (Settings -> Rules -> Rulesets -> New branch rule
   - **Require review from Code Owners**: enabled.
   - **Dismiss stale pull request approvals when new commits are pushed**: enabled.
 - **Require status checks to pass**:
-  - Add **`ci-gate`** (or `quality-gate` on external `ci-gate` collision) and enable **Require branches to be up to date**.
+  - Add **`ci-gate`** (and **`quality-gate`** alongside existing `ci-gate` on external `ci-gate` collision) and enable **Require branches to be up to date**.
 - Classic **Branch Protection** (Settings -> Branches -> Add branch protection rule) supports the same toggles if Rulesets are unavailable on the repository plan.
 
 Example user-run `gh api` command to inspect existing Rulesets before applying changes:
@@ -89,7 +89,7 @@ Configure **Settings -> Branches -> Add New Rule** for the default branch (`main
 
 - Enable **Enable Push -> Whitelist restricted pushes** (or disable direct pushes so changes go through PRs).
 - Enable **Require Pull Request Reviews**, set **Required Approvals >= 1**, enable **Dismiss Stale Approvals**, and enable **Require Review from Code Owners** (uses `.forgejo/CODEOWNERS`).
-- Enable **Enable Status Check** and require **`ci-gate`** (or `quality-gate` on collision) from `.forgejo/workflows/quality-gate.yml`.
+- Enable **Enable Status Check** and require **`ci-gate`** (and **`quality-gate`** alongside existing `ci-gate` on collision) from `.forgejo/workflows/quality-gate.yml`.
 - For self-hosted or air-gapped Forgejo runners, set `QUALITY_GUARD_MIRROR_URL` in repository/organization variables to point at your internal release mirror hosting `SHA256SUMS` and archives.
 
 ## 5. GitVerse
@@ -98,7 +98,7 @@ Configure **Settings -> Repository -> Branch Protection** for the default branch
 
 - Block direct pushes and force pushes to `main`.
 - Require Pull Request review with `>= 1` approval and `CODEOWNERS` approval enabled (uses `.gitverse/CODEOWNERS`).
-- Require the aggregating CI status check **`ci-gate`** (or `quality-gate` on collision) from `.gitverse/workflows/quality-gate.yml`.
+- Require the aggregating CI status check **`ci-gate`** (and **`quality-gate`** alongside existing `ci-gate` on collision) from `.gitverse/workflows/quality-gate.yml`.
 - For isolated corporate networks, configure `QUALITY_GUARD_MIRROR_URL` so CI and `install.sh` fetch verified release artifacts from the internal mirror.
 
 ## 6. Offline Upgrades (`quality-guard upgrade`)

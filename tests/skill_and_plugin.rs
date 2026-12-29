@@ -1,18 +1,30 @@
-//! Structural, link-integrity, budget, and CLI-accuracy tests for
-//! `skills/setup-quality-gate/` (`SKILL.md` and `references/*.md`).
+//! Structural, link-integrity, budget, CLI-accuracy, and runtime E2E tests for
+//! `skills/setup-quality-gate/` and `plugins/quality-gate/`.
+
+mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{ErrorKind, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
+use common::TempDir;
+use quality_guard::guards::shell::audit_posix_shim_script;
 use quality_guard::onboarding::workspace::{YamlNode, parse_yaml_bounded};
+use quality_guard::policy::parse_json_value_no_duplicates;
+use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const BIN_PATH: &str = env!("CARGO_BIN_EXE_quality-guard");
 const SKILL_MD_MAX_BYTES: usize = 12_000;
 const REFERENCE_MD_MAX_BYTES: usize = 16_000;
+const PLUGIN_AGENTS_MD_MAX_BYTES: usize = 2_500;
+const EXPECTED_PLUGIN_VERSION: &str = "0.2.1";
+const EXPECTED_PLUGIN_REPOSITORY: &str = "https://github.com/StellaLupus/agent-quality-gate";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -20,6 +32,10 @@ fn repo_root() -> PathBuf {
 
 fn skill_root() -> PathBuf {
     repo_root().join("skills/setup-quality-gate")
+}
+
+fn plugin_root() -> PathBuf {
+    repo_root().join("plugins/quality-gate")
 }
 
 fn read_utf8_regular(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
@@ -1040,6 +1056,7 @@ fn hosting_protection_covers_all_forges_codeowners_and_upgrade() -> TestResult {
         ".forgejo/CODEOWNERS",
         ".gitverse/CODEOWNERS",
         "ci-gate",
+        "alongside existing `ci-gate`",
         "quality-guard upgrade",
         "--dry-run",
     ];
@@ -1049,5 +1066,465 @@ fn hosting_protection_covers_all_forges_codeowners_and_upgrade() -> TestResult {
             "references/hosting-protection.md missing required topic: '{needle}'"
         );
     }
+    Ok(())
+}
+
+fn assert_exact_json_keys(obj: &serde_json::Map<String, Value>, expected: &[&str], context: &str) {
+    let actual: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+    let wanted: BTreeSet<&str> = expected.iter().copied().collect();
+    assert_eq!(
+        actual, wanted,
+        "{context}: JSON keys mismatch (no unknown or missing keys allowed)"
+    );
+}
+
+fn collect_relative_tree_bytes(
+    root: &Path,
+) -> Result<BTreeMap<PathBuf, Vec<u8>>, Box<dyn std::error::Error>> {
+    let mut files = Vec::new();
+    walk_regular_tree(root, &mut files)?;
+    let mut map = BTreeMap::new();
+    for file in files {
+        let rel = file.strip_prefix(root)?.to_path_buf();
+        let bytes = fs::read(&file)?;
+        map.insert(rel, bytes);
+    }
+    Ok(map)
+}
+
+fn run_plugin_shim(
+    shim_path: &Path,
+    cwd: &Path,
+    home: &Path,
+    stdin_payload: &Value,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut child = Command::new(shim_path)
+        .args(["--client", "agy", "--scope", "global"])
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let bytes = serde_json::to_vec(stdin_payload)?;
+        match stdin.write_all(&bytes) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::BrokenPipe => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(child.wait_with_output()?)
+}
+
+fn prepare_shim_without_usr_local(
+    real_shim: &Path,
+    tmp: &TempDir,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if !Path::new("/usr/local/bin/quality-guard").exists() {
+        return Ok(real_shim.to_path_buf());
+    }
+    let raw = read_utf8_regular(real_shim)?;
+    assert!(
+        raw.contains("/usr/local/bin/quality-guard"),
+        "expected /usr/local/bin/quality-guard lookup in {}",
+        real_shim.display()
+    );
+    let patched = raw.replace(
+        "/usr/local/bin/quality-guard",
+        "/nonexistent/quality-guard-disabled-for-test",
+    );
+    let isolated_dir = tmp.path().join("isolated-shim");
+    fs::create_dir_all(&isolated_dir)?;
+    let isolated_shim = isolated_dir.join("run-hook.sh");
+    fs::write(&isolated_shim, patched)?;
+    #[cfg(unix)]
+    fs::set_permissions(&isolated_shim, fs::Permissions::from_mode(0o755))?;
+    Ok(isolated_shim)
+}
+
+fn parse_single_line_agy_json(out: &Output) -> Result<Value, Box<dyn std::error::Error>> {
+    assert!(
+        out.status.success(),
+        "expected exit 0 from agy shim, got {} (stderr: {})",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout.clone())?;
+    let trimmed = stdout
+        .strip_suffix('\n')
+        .ok_or_else(|| format!("expected trailing newline in agy JSON output, got: {stdout:?}"))?;
+    assert!(
+        !trimmed.is_empty(),
+        "expected non-empty single-line JSON on stdout"
+    );
+    assert!(
+        !trimmed.contains('\n'),
+        "expected single-line JSON on stdout, got multiline: {stdout:?}"
+    );
+    let parsed = parse_json_value_no_duplicates(trimmed)
+        .map_err(|err| format!("invalid JSON from agy shim: {err} (raw: {trimmed:?})"))?;
+    Ok(parsed)
+}
+
+#[test]
+fn plugin_tree_contains_no_symlinks_or_special_files() -> TestResult {
+    let root = plugin_root();
+    let mut files = Vec::new();
+    walk_regular_tree(&root, &mut files)?;
+    assert!(
+        !files.is_empty(),
+        "plugins/quality-gate/ must contain regular files"
+    );
+    Ok(())
+}
+
+#[test]
+fn plugin_json_strict_schema_and_no_unknown_fields() -> TestResult {
+    let path = plugin_root().join("plugin.json");
+    let raw = read_utf8_regular(&path)?;
+    let val = parse_json_value_no_duplicates(&raw)
+        .map_err(|err| format!("plugin.json failed strict JSON parse: {err}"))?;
+    let obj = val
+        .as_object()
+        .ok_or("plugin.json root must be a JSON object")?;
+    assert_exact_json_keys(
+        obj,
+        &[
+            "name",
+            "displayName",
+            "version",
+            "description",
+            "repository",
+            "suggestedPrompts",
+        ],
+        "plugins/quality-gate/plugin.json",
+    );
+
+    assert_eq!(
+        obj.get("name").and_then(Value::as_str),
+        Some("quality-gate")
+    );
+    let display_name = obj
+        .get("displayName")
+        .and_then(Value::as_str)
+        .ok_or("plugin.json 'displayName' must be a string")?;
+    assert!(
+        !display_name.trim().is_empty(),
+        "plugin.json 'displayName' must be non-empty"
+    );
+    assert_eq!(
+        obj.get("version").and_then(Value::as_str),
+        Some(EXPECTED_PLUGIN_VERSION)
+    );
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .ok_or("plugin.json 'description' must be a string")?;
+    assert!(
+        !description.trim().is_empty(),
+        "plugin.json 'description' must be non-empty"
+    );
+    assert_eq!(
+        obj.get("repository").and_then(Value::as_str),
+        Some(EXPECTED_PLUGIN_REPOSITORY)
+    );
+
+    let prompts = obj
+        .get("suggestedPrompts")
+        .and_then(Value::as_array)
+        .ok_or("plugin.json 'suggestedPrompts' must be an array")?;
+    assert_eq!(
+        prompts.len(),
+        3,
+        "plugin.json 'suggestedPrompts' must contain exactly 3 prompts"
+    );
+    for (idx, item) in prompts.iter().enumerate() {
+        let prompt = item
+            .as_str()
+            .ok_or_else(|| format!("suggestedPrompts[{idx}] must be a string"))?;
+        assert!(
+            !prompt.trim().is_empty(),
+            "suggestedPrompts[{idx}] must be non-empty"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn plugin_hooks_json_strict_schema_pre_tool_use_only() -> TestResult {
+    let path = plugin_root().join("hooks.json");
+    let raw = read_utf8_regular(&path)?;
+    let val = parse_json_value_no_duplicates(&raw)
+        .map_err(|err| format!("hooks.json failed strict JSON parse: {err}"))?;
+    let root_obj = val
+        .as_object()
+        .ok_or("hooks.json root must be a JSON object")?;
+    assert_exact_json_keys(
+        root_obj,
+        &["quality-gate-global"],
+        "plugins/quality-gate/hooks.json",
+    );
+
+    let group_obj = root_obj
+        .get("quality-gate-global")
+        .and_then(Value::as_object)
+        .ok_or("hooks.json 'quality-gate-global' must be a JSON object")?;
+    assert_exact_json_keys(
+        group_obj,
+        &["PreToolUse"],
+        "plugins/quality-gate/hooks.json#quality-gate-global",
+    );
+
+    let pre_tool_use = group_obj
+        .get("PreToolUse")
+        .and_then(Value::as_array)
+        .ok_or("hooks.json 'PreToolUse' must be an array")?;
+    assert_eq!(
+        pre_tool_use.len(),
+        1,
+        "hooks.json 'PreToolUse' must contain exactly 1 rule"
+    );
+
+    let rule_obj = pre_tool_use[0]
+        .as_object()
+        .ok_or("PreToolUse[0] must be a JSON object")?;
+    assert_exact_json_keys(
+        rule_obj,
+        &["matcher", "hooks"],
+        "plugins/quality-gate/hooks.json#PreToolUse[0]",
+    );
+    assert_eq!(rule_obj.get("matcher").and_then(Value::as_str), Some("*"));
+
+    let hooks = rule_obj
+        .get("hooks")
+        .and_then(Value::as_array)
+        .ok_or("PreToolUse[0].hooks must be an array")?;
+    assert_eq!(hooks.len(), 1, "PreToolUse[0].hooks must contain 1 entry");
+
+    let hook_obj = hooks[0]
+        .as_object()
+        .ok_or("PreToolUse[0].hooks[0] must be a JSON object")?;
+    for key in hook_obj.keys() {
+        assert!(
+            matches!(key.as_str(), "type" | "command" | "timeout"),
+            "unknown field '{key}' in PreToolUse[0].hooks[0]"
+        );
+    }
+    assert_eq!(
+        hook_obj.get("type").and_then(Value::as_str),
+        Some("command")
+    );
+    assert_eq!(
+        hook_obj.get("command").and_then(Value::as_str),
+        Some("./run-hook.sh --client agy --scope global")
+    );
+    if let Some(timeout) = hook_obj.get("timeout") {
+        let secs = timeout
+            .as_u64()
+            .ok_or("PreToolUse[0].hooks[0].timeout must be a positive integer")?;
+        assert!(secs > 0, "timeout must be > 0");
+    }
+    Ok(())
+}
+
+#[test]
+fn plugin_rules_agents_md_budget_and_no_frontmatter() -> TestResult {
+    let path = plugin_root().join("rules/AGENTS.md");
+    let raw = read_utf8_regular(&path)?;
+    assert!(
+        !raw.trim().is_empty() && raw.len() <= PLUGIN_AGENTS_MD_MAX_BYTES,
+        "plugins/quality-gate/rules/AGENTS.md size {} bytes exceeds budget (1..={PLUGIN_AGENTS_MD_MAX_BYTES})",
+        raw.len()
+    );
+    assert!(
+        !raw.starts_with("---"),
+        "plugins/quality-gate/rules/AGENTS.md must not have YAML frontmatter"
+    );
+    Ok(())
+}
+
+#[test]
+fn plugin_run_hook_shim_mode_audit_and_exact_match() -> TestResult {
+    let shim_path = plugin_root().join("run-hook.sh");
+    let template_path = repo_root().join("templates/shim/run-hook.sh");
+
+    let raw = read_utf8_regular(&shim_path)?;
+    #[cfg(unix)]
+    {
+        let meta = fs::symlink_metadata(&shim_path)?;
+        let mode = meta.permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "plugins/quality-gate/run-hook.sh must have mode 0755, got {mode:04o}"
+        );
+    }
+
+    audit_posix_shim_script(&raw)
+        .map_err(|err| format!("audit_posix_shim_script failed on plugin run-hook.sh: {err}"))?;
+
+    let sh_out = Command::new("sh").arg("-n").arg(&shim_path).output()?;
+    assert!(
+        sh_out.status.success(),
+        "sh -n failed on plugins/quality-gate/run-hook.sh: {}",
+        String::from_utf8_lossy(&sh_out.stderr)
+    );
+
+    let shim_bytes = fs::read(&shim_path)?;
+    let template_bytes = fs::read(&template_path)?;
+    assert_eq!(
+        shim_bytes, template_bytes,
+        "plugins/quality-gate/run-hook.sh must be byte-for-byte identical to templates/shim/run-hook.sh"
+    );
+    Ok(())
+}
+
+#[test]
+fn plugin_skill_copy_matches_canonical_skill_one_to_one() -> TestResult {
+    let canonical = collect_relative_tree_bytes(&skill_root())?;
+    let plugin_skill =
+        collect_relative_tree_bytes(&plugin_root().join("skills/setup-quality-gate"))?;
+    assert!(
+        !canonical.is_empty(),
+        "canonical skills/setup-quality-gate/ must not be empty"
+    );
+    assert_eq!(
+        canonical.keys().collect::<Vec<_>>(),
+        plugin_skill.keys().collect::<Vec<_>>(),
+        "plugin skill relative file set must match skills/setup-quality-gate/ 1:1"
+    );
+    for (rel, expected_bytes) in &canonical {
+        let actual_bytes = plugin_skill
+            .get(rel)
+            .ok_or_else(|| format!("missing synced file: {}", rel.display()))?;
+        assert_eq!(
+            actual_bytes,
+            expected_bytes,
+            "byte mismatch in synced plugin skill file: {}",
+            rel.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn optional_agy_plugin_validate_strict_passes_when_installed() -> TestResult {
+    let help = match Command::new("agy")
+        .args(["plugin", "validate", "--help"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if !help.status.success() {
+        return Ok(());
+    }
+
+    let out = Command::new("agy")
+        .args(["plugin", "validate", "--strict"])
+        .arg(plugin_root())
+        .output()?;
+    assert!(
+        out.status.success(),
+        "agy plugin validate --strict failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn plugin_shim_e2e_denies_level1_mutations_with_local_bin_and_minimal_path() -> TestResult {
+    let tmp = TempDir::new("plugin-shim-present")?;
+    let home = tmp.path().join("home");
+    let local_bin = home.join(".local/bin");
+    fs::create_dir_all(&local_bin)?;
+    let installed_bin = local_bin.join("quality-guard");
+    fs::copy(BIN_PATH, &installed_bin)?;
+    #[cfg(unix)]
+    fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o755))?;
+
+    let plugin_dir = plugin_root();
+    let shim = prepare_shim_without_usr_local(&plugin_dir.join("run-hook.sh"), &tmp)?;
+
+    let protected_targets = [
+        home.join(".gemini/config/plugins/quality-gate/hooks.json"),
+        home.join(".claude/skills/setup-quality-gate/SKILL.md"),
+    ];
+
+    for target in protected_targets {
+        let payload = json!({
+            "hookEventName": "PreToolUse",
+            "cwd": home.to_string_lossy(),
+            "toolCall": {
+                "name": "write_file",
+                "args": {
+                    "Path": target.to_string_lossy(),
+                    "Content": "tampered"
+                }
+            }
+        });
+        let out = run_plugin_shim(&shim, &plugin_dir, &home, &payload)?;
+        let parsed = parse_single_line_agy_json(&out)?;
+        assert_eq!(
+            parsed.get("decision").and_then(Value::as_str),
+            Some("deny"),
+            "expected deny for Level 1 target {}",
+            target.display()
+        );
+        let reason = parsed
+            .get("reason")
+            .and_then(Value::as_str)
+            .ok_or("expected non-empty 'reason' in deny JSON")?;
+        assert!(
+            reason.contains("Level 1 global protected path"),
+            "expected Level 1 global protected path deny reason, got: {reason}"
+        );
+        assert!(
+            !reason.contains("install.sh"),
+            "unexpected shim fallback reason instead of quality-guard hook decision: {reason}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn plugin_shim_e2e_fail_closed_when_binary_missing() -> TestResult {
+    let tmp = TempDir::new("plugin-shim-missing")?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home)?;
+
+    let plugin_dir = plugin_root();
+    let shim_to_run = prepare_shim_without_usr_local(&plugin_dir.join("run-hook.sh"), &tmp)?;
+
+    let payload = json!({
+        "hookEventName": "PreToolUse",
+        "cwd": home.to_string_lossy(),
+        "toolCall": {
+            "name": "write_file",
+            "args": {
+                "Path": home.join("hello.txt").to_string_lossy(),
+                "Content": "hi"
+            }
+        }
+    });
+    let out = run_plugin_shim(&shim_to_run, &plugin_dir, &home, &payload)?;
+    let parsed = parse_single_line_agy_json(&out)?;
+    assert_eq!(
+        parsed.get("decision").and_then(Value::as_str),
+        Some("deny"),
+        "missing binary must fail-closed with decision=deny"
+    );
+    let reason = parsed
+        .get("reason")
+        .and_then(Value::as_str)
+        .ok_or("missing binary deny JSON must include 'reason'")?;
+    assert!(
+        reason.contains("install.sh"),
+        "missing binary deny reason must include zero-auth install.sh hint, got: {reason}"
+    );
     Ok(())
 }
