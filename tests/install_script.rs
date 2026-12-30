@@ -1026,3 +1026,1093 @@ fn fail_closed_on_bad_version_output_preserves_existing_binary_and_cleans_stagin
 
     Ok(())
 }
+
+/// Minimal POSIX ustar tar entry specification for building valid and adversarial archives.
+struct TarEntrySpec<'a> {
+    name: &'a str,
+    typeflag: u8,
+    mode: u32,
+    linkname: &'a str,
+    data: &'a [u8],
+}
+
+impl<'a> TarEntrySpec<'a> {
+    const fn dir(name: &'a str) -> Self {
+        Self {
+            name,
+            typeflag: b'5',
+            mode: 0o755,
+            linkname: "",
+            data: b"",
+        }
+    }
+
+    const fn file(name: &'a str, data: &'a [u8]) -> Self {
+        Self {
+            name,
+            typeflag: b'0',
+            mode: 0o644,
+            linkname: "",
+            data,
+        }
+    }
+
+    const fn symlink(name: &'a str, target: &'a str) -> Self {
+        Self {
+            name,
+            typeflag: b'2',
+            mode: 0o777,
+            linkname: target,
+            data: b"",
+        }
+    }
+
+    const fn hardlink(name: &'a str, target: &'a str) -> Self {
+        Self {
+            name,
+            typeflag: b'1',
+            mode: 0o644,
+            linkname: target,
+            data: b"",
+        }
+    }
+
+    const fn fifo(name: &'a str) -> Self {
+        Self {
+            name,
+            typeflag: b'6',
+            mode: 0o644,
+            linkname: "",
+            data: b"",
+        }
+    }
+}
+
+fn write_tar_octal(buf: &mut [u8], val: u64) {
+    let width = buf.len().saturating_sub(1);
+    let formatted = format!("{val:0width$o}");
+    let bytes = formatted.as_bytes();
+    let start = bytes.len().saturating_sub(width);
+    buf[..width].copy_from_slice(&bytes[start..]);
+    if let Some(last) = buf.last_mut() {
+        *last = 0;
+    }
+}
+
+fn build_ustar_archive_gz(entries: &[TarEntrySpec<'_>], dest_gz: &Path) -> TestResult {
+    let mut tar_bytes: Vec<u8> = Vec::new();
+    for entry in entries {
+        let mut header = [0u8; 512];
+        let name_bytes = entry.name.as_bytes();
+        assert!(
+            name_bytes.len() <= 100,
+            "test tar entry name too long: {}",
+            entry.name
+        );
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        write_tar_octal(&mut header[100..108], u64::from(entry.mode));
+        write_tar_octal(&mut header[108..116], 1000);
+        write_tar_octal(&mut header[116..124], 1000);
+        let size = if entry.typeflag == b'0' {
+            entry.data.len() as u64
+        } else {
+            0
+        };
+        write_tar_octal(&mut header[124..136], size);
+        write_tar_octal(&mut header[136..148], 1_700_000_000);
+        header[148..156].fill(b' ');
+        header[156] = entry.typeflag;
+        let link_bytes = entry.linkname.as_bytes();
+        assert!(
+            link_bytes.len() <= 100,
+            "test tar linkname too long: {}",
+            entry.linkname
+        );
+        header[157..157 + link_bytes.len()].copy_from_slice(link_bytes);
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        header[265..269].copy_from_slice(b"user");
+        header[297..302].copy_from_slice(b"group");
+
+        let checksum: u64 = header.iter().map(|&b| u64::from(b)).sum();
+        write_tar_octal(&mut header[148..155], checksum);
+        header[155] = b' ';
+
+        tar_bytes.extend_from_slice(&header);
+        if entry.typeflag == b'0' && !entry.data.is_empty() {
+            tar_bytes.extend_from_slice(entry.data);
+            let rem = entry.data.len() % 512;
+            if rem != 0 {
+                tar_bytes.extend(std::iter::repeat_n(0u8, 512 - rem));
+            }
+        }
+    }
+    // Two 512-byte zero blocks mark end-of-archive.
+    tar_bytes.extend(std::iter::repeat_n(0u8, 1024));
+
+    if let Some(parent) = dest_gz.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut child = Command::new("gzip")
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        stdin.write_all(&tar_bytes)?;
+    }
+    let out = child.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "gzip failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::write(dest_gz, out.stdout)?;
+    Ok(())
+}
+
+fn valid_assets_entries() -> Vec<TarEntrySpec<'static>> {
+    vec![
+        TarEntrySpec::dir("skills/setup-quality-gate/"),
+        TarEntrySpec::file(
+            "skills/setup-quality-gate/SKILL.md",
+            b"# setup-quality-gate v0.2.1\n",
+        ),
+        TarEntrySpec::dir("skills/setup-quality-gate/references/"),
+        TarEntrySpec::file(
+            "skills/setup-quality-gate/references/stack-hardening.md",
+            b"# stack hardening\n",
+        ),
+        TarEntrySpec::dir("plugins/quality-gate/"),
+        TarEntrySpec::file(
+            "plugins/quality-gate/plugin.json",
+            b"{\"name\":\"quality-gate\",\"version\":\"0.2.1\"}\n",
+        ),
+        TarEntrySpec::file("plugins/quality-gate/hooks.json", b"{\"hooks\":{}}\n"),
+        // Intentionally 0644 in archive to verify installer normalizes run-hook.sh to 0755.
+        TarEntrySpec::file(
+            "plugins/quality-gate/run-hook.sh",
+            b"#!/bin/sh\nset -eu\nexit 0\n",
+        ),
+        TarEntrySpec::dir("plugins/quality-gate/rules/"),
+        TarEntrySpec::file("plugins/quality-gate/rules/AGENTS.md", b"# global rules\n"),
+        TarEntrySpec::dir("plugins/quality-gate/skills/"),
+        TarEntrySpec::dir("plugins/quality-gate/skills/setup-quality-gate/"),
+        TarEntrySpec::file(
+            "plugins/quality-gate/skills/setup-quality-gate/SKILL.md",
+            b"# setup-quality-gate v0.2.1\n",
+        ),
+    ]
+}
+
+fn publish_release_with_assets(
+    fx: &OfflineInstallFixture,
+    version: &str,
+    triple: &str,
+    reported_version_output: &str,
+    assets_entries: &[TarEntrySpec<'_>],
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let bin_sha = fx.publish_release(version, triple, reported_version_output, None)?;
+    let release_dir = fx.mirror_root.join(format!("releases/download/v{version}"));
+    let assets_path = release_dir.join("quality-guard-assets.tar.gz");
+    build_ustar_archive_gz(assets_entries, &assets_path)?;
+    let assets_sha = sha256_hex(&fs::read(&assets_path)?);
+    let archive_name = format!("quality-guard-{triple}.tar.gz");
+    let sums = format!(
+        "0000000000000000000000000000000000000000000000000000000000000000  install.sh\n{bin_sha}  {archive_name}\n{assets_sha}  quality-guard-assets.tar.gz\n"
+    );
+    fs::write(release_dir.join("SHA256SUMS"), sums)?;
+    Ok((bin_sha, assets_sha))
+}
+
+fn assert_no_stage_or_bak_entries(parent: &Path) -> TestResult {
+    if !parent.exists() {
+        return Ok(());
+    }
+    let leftovers: Vec<_> = fs::read_dir(parent)?
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".stage.") || name.contains(".bak."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "directory {} has leftover stage/bak entries: {leftovers:?}",
+        parent.display()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_global_asset_modes(home: &Path) -> TestResult {
+    let agents_skill = home.join(".agents/skills/setup-quality-gate");
+    let claude_skill = home.join(".claude/skills/setup-quality-gate");
+    let gemini_plugin = home.join(".gemini/config/plugins/quality-gate");
+    assert_eq!(
+        fs::metadata(gemini_plugin.join("run-hook.sh"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "run-hook.sh must be 0755"
+    );
+    for file in [
+        agents_skill.join("SKILL.md"),
+        claude_skill.join("SKILL.md"),
+        gemini_plugin.join("plugin.json"),
+        gemini_plugin.join("hooks.json"),
+        gemini_plugin.join("rules/AGENTS.md"),
+        gemini_plugin.join("skills/setup-quality-gate/SKILL.md"),
+    ] {
+        let mode = fs::metadata(&file)?.permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o644,
+            "{} must be 0644, got {mode:04o}",
+            file.display()
+        );
+    }
+    for dir in [
+        agents_skill,
+        claude_skill,
+        gemini_plugin.clone(),
+        gemini_plugin.join("rules"),
+        gemini_plugin.join("skills/setup-quality-gate"),
+    ] {
+        let mode = fs::metadata(&dir)?.permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o755,
+            "{} must be 0755, got {mode:04o}",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn default_mode_without_global_does_not_fetch_assets_or_create_global_dirs() -> TestResult {
+    let triple = host_target_triple()?;
+    let fx = OfflineInstallFixture::new("default-no-global")?;
+    let (script, _) = fx.isolated_script()?;
+    fx.install_mock_id("1000")?;
+    publish_release_with_assets(
+        &fx,
+        "0.2.1",
+        triple,
+        "quality-guard 0.2.1",
+        &valid_assets_entries(),
+    )?;
+
+    let home = fx.home_dir.to_string_lossy().into_owned();
+    let out = fx.run_script(
+        &script,
+        &["--version", "0.2.1"],
+        Some(&home),
+        Some("https://mirror.example.test/releases"),
+        None,
+        false,
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "default install failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(fx.home_dir.join(".local/bin/quality-guard").is_file());
+    assert!(
+        !fx.home_dir.join(".agents").exists()
+            && !fx.home_dir.join(".claude").exists()
+            && !fx.home_dir.join(".gemini").exists(),
+        "default mode without --global must not create ~/.agents, ~/.claude, or ~/.gemini"
+    );
+    let curl_log = fs::read_to_string(&fx.curl_log)?;
+    assert!(
+        !curl_log.contains("quality-guard-assets.tar.gz"),
+        "default mode must not download quality-guard-assets.tar.gz, log:\n{curl_log}"
+    );
+    fx.assert_work_tmp_clean()?;
+    Ok(())
+}
+
+#[test]
+fn global_primary_install_non_root_sets_expected_layout_and_permissions() -> TestResult {
+    let triple = host_target_triple()?;
+    let fx = OfflineInstallFixture::new("global-primary")?;
+    let (script, _) = fx.isolated_script()?;
+    fx.install_mock_id("1000")?;
+    publish_release_with_assets(
+        &fx,
+        "0.2.1",
+        triple,
+        "quality-guard 0.2.1",
+        &valid_assets_entries(),
+    )?;
+
+    let home = fx.home_dir.to_string_lossy().into_owned();
+    let out = fx.run_script(
+        &script,
+        &["--global", "--version", "0.2.1"],
+        Some(&home),
+        Some("https://mirror.example.test/releases"),
+        Some("0077"),
+        false,
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "--global primary install failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let bin = fx.home_dir.join(".local/bin/quality-guard");
+    assert!(bin.is_file());
+    #[cfg(unix)]
+    {
+        assert_eq!(fs::metadata(&bin)?.permissions().mode() & 0o777, 0o555);
+        assert_global_asset_modes(&fx.home_dir)?;
+    }
+
+    let curl_log = fs::read_to_string(&fx.curl_log)?;
+    assert!(curl_log.contains("quality-guard-assets.tar.gz"));
+    assert!(curl_log.contains(&format!("quality-guard-{triple}.tar.gz")));
+    fx.assert_work_tmp_clean()?;
+    OfflineInstallFixture::assert_no_staging_files(&fx.home_dir.join(".local/bin"))?;
+    assert_no_stage_or_bak_entries(&fx.home_dir.join(".agents/skills"))?;
+    assert_no_stage_or_bak_entries(&fx.home_dir.join(".claude/skills"))?;
+    assert_no_stage_or_bak_entries(&fx.home_dir.join(".gemini/config/plugins"))?;
+    Ok(())
+}
+
+#[test]
+fn global_install_with_custom_install_dir_and_http_mirror() -> TestResult {
+    let triple = host_target_triple()?;
+    let fx = OfflineInstallFixture::new("global-custom-dir")?;
+    let (script, _) = fx.isolated_script()?;
+    fx.install_mock_id("1000")?;
+    publish_release_with_assets(
+        &fx,
+        "0.2.1",
+        triple,
+        "quality-guard 0.2.1",
+        &valid_assets_entries(),
+    )?;
+
+    let custom_dir = fx.tmp.path().join("custom-global-bin");
+    let out = fx.run_script(
+        &script,
+        &[
+            "--global",
+            "--version=0.2.1",
+            "--install-dir",
+            &custom_dir.to_string_lossy(),
+        ],
+        Some(&fx.home_dir.to_string_lossy()),
+        Some("http://lan-mirror.internal:8080/releases/"),
+        None,
+        false,
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "--global --install-dir failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(custom_dir.join("quality-guard").is_file());
+    assert!(!fx.home_dir.join(".local/bin/quality-guard").exists());
+    assert!(
+        fx.home_dir
+            .join(".agents/skills/setup-quality-gate/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        fx.home_dir
+            .join(".claude/skills/setup-quality-gate/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        fx.home_dir
+            .join(".gemini/config/plugins/quality-gate/run-hook.sh")
+            .is_file()
+    );
+    fx.assert_work_tmp_clean()?;
+    Ok(())
+}
+
+#[test]
+fn global_reinstall_removes_stale_and_readonly_files_without_nesting() -> TestResult {
+    let triple = host_target_triple()?;
+    let fx = OfflineInstallFixture::new("global-reinstall")?;
+    let (script, _) = fx.isolated_script()?;
+    fx.install_mock_id("1000")?;
+    publish_release_with_assets(
+        &fx,
+        "0.2.1",
+        triple,
+        "quality-guard 0.2.1",
+        &valid_assets_entries(),
+    )?;
+
+    let targets = [
+        fx.home_dir.join(".agents/skills/setup-quality-gate"),
+        fx.home_dir.join(".claude/skills/setup-quality-gate"),
+        fx.home_dir.join(".gemini/config/plugins/quality-gate"),
+    ];
+    for dir in &targets {
+        let ro_sub = dir.join("old-ro-sub");
+        fs::create_dir_all(&ro_sub)?;
+        fs::write(dir.join("stale.txt"), "stale-marker\n")?;
+        let ro_file = ro_sub.join("readonly.txt");
+        fs::write(&ro_file, "readonly-marker\n")?;
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444))?;
+            fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o555))?;
+        }
+    }
+
+    let home = fx.home_dir.to_string_lossy().into_owned();
+    let out = fx.run_script(
+        &script,
+        &["--global", "--version", "0.2.1"],
+        Some(&home),
+        Some("https://mirror.example.test/releases"),
+        None,
+        false,
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "--global reinstall failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    for dir in &targets {
+        assert!(!dir.join("stale.txt").exists(), "stale.txt must be removed");
+        assert!(
+            !dir.join("old-ro-sub").exists(),
+            "old-ro-sub must be removed"
+        );
+    }
+    assert!(
+        !fx.home_dir
+            .join(".gemini/config/plugins/quality-gate/quality-gate")
+            .exists(),
+        "must not nest plugin dir inside existing plugin dir"
+    );
+    assert!(
+        !fx.home_dir
+            .join(".agents/skills/setup-quality-gate/setup-quality-gate")
+            .exists(),
+        "must not nest skill dir inside existing skill dir"
+    );
+    #[cfg(unix)]
+    assert_global_asset_modes(&fx.home_dir)?;
+    assert_no_stage_or_bak_entries(&fx.home_dir.join(".agents/skills"))?;
+    assert_no_stage_or_bak_entries(&fx.home_dir.join(".claude/skills"))?;
+    assert_no_stage_or_bak_entries(&fx.home_dir.join(".gemini/config/plugins"))?;
+    fx.assert_work_tmp_clean()?;
+    Ok(())
+}
+
+#[test]
+fn global_usr_local_bin_matching_skips_binary_and_installs_assets() -> TestResult {
+    let triple = host_target_triple()?;
+    let fx = OfflineInstallFixture::new("global-usr-local-match")?;
+    let (script, fake_usr_local_bin) = fx.isolated_script()?;
+    fx.install_mock_id("1000")?;
+    publish_release_with_assets(
+        &fx,
+        "0.2.1",
+        triple,
+        "quality-guard 0.2.1",
+        &valid_assets_entries(),
+    )?;
+
+    let sys_bin = fake_usr_local_bin.join("quality-guard");
+    write_executable(
+        &sys_bin,
+        "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then printf 'quality-guard 0.2.1\\n'; exit 0; fi\nexit 0\n",
+    )?;
+    let home = fx.home_dir.to_string_lossy().into_owned();
+    let out = fx.run_script(
+        &script,
+        &["--global", "--version", "0.2.1"],
+        Some(&home),
+        Some("https://mirror.example.test/releases"),
+        None,
+        false,
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "--global with matching /usr/local/bin/quality-guard should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !fx.home_dir.join(".local/bin/quality-guard").exists(),
+        "must skip duplicate binary in ~/.local/bin when /usr/local/bin/quality-guard matches"
+    );
+    assert!(
+        fx.home_dir
+            .join(".agents/skills/setup-quality-gate/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        fx.home_dir
+            .join(".claude/skills/setup-quality-gate/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        fx.home_dir
+            .join(".gemini/config/plugins/quality-gate/run-hook.sh")
+            .is_file()
+    );
+    let curl_log = fs::read_to_string(&fx.curl_log)?;
+    assert!(
+        !curl_log.contains(&format!("quality-guard-{triple}.tar.gz")),
+        "must not download binary archive when /usr/local/bin matches, log:\n{curl_log}"
+    );
+    fx.assert_work_tmp_clean()?;
+    Ok(())
+}
+
+fn prepare_bad_usr_local_bin(sys_bin: &Path, case: &str) -> TestResult {
+    if sys_bin.exists() || sys_bin.symlink_metadata().is_ok() {
+        if sys_bin.is_dir() && !sys_bin.is_symlink() {
+            fs::remove_dir_all(sys_bin)?;
+        } else {
+            fs::remove_file(sys_bin)?;
+        }
+    }
+    match case {
+        "stale" => write_executable(
+            sys_bin,
+            "#!/bin/sh\nprintf 'quality-guard 0.1.0\\n'\nexit 0\n",
+        )?,
+        "broken" => write_executable(sys_bin, "#!/bin/sh\nexit 1\n")?,
+        "broken-after-print" => write_executable(
+            sys_bin,
+            "#!/bin/sh\nprintf 'quality-guard 0.2.1\\n'\nexit 1\n",
+        )?,
+        "non-exec" => {
+            if let Some(parent) = sys_bin.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(sys_bin, "#!/bin/sh\nprintf 'quality-guard 0.2.1\\n'\n")?;
+            #[cfg(unix)]
+            fs::set_permissions(sys_bin, fs::Permissions::from_mode(0o644))?;
+        }
+        "symlink" => {
+            #[cfg(unix)]
+            symlink("/nonexistent/bin", sys_bin)?;
+        }
+        "dir" => fs::create_dir_all(sys_bin)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+#[test]
+fn global_usr_local_bin_stale_or_broken_fails_closed_without_mutating_home() -> TestResult {
+    let triple = host_target_triple()?;
+    let fx = OfflineInstallFixture::new("global-usr-local-bad")?;
+    let (script, fake_usr_local_bin) = fx.isolated_script()?;
+    fx.install_mock_id("1000")?;
+    publish_release_with_assets(
+        &fx,
+        "0.2.1",
+        triple,
+        "quality-guard 0.2.1",
+        &valid_assets_entries(),
+    )?;
+
+    let sys_bin = fake_usr_local_bin.join("quality-guard");
+    for case in [
+        "stale",
+        "broken",
+        "broken-after-print",
+        "non-exec",
+        "symlink",
+        "dir",
+    ] {
+        let fresh_home = fx.tmp.path().join(format!("home-{case}"));
+        fs::create_dir_all(&fresh_home)?;
+        prepare_bad_usr_local_bin(&sys_bin, case)?;
+
+        let out = fx.run_script(
+            &script,
+            &["--global", "--version", "0.2.1"],
+            Some(&fresh_home.to_string_lossy()),
+            Some("https://mirror.example.test/releases"),
+            None,
+            false,
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "/usr/local/bin case '{case}' must fail with exit 2, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !fresh_home.join(".local").exists()
+                && !fresh_home.join(".agents").exists()
+                && !fresh_home.join(".claude").exists()
+                && !fresh_home.join(".gemini").exists(),
+            "HOME must not be mutated on /usr/local/bin case '{case}'"
+        );
+    }
+
+    fx.assert_work_tmp_clean()?;
+    Ok(())
+}
+
+#[test]
+fn global_fail_closed_on_root_duplicate_flag_and_bad_home() -> TestResult {
+    let triple = host_target_triple()?;
+    let fx = OfflineInstallFixture::new("global-fail-env")?;
+    let (script, _) = fx.isolated_script()?;
+    publish_release_with_assets(
+        &fx,
+        "0.2.1",
+        triple,
+        "quality-guard 0.2.1",
+        &valid_assets_entries(),
+    )?;
+    let home = fx.home_dir.to_string_lossy().into_owned();
+
+    // 1. uid == 0 with --global -> exit 2.
+    fx.install_mock_id("0")?;
+    let out = fx.run_script(
+        &script,
+        &["--global", "--version", "0.2.1"],
+        Some(&home),
+        Some("https://mirror.example.test/releases"),
+        None,
+        false,
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "uid 0 with --global must exit 2"
+    );
+
+    // 2. Duplicate --global --global -> exit 2.
+    fx.install_mock_id("1000")?;
+    let out = fx.run_script(
+        &script,
+        &["--global", "--global", "--version", "0.2.1"],
+        Some(&home),
+        Some("https://mirror.example.test/releases"),
+        None,
+        false,
+    )?;
+    assert_eq!(out.status.code(), Some(2), "duplicate --global must exit 2");
+
+    // 3. Empty/unset/relative/root HOME with --global (including with --install-dir) -> exit 2.
+    let custom_dir = fx.tmp.path().join("custom-dir");
+    let custom_dir_str = custom_dir.to_string_lossy().into_owned();
+    for bad_home in [None, Some(""), Some("relative/home"), Some("/")] {
+        for args in [
+            vec!["--global", "--version", "0.2.1"],
+            vec![
+                "--global",
+                "--version",
+                "0.2.1",
+                "--install-dir",
+                &custom_dir_str,
+            ],
+        ] {
+            let out = fx.run_script(
+                &script,
+                &args,
+                bad_home,
+                Some("https://mirror.example.test/releases"),
+                None,
+                false,
+            )?;
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "bad HOME {bad_home:?} with args {args:?} must exit 2"
+            );
+        }
+    }
+    fx.assert_work_tmp_clean()?;
+    Ok(())
+}
+
+#[test]
+fn global_fail_closed_on_bad_assets_sha_preserves_existing_binary() -> TestResult {
+    let triple = host_target_triple()?;
+    let fx = OfflineInstallFixture::new("global-fail-sha")?;
+    let (script, _) = fx.isolated_script()?;
+    fx.install_mock_id("1000")?;
+
+    let home = fx.home_dir.to_string_lossy().into_owned();
+    let existing_bin = fx.home_dir.join(".local/bin/quality-guard");
+    write_executable(&existing_bin, "#!/bin/sh\necho original-binary\n")?;
+    let bin_sha = fx.publish_release("0.2.1", triple, "quality-guard 0.2.1", None)?;
+    let archive_name = format!("quality-guard-{triple}.tar.gz");
+    let release_dir = fx.mirror_root.join("releases/download/v0.2.1");
+    build_ustar_archive_gz(
+        &valid_assets_entries(),
+        &release_dir.join("quality-guard-assets.tar.gz"),
+    )?;
+
+    for (label, sums) in [
+        (
+            "mismatch",
+            format!(
+                "{bin_sha}  {archive_name}\nffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  quality-guard-assets.tar.gz\n"
+            ),
+        ),
+        ("missing", format!("{bin_sha}  {archive_name}\n")),
+    ] {
+        fs::write(release_dir.join("SHA256SUMS"), sums)?;
+        let out = fx.run_script(
+            &script,
+            &["--global", "--version", "0.2.1"],
+            Some(&home),
+            Some("https://mirror.example.test/releases"),
+            None,
+            false,
+        )?;
+        assert_eq!(out.status.code(), Some(2), "assets SHA {label} must exit 2");
+        assert_eq!(
+            fs::read_to_string(&existing_bin)?,
+            "#!/bin/sh\necho original-binary\n",
+            "existing binary must NOT be overwritten when assets SHA {label} fails"
+        );
+        OfflineInstallFixture::assert_no_staging_files(&fx.home_dir.join(".local/bin"))?;
+        fx.assert_work_tmp_clean()?;
+    }
+
+    Ok(())
+}
+
+fn with_extra_entry(extra: TarEntrySpec<'static>) -> Vec<TarEntrySpec<'static>> {
+    let mut entries = valid_assets_entries();
+    entries.push(extra);
+    entries
+}
+
+fn without_entry(name: &str) -> Vec<TarEntrySpec<'static>> {
+    valid_assets_entries()
+        .into_iter()
+        .filter(|e| e.name != name)
+        .collect()
+}
+
+fn adversarial_assets_cases() -> Vec<(&'static str, Vec<TarEntrySpec<'static>>, bool)> {
+    let mut cases: Vec<(&'static str, Vec<TarEntrySpec<'static>>, bool)> = [
+        ("traversal-root", "../evil"),
+        ("traversal-nested", "skills/setup-quality-gate/../../evil"),
+        ("leading-slash", "/etc/passwd"),
+        ("double-slash", "skills/setup-quality-gate//SKILL.md"),
+        ("dot-segment", "skills/setup-quality-gate/./SKILL.md"),
+        ("leading-dot", "./skills/setup-quality-gate/SKILL.md"),
+        ("backslash", "skills/setup-quality-gate/a\\b"),
+        ("bad-char", "skills/setup-quality-gate/bad$file"),
+        ("outside-prefix", "other/SKILL.md"),
+    ]
+    .into_iter()
+    .map(|(label, path)| (label, vec![TarEntrySpec::file(path, b"evil")], true))
+    .collect();
+
+    cases.extend([
+        (
+            "symlink",
+            with_extra_entry(TarEntrySpec::symlink(
+                "skills/setup-quality-gate/link",
+                "/etc/passwd",
+            )),
+            true,
+        ),
+        (
+            "self-symlink",
+            with_extra_entry(TarEntrySpec::symlink(
+                "skills/setup-quality-gate/selflink",
+                "skills/setup-quality-gate/selflink",
+            )),
+            true,
+        ),
+        (
+            "hardlink",
+            with_extra_entry(TarEntrySpec::hardlink(
+                "skills/setup-quality-gate/hard",
+                "skills/setup-quality-gate/SKILL.md",
+            )),
+            true,
+        ),
+        (
+            "fifo-special",
+            with_extra_entry(TarEntrySpec::fifo("skills/setup-quality-gate/myfifo")),
+            true,
+        ),
+        (
+            "missing-run-hook",
+            without_entry("plugins/quality-gate/run-hook.sh"),
+            false,
+        ),
+        (
+            "missing-rules-agents",
+            without_entry("plugins/quality-gate/rules/AGENTS.md"),
+            false,
+        ),
+        (
+            "missing-skill-md",
+            without_entry("skills/setup-quality-gate/SKILL.md"),
+            false,
+        ),
+    ]);
+    cases
+}
+
+#[test]
+fn global_fail_closed_adversarial_assets_archives_rejected_before_extract() -> TestResult {
+    let triple = host_target_triple()?;
+    for (case_name, entries, must_reject_before_extract) in adversarial_assets_cases() {
+        let fx = OfflineInstallFixture::new(&format!("adv-assets-{case_name}"))?;
+        let (script, _) = fx.isolated_script()?;
+        fx.install_mock_id("1000")?;
+        fx.install_tar_spy()?;
+        publish_release_with_assets(&fx, "0.2.1", triple, "quality-guard 0.2.1", &entries)?;
+
+        let existing_bin = fx.home_dir.join(".local/bin/quality-guard");
+        write_executable(&existing_bin, "#!/bin/sh\necho original-binary\n")?;
+        let home = fx.home_dir.to_string_lossy().into_owned();
+
+        let out = fx.run_script(
+            &script,
+            &["--global", "--version", "0.2.1"],
+            Some(&home),
+            Some("https://mirror.example.test/releases"),
+            None,
+            false,
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "adversarial archive '{case_name}' must exit 2, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&existing_bin)?,
+            "#!/bin/sh\necho original-binary\n",
+            "existing binary must not be overwritten for '{case_name}'"
+        );
+        assert!(
+            !fx.home_dir.join(".agents").exists()
+                && !fx.home_dir.join(".claude").exists()
+                && !fx.home_dir.join(".gemini").exists(),
+            "HOME global dirs must not be created for '{case_name}'"
+        );
+        if must_reject_before_extract {
+            let tar_log = fs::read_to_string(&fx.tar_log).unwrap_or_default();
+            assert!(
+                tar_log.lines().any(|line| line.contains("-tzf")),
+                "pre-extraction tar -tzf must have been invoked for '{case_name}', tar_log:\n{tar_log}"
+            );
+            assert!(
+                !tar_log.lines().any(|line| {
+                    line.contains("-xzof") && line.contains("quality-guard-assets.tar.gz")
+                }),
+                "tar -xzof must NOT be invoked on adversarial archive '{case_name}', tar_log:\n{tar_log}"
+            );
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("missing required file"),
+                "expected missing required file error for '{case_name}', got: {stderr}"
+            );
+        }
+        fx.assert_work_tmp_clean()?;
+        OfflineInstallFixture::assert_no_staging_files(&fx.home_dir.join(".local/bin"))?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn global_fail_closed_on_symlink_or_file_in_home_ancestors_or_targets() -> TestResult {
+    let triple = host_target_triple()?;
+    for case in [
+        "symlink-ancestor",
+        "symlink-target",
+        "file-target",
+        "file-ancestor",
+    ] {
+        let fx = OfflineInstallFixture::new(&format!("global-sym-{case}"))?;
+        let (script, _) = fx.isolated_script()?;
+        fx.install_mock_id("1000")?;
+        publish_release_with_assets(
+            &fx,
+            "0.2.1",
+            triple,
+            "quality-guard 0.2.1",
+            &valid_assets_entries(),
+        )?;
+
+        let existing_bin = fx.home_dir.join(".local/bin/quality-guard");
+        write_executable(&existing_bin, "#!/bin/sh\necho original-binary\n")?;
+        let outside = fx.tmp.path().join("outside-target");
+        fs::create_dir_all(&outside)?;
+
+        match case {
+            "symlink-ancestor" => {
+                fs::create_dir_all(fx.home_dir.join(".claude"))?;
+                #[cfg(unix)]
+                symlink(&outside, fx.home_dir.join(".claude/skills"))?;
+            }
+            "symlink-target" => {
+                fs::create_dir_all(fx.home_dir.join(".gemini/config/plugins"))?;
+                #[cfg(unix)]
+                symlink(
+                    &outside,
+                    fx.home_dir.join(".gemini/config/plugins/quality-gate"),
+                )?;
+            }
+            "file-target" => {
+                fs::create_dir_all(fx.home_dir.join(".agents/skills"))?;
+                fs::write(
+                    fx.home_dir.join(".agents/skills/setup-quality-gate"),
+                    "not-a-dir\n",
+                )?;
+            }
+            "file-ancestor" => {
+                fs::create_dir_all(fx.home_dir.join(".gemini"))?;
+                fs::write(fx.home_dir.join(".gemini/config"), "not-a-dir\n")?;
+            }
+            _ => {}
+        }
+
+        let home = fx.home_dir.to_string_lossy().into_owned();
+        let out = fx.run_script(
+            &script,
+            &["--global", "--version", "0.2.1"],
+            Some(&home),
+            Some("https://mirror.example.test/releases"),
+            None,
+            false,
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "HOME '{case}' must fail with exit 2, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&existing_bin)?,
+            "#!/bin/sh\necho original-binary\n",
+            "existing binary must remain untouched on '{case}'"
+        );
+        let outside_entries: Vec<_> = fs::read_dir(&outside)?.collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            outside_entries.is_empty(),
+            "installer must never write through symlink on '{case}'"
+        );
+        fx.assert_work_tmp_clean()?;
+    }
+
+    Ok(())
+}
+
+fn install_failing_mv_mock(
+    fx: &OfflineInstallFixture,
+    real_mv: &str,
+    fail_on_swap_mv: u32,
+) -> TestResult {
+    let count_file = fx.tmp.path().join("mv-count");
+    let mock_mv = format!(
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+*quality-gate* | *setup-quality-gate*)
+	c=0
+	if [ -f "{count_file}" ]; then
+		c="$(cat "{count_file}")"
+	fi
+	c=$((c + 1))
+	printf '%s\n' "$c" >"{count_file}"
+	if [ "$c" -eq {fail_on_swap_mv} ]; then
+		printf 'mock mv: simulated failure on move %s\n' "$c" >&2
+		exit 1
+	fi
+	;;
+esac
+exec "{real_mv}" "$@"
+"#,
+        count_file = count_file.display(),
+    );
+    write_executable(&fx.mock_bin.join("mv"), &mock_mv)
+}
+
+#[test]
+fn global_backup_swap_rolls_back_on_second_and_third_swap_failure() -> TestResult {
+    let triple = host_target_triple()?;
+    let real_mv_out = Command::new("sh").args(["-c", "command -v mv"]).output()?;
+    let real_mv = String::from_utf8_lossy(&real_mv_out.stdout)
+        .trim()
+        .to_owned();
+
+    for fail_on_swap_mv in [4u32, 6u32] {
+        let fx = OfflineInstallFixture::new(&format!("global-rollback-{fail_on_swap_mv}"))?;
+        let (script, _) = fx.isolated_script()?;
+        fx.install_mock_id("1000")?;
+        publish_release_with_assets(
+            &fx,
+            "0.2.1",
+            triple,
+            "quality-guard 0.2.1",
+            &valid_assets_entries(),
+        )?;
+
+        let t1 = fx.home_dir.join(".gemini/config/plugins/quality-gate");
+        let t2 = fx.home_dir.join(".agents/skills/setup-quality-gate");
+        let t3 = fx.home_dir.join(".claude/skills/setup-quality-gate");
+        for (dir, marker) in [(&t1, "orig-t1"), (&t2, "orig-t2"), (&t3, "orig-t3")] {
+            fs::create_dir_all(dir)?;
+            fs::write(dir.join("marker.txt"), marker)?;
+        }
+        install_failing_mv_mock(&fx, &real_mv, fail_on_swap_mv)?;
+
+        let home = fx.home_dir.to_string_lossy().into_owned();
+        let out = fx.run_script(
+            &script,
+            &["--global", "--version", "0.2.1"],
+            Some(&home),
+            Some("https://mirror.example.test/releases"),
+            None,
+            false,
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "simulated mv failure ({fail_on_swap_mv}) must exit 2, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("mock mv: simulated failure"),
+            "mock mv failure must have been triggered ({fail_on_swap_mv}), stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        for (dir, marker) in [(&t1, "orig-t1"), (&t2, "orig-t2"), (&t3, "orig-t3")] {
+            assert_eq!(
+                fs::read_to_string(dir.join("marker.txt"))?,
+                marker,
+                "{} must be rolled back on move failure {fail_on_swap_mv}",
+                dir.display()
+            );
+        }
+        assert_no_stage_or_bak_entries(&fx.home_dir.join(".gemini/config/plugins"))?;
+        assert_no_stage_or_bak_entries(&fx.home_dir.join(".agents/skills"))?;
+        assert_no_stage_or_bak_entries(&fx.home_dir.join(".claude/skills"))?;
+        fx.assert_work_tmp_clean()?;
+    }
+
+    Ok(())
+}

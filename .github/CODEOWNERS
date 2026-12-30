@@ -16,3 +16,12 @@
 /openspec/schemas/ @StellaLupus
 /openspec/specs/ @StellaLupus
 /openspec/changes/archive/ @StellaLupus
+/.quality-gate.json @StellaLupus
+/.quality-gate/ @StellaLupus
+/scripts/install.sh @StellaLupus
+/.opencode/ @StellaLupus
+/.githooks/ @StellaLupus
+/policies/ @StellaLupus
+/templates/ @StellaLupus
+/skills/ @StellaLupus
+/plugins/ @StellaLupus

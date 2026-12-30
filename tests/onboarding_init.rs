@@ -2432,3 +2432,291 @@ fn governance_codeowners_includes_level2_runners_hooks_and_install_sh_in_three_f
     )?;
     Ok(())
 }
+
+fn assert_posix_shim_hygiene(
+    label: &str,
+    path: &Path,
+    src: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use quality_guard::guards::shell::audit_posix_shim_script;
+
+    // 1. Offline POSIX AST auditor (zero network calls, no bashisms).
+    audit_posix_shim_script(src)
+        .map_err(|err| format!("audit_posix_shim_script failed on {label}: {err}"))?;
+
+    // 2. `sh -n` syntax check.
+    let sh_out = Command::new("sh").arg("-n").arg(path).output()?;
+    assert!(
+        sh_out.status.success(),
+        "sh -n {label} failed:\n{}",
+        String::from_utf8_lossy(&sh_out.stderr)
+    );
+
+    // 3. Structural shfmt & shellcheck hygiene checks.
+    assert!(!src.contains('\r'), "{label} must use LF line endings");
+    assert!(
+        !src.contains("for path_dir in ${PATH:-}"),
+        "{label} must not use unquoted word-splitting `for path_dir in ${{PATH:-}}` (SC2086)"
+    );
+    assert!(
+        !src.contains("shellcheck disable="),
+        "{label} must not rely on shellcheck disable directives"
+    );
+    assert!(
+        !src.contains(">& 2") && !src.contains("2> /dev/null") && !src.contains("< /dev/null"),
+        "{label} must not put a space after redirect operators"
+    );
+
+    let mut case_indents: Vec<usize> = Vec::new();
+    for (idx, line) in src.lines().enumerate() {
+        let lineno = idx + 1;
+        if line.is_empty() {
+            continue;
+        }
+        assert!(
+            !line.starts_with(' '),
+            "{label}:{lineno} uses space indentation instead of tabs: {line:?}"
+        );
+        let tabs = line.bytes().take_while(|&b| b == b'\t').count();
+        let trimmed = &line[tabs..];
+        if trimmed.starts_with("case ") && trimmed.ends_with(" in") {
+            case_indents.push(tabs);
+        } else if trimmed == "esac" {
+            let expected = case_indents.pop().ok_or("unmatched esac")?;
+            assert_eq!(tabs, expected, "{label}:{lineno} esac indent mismatch");
+        } else if let Some(&case_tab) = case_indents.last()
+            && !trimmed.starts_with('#')
+            && trimmed.ends_with(')')
+            && !trimmed.ends_with("()")
+            && !trimmed.contains("$(")
+        {
+            assert_eq!(
+                tabs, case_tab,
+                "{label}:{lineno} case pattern must align with case/esac ({case_tab} tabs): {line:?}"
+            );
+        }
+    }
+    assert!(case_indents.is_empty(), "{label}: unclosed case block");
+
+    // 4. Run `shellcheck` if installed in PATH.
+    if let Ok(out) = Command::new("shellcheck").arg(path).output() {
+        assert!(
+            out.status.success(),
+            "shellcheck {label} failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 5. Run `shfmt -d` if installed in PATH.
+    if let Ok(out) = Command::new("shfmt").arg("-d").arg(path).output() {
+        assert!(
+            out.status.success(),
+            "shfmt -d {label} failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn shims_and_githooks_pass_posix_audit_shfmt_and_shellcheck_hygiene()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = TempRepo::new("shim-hygiene")?;
+    let _ = init_repo(&repo.path, &InitOptions::default())?;
+
+    let manifest_shim =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("templates/shim/run-hook.sh");
+    let manifest_shim_src = fs::read_to_string(&manifest_shim)?;
+    assert_posix_shim_hygiene(
+        "templates/shim/run-hook.sh",
+        &manifest_shim,
+        &manifest_shim_src,
+    )?;
+
+    let pre_commit_path = repo.path.join(".githooks/pre-commit");
+    let pre_commit_src = fs::read_to_string(&pre_commit_path)?;
+    assert!(
+        pre_commit_src.contains(
+            "# Offline POSIX sh pre-commit hook for quality-guard (zero network calls, fail-closed)."
+        ),
+        ".githooks/pre-commit must preserve managed header marker"
+    );
+    assert_posix_shim_hygiene(".githooks/pre-commit", &pre_commit_path, &pre_commit_src)?;
+
+    let commit_msg_path = repo.path.join(".githooks/commit-msg");
+    let commit_msg_src = fs::read_to_string(&commit_msg_path)?;
+    assert_posix_shim_hygiene(".githooks/commit-msg", &commit_msg_path, &commit_msg_src)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_isolated_git_commit(
+    repo: &Path,
+    fake_home: &Path,
+    bin_dir: &Path,
+    msg: &str,
+    extra_envs: &[(&str, &str)],
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let mut cmd = Command::new("git");
+    cmd.args(["commit", "-m", msg])
+        .current_dir(repo)
+        .env("HOME", fake_home)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .env_remove("QUALITY_GATE_FAIL_ON_PROTECTED")
+        .env_remove("CI")
+        .env_remove("LLM_LOOP_RUN")
+        .env_remove("AGY_AUTONOMOUS")
+        .env_remove("QUALITY_GUARD_MODE");
+    for &(k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    Ok(cmd.output()?)
+}
+
+#[cfg(unix)]
+fn assert_pre_commit_stub_mode_trimming(repo: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let stub_home = TempPathGuard::dir("e2e-pre-commit-stub-home")?;
+    let stub_bin_dir = stub_home.path.join(".local/bin");
+    fs::create_dir_all(&stub_bin_dir)?;
+    let stub_bin = stub_bin_dir.join("quality-guard");
+    fs::write(&stub_bin, "#!/bin/sh\nexit 3\n")?;
+    fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755))?;
+    let hook_path = repo.join(".githooks/pre-commit");
+
+    let run_stub = |k: &str, v: &str| -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        let out = Command::new(&hook_path)
+            .current_dir(repo)
+            .env("HOME", &stub_home.path)
+            .env("PATH", format!("{}:/usr/bin:/bin", stub_bin_dir.display()))
+            .env_remove("QUALITY_GATE_FAIL_ON_PROTECTED")
+            .env_remove("CI")
+            .env_remove("LLM_LOOP_RUN")
+            .env_remove("AGY_AUTONOMOUS")
+            .env_remove("QUALITY_GUARD_MODE")
+            .env(k, v)
+            .output()?;
+        Ok(out)
+    };
+
+    for &(k, v) in &[
+        ("QUALITY_GUARD_MODE", "strict"),
+        ("QUALITY_GUARD_MODE", ""),
+        ("QUALITY_GUARD_MODE", "   "),
+        ("QUALITY_GUARD_MODE", "invalid"),
+    ] {
+        let out = run_stub(k, v)?;
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "pre-commit hook must return exact exit 3 when {k}={v:?}"
+        );
+    }
+
+    let spaced_ok = run_stub("QUALITY_GUARD_MODE", " \tINTERACTIVE\t ")?;
+    assert_eq!(
+        spaced_ok.status.code(),
+        Some(0),
+        "pre-commit hook must allow whitespace-padded QUALITY_GUARD_MODE=' \\tINTERACTIVE\\t '"
+    );
+    assert!(
+        String::from_utf8_lossy(&spaced_ok.stderr).contains("warning:"),
+        "pre-commit hook must emit warning to stderr"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_git_commit_pre_commit_b_refined_contract() -> Result<(), Box<dyn std::error::Error>> {
+    let repo = TempRepo::new("e2e-pre-commit-b-refined")?;
+    let fake_home = TempPathGuard::dir("e2e-pre-commit-home")?;
+    let bin_dir = fake_home.path.join(".local/bin");
+    fs::create_dir_all(&bin_dir)?;
+    symlink(
+        PathBuf::from(env!("CARGO_BIN_EXE_quality-guard")),
+        bin_dir.join("quality-guard"),
+    )?;
+
+    repo.write("src/app.py", "def ok() -> int:\n    return 1\n")?;
+    repo.write("Makefile", "all:\n\t@true\n")?;
+    repo.commit_all("chore: initial baseline")?;
+
+    let _ = init_repo(&repo.path, &InitOptions::default())?;
+    repo.git(&["add", "-A"])?;
+    let init_out = run_isolated_git_commit(
+        &repo.path,
+        &fake_home.path,
+        &bin_dir,
+        "chore: onboard quality-guard",
+        &[],
+    )?;
+    assert!(init_out.status.success(), "local onboarding must pass");
+    assert!(String::from_utf8_lossy(&init_out.stderr).contains(
+        "quality-guard pre-commit: warning: protected or review-required changes staged (exit 3); verify CODEOWNERS review in PR"
+    ));
+
+    // 1. Class A violation (`# noqa`) -> unconditional exit 2 (rejected).
+    repo.write("src/app.py", "def ok() -> int:\n    return 1  # noqa\n")?;
+    repo.git(&["add", "src/app.py"])?;
+    let class_a_out =
+        run_isolated_git_commit(&repo.path, &fake_home.path, &bin_dir, "feat: add noqa", &[])?;
+    assert!(!class_a_out.status.success(), "Class A must be rejected");
+    repo.git(&["checkout", "HEAD", "--", "src/app.py"])?;
+
+    // 2. Protected config (`Makefile`) under strict/autonomous env vars -> rejected.
+    repo.write("Makefile", "all:\n\t@echo updated\n")?;
+    repo.git(&["add", "Makefile"])?;
+    for &(key, val) in &[
+        ("QUALITY_GATE_FAIL_ON_PROTECTED", "1"),
+        ("QUALITY_GATE_FAIL_ON_PROTECTED", "true"),
+        ("QUALITY_GATE_FAIL_ON_PROTECTED", "YES"),
+        ("QUALITY_GATE_FAIL_ON_PROTECTED", "on"),
+        ("QUALITY_GATE_FAIL_ON_PROTECTED", " \tTrUe\t "),
+        ("CI", "true"),
+        ("LLM_LOOP_RUN", "1"),
+        ("AGY_AUTONOMOUS", "true"),
+        ("QUALITY_GUARD_MODE", "strict"),
+        ("QUALITY_GUARD_MODE", ""),
+        ("QUALITY_GUARD_MODE", "invalid"),
+    ] {
+        let out = run_isolated_git_commit(
+            &repo.path,
+            &fake_home.path,
+            &bin_dir,
+            "chore: update Makefile",
+            &[(key, val)],
+        )?;
+        assert!(
+            !out.status.success(),
+            "protected Makefile commit must be rejected when {key}={val:?}"
+        );
+    }
+
+    // 3. Protected config in interactive mode (explicit and default) -> passes with warning.
+    for extra in [
+        &[("QUALITY_GUARD_MODE", "interactive")][..],
+        &[("QUALITY_GUARD_MODE", "INTERACTIVE")][..],
+        &[][..],
+    ] {
+        repo.write("Makefile", &format!("all:\n\t@echo ok-{extra:?}\n"))?;
+        repo.git(&["add", "Makefile"])?;
+        let out = run_isolated_git_commit(
+            &repo.path,
+            &fake_home.path,
+            &bin_dir,
+            "chore: update Makefile interactively",
+            extra,
+        )?;
+        assert!(
+            out.status.success(),
+            "interactive protected commit ({extra:?}) must pass: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("warning:"));
+    }
+
+    assert_pre_commit_stub_mode_trimming(&repo.path)
+}

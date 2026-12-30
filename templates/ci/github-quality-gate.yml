@@ -273,17 +273,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install actionlint and zizmor
+      - name: Run actionlint
+        if: github.event_name != 'push' || (github.event.after != '0000000000000000000000000000000000000000' && !startsWith(github.ref, 'refs/tags/'))
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+
+      - name: Install zizmor
         if: github.event_name != 'push' || (github.event.after != '0000000000000000000000000000000000000000' && !startsWith(github.ref, 'refs/tags/'))
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
-          tool: actionlint,zizmor
+          tool: zizmor
 
-      - name: Run actionlint and zizmor
+      - name: Run zizmor
         if: github.event_name != 'push' || (github.event.after != '0000000000000000000000000000000000000000' && !startsWith(github.ref, 'refs/tags/'))
         run: |
           set -eu
-          actionlint
           zizmor --offline .github/workflows
 
       - name: Run gitleaks

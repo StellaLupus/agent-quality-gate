@@ -20,6 +20,7 @@ pub(crate) use exec::run_check_command_with_timeout_env;
 pub use exec::{DEFAULT_STOP_CHECK_TIMEOUT, run_check_command_with_timeout, select_check_command};
 pub use stop::{
     check_diff_stop_gate, is_worktree_dirty, record_claude_post_tool_use, verify_claude_receipt,
+    worktree_requires_fresh_check,
 };
 pub use transcript::verify_agy_transcript;
 pub use worktree::compute_worktree_sha256;

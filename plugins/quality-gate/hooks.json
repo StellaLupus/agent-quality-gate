@@ -1,0 +1,16 @@
+{
+  "quality-gate-global": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./run-hook.sh --client agy --scope global",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

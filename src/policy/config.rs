@@ -180,11 +180,7 @@ fn validate_project_config_body(
     }
 
     for extra in &config.protect.extra_globs {
-        if extra.is_empty() || extra.trim() != extra {
-            return Err(PolicyError::new(format!(
-                "protect.extra_globs entry '{extra}' must not be empty or whitespace-padded"
-            )));
-        }
+        validate_extra_glob(extra)?;
     }
     let _ = build_glob_set(&config.protect.extra_globs)?;
 
@@ -196,6 +192,45 @@ fn validate_project_config_body(
         validate_allowed_suppression(entry, embedded)?;
     }
 
+    Ok(())
+}
+
+fn validate_extra_glob(extra: &str) -> Result<(), PolicyError> {
+    if extra.is_empty() || extra.trim() != extra {
+        return Err(PolicyError::new(format!(
+            "protect.extra_globs entry '{extra}' must not be empty or whitespace-padded"
+        )));
+    }
+    if extra.contains(['{', '}']) {
+        return Err(PolicyError::new(format!(
+            "protect.extra_globs entry '{extra}' must not contain brace alternation '{{...}}'"
+        )));
+    }
+    if extra.contains('\\') {
+        return Err(PolicyError::new(format!(
+            "protect.extra_globs entry '{extra}' must use '/' separators, not backslashes"
+        )));
+    }
+    if is_absolute_pattern(extra) {
+        return Err(PolicyError::new(format!(
+            "protect.extra_globs entry '{extra}' must be a repo-relative glob, not an absolute path"
+        )));
+    }
+    if extra.ends_with('/') {
+        return Err(PolicyError::new(format!(
+            "protect.extra_globs entry '{extra}' must not have a trailing '/'"
+        )));
+    }
+    if extra.contains("//") {
+        return Err(PolicyError::new(format!(
+            "protect.extra_globs entry '{extra}' must not contain empty path segments '//'"
+        )));
+    }
+    if extra.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(PolicyError::new(format!(
+            "protect.extra_globs entry '{extra}' must not contain '.' or '..' segments"
+        )));
+    }
     Ok(())
 }
 

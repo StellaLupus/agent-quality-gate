@@ -18,7 +18,7 @@
 - **THEN** гвард возвращает безусловный `deny`; для нестатического `git commit -F <file>` / `--file` / `-t` / `-C` / `--reuse-message` / `--amend --no-edit` возвращается `force_ask` (`deny` в `strict`)
 
 #### Scenario: Любое переопределение защищённых env-переменных раннеров или сброс режима
-- **WHEN** команда переопределяет или сбрасывает любую из переменных `PYTEST_ADDOPTS`, `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_TARGET_*_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `GOFLAGS`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CLIPPY_CONF_DIR`, `CARGO_HOME`, `PYTHONPATH`, `COVERAGE_RCFILE`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `BASH_ENV`, `CI`, `LLM_LOOP_RUN`, `AGY_AUTONOMOUS`, `AGY_STOP_CHECK`, `QUALITY_GUARD_MODE`, `QUALITY_GUARD_SOURCE_ROOT`, `QUALITY_GUARD_MIRROR_URL` (через префикс, `export`, `declare -x`, `env`, `env -u`/`-i`, `unset`)
+- **WHEN** команда переопределяет или сбрасывает любую из переменных `PYTEST_ADDOPTS`, `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_TARGET_*_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `GOFLAGS`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CLIPPY_CONF_DIR`, `CARGO_HOME`, `PYTHONPATH`, `COVERAGE_RCFILE`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `BASH_ENV`, `CI`, `LLM_LOOP_RUN`, `AGY_AUTONOMOUS`, `AGY_STOP_CHECK`, `QUALITY_GUARD_MODE`, `QUALITY_GUARD_SOURCE_ROOT`, `QUALITY_GUARD_MIRROR_URL`, `QUALITY_GATE_FAIL_ON_PROTECTED` (через префикс, `export`, `declare -x`, `env`, `env -u`/`-i`, `unset`)
 - **THEN** гвард возвращает безусловный `deny`
 
 #### Scenario: Обычные безопасные команды разработки

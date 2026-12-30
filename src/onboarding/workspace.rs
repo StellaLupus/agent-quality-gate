@@ -110,14 +110,39 @@ pub fn find_repo_root(cwd: &Path) -> Result<PathBuf, String> {
     plumbing::find_repo_root(cwd)
 }
 
+const PRUNED_CACHE_DIRS: &[&str] = &[
+    "node_modules",
+    ".venv",
+    "venv",
+    ".next",
+    "__pycache__",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".pytest_cache",
+    ".tox",
+    ".nox",
+];
+
+fn is_pruned_cache_dir(name: &str, dir_path: &Path) -> bool {
+    if PRUNED_CACHE_DIRS.contains(&name) {
+        return true;
+    }
+    if name == "target" {
+        return fs::symlink_metadata(dir_path.join("CACHEDIR.TAG"))
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
+    }
+    false
+}
+
 /// Walks regular files inside `repo_root` in breadth-first order up to [`MAX_WALK_DEPTH`] and
 /// [`MAX_WALK_ENTRIES`].
 ///
 /// Uses BFS with deterministic alphabetical ordering per directory so shallow config and
 /// governance directories (`.agents/`, `.claude/`, `.github/`, `crates/`) are visited before
-/// deep subtrees can trigger [`MAX_WALK_ENTRIES`] truncation. Skips `.git`, never follows
-/// symlinks, never opens FIFOs or special files, and sets `WalkResult::truncated = true` instead
-/// of failing when limits are reached or a non-root directory/entry cannot be read.
+/// deep subtrees can trigger [`MAX_WALK_ENTRIES`] truncation. Skips `.git` and known build/dependency
+/// cache directories before incrementing the entry budget, never follows symlinks, never opens FIFOs
+/// or special files, and sets `WalkResult::truncated = true` instead of failing when limits are
+/// reached or a non-root directory/entry cannot be read.
 ///
 /// # Errors
 ///
@@ -139,10 +164,10 @@ pub fn walk_repo_tree(repo_root: &Path) -> Result<WalkResult, String> {
                 truncated = true;
                 break;
             }
-            visited += 1;
 
             let name_os = entry.file_name();
             let Some(name) = name_os.to_str() else {
+                visited += 1;
                 continue;
             };
             if name == ".git" {
@@ -153,13 +178,22 @@ pub fn walk_repo_tree(repo_root: &Path) -> Result<WalkResult, String> {
                 Ok(ft) => ft,
                 Err(err) if err.kind() == ErrorKind::NotFound => continue,
                 Err(_) => {
+                    visited += 1;
                     truncated = true;
                     continue;
                 }
             };
             if file_type.is_symlink() {
+                visited += 1;
                 continue;
             }
+
+            let entry_path = entry.path();
+            if file_type.is_dir() && is_pruned_cache_dir(name, &entry_path) {
+                continue;
+            }
+
+            visited += 1;
 
             let rel = if rel_prefix.is_empty() {
                 name.to_owned()
@@ -171,7 +205,7 @@ pub fn walk_repo_tree(repo_root: &Path) -> Result<WalkResult, String> {
                 if depth >= MAX_WALK_DEPTH {
                     truncated = true;
                 } else {
-                    queue.push_back((entry.path(), rel, depth + 1));
+                    queue.push_back((entry_path, rel, depth + 1));
                 }
             } else if file_type.is_file() {
                 files.push(rel);

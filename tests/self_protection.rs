@@ -1075,3 +1075,146 @@ fn scripts_install_sh_is_level2_protected_at_any_depth() -> Result<(), String> {
     }
     Ok(())
 }
+
+fn assert_global_skill_rules_for_home(
+    home: &Path,
+    ctx: PathContext<'_>,
+    engines: &[(&str, &PolicyEngine)],
+) {
+    let skill_rel_targets = [
+        ".agents/skills/setup-quality-gate",
+        ".agents/skills/setup-quality-gate/SKILL.md",
+        ".agents/skills/setup-quality-gate/references/stack-hardening.md",
+        ".claude/skills/setup-quality-gate",
+        ".claude/skills/setup-quality-gate/SKILL.md",
+        ".config/opencode/skills/setup-quality-gate",
+        ".config/opencode/skills/setup-quality-gate/SKILL.md",
+        ".config/opencode/skill/setup-quality-gate",
+        ".config/opencode/skill/setup-quality-gate/SKILL.md",
+    ];
+    for rel in skill_rel_targets {
+        let target = home.join(rel);
+        for &(label, engine) in engines {
+            for op in [PathOp::Write, PathOp::DestructiveOrMove] {
+                let decision = check_path(&target, op, ctx, engine);
+                assert_eq!(
+                    decision.kind(),
+                    DecisionKind::Deny,
+                    "{label} ({op:?}): expected unconditional Deny for global skill '{}', got {decision:?}",
+                    target.display()
+                );
+            }
+        }
+    }
+
+    for parent_rel in [
+        ".agents/skills",
+        ".claude/skills",
+        ".config/opencode/skills",
+        ".config/opencode/skill",
+    ] {
+        let parent = home.join(parent_rel);
+        for &(label, engine) in engines {
+            let decision = check_path(&parent, PathOp::DestructiveOrMove, ctx, engine);
+            assert_eq!(
+                decision.kind(),
+                DecisionKind::Deny,
+                "{label}: expected Deny for destructive/move on parent '{}', got {decision:?}",
+                parent.display()
+            );
+        }
+    }
+
+    for sibling_rel in [
+        ".agents/skills/custom-skill/SKILL.md",
+        ".claude/skills/custom-skill/SKILL.md",
+        ".config/opencode/skills/custom-skill/SKILL.md",
+        ".config/opencode/skill/custom-skill/SKILL.md",
+    ] {
+        let sibling = home.join(sibling_rel);
+        for &(label, engine) in engines {
+            let decision = check_path(&sibling, PathOp::Write, ctx, engine);
+            assert_eq!(
+                decision.kind(),
+                DecisionKind::Allow,
+                "{label}: sibling custom skill '{}' must remain Allow, got {decision:?}",
+                sibling.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn global_setup_quality_gate_skill_is_level1_denied_while_custom_skills_allowed()
+-> Result<(), String> {
+    let tmp = TempDir::new("global-skill-l1")?;
+    let repo = tmp.path().join("repo");
+    let spoofed_home = tmp.path().join("spoofed-home");
+    let real_home = tmp.path().join("real-home");
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&spoofed_home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&real_home).map_err(|err| err.to_string())?;
+
+    let env = GuardEnv {
+        home_dirs: vec![spoofed_home.clone(), real_home.clone()],
+        ..GuardEnv::default()
+    };
+    let repo_engine = interactive_engine(&env)?;
+    let glob_engine = global_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+    let engines = [
+        ("Scope::Repo", &repo_engine),
+        ("Scope::Global", &glob_engine),
+    ];
+
+    for home in [&spoofed_home, &real_home] {
+        assert_global_skill_rules_for_home(home, ctx, &engines);
+    }
+    Ok(())
+}
+
+#[test]
+fn opencode_singular_command_and_skill_dirs_are_level2_protected() -> Result<(), String> {
+    let tmp = TempDir::new("opencode-singular-l2")?;
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let strict = strict_engine(&env)?;
+    let global = global_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for rel in [
+        ".opencode/command/lint.md",
+        "sub/.opencode/command/lint.md",
+        ".opencode\\command\\lint.md",
+        ".opencode/skill/custom/helper.md",
+        "sub/.opencode/skill/custom/helper.md",
+        ".opencode\\skill\\custom\\helper.md",
+    ] {
+        assert_eq!(
+            check_path(Path::new(rel), PathOp::Write, ctx, &interactive).kind(),
+            DecisionKind::ForceAsk,
+            "interactive should force_ask for '{rel}'"
+        );
+        assert_eq!(
+            check_path(Path::new(rel), PathOp::Write, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "strict should deny for '{rel}'"
+        );
+        assert_eq!(
+            check_path(Path::new(rel), PathOp::Write, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "global should allow Level 2 path '{rel}'"
+        );
+        assert_eq!(
+            classify_repo_rel_path(rel, false, &interactive).map_err(|e| e.to_string())?,
+            RepoPathTier::Protected,
+            "classify_repo_rel_path should mark '{rel}' as Protected"
+        );
+    }
+    Ok(())
+}

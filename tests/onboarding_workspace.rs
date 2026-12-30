@@ -518,3 +518,88 @@ fn walk_repo_tree_marks_truncated_on_unreadable_subdir_instead_of_failing() -> T
     );
     Ok(())
 }
+
+#[test]
+fn walk_repo_tree_skips_cache_and_dependency_dirs_without_truncation() -> TestResult {
+    let base = TempDir::new("qg-ws-cache-prune")?;
+    let repo = base.path().join("repo");
+    fs::create_dir_all(repo.join("src/target"))?;
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n")?;
+    // Ordinary `src/target/config.toml` WITHOUT `CACHEDIR.TAG` must still be traversed.
+    fs::write(repo.join("src/target/config.toml"), "ok = true\n")?;
+
+    // 1. Cargo `target/` with `CACHEDIR.TAG` and >MAX_WALK_ENTRIES files must be pruned before budget.
+    let target_dir = repo.join("target");
+    fs::create_dir_all(&target_dir)?;
+    fs::write(
+        target_dir.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )?;
+    for bucket in 0..8 {
+        let dir = target_dir.join(format!("b{bucket:02}"));
+        fs::create_dir_all(&dir)?;
+        for idx in 0..1_000 {
+            fs::write(dir.join(format!("f{idx:04}.o")), "")?;
+        }
+    }
+
+    // 2. `node_modules/` and `.venv/` with >MAX_WALK_ENTRIES total files must be pruned before budget.
+    for cache_dir in ["node_modules", ".venv"] {
+        for bucket in 0..8 {
+            let dir = repo.join(format!("{cache_dir}/b{bucket:02}"));
+            fs::create_dir_all(&dir)?;
+            for idx in 0..1_000 {
+                fs::write(dir.join(format!("f{idx:04}.js")), "")?;
+            }
+        }
+    }
+
+    // 3. Other known cache directories must also be skipped.
+    for other_cache in [
+        "venv",
+        ".next",
+        "__pycache__",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        ".tox",
+        ".nox",
+    ] {
+        let dir = repo.join(other_cache);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("cached.dat"), "x")?;
+    }
+
+    let walk = walk_repo_tree(&repo)?;
+    assert!(
+        !walk.truncated,
+        "cache dirs with >MAX_WALK_ENTRIES files must be pruned before incrementing visited budget"
+    );
+    assert!(
+        walk.files.iter().any(|p| p == "src/lib.rs"),
+        "project file src/lib.rs must be discovered"
+    );
+    assert!(
+        walk.files.iter().any(|p| p == "src/target/config.toml"),
+        "ordinary src/target/config.toml without CACHEDIR.TAG must still be walked"
+    );
+    for forbidden_prefix in [
+        "target/",
+        "node_modules/",
+        ".venv/",
+        "venv/",
+        ".next/",
+        "__pycache__/",
+        ".mypy_cache/",
+        ".ruff_cache/",
+        ".pytest_cache/",
+        ".tox/",
+        ".nox/",
+    ] {
+        assert!(
+            !walk.files.iter().any(|p| p.starts_with(forbidden_prefix)),
+            "cache directory '{forbidden_prefix}' must not appear in walked files"
+        );
+    }
+    Ok(())
+}

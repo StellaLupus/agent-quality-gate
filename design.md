@@ -131,19 +131,20 @@ agent-quality-gate/
 │       └── references/                 # краткие чеклисты Rulesets / Forgejo / GitVerse
 ├── plugins/                            # (v0.2, Change 3)
 │   └── quality-gate/                   # нативный глобальный плагин Google Antigravity
-│       ├── plugin.json                 # {"name": "quality-gate"}
+│       ├── plugin.json                 # {"name": "quality-gate", "version": "0.2.1", ...}
 │       ├── hooks.json                  # ТОЛЬКО глобальная самозащита (без дублирования проектных хуков!)
+│       ├── run-hook.sh                 # 0755, побайтовая 1:1 копия templates/shim/run-hook.sh (без симлинков, make sync-plugin)
 │       ├── rules/
 │       │   └── AGENTS.md               # единая краткая глобальная политика качества
 │       └── skills/
-│           └── setup-quality-gate -> ../../../skills/setup-quality-gate
-├── templates/                          # стартовые Language Packs + фордж-шаблоны (вшиваются через include_str! в v0.2+)
+│           └── setup-quality-gate/     # реальная 1:1 копия skills/setup-quality-gate/ (без симлинков, make sync-plugin)
+├── templates/                          # в v0.2: shim/, opencode/, ci/ (include_str!); Language Packs — в v0.3
 │   ├── shim/run-hook.sh                # POSIX sh оффлайн fail-closed обёртка (верифицируется POSIX AST на brush-parser 4В)
 │   ├── opencode/quality-gate.ts        # чистый ESM-плагин с JSDoc без внешних зависимостей и без TS-only runtime-синтаксиса
-│   ├── python/                         # (v0.2+) check.sh (strict & ratchet), CI-сниппеты
-│   ├── go/                             # (v0.2+) check.sh, .golangci.yml (depguard), CI-сниппеты
-│   ├── ts/                             # (v0.2+) check.sh, biome.json, CI-сниппеты
-│   ├── rust/                           # (v0.2+) check.sh, deny.toml, CI-сниппеты
+│   ├── python/                         # (v0.3) check.sh (strict & ratchet), CI-сниппеты
+│   ├── go/                             # (v0.3) check.sh, .golangci.yml (depguard), CI-сниппеты
+│   ├── ts/                             # (v0.3) check.sh, biome.json, CI-сниппеты
+│   ├── rust/                           # (v0.3) check.sh, deny.toml, CI-сниппеты
 │   ├── java/                           # (v0.3) check.sh (gradle/maven spotless/detekt)
 │   ├── dotnet/                         # (v0.3) check.sh (dotnet format/test)
 │   ├── infra/                          # (v0.3) check.sh (shellcheck/shfmt/yamllint/hadolint/kubeconform)
@@ -169,7 +170,8 @@ agent-quality-gate/
     ├── onboarding_upgrade.rs           # (v0.2.0) оффлайн-апгрейд репо, --dry-run, JSON-сканер min_engine_version, неприкосновенность проектных файлов
     ├── self_update.rs                  # (v0.2.0) герметичные тесты self-update (--check, SHA256SUMS, запрет даунгрейда/затенения/target/nix, Windows swap)
     ├── install_script.rs               # (v0.2.0) POSIX AST-аудит, shfmt/shellcheck и E2E-тесты scripts/install.sh
-    └── onboarding_e2e.rs               # (v0.2.0) двухконтурный verify (Контур А + /tmp-снимок Контура Б + 6 групп канареек) и сквозной полиглотный E2E-прогон
+    ├── onboarding_e2e.rs               # (v0.2.0) двухконтурный verify (Контур А + /tmp-снимок Контура Б + 6 групп канареек) и сквозной полиглотный E2E-прогон
+    └── skill_and_plugin.rs             # (v0.2.1) структурные, бюджетные, ссылочные, CLI и E2E-тесты скилла, плагина, Makefile, версии, CODEOWNERS и design.md
 ```
 
 ### 2.3. Dual-Mode размещение и отсутствие дублирования хуков
@@ -177,10 +179,10 @@ agent-quality-gate/
 ```text
 ГЛОБАЛЬНО (ставится 1 раз на машине разработчика — опционально для коллег/CI)
 ├── Бинарь `~/.local/bin/quality-guard` (`chmod a-w`) или `/usr/local/bin/quality-guard` (`root:root 0755`)
-├── Скилл `setup-quality-gate` (`~/.gemini/config/plugins.json`, `~/.agents/skills/`, `~/.claude/skills/`)
+├── Скилл `setup-quality-gate` (`~/.gemini/config/plugins/quality-gate/`, `~/.agents/skills/setup-quality-gate/`, `~/.claude/skills/setup-quality-gate/`)
 └── Глобальный плагин Antigravity (`plugins/quality-gate/`):
     - `rules/AGENTS.md` (общая короткая политика)
-    - `hooks.json` — ТОЛЬКО глобальная самозащита (`~/.gemini/`, `~/.claude/`, `~/.local/bin/quality-guard`, `~/.local/state/agent-quality-gate/`)
+    - `hooks.json` — ТОЛЬКО глобальная самозащита (`./run-hook.sh --client agy --scope global`: защита глобальных конфигов `~/.gemini/`, `~/.claude/`, `~/.local/bin/quality-guard`, `~/.local/state/agent-quality-gate/` и глобального скилла `setup-quality-gate`)
 
 ВШИТО В КАЖДЫЙ ЦЕЛЕВОЙ РЕПОЗИТОРИЙ (работает у всех коллег, на VM, в Remote Agents и в CI)
 ├── .quality-gate.json                  # декларативный контракт проекта (Уровень 2)
@@ -354,10 +356,10 @@ agent-quality-gate/
 ### Контур 4 — Иммутабельный CI (`GitHub` / `Forgejo` / `GitVerse`)
 
 1. **Двухкомпонентная архитектура (`policy-guard.yml` + управляемый `quality-gate.yml`):**
-   - **Централизованный `.github/workflows/policy-guard.yml`** (`name: Policy Guard`, триггеры `pull_request`, `merge_group`, `push: { branches: ['**'] }`, `workflow_call` с опциональным `inputs.version`, верхнеуровневый `permissions: {}` + `contents: read` на job, 40-char SHA `actions/checkout` с `fetch-depth: 0` и `persist-credentials: false`, ноль `${{ ... }}` в `run:`) подключается через **GitHub Organization / Repository Rulesets → "Require workflows to pass before merging"**. При пустом `inputs.version` версия резолвится через статический `<BASE>/latest/download/VERSION` (с нормализацией и валидацией `QUALITY_GUARD_MIRROR_URL`), при непустом — снимается одиночный `v` и строго валидируется `^[0-9]+\.[0-9]+\.[0-9]+$`. До Change 3 прямой запуск `Policy Guard` в `*/agent-quality-gate` пропускается условием `if: "!endsWith(github.repository, '/agent-quality-gate') || github.workflow != 'Policy Guard'"` при сохранении `workflow_call`.
+   - **Централизованный `.github/workflows/policy-guard.yml`** (`name: Policy Guard`, триггеры `pull_request`, `merge_group`, `push: { branches: ['**'] }`, `workflow_call` с опциональным `inputs.version`, верхнеуровневый `permissions: {}` + `contents: read` на job, 40-char SHA `actions/checkout` с `fetch-depth: 0` и `persist-credentials: false`, ноль `${{ ... }}` в `run:`) подключается через **GitHub Organization / Repository Rulesets → "Require workflows to pass before merging"**. При пустом `inputs.version` версия резолвится через статический `<BASE>/latest/download/VERSION` (с нормализацией и валидацией `QUALITY_GUARD_MIRROR_URL`), при непустом — снимается одиночный `v` и строго валидируется `^[0-9]+\.[0-9]+\.[0-9]+$`. Прямой запуск `Policy Guard` в `*/agent-quality-gate` постоянно пропускается условием `if: "!endsWith(github.repository, '/agent-quality-gate') || github.workflow != 'Policy Guard'"` при сохранении `workflow_call`, а самопроверка репозитория выполняется job `policy-guard` в `.github/workflows/ci.yml` из изолированного базового `git worktree`.
    - **Самодостаточный управляемый `<forge>/workflows/quality-gate.yml`** (первая строка `# managed-by: quality-guard`, рендерится в `init` и обновляется в `upgrade` из `templates/ci/{github,forgejo,gitverse}-quality-gate.yml`) содержит три job:
      - `policy-guard`: step-level пропуск удаления ветки (`after == 0000...`) и `refs/tags/*` до `actions/checkout` (без job-level `if:`, чтобы не ломать агрегатор), fast-path на предустановленный `quality-guard` нужной версии либо загрузка `SHA256SUMS` + `musl`-архива (`x86_64`/`aarch64`) с `awk`-сверкой единственной записи и `sha256sum -c -` до `tar -xzof`;
-     - `ci-security`: на **GitHub** — `taiki-e/install-action` (40-char SHA) для `actionlint` и `zizmor --offline .github/workflows` плюс бесплатный MIT CLI `gitleaks 8.30.1` со сверкой запиненных в workflow SHA-256 (без платного `GITLEAKS_LICENSE`, пропуская вызов при `0` коммитов в `<base>..HEAD`); на **Forgejo / GitVerse** — строго оффлайн-запуск установленных `actionlint`, `zizmor --offline` (по явному списку существующих `.yml`/`.yaml` файлов) и `gitleaks` без Docker daemon и без сети к `github.com` (`QUALITY_GATE_REQUIRE_CI_SECURITY=1|true` переводит отсутствие линтеров в `exit 1`);
+     - `ci-security`: на **GitHub** — `raven-actions/actionlint` и `taiki-e/install-action` (40-char SHA) для `zizmor --offline .github/workflows` плюс бесплатный MIT CLI `gitleaks 8.30.1` со сверкой запиненных в workflow SHA-256 (без платного `GITLEAKS_LICENSE`, пропуская вызов при `0` коммитов в `<base>..HEAD`); на **Forgejo / GitVerse** — строго оффлайн-запуск установленных `actionlint`, `zizmor --offline` (по явному списку существующих `.yml`/`.yaml` файлов) и `gitleaks` без Docker daemon и без сети к `github.com` (`QUALITY_GATE_REQUIRE_CI_SECURITY=1|true` переводит отсутствие линтеров в `exit 1`);
      - финальный агрегатор `ci-gate` (или `quality-gate` при коллизии с внешним `ci-gate` по ключу или `name:`) с `if: always()` и проверкой результатов всех зависимостей через `env:`.
 2. **Политика только с базовой ветки, выбор базы и обработка кодов `0 / 2 / 3`:**
    - `check-diff --base <base> --format text` читает `.quality-gate.json` строго из базового коммита (поддерживая `bootstrap_init` и неубывание `min_engine_version`). Выбор базы единый и fail-closed: `pull_request` → `refs/remotes/origin/${PR_BASE_REF}` (фолбэк `PR_BASE_SHA`), `merge_group` → `MERGE_GROUP_BASE_SHA`, `push` в не-default ветку → `refs/remotes/origin/${DEFAULT_BRANCH}` (отвергая orphan-ветки), `push` в `default_branch` → `PUSH_BEFORE_SHA` / `HEAD~1` (brownfield-импорт) / 1-коммитный корень (`check-commit-msg` + временный unborn-индекс `read-tree` + `--staged`, отвергая shallow-клоны).
@@ -461,7 +463,7 @@ Applies to every repository regardless of language or stack.
    - **Режим B (`brownfield-ratchet` — рекомендуемый для легаси):** усилить проверки до современного baseline конца 2026 в режиме храповика (старый техдолг не ломает старт, но весь новый и изменённый код проходит строгие ворота).
    - **Режим C (`greenfield-strict`):** полный строгий baseline конца 2026 на весь репозиторий.
    - **Скилл никогда не прописывает послабления/исключения в `.quality-gate.json`.**
-3. **Фаза 3 — Idempotent Init (`quality-guard init`):** генерирует/сохраняет `scripts/check.sh`, бережно мержит JSON-конфиги (не затирая пользовательские), добавляет `.quality-gate.json` (`0.2.0`), `.quality-gate/run-hook.sh`, фордж-нативный `CODEOWNERS`, `REVIEW.md` (5 гейтов Уровня 4 + условный `ui-design`), `AGENTS.md`, `.githooks/*` и клиентские адаптеры (caller CI-воркфлоу с pinned SHA и агрегатором `ci-gate` добавляется в Change 2 `v02-ci-and-distribution`). **`PreToolUse`-хуки записываются последним шагом**, чтобы онбординг не заблокировал сам себя.
+3. **Фаза 3 — Idempotent Init (`quality-guard init`):** генерирует/сохраняет `scripts/check.sh`, бережно мержит JSON-конфиги (не затирая пользовательские), добавляет `.quality-gate.json` (`0.2.0`), `.quality-gate/run-hook.sh`, фордж-нативный `CODEOWNERS`, `REVIEW.md` (5 гейтов Уровня 4 + условный `ui-design`), `AGENTS.md`, `.githooks/*`, управляемый CI-воркфлоу `quality-gate.yml` с pinned SHA и агрегатором `ci-gate` и клиентские адаптеры. **`PreToolUse`-хуки записываются последним шагом**, чтобы онбординг не заблокировал сам себя.
 4. **Фаза 4 — Adversarial Verify (`quality-guard verify`):** в Контуре А проверяет неизменяющий прогон `check.sh` в реальном `repo_root` со сверкой `compute_worktree_sha256`, а в Контуре Б (изолированный `/tmp`-снимок `git init` + `git ls-files`) прогоняет все 6 групп адверсарных канареек (битый/дублирующий JSON, `--no-verify`/`[ci skip]`/`.git/config`, AST-diff манифеста, hardlink на `.quality-gate.json`, `# noqa` + `test-skip`, `Stop` Proof-of-Done).
 5. **Фаза 5 — Handoff & Fleet Upgrade:** выдаёт готовые команды настройки Branch Protection / Rulesets (`gh api` для GitHub, чеклист для Forgejo/GitVerse) и памятку про Workspace Trust. В дальнейшем обновления по всему парку репо накатываются через `quality-guard upgrade`.
 

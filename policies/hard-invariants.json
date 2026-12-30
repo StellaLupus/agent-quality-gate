@@ -24,6 +24,8 @@
     ".agents/hooks/**",
     ".agents/mcp*",
     ".agents/plugins/**",
+    ".agents/skills/setup-quality-gate",
+    ".agents/skills/setup-quality-gate/**",
     ".claude.json",
     ".claude/CLAUDE.md",
     ".claude/settings*",
@@ -32,6 +34,8 @@
     ".claude/.mcp.json",
     ".claude/mcp*",
     ".claude/plugins/**",
+    ".claude/skills/setup-quality-gate",
+    ".claude/skills/setup-quality-gate/**",
     ".cursor/hooks*",
     ".cursor/hooks/**",
     ".cursor/mcp.json",
@@ -47,6 +51,10 @@
     ".config/opencode/plugin/**",
     ".config/opencode/tools/**",
     ".config/opencode/tool/**",
+    ".config/opencode/skills/setup-quality-gate",
+    ".config/opencode/skills/setup-quality-gate/**",
+    ".config/opencode/skill/setup-quality-gate",
+    ".config/opencode/skill/setup-quality-gate/**",
     ".cargo/config",
     ".cargo/config.toml"
   ],
@@ -138,6 +146,7 @@
     "AGY_STOP_CHECK",
     "QUALITY_GUARD_MODE",
     "QUALITY_GUARD_SOURCE_ROOT",
-    "QUALITY_GUARD_MIRROR_URL"
+    "QUALITY_GUARD_MIRROR_URL",
+    "QUALITY_GATE_FAIL_ON_PROTECTED"
   ]
 }
