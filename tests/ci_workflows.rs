@@ -1558,6 +1558,20 @@ fn assert_release_matrix_and_publish_structure(doc: &YamlNode) -> TestResult {
     assert_eq!(dl_with.get("merge-multiple"), Some(&YamlNode::Bool(true)));
 
     let pub_run = extract_job_run_script(doc, "publish", "Publish")?;
+    assert_release_publish_run_script(&pub_run)
+}
+
+fn assert_release_publish_run_script(pub_run: &str) -> TestResult {
+    assert!(
+        !pub_run.contains("${{"),
+        "publish step must not interpolate GitHub expressions in run:"
+    );
+    let pub_syntax = Command::new("sh").args(["-n", "-c", pub_run]).output()?;
+    assert!(
+        pub_syntax.status.success(),
+        "publish step must be valid POSIX sh: {}",
+        String::from_utf8_lossy(&pub_syntax.stderr)
+    );
     for required in [
         "gh release create",
         "--verify-tag",
@@ -1565,12 +1579,33 @@ fn assert_release_matrix_and_publish_structure(doc: &YamlNode) -> TestResult {
         "--generate-notes",
         "SHA256SUMS",
         "dist-artifacts",
+        "dist-artifacts/quality-guard-assets.tar.gz",
+        "skills/setup-quality-gate",
+        "plugins/quality-gate",
+        "plugins/quality-gate/run-hook.sh",
+        "-ne 5",
     ] {
         assert!(
             pub_run.contains(required),
             "publish step missing {required}"
         );
     }
+    let sha_block = pub_run
+        .split("sha256sum")
+        .nth(1)
+        .ok_or("publish step missing sha256sum invocation")?;
+    assert!(
+        sha_block.contains("quality-guard-assets.tar.gz"),
+        "sha256sum block must include quality-guard-assets.tar.gz"
+    );
+    let gh_block = pub_run
+        .split("gh release create")
+        .nth(1)
+        .ok_or("publish step missing gh release create invocation")?;
+    assert!(
+        gh_block.contains("dist-artifacts/quality-guard-assets.tar.gz"),
+        "gh release create must include dist-artifacts/quality-guard-assets.tar.gz"
+    );
     Ok(())
 }
 
@@ -1611,12 +1646,7 @@ fn repo_release_workflow_e2e_validate_tag() -> TestResult {
 }
 
 #[cfg(unix)]
-#[test]
-fn repo_release_workflow_e2e_publish_sha256sums() -> TestResult {
-    let (_raw, doc) = read_repo_workflow(".github/workflows/release.yml")?;
-    let pub_script = extract_job_run_script(&doc, "publish", "Publish")?;
-    let tmp = TempDir::new("rel-e2e-pub")?;
-    let work = tmp.path().join("repo");
+fn populate_release_publish_fixture(work: &Path) -> TestResult {
     let dist = work.join("dist-artifacts");
     fs::create_dir_all(&dist)?;
     for archive in [
@@ -1628,6 +1658,127 @@ fn repo_release_workflow_e2e_publish_sha256sums() -> TestResult {
         write_file(&dist.join(archive), &format!("dummy-{archive}\n"))?;
     }
     write_file(&work.join("scripts/install.sh"), "#!/bin/sh\necho ok\n")?;
+    write_file(
+        &work.join("skills/setup-quality-gate/SKILL.md"),
+        "---\nname: setup-quality-gate\ndescription: test\n---\n",
+    )?;
+    write_file(
+        &work.join("skills/setup-quality-gate/references/stack-hardening.md"),
+        "# Stack Hardening\n",
+    )?;
+    write_file(
+        &work.join("plugins/quality-gate/plugin.json"),
+        "{\"name\":\"quality-gate\"}\n",
+    )?;
+    write_file(
+        &work.join("plugins/quality-gate/hooks.json"),
+        "{\"hooks\":{}}\n",
+    )?;
+    write_file(
+        &work.join("plugins/quality-gate/rules/AGENTS.md"),
+        "# Rules\n",
+    )?;
+    write_executable(
+        &work.join("plugins/quality-gate/run-hook.sh"),
+        "#!/bin/sh\nexit 0\n",
+    )?;
+    write_file(
+        &work.join("plugins/quality-gate/skills/setup-quality-gate/SKILL.md"),
+        "---\nname: setup-quality-gate\ndescription: test\n---\n",
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_release_publish_script(
+    work: &Path,
+    pub_script: &str,
+    stub_bin: &Path,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let out = Command::new("sh")
+        .args(["-c", pub_script])
+        .current_dir(work)
+        .env("PATH", format!("{}:{base_path}", stub_bin.display()))
+        .env("RELEASE_TAG", "v0.2.1")
+        .env("GH_TOKEN", "dummy-token")
+        .output()?;
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn assert_assets_tarball_clean(tarball: &Path) -> TestResult {
+    assert!(tarball.is_file(), "assets tarball must exist");
+    let list_out = Command::new("tar")
+        .args(["-tzf"])
+        .arg(tarball)
+        .env("LC_ALL", "C")
+        .output()?;
+    assert!(
+        list_out.status.success(),
+        "tar -tzf failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let entries: Vec<String> = String::from_utf8(list_out.stdout)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(!entries.is_empty(), "assets tarball must not be empty");
+    for entry in &entries {
+        assert!(
+            !entry.starts_with('/') && !entry.contains("..") && !entry.contains("//"),
+            "assets tarball entry has invalid path: {entry}"
+        );
+        assert!(
+            entry == "skills/setup-quality-gate"
+                || entry.starts_with("skills/setup-quality-gate/")
+                || entry == "plugins/quality-gate"
+                || entry.starts_with("plugins/quality-gate/"),
+            "unexpected assets tarball entry: {entry}"
+        );
+    }
+    assert!(
+        entries
+            .iter()
+            .any(|e| e == "skills/setup-quality-gate/SKILL.md"),
+        "assets tarball missing skills/setup-quality-gate/SKILL.md"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e == "plugins/quality-gate/run-hook.sh"),
+        "assets tarball missing plugins/quality-gate/run-hook.sh"
+    );
+
+    let verbose_out = Command::new("tar")
+        .args(["-tvzf"])
+        .arg(tarball)
+        .env("LC_ALL", "C")
+        .output()?;
+    assert!(verbose_out.status.success());
+    let verbose = String::from_utf8(verbose_out.stdout)?;
+    for line in verbose.lines() {
+        assert!(
+            line.starts_with('-') || line.starts_with('d'),
+            "assets tarball contains non-regular/non-dir entry: {line}"
+        );
+        assert!(
+            !line.contains(" -> ") && !line.contains(" link to "),
+            "assets tarball contains symlink or hardlink: {line}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_release_workflow_e2e_publish_sha256sums() -> TestResult {
+    let (_raw, doc) = read_repo_workflow(".github/workflows/release.yml")?;
+    let pub_script = extract_job_run_script(&doc, "publish", "Publish")?;
+    let tmp = TempDir::new("rel-e2e-pub")?;
+    let work = tmp.path().join("repo");
+    populate_release_publish_fixture(&work)?;
+    let dist = work.join("dist-artifacts");
 
     let gh_log = tmp.path().join("gh.log");
     let stub_bin = tmp.path().join("stub-gh");
@@ -1638,25 +1789,20 @@ fn repo_release_workflow_e2e_publish_sha256sums() -> TestResult {
             gh_log.display()
         ),
     )?;
-    let base_path = std::env::var("PATH").unwrap_or_default();
-    let pub_out = Command::new("bash")
-        .args(["-c", &pub_script])
-        .current_dir(&work)
-        .env("PATH", format!("{}:{base_path}", stub_bin.display()))
-        .env("RELEASE_TAG", "v0.2.0")
-        .env("GH_TOKEN", "dummy-token")
-        .output()?;
+    let pub_out = run_release_publish_script(&work, &pub_script, &stub_bin)?;
     assert!(
         pub_out.status.success(),
         "publish script failed: {}",
         String::from_utf8_lossy(&pub_out.stderr)
     );
-    assert_eq!(fs::read_to_string(dist.join("VERSION"))?, "0.2.0\n");
+    assert_eq!(fs::read_to_string(dist.join("VERSION"))?, "0.2.1\n");
     assert!(dist.join("install.sh").is_file());
+    assert_assets_tarball_clean(&dist.join("quality-guard-assets.tar.gz"))?;
 
     let sums = fs::read_to_string(dist.join("SHA256SUMS"))?;
     let lines: Vec<&str> = sums.lines().collect();
-    assert_eq!(lines.len(), 5, "SHA256SUMS must have 5 entries");
+    assert_eq!(lines.len(), 6, "SHA256SUMS must have 6 entries");
+    let mut fnames = Vec::new();
     for line in &lines {
         let mut parts = line.split_whitespace();
         let hash = parts.next().ok_or("missing hash")?;
@@ -1666,7 +1812,12 @@ fn repo_release_workflow_e2e_publish_sha256sums() -> TestResult {
             !fname.contains('/'),
             "SHA256SUMS filename must be a clean basename without '/': {fname}"
         );
+        fnames.push(fname);
     }
+    assert!(
+        fnames.contains(&"quality-guard-assets.tar.gz"),
+        "SHA256SUMS must include quality-guard-assets.tar.gz"
+    );
     let verify_sums = Command::new("sha256sum")
         .args(["-c", "SHA256SUMS"])
         .current_dir(&dist)
@@ -1674,6 +1825,79 @@ fn repo_release_workflow_e2e_publish_sha256sums() -> TestResult {
     assert!(verify_sums.status.success());
 
     let gh_args = fs::read_to_string(&gh_log)?;
-    assert!(gh_args.contains("release create v0.2.0 --verify-tag --title v0.2.0 --generate-notes"));
+    assert!(gh_args.contains("release create v0.2.1 --verify-tag --title v0.2.1 --generate-notes"));
+    assert!(
+        gh_args.contains("dist-artifacts/quality-guard-assets.tar.gz"),
+        "gh release create must upload dist-artifacts/quality-guard-assets.tar.gz: {gh_args}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_release_workflow_e2e_publish_rejects_invalid_archives_and_assets() -> TestResult {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    type FixtureMutator = fn(&Path) -> TestResult;
+
+    let (_raw, doc) = read_repo_workflow(".github/workflows/release.yml")?;
+    let pub_script = extract_job_run_script(&doc, "publish", "Publish")?;
+    let tmp = TempDir::new("rel-e2e-pub-neg")?;
+    let stub_bin = tmp.path().join("stub-gh");
+    write_executable(&stub_bin.join("gh"), "#!/bin/sh\nexit 0\n")?;
+
+    let cases: [(&str, FixtureMutator); 9] = [
+        ("extra-tarball", |w| {
+            write_file(&w.join("dist-artifacts/unexpected.tar.gz"), "extra\n")
+        }),
+        ("preplanted-assets-tarball", |w| {
+            write_file(
+                &w.join("dist-artifacts/quality-guard-assets.tar.gz"),
+                "preplanted\n",
+            )
+        }),
+        ("missing-platform-archive", |w| {
+            fs::remove_file(w.join("dist-artifacts/quality-guard-x86_64-pc-windows-msvc.tar.gz"))?;
+            Ok(())
+        }),
+        ("missing-skills-dir", |w| {
+            fs::remove_dir_all(w.join("skills/setup-quality-gate"))?;
+            Ok(())
+        }),
+        ("missing-plugins-dir", |w| {
+            fs::remove_dir_all(w.join("plugins/quality-gate"))?;
+            Ok(())
+        }),
+        ("symlink-inside-skills", |w| {
+            symlink("/etc/passwd", w.join("skills/setup-quality-gate/leak"))?;
+            Ok(())
+        }),
+        ("symlink-inside-plugins", |w| {
+            symlink("/etc/passwd", w.join("plugins/quality-gate/leak"))?;
+            Ok(())
+        }),
+        ("top-level-symlink-skills", |w| {
+            let real = w.join("real-skill");
+            fs::rename(w.join("skills/setup-quality-gate"), &real)?;
+            symlink(&real, w.join("skills/setup-quality-gate"))?;
+            Ok(())
+        }),
+        ("non-executable-run-hook", |w| {
+            let hook = w.join("plugins/quality-gate/run-hook.sh");
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o644))?;
+            Ok(())
+        }),
+    ];
+
+    for (name, mutate) in cases {
+        let work = tmp.path().join(format!("case-{name}"));
+        populate_release_publish_fixture(&work)?;
+        mutate(&work)?;
+        let out = run_release_publish_script(&work, &pub_script, &stub_bin)?;
+        assert!(
+            !out.status.success(),
+            "negative case '{name}' must fail closed, got status {:?}",
+            out.status.code()
+        );
+    }
     Ok(())
 }

@@ -144,14 +144,45 @@ jobs:
             quality-guard-aarch64-unknown-linux-musl.tar.gz \
             quality-guard-aarch64-apple-darwin.tar.gz \
             quality-guard-x86_64-pc-windows-msvc.tar.gz; do
-            if [ ! -f "dist-artifacts/${archive}" ]; then
+            if [ -L "dist-artifacts/${archive}" ] || [ ! -f "dist-artifacts/${archive}" ]; then
               printf 'release: missing expected archive: dist-artifacts/%s\n' "$archive" >&2
               exit 1
             fi
           done
+          if [ -e dist-artifacts/quality-guard-assets.tar.gz ] || [ -L dist-artifacts/quality-guard-assets.tar.gz ]; then
+            printf 'release: unexpected pre-existing dist-artifacts/quality-guard-assets.tar.gz\n' >&2
+            exit 1
+          fi
+          pre_archive_count="$(find dist-artifacts -maxdepth 1 -name '*.tar.gz' | wc -l | tr -d '[:space:]')"
+          if [ "$pre_archive_count" -ne 4 ]; then
+            printf 'release: expected exactly 4 .tar.gz archives in dist-artifacts/ before assets packaging, found %s\n' "$pre_archive_count" >&2
+            exit 1
+          fi
+          for parent_dir in skills plugins; do
+            if [ -L "$parent_dir" ] || [ ! -d "$parent_dir" ]; then
+              printf 'release: invalid asset parent directory: %s\n' "$parent_dir" >&2
+              exit 1
+            fi
+          done
+          for asset_dir in skills/setup-quality-gate plugins/quality-gate; do
+            if [ -L "$asset_dir" ] || [ ! -d "$asset_dir" ]; then
+              printf 'release: missing or symlinked asset directory: %s\n' "$asset_dir" >&2
+              exit 1
+            fi
+            non_regular="$(find "$asset_dir" ! -type d ! -type f)"
+            if [ -n "$non_regular" ]; then
+              printf 'release: asset directory %s contains symlinks or special files:\n%s\n' "$asset_dir" "$non_regular" >&2
+              exit 1
+            fi
+          done
+          if [ -L plugins/quality-gate/run-hook.sh ] || [ ! -f plugins/quality-gate/run-hook.sh ] || [ ! -x plugins/quality-gate/run-hook.sh ]; then
+            printf 'release: plugins/quality-gate/run-hook.sh must be an executable regular file\n' >&2
+            exit 1
+          fi
+          tar -czf dist-artifacts/quality-guard-assets.tar.gz skills/setup-quality-gate plugins/quality-gate
           archive_count="$(find dist-artifacts -maxdepth 1 -type f -name '*.tar.gz' | wc -l | tr -d '[:space:]')"
-          if [ "$archive_count" -ne 4 ]; then
-            printf 'release: expected exactly 4 .tar.gz archives in dist-artifacts/, found %s\n' "$archive_count" >&2
+          if [ "$archive_count" -ne 5 ]; then
+            printf 'release: expected exactly 5 .tar.gz archives in dist-artifacts/, found %s\n' "$archive_count" >&2
             exit 1
           fi
           cp scripts/install.sh dist-artifacts/install.sh
@@ -163,6 +194,7 @@ jobs:
               quality-guard-aarch64-unknown-linux-musl.tar.gz \
               quality-guard-aarch64-apple-darwin.tar.gz \
               quality-guard-x86_64-pc-windows-msvc.tar.gz \
+              quality-guard-assets.tar.gz \
               install.sh > SHA256SUMS
           )
           gh release create "$RELEASE_TAG" \
@@ -173,6 +205,7 @@ jobs:
             dist-artifacts/quality-guard-aarch64-unknown-linux-musl.tar.gz \
             dist-artifacts/quality-guard-aarch64-apple-darwin.tar.gz \
             dist-artifacts/quality-guard-x86_64-pc-windows-msvc.tar.gz \
+            dist-artifacts/quality-guard-assets.tar.gz \
             dist-artifacts/install.sh \
             dist-artifacts/VERSION \
             dist-artifacts/SHA256SUMS
