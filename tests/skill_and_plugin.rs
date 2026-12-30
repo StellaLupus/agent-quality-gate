@@ -13,6 +13,8 @@ use std::process::{Command, Output, Stdio};
 
 use common::TempDir;
 use quality_guard::guards::shell::audit_posix_shim_script;
+use quality_guard::onboarding::inspect::{Grade, inspect_repo};
+use quality_guard::onboarding::verify::{VerifyOptions, verify_with_options};
 use quality_guard::onboarding::workspace::{YamlNode, parse_yaml_bounded};
 use quality_guard::policy::parse_json_value_no_duplicates;
 use serde_json::{Value, json};
@@ -2281,6 +2283,62 @@ fn root_design_md_is_synchronized_with_v02_implementation() -> TestResult {
     assert!(
         plugins_tree.contains("run-hook.sh"),
         "root design.md plugins/quality-gate/ tree must list run-hook.sh"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn live_repo_dogfooding_inspect_all_strong_and_verify_passes() -> TestResult {
+    let root = repo_root();
+    let report = inspect_repo(&root)?;
+
+    assert_eq!(
+        report.layers.len(),
+        5,
+        "expected exactly 5 inspect layers for agent-quality-gate, got: {:?}",
+        report.layers
+    );
+    for layer in &report.layers {
+        assert_eq!(
+            layer.grade,
+            Grade::Strong,
+            "layer '{}' ({}) must be strong, got {:?} with reasons: {:?}",
+            layer.layer,
+            layer.scope,
+            layer.grade,
+            layer.reasons
+        );
+        assert!(
+            layer.reasons.is_empty(),
+            "strong layer '{}' must have no weakness reasons, got: {:?}",
+            layer.layer,
+            layer.reasons
+        );
+    }
+    assert!(
+        report.existing.core.quality_gate_json && report.existing.core.run_hook_sh,
+        "live repo must have .quality-gate.json and .quality-gate/run-hook.sh"
+    );
+    assert!(
+        report.existing.client_hooks.agy
+            && report.existing.client_hooks.claude
+            && report.existing.client_hooks.opencode,
+        "live repo must have all three client hooks configured: {:?}",
+        report.existing.client_hooks
+    );
+
+    let verify_opts = VerifyOptions {
+        skip_check: true,
+        check_usr_local_shadow: false,
+        current_exe: Some(PathBuf::from(BIN_PATH)),
+        ..VerifyOptions::default()
+    };
+    let verify_report = verify_with_options(&root, &verify_opts)?;
+    assert!(
+        verify_report.checks.len() >= 7,
+        "verify_with_options must execute Contour A (skipped) + all 6 Contour B canary groups, got: {:?}",
+        verify_report.checks
     );
 
     Ok(())

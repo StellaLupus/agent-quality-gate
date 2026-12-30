@@ -46,10 +46,16 @@ forbidden_extra = [
   "clippy.toml",
   "deny.toml",
   "scripts/check*.sh",
+  "scripts/install.sh",
   "REVIEW.md",
   "AGENTS.md",
   ".agents/**",
   ".claude/**",
+  ".githooks/**",
+  "policies/**",
+  "templates/**",
+  "skills/**",
+  "plugins/**",
   "openspec/config.yaml",
   "openspec/config.yml",
   "openspec/schemas/**",
@@ -60,4 +66,9 @@ forbidden_extra = [
 # forbidden_ignore = ["**/vendor/**", "**/third_party/**"]
 
 # Защищённые пути, помимо .env*, .claude, .git/hooks и т.п.: сверка sha256 до и после хода.
-protected_extra = [".agents/"]
+protected_extra = [
+  ".agents/",
+  ".quality-gate.json",
+  ".quality-gate/",
+  ".opencode/",
+]

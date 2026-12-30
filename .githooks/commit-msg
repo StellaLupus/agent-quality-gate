@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+# Offline POSIX sh commit-msg hook for quality-guard (zero network calls, fail-closed).
+
+bin=""
+home_dir="${HOME:-}"
+case "$home_dir" in
+/*)
+	;;
+*)
+	home_dir=""
+	;;
+esac
+
+if [ -f "/usr/local/bin/quality-guard" ] && [ -x "/usr/local/bin/quality-guard" ]; then
+	bin="/usr/local/bin/quality-guard"
+elif [ -n "$home_dir" ] && [ -f "${home_dir}/.local/bin/quality-guard" ] && [ -x "${home_dir}/.local/bin/quality-guard" ]; then
+	bin="${home_dir}/.local/bin/quality-guard"
+else
+	path_rem="${PATH:-}:"
+	while [ -n "$path_rem" ]; do
+		path_dir="${path_rem%%:*}"
+		path_rem="${path_rem#*:}"
+		case "$path_dir" in
+		/*)
+			if [ -f "${path_dir}/quality-guard" ] && [ -x "${path_dir}/quality-guard" ]; then
+				bin="${path_dir}/quality-guard"
+				break
+			fi
+			;;
+		esac
+	done
+	if [ -z "$bin" ] && [ -n "$home_dir" ] && [ -f "${home_dir}/.cache/agent-quality-gate/bin/quality-guard" ] && [ -x "${home_dir}/.cache/agent-quality-gate/bin/quality-guard" ]; then
+		bin="${home_dir}/.cache/agent-quality-gate/bin/quality-guard"
+	fi
+fi
+
+if [ -z "$bin" ]; then
+	printf "quality-guard commit-msg hook: quality-guard binary not found (install: curl -fsSL --proto '=https' --proto-default https --tlsv1.2 github.com/StellaLupus/agent-quality-gate/releases/latest/download/install.sh | sh)\n" >&2
+	exit 2
+fi
+
+exec "$bin" check-commit-msg "$1"

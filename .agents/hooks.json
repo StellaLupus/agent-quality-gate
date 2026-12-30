@@ -1,0 +1,23 @@
+{
+  "quality-gate": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "../.quality-gate/run-hook.sh --client agy --scope repo",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "../.quality-gate/run-hook.sh --client agy --scope repo",
+        "timeout": 135,
+        "type": "command"
+      }
+    ]
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "min_engine_version": "0.2.0",
+  "forge": "github",
+  "profile": "greenfield-strict",
+  "stacks": [
+    {
+      "lang": "rust",
+      "root": "."
+    }
+  ],
+  "mode": "interactive",
+  "protect": {
+    "extra_globs": [
+      "openspec/config.yaml",
+      "openspec/config.yml",
+      "openspec/schemas/**",
+      "plugins/**",
+      "skills/**"
+    ],
+    "extra_mixed_manifests": [],
+    "test_tamper_guard": "strict",
+    "max_new_suppressions": 0,
+    "ignore_suppression_paths": [],
+    "allowed_suppressions": []
+  },
+  "proof_of_done": {
+    "require_fresh_check": true,
+    "check_cmd_patterns": [
+      "./scripts/check.sh",
+      "bash scripts/check.sh",
+      "make check"
+    ],
+    "run_check_in_stop_hook": false
+  }
+}

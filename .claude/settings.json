@@ -1,0 +1,104 @@
+{
+  "hooks": {
+    "ConfigChange": [
+      {
+        "hooks": [
+          {
+            "command": "./.quality-gate/run-hook.sh --client claude --scope repo",
+            "timeout": 15,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "./.quality-gate/run-hook.sh --client claude --scope repo",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "./.quality-gate/run-hook.sh --client claude --scope repo",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "./.quality-gate/run-hook.sh --client claude --scope repo",
+            "timeout": 135,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "TaskCompleted": [
+      {
+        "hooks": [
+          {
+            "command": "./.quality-gate/run-hook.sh --client claude --scope repo",
+            "timeout": 135,
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "Edit(/.quality-gate)",
+      "Edit(/.quality-gate/**)",
+      "Edit(/.quality-gate.json)",
+      "Edit(/.agents/hooks*)",
+      "Edit(/.agents/hooks/**)",
+      "Edit(/.agents/environment.json)",
+      "Edit(/.agents/mcp*)",
+      "Edit(/.agents/plugins/**)",
+      "Edit(/.claude/settings*)",
+      "Edit(/.claude/hooks*)",
+      "Edit(/.claude/hooks/**)",
+      "Edit(/.claude/.mcp.json)",
+      "Edit(/.claude/mcp*)",
+      "Edit(/.claude/plugins/**)",
+      "Edit(/.mcp.json)",
+      "Edit(/.opencode/opencode.json*)",
+      "Edit(/.opencode/plugins/**)",
+      "Edit(/.opencode/plugin/**)",
+      "Edit(/.opencode/tools/**)",
+      "Edit(/.opencode/tool/**)",
+      "Edit(/opencode.json*)",
+      "Edit(/.cursor/hooks*)",
+      "Edit(/.cursor/hooks/**)",
+      "Edit(/.cursor/mcp.json)",
+      "Edit(/.codex/hooks*)",
+      "Edit(/.codex/hooks/**)",
+      "Edit(/.codex/config.toml)",
+      "Edit(/.codex/requirements.toml)",
+      "Edit(/.codex/rules/**)",
+      "Edit(/.git)",
+      "Edit(/.git/hooks/**)",
+      "Edit(/.git/config)",
+      "Edit(/.git/config.worktree)",
+      "Edit(/.git/commondir)",
+      "Edit(/.git/info/**)",
+      "Edit(/.git/worktrees/**)",
+      "Edit(/.git/modules/**)",
+      "Edit(/.gitattributes)",
+      "Edit(/.gitmodules)"
+    ]
+  }
+}
