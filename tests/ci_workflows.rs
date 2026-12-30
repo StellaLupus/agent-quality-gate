@@ -211,6 +211,17 @@ fn assert_ci_security_job(forge: Forge, doc: &YamlNode, rendered: &str) -> TestR
             .get("steps")
             .and_then(YamlNode::as_seq)
             .ok_or("steps")?;
+        let actionlint_step = steps
+            .iter()
+            .find(|s| {
+                s.get("uses").and_then(YamlNode::as_str)
+                    == Some("raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816")
+            })
+            .ok_or("GitHub ci-security must pin raven-actions/actionlint")?;
+        assert!(
+            actionlint_step.get("if").is_some(),
+            "GitHub ci-security actionlint step must carry skip guard"
+        );
         let install_step = steps
             .iter()
             .find(|s| s.get("uses").and_then(YamlNode::as_str) == Some(INSTALL_ACTION_SHA))
@@ -220,7 +231,7 @@ fn assert_ci_security_job(forge: Forge, doc: &YamlNode, rendered: &str) -> TestR
                 .get("with")
                 .and_then(|w| w.get("tool"))
                 .and_then(YamlNode::as_str),
-            Some("actionlint,zizmor")
+            Some("zizmor")
         );
         let gl_step = find_step(ci_sec, "gitleaks").ok_or("missing gitleaks step on GitHub")?;
         let gl_env = gl_step.get("env").ok_or("missing gitleaks env")?;
@@ -2034,7 +2045,24 @@ fn assert_ci_security_and_policy_guard(doc: &YamlNode, raw: &str) -> TestResult 
         .filter_map(|s| s.get("run").and_then(YamlNode::as_str))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(sec_runs.contains("actionlint"));
+    assert!(
+        sec_steps.iter().any(|s| {
+            s.get("uses").and_then(YamlNode::as_str)
+                == Some("raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816")
+        }),
+        "ci-security must pin raven-actions/actionlint"
+    );
+    let zizmor_install = sec_steps
+        .iter()
+        .find(|s| s.get("uses").and_then(YamlNode::as_str) == Some(INSTALL_ACTION_SHA))
+        .ok_or("ci-security must pin taiki-e/install-action for zizmor")?;
+    assert_eq!(
+        zizmor_install
+            .get("with")
+            .and_then(|w| w.get("tool"))
+            .and_then(YamlNode::as_str),
+        Some("zizmor")
+    );
     assert!(sec_runs.contains("zizmor --offline .github/workflows"));
     let gl_step = find_step(ci_sec, "gitleaks").ok_or("ci-security missing gitleaks step")?;
     let gl_env = gl_step
