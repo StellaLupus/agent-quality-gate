@@ -8,13 +8,65 @@ DEFAULT_MIRROR_URL="https://github.com/StellaLupus/agent-quality-gate/releases"
 
 tmp_dir=""
 staging=""
+g_t1=""
+g_t2=""
+g_t3=""
+g_s1=""
+g_s2=""
+g_s3=""
+g_b1=""
+g_b2=""
+g_b3=""
+g_backed1=0
+g_backed2=0
+g_backed3=0
+g_placed1=0
+g_placed2=0
+g_placed3=0
+g_done_ok=0
+
+rollback_dir() {
+	if [ "$1" -eq 1 ] && [ -e "$4" ]; then
+		if [ ! -L "$4" ]; then
+			chmod -R u+w "$4" 2>/dev/null || true
+		fi
+		rm -rf -- "$4" 2>/dev/null || true
+	fi
+	if [ "$2" -eq 1 ] && [ -n "$3" ] && [ -d "$3" ] && [ ! -e "$4" ] && [ ! -L "$4" ]; then
+		mv -- "$3" "$4" 2>/dev/null || true
+	fi
+}
 
 cleanup() {
+	trap - EXIT HUP INT TERM
+	if [ "$g_done_ok" -eq 0 ]; then
+		rollback_dir "$g_placed3" "$g_backed3" "$g_b3" "$g_t3"
+		rollback_dir "$g_placed2" "$g_backed2" "$g_b2" "$g_t2"
+		rollback_dir "$g_placed1" "$g_backed1" "$g_b1" "$g_t1"
+	fi
+	for st in "$g_s1" "$g_s2" "$g_s3"; do
+		if [ -n "$st" ] && [ -e "$st" ]; then
+			if [ ! -L "$st" ]; then
+				chmod -R u+w "$st" 2>/dev/null || true
+			fi
+			rm -rf -- "$st" 2>/dev/null || true
+		fi
+	done
+	if [ "$g_backed1" -eq 0 ] && [ -n "$g_b1" ] && [ -d "$g_b1" ]; then
+		rmdir "$g_b1" 2>/dev/null || true
+	fi
+	if [ "$g_backed2" -eq 0 ] && [ -n "$g_b2" ] && [ -d "$g_b2" ]; then
+		rmdir "$g_b2" 2>/dev/null || true
+	fi
+	if [ "$g_backed3" -eq 0 ] && [ -n "$g_b3" ] && [ -d "$g_b3" ]; then
+		rmdir "$g_b3" 2>/dev/null || true
+	fi
 	if [ -n "$staging" ]; then
-		rm -f -- "$staging"
+		rm -f -- "$staging" 2>/dev/null || true
 	fi
 	if [ -n "$tmp_dir" ]; then
-		rm -rf -- "$tmp_dir"
+		chmod -R u+w "$tmp_dir" 2>/dev/null || true
+		rm -rf -- "$tmp_dir" 2>/dev/null || true
 	fi
 }
 
@@ -29,7 +81,7 @@ die() {
 }
 
 usage() {
-	printf 'Usage: install.sh [--version [v]X.Y.Z] [--install-dir DIR] [--help]\n'
+	printf 'Usage: install.sh [--version [v]X.Y.Z] [--install-dir DIR] [--global] [--help]\n'
 }
 
 is_digits() {
@@ -89,16 +141,92 @@ download_file() {
 	fi
 }
 
+verify_sha256_entry() {
+	v_name="$1"
+	v_file="$2"
+	v_sums="$3"
+	v_expected="$(awk -v target="$v_name" '{ sub(/\r$/, ""); f = $2; sub(/^\*/, "", f); if (NF == 2 && f == target) { c++; h = $1 } } END { if (c == 1 && length(h) == 64 && h ~ /^[0-9a-fA-F]+$/) print h }' "$v_sums")"
+	if [ -z "$v_expected" ]; then
+		die "failed to verify unique SHA-256 entry for ${v_name} in SHA256SUMS"
+	fi
+	if command -v sha256sum >/dev/null 2>&1; then
+		if ! printf '%s  %s\n' "$v_expected" "$v_file" | sha256sum -c - >/dev/null 2>&1; then
+			die "SHA-256 checksum mismatch for ${v_name}"
+		fi
+	elif command -v shasum >/dev/null 2>&1; then
+		if ! printf '%s  %s\n' "$v_expected" "$v_file" | shasum -a 256 -c - >/dev/null 2>&1; then
+			die "SHA-256 checksum mismatch for ${v_name}"
+		fi
+	else
+		die "neither sha256sum nor shasum is available"
+	fi
+}
+
+verify_global_home_paths() {
+	if [ -L "$home_dir" ] || [ ! -d "$home_dir" ]; then
+		die "HOME must be a non-symlink directory: ${home_dir}"
+	fi
+	for anc in \
+		"${home_dir}/.gemini" \
+		"${home_dir}/.gemini/config" \
+		"$g_p1" \
+		"${home_dir}/.agents" \
+		"$g_p2" \
+		"${home_dir}/.claude" \
+		"$g_p3"; do
+		if [ -L "$anc" ]; then
+			die "symlink ancestor not allowed: ${anc}"
+		fi
+		if [ -e "$anc" ] && [ ! -d "$anc" ]; then
+			die "ancestor is not a directory: ${anc}"
+		fi
+	done
+	for tgt in "$g_t1" "$g_t2" "$g_t3"; do
+		if [ -L "$tgt" ]; then
+			die "symlink target not allowed: ${tgt}"
+		fi
+		if [ -e "$tgt" ] && [ ! -d "$tgt" ]; then
+			die "target exists and is not a directory: ${tgt}"
+		fi
+	done
+}
+
+validate_assets_archive() {
+	a_file="$1"
+	tz_list="${tmp_dir}/assets.tz"
+	tvz_list="${tmp_dir}/assets.tvz"
+	if ! LC_ALL=C tar -tzf "$a_file" >"$tz_list" 2>/dev/null; then
+		die "failed to list entries in quality-guard-assets.tar.gz"
+	fi
+	if ! LC_ALL=C tar -tvzf "$a_file" >"$tvz_list" 2>/dev/null; then
+		die "failed to inspect entries in quality-guard-assets.tar.gz"
+	fi
+	if [ ! -s "$tz_list" ] || [ ! -s "$tvz_list" ]; then
+		die "quality-guard-assets.tar.gz is empty"
+	fi
+	if ! LC_ALL=C awk 'NR == FNR { n++; tz[n] = $0; next } { m++; if (m > n) { bad = 1; exit 1 } p = tz[m]; v = $0; if (p == "" || p !~ /^[A-Za-z0-9._\/-]+$/) { bad = 1; exit 1 } if (substr(p, 1, 1) == "/" || index(p, "//") > 0) { bad = 1; exit 1 } norm = p; sub(/\/$/, "", norm); if (norm == "") { bad = 1; exit 1 } k = split(norm, segs, "/"); for (i = 1; i <= k; i++) { if (segs[i] == "" || segs[i] == "." || segs[i] == "..") { bad = 1; exit 1 } } if (norm != "skills/setup-quality-gate" && index(norm, "skills/setup-quality-gate/") != 1 && norm != "plugins/quality-gate" && index(norm, "plugins/quality-gate/") != 1) { bad = 1; exit 1 } mc = substr(v, 1, 1); if (mc != "-" && mc != "d") { bad = 1; exit 1 } if (mc == "-" && substr(p, length(p), 1) == "/") { bad = 1; exit 1 } if (index(v, " -> ") > 0 || index(v, " link to ") > 0) { bad = 1; exit 1 } ok_end = 0; s1 = " " p; if (length(v) > length(s1) && substr(v, length(v) - length(s1) + 1) == s1) ok_end = 1; if (mc == "d" && !ok_end) { s2 = " " norm "/"; s3 = " " norm; if (length(v) > length(s2) && substr(v, length(v) - length(s2) + 1) == s2) ok_end = 1; if (length(v) > length(s3) && substr(v, length(v) - length(s3) + 1) == s3) ok_end = 1 } if (!ok_end) { bad = 1; exit 1 } } END { if (bad || n == 0 || m != n) exit 1 }' "$tz_list" "$tvz_list"; then
+		die "quality-guard-assets.tar.gz failed pre-extraction safety validation"
+	fi
+}
+
 version=""
 version_set=0
 custom_install_dir=""
 install_dir_set=0
+global_mode=0
 
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--help | -h)
 		usage
 		exit 0
+		;;
+	--global)
+		if [ "$global_mode" -ne 0 ]; then
+			die "duplicate --global flag"
+		fi
+		global_mode=1
+		shift
 		;;
 	--version)
 		if [ "$#" -lt 2 ]; then
@@ -169,7 +297,50 @@ esac
 
 uid="$(id -u)"
 chmod_dir_0755=0
-if [ "$install_dir_set" -ne 0 ]; then
+skip_binary=0
+home_dir=""
+g_p1=""
+g_p2=""
+g_p3=""
+
+if [ "$global_mode" -ne 0 ]; then
+	if [ "$uid" = "0" ]; then
+		die "refusing --global under root (uid 0)"
+	fi
+	home_dir="${HOME:-}"
+	case "$home_dir" in
+	/*)
+		;;
+	*)
+		die "HOME must be a non-empty absolute path for --global installation"
+		;;
+	esac
+	while [ "$home_dir" != "/" ] && [ "${home_dir%/}" != "$home_dir" ]; do
+		home_dir="${home_dir%/}"
+	done
+	if [ "$home_dir" = "/" ]; then
+		die "HOME must not be / for --global installation"
+	fi
+	g_p1="${home_dir}/.gemini/config/plugins"
+	g_p2="${home_dir}/.agents/skills"
+	g_p3="${home_dir}/.claude/skills"
+	g_t1="${g_p1}/quality-gate"
+	g_t2="${g_p2}/setup-quality-gate"
+	g_t3="${g_p3}/setup-quality-gate"
+	verify_global_home_paths
+	if [ "$install_dir_set" -ne 0 ]; then
+		install_dir="$custom_install_dir"
+		target_mode="0555"
+	else
+		install_dir="${home_dir}/.local/bin"
+		target_mode="0555"
+		if [ -e "/usr/local/bin/quality-guard" ] || [ -L "/usr/local/bin/quality-guard" ]; then
+			if [ -L "/usr/local/bin/quality-guard" ] || [ ! -f "/usr/local/bin/quality-guard" ] || [ ! -x "/usr/local/bin/quality-guard" ]; then
+				die "existing /usr/local/bin/quality-guard is not a regular executable file"
+			fi
+		fi
+	fi
+elif [ "$install_dir_set" -ne 0 ]; then
 	install_dir="$custom_install_dir"
 	if [ "$uid" = "0" ]; then
 		target_mode="0755"
@@ -194,15 +365,6 @@ else
 	fi
 	install_dir="${home_dir}/.local/bin"
 	target_mode="0555"
-fi
-
-if [ -e "$install_dir" ] && [ ! -d "$install_dir" ]; then
-	die "install directory path is not a directory: ${install_dir}"
-fi
-
-target="${install_dir}/quality-guard"
-if [ -d "$target" ] || [ -L "$target" ]; then
-	die "refusing to overwrite directory or symlink at ${target}"
 fi
 
 mirror_url="${QUALITY_GUARD_MIRROR_URL:-$DEFAULT_MIRROR_URL}"
@@ -264,67 +426,231 @@ if [ -z "$version" ]; then
 	version="$(normalize_version "$raw_latest")"
 fi
 
-archive_name="quality-guard-${target_triple}.tar.gz"
-sums_url="${base_url}/download/v${version}/SHA256SUMS"
-archive_url="${base_url}/download/v${version}/${archive_name}"
-sums_file="${tmp_dir}/SHA256SUMS"
-archive_file="${tmp_dir}/${archive_name}"
-
-download_file "$sums_url" "$sums_file"
-download_file "$archive_url" "$archive_file"
-
-expected_sha="$(awk -v target="$archive_name" '{ sub(/\r$/, ""); f = $2; sub(/^\*/, "", f); if (NF == 2 && f == target) { c++; h = $1 } } END { if (c == 1 && length(h) == 64 && h ~ /^[0-9a-fA-F]+$/) print h }' "$sums_file")"
-if [ -z "$expected_sha" ]; then
-	die "failed to verify unique SHA-256 entry for ${archive_name} in SHA256SUMS"
-fi
-
-if command -v sha256sum >/dev/null 2>&1; then
-	if ! printf '%s  %s\n' "$expected_sha" "$archive_file" | sha256sum -c - >/dev/null 2>&1; then
-		die "SHA-256 checksum mismatch for ${archive_name}"
-	fi
-elif command -v shasum >/dev/null 2>&1; then
-	if ! printf '%s  %s\n' "$expected_sha" "$archive_file" | shasum -a 256 -c - >/dev/null 2>&1; then
-		die "SHA-256 checksum mismatch for ${archive_name}"
-	fi
-else
-	die "neither sha256sum nor shasum is available"
-fi
-
-extract_dir="${tmp_dir}/extract"
-mkdir -p "$extract_dir" || die "failed to create extraction directory"
-if ! tar -xzof "$archive_file" -C "$extract_dir" quality-guard; then
-	die "failed to extract quality-guard from ${archive_name}"
-fi
-
-extracted="${extract_dir}/quality-guard"
-if [ ! -f "$extracted" ] || [ -L "$extracted" ]; then
-	die "extracted quality-guard is missing or not a regular file"
-fi
-chmod 0700 "$extracted" || die "failed to reset permissions on extracted binary"
-
-if [ ! -d "$install_dir" ]; then
-	mkdir -p "$install_dir" || die "failed to create install directory: ${install_dir}"
-	if [ "$chmod_dir_0755" -eq 1 ]; then
-		chmod 0755 "$install_dir" || die "failed to set 0755 permissions on ${install_dir}"
-	fi
-fi
-
-if [ -d "$target" ] || [ -L "$target" ]; then
-	die "refusing to overwrite directory or symlink at ${target}"
-fi
-
-staging="$(mktemp "${install_dir}/.quality-guard.tmp.XXXXXX")" || die "failed to create staging file in ${install_dir}"
-cat "$extracted" >"$staging" || die "failed to copy binary into staging file"
-chmod 0700 "$staging" || die "failed to set executable permissions on staging file"
-
-got_ver="$("$staging" --version </dev/null 2>/dev/null || true)"
 expected_ver="quality-guard ${version}"
-if [ "$got_ver" != "$expected_ver" ]; then
-	die "extracted binary failed --version check (expected '${expected_ver}', got '${got_ver}')"
+
+if [ "$global_mode" -ne 0 ] && [ "$install_dir_set" -eq 0 ]; then
+	if [ -e "/usr/local/bin/quality-guard" ] || [ -L "/usr/local/bin/quality-guard" ]; then
+		if [ -L "/usr/local/bin/quality-guard" ] || [ ! -f "/usr/local/bin/quality-guard" ] || [ ! -x "/usr/local/bin/quality-guard" ]; then
+			die "existing /usr/local/bin/quality-guard is not a regular executable file"
+		fi
+		if ! sys_ver="$("/usr/local/bin/quality-guard" --version </dev/null 2>/dev/null)"; then
+			die "existing /usr/local/bin/quality-guard --version failed; update it with sudo first"
+		fi
+		if [ "$sys_ver" = "$expected_ver" ]; then
+			skip_binary=1
+		else
+			die "existing /usr/local/bin/quality-guard does not match target ${expected_ver} (got '${sys_ver}'); update it with sudo first"
+		fi
+	fi
 fi
 
-chmod "$target_mode" "$staging" || die "failed to set ${target_mode} permissions on staging file"
-mv -f "$staging" "$target" || die "failed to move staging file to ${target}"
-staging=""
+target="${install_dir}/quality-guard"
+if [ "$skip_binary" -eq 0 ]; then
+	if [ -e "$install_dir" ] && [ ! -d "$install_dir" ]; then
+		die "install directory path is not a directory: ${install_dir}"
+	fi
+	if [ -d "$target" ] || [ -L "$target" ]; then
+		die "refusing to overwrite directory or symlink at ${target}"
+	fi
+fi
 
-printf 'Installed %s to %s\n' "$expected_ver" "$target"
+sums_url="${base_url}/download/v${version}/SHA256SUMS"
+sums_file="${tmp_dir}/SHA256SUMS"
+download_file "$sums_url" "$sums_file"
+
+extracted=""
+if [ "$skip_binary" -eq 0 ]; then
+	archive_name="quality-guard-${target_triple}.tar.gz"
+	archive_url="${base_url}/download/v${version}/${archive_name}"
+	archive_file="${tmp_dir}/${archive_name}"
+	download_file "$archive_url" "$archive_file"
+	verify_sha256_entry "$archive_name" "$archive_file" "$sums_file"
+
+	extract_dir="${tmp_dir}/extract"
+	mkdir -p "$extract_dir" || die "failed to create extraction directory"
+	if ! tar -xzof "$archive_file" -C "$extract_dir" quality-guard; then
+		die "failed to extract quality-guard from ${archive_name}"
+	fi
+
+	extracted="${extract_dir}/quality-guard"
+	if [ ! -f "$extracted" ] || [ -L "$extracted" ]; then
+		die "extracted quality-guard is missing or not a regular file"
+	fi
+	chmod 0700 "$extracted" || die "failed to reset permissions on extracted binary"
+fi
+
+assets_extract=""
+if [ "$global_mode" -ne 0 ]; then
+	assets_name="quality-guard-assets.tar.gz"
+	assets_url="${base_url}/download/v${version}/${assets_name}"
+	assets_archive="${tmp_dir}/${assets_name}"
+	download_file "$assets_url" "$assets_archive"
+	verify_sha256_entry "$assets_name" "$assets_archive" "$sums_file"
+	validate_assets_archive "$assets_archive"
+
+	assets_extract="${tmp_dir}/assets-extract"
+	mkdir -p "$assets_extract" || die "failed to create assets extraction directory"
+	if ! tar -xzof "$assets_archive" -C "$assets_extract"; then
+		die "failed to extract ${assets_name}"
+	fi
+
+	bad_types="$(find "$assets_extract" ! -type d ! -type f)" || die "failed to inspect extracted assets"
+	if [ -n "$bad_types" ]; then
+		die "assets archive extracted non-regular file or symlink"
+	fi
+	bad_links="$(find "$assets_extract" -type f -links +1)" || die "failed to inspect extracted assets"
+	if [ -n "$bad_links" ]; then
+		die "assets archive extracted hardlinked file"
+	fi
+
+	for req in \
+		"skills/setup-quality-gate/SKILL.md" \
+		"plugins/quality-gate/plugin.json" \
+		"plugins/quality-gate/hooks.json" \
+		"plugins/quality-gate/run-hook.sh" \
+		"plugins/quality-gate/rules/AGENTS.md" \
+		"plugins/quality-gate/skills/setup-quality-gate/SKILL.md"; do
+		req_path="${assets_extract}/${req}"
+		if [ -L "$req_path" ] || [ ! -f "$req_path" ]; then
+			die "assets archive missing required file: ${req}"
+		fi
+	done
+
+	find "$assets_extract" -type d -exec chmod 0755 {} + || die "failed to set directory permissions on extracted assets"
+	find "$assets_extract" -type f -exec chmod 0644 {} + || die "failed to set file permissions on extracted assets"
+	chmod 0755 "${assets_extract}/plugins/quality-gate/run-hook.sh" || die "failed to set 0755 on extracted run-hook.sh"
+fi
+
+if [ "$skip_binary" -eq 0 ]; then
+	if [ ! -d "$install_dir" ]; then
+		mkdir -p "$install_dir" || die "failed to create install directory: ${install_dir}"
+		if [ "$chmod_dir_0755" -eq 1 ]; then
+			chmod 0755 "$install_dir" || die "failed to set 0755 permissions on ${install_dir}"
+		fi
+	fi
+	if [ -d "$target" ] || [ -L "$target" ]; then
+		die "refusing to overwrite directory or symlink at ${target}"
+	fi
+
+	staging="$(mktemp "${install_dir}/.quality-guard.tmp.XXXXXX")" || die "failed to create staging file in ${install_dir}"
+	cat "$extracted" >"$staging" || die "failed to copy binary into staging file"
+	chmod 0700 "$staging" || die "failed to set executable permissions on staging file"
+
+	if ! got_ver="$("$staging" --version </dev/null 2>/dev/null)"; then
+		die "extracted binary failed --version check (non-zero exit)"
+	fi
+	if [ "$got_ver" != "$expected_ver" ]; then
+		die "extracted binary failed --version check (expected '${expected_ver}', got '${got_ver}')"
+	fi
+
+	chmod "$target_mode" "$staging" || die "failed to set ${target_mode} permissions on staging file"
+fi
+
+if [ "$global_mode" -ne 0 ]; then
+	verify_global_home_paths
+	mkdir -p "$g_p1" "$g_p2" "$g_p3" || die "failed to create global parent directories"
+	for p in "$g_p1" "$g_p2" "$g_p3"; do
+		if [ -L "$p" ] || [ ! -d "$p" ]; then
+			die "global parent directory check failed: ${p}"
+		fi
+	done
+
+	g_s1="$(mktemp -d "${g_p1}/.quality-gate.stage.XXXXXX")" || die "failed to create staging directory in ${g_p1}"
+	cp -R "${assets_extract}/plugins/quality-gate/." "${g_s1}/" || die "failed to stage plugin files"
+	g_s2="$(mktemp -d "${g_p2}/.setup-quality-gate.stage.XXXXXX")" || die "failed to create staging directory in ${g_p2}"
+	cp -R "${assets_extract}/skills/setup-quality-gate/." "${g_s2}/" || die "failed to stage agents skill files"
+	g_s3="$(mktemp -d "${g_p3}/.setup-quality-gate.stage.XXXXXX")" || die "failed to create staging directory in ${g_p3}"
+	cp -R "${assets_extract}/skills/setup-quality-gate/." "${g_s3}/" || die "failed to stage claude skill files"
+
+	for st in "$g_s1" "$g_s2" "$g_s3"; do
+		bad_st="$(find "$st" ! -type d ! -type f)" || die "failed to inspect staging directory"
+		if [ -n "$bad_st" ]; then
+			die "symlink or special file detected in staging directory"
+		fi
+	done
+	find "$g_s1" "$g_s2" "$g_s3" -type d -exec chmod 0755 {} + || die "failed to set 0755 on staged directories"
+	find "$g_s1" "$g_s2" "$g_s3" -type f -exec chmod 0644 {} + || die "failed to set 0644 on staged files"
+	chmod 0755 "${g_s1}/run-hook.sh" || die "failed to set 0755 on staged run-hook.sh"
+fi
+
+if [ "$skip_binary" -eq 0 ]; then
+	mv -f "$staging" "$target" || die "failed to move staging file to ${target}"
+	staging=""
+fi
+
+if [ "$global_mode" -ne 0 ]; then
+	if [ -L "$g_t1" ]; then
+		die "symlink target not allowed: ${g_t1}"
+	fi
+	if [ -e "$g_t1" ] && [ ! -d "$g_t1" ]; then
+		die "target exists and is not a directory: ${g_t1}"
+	fi
+	if [ -d "$g_t1" ]; then
+		g_b1="$(mktemp -d "${g_p1}/.quality-gate.bak.XXXXXX")" || die "failed to reserve backup path for ${g_t1}"
+		rmdir "$g_b1" || die "failed to prepare backup path for ${g_t1}"
+		mv -- "$g_t1" "$g_b1" || die "failed to back up ${g_t1}"
+		g_backed1=1
+		if [ -e "$g_t1" ] || [ -L "$g_t1" ]; then
+			die "backup target still exists: ${g_t1}"
+		fi
+	fi
+	mv -- "$g_s1" "$g_t1" || die "failed to install ${g_t1}"
+	g_s1=""
+	g_placed1=1
+
+	if [ -L "$g_t2" ]; then
+		die "symlink target not allowed: ${g_t2}"
+	fi
+	if [ -e "$g_t2" ] && [ ! -d "$g_t2" ]; then
+		die "target exists and is not a directory: ${g_t2}"
+	fi
+	if [ -d "$g_t2" ]; then
+		g_b2="$(mktemp -d "${g_p2}/.setup-quality-gate.bak.XXXXXX")" || die "failed to reserve backup path for ${g_t2}"
+		rmdir "$g_b2" || die "failed to prepare backup path for ${g_t2}"
+		mv -- "$g_t2" "$g_b2" || die "failed to back up ${g_t2}"
+		g_backed2=1
+		if [ -e "$g_t2" ] || [ -L "$g_t2" ]; then
+			die "backup target still exists: ${g_t2}"
+		fi
+	fi
+	mv -- "$g_s2" "$g_t2" || die "failed to install ${g_t2}"
+	g_s2=""
+	g_placed2=1
+
+	if [ -L "$g_t3" ]; then
+		die "symlink target not allowed: ${g_t3}"
+	fi
+	if [ -e "$g_t3" ] && [ ! -d "$g_t3" ]; then
+		die "target exists and is not a directory: ${g_t3}"
+	fi
+	if [ -d "$g_t3" ]; then
+		g_b3="$(mktemp -d "${g_p3}/.setup-quality-gate.bak.XXXXXX")" || die "failed to reserve backup path for ${g_t3}"
+		rmdir "$g_b3" || die "failed to prepare backup path for ${g_t3}"
+		mv -- "$g_t3" "$g_b3" || die "failed to back up ${g_t3}"
+		g_backed3=1
+		if [ -e "$g_t3" ] || [ -L "$g_t3" ]; then
+			die "backup target still exists: ${g_t3}"
+		fi
+	fi
+	mv -- "$g_s3" "$g_t3" || die "failed to install ${g_t3}"
+	g_s3=""
+	g_placed3=1
+
+	g_done_ok=1
+	for bak in "$g_b1" "$g_b2" "$g_b3"; do
+		if [ -n "$bak" ] && [ -e "$bak" ]; then
+			if [ ! -L "$bak" ]; then
+				chmod -R u+w "$bak" 2>/dev/null || true
+			fi
+			rm -rf -- "$bak"
+		fi
+	done
+fi
+
+if [ "$skip_binary" -eq 0 ] && [ "$global_mode" -ne 0 ]; then
+	printf 'Installed %s to %s and global plugin/skill into %s\n' "$expected_ver" "$target" "$home_dir"
+elif [ "$global_mode" -ne 0 ]; then
+	printf 'Verified %s at /usr/local/bin/quality-guard and installed global plugin/skill into %s\n' "$expected_ver" "$home_dir"
+else
+	printf 'Installed %s to %s\n' "$expected_ver" "$target"
+fi
