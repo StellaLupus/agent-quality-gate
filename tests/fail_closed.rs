@@ -747,7 +747,7 @@ fn upgrade_and_self_update_help_and_stderr_strict_cli() -> TestResult {
     }
 
     // --client agy, duplicates, `--`, extra args, `--help` with extra flags, and offline fail-closed invocations must exit 2 on stderr.
-    let suppressed_stderr_cases: [&[&str]; 22] = [
+    let suppressed_stderr_cases: [&[&str]; 20] = [
         &["upgrade", "--client", "agy"],
         &["upgrade", "--client=agy"],
         &["self-update", "--client", "agy"],
@@ -764,8 +764,6 @@ fn upgrade_and_self_update_help_and_stderr_strict_cli() -> TestResult {
         &["self-update", "--unknown"],
         &["upgrade", "extra"],
         &["self-update", "extra"],
-        &["upgrade"],
-        &["upgrade", "--dry-run"],
         &["self-update"],
         &["self-update", "--version", "0.2.0"],
         &["self-update", "--check", "--version", "0.1.0"],
@@ -775,13 +773,29 @@ fn upgrade_and_self_update_help_and_stderr_strict_cli() -> TestResult {
         let output = run_bin(args, b"")?;
         assert_stderr_deny(&output, 2, &format!("{args:?}"))?;
     }
+
+    // Running upgrade / upgrade --dry-run in an isolated directory without .quality-gate.json
+    // must fail closed on stderr without mutating the live repository.
+    let isolated_dir =
+        std::env::temp_dir().join(format!("qg-isolated-upgrade-stderr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&isolated_dir);
+    std::fs::create_dir_all(&isolated_dir)?;
+    for args in [&["upgrade"][..], &["upgrade", "--dry-run"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_quality-guard"))
+            .args(args)
+            .current_dir(&isolated_dir)
+            .stdin(Stdio::null())
+            .output()?;
+        assert_stderr_deny(&output, 2, &format!("isolated {args:?}"))?;
+    }
+    let _ = std::fs::remove_dir_all(&isolated_dir);
     Ok(())
 }
 
 #[test]
 fn upgrade_and_self_update_json_errors_and_stubs() -> TestResult {
     // --json errors and offline fail-closed invocations on upgrade and self-update must emit JSON error envelope on stdout, empty stderr, exit 2.
-    let json_error_cases: [&[&str]; 21] = [
+    let json_error_cases: [&[&str]; 19] = [
         &["upgrade", "--json", "--help"],
         &["upgrade", "--json", "-h"],
         &["self-update", "--json", "--help"],
@@ -804,8 +818,6 @@ fn upgrade_and_self_update_json_errors_and_stubs() -> TestResult {
         ],
         &["upgrade", "--json", "--json"],
         &["self-update", "--json", "--json"],
-        &["upgrade", "--json"],
-        &["upgrade", "--dry-run", "--json"],
         &["self-update", "--json"],
         &["self-update", "--version", "0.2.0", "--json"],
         &["self-update", "--check", "--version", "0.1.0", "--json"],
@@ -821,6 +833,25 @@ fn upgrade_and_self_update_json_errors_and_stubs() -> TestResult {
         let output = run_bin(args, b"")?;
         assert_onboarding_json_error(&output, &format!("{args:?}"))?;
     }
+
+    // Running upgrade --json / upgrade --dry-run --json in an isolated directory without
+    // .quality-gate.json must return a JSON error envelope without mutating the live repository.
+    let isolated_dir =
+        std::env::temp_dir().join(format!("qg-isolated-upgrade-json-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&isolated_dir);
+    std::fs::create_dir_all(&isolated_dir)?;
+    for args in [
+        &["upgrade", "--json"][..],
+        &["upgrade", "--dry-run", "--json"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_quality-guard"))
+            .args(args)
+            .current_dir(&isolated_dir)
+            .stdin(Stdio::null())
+            .output()?;
+        assert_onboarding_json_error(&output, &format!("isolated {args:?}"))?;
+    }
+    let _ = std::fs::remove_dir_all(&isolated_dir);
     Ok(())
 }
 

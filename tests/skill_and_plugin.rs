@@ -2111,3 +2111,177 @@ fn make_targets_fail_closed_when_find_fails() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn package_version_is_synchronized_across_cargo_lock_and_plugin() -> TestResult {
+    const EXPECTED_VERSION: &str = "0.2.1";
+
+    assert_eq!(
+        env!("CARGO_PKG_VERSION"),
+        EXPECTED_VERSION,
+        "CARGO_PKG_VERSION must be {EXPECTED_VERSION}"
+    );
+
+    let cargo_toml_raw = read_utf8_regular(&repo_root().join("Cargo.toml"))?;
+    let cargo_doc: toml_edit::DocumentMut = cargo_toml_raw.parse()?;
+    let cargo_version = cargo_doc
+        .get("package")
+        .and_then(|pkg| pkg.get("version"))
+        .and_then(toml_edit::Item::as_str)
+        .ok_or("Cargo.toml missing [package].version string")?;
+    assert_eq!(
+        cargo_version, EXPECTED_VERSION,
+        "Cargo.toml [package].version must be {EXPECTED_VERSION}"
+    );
+
+    let cargo_lock_raw = read_utf8_regular(&repo_root().join("Cargo.lock"))?;
+    let lock_doc: toml_edit::DocumentMut = cargo_lock_raw.parse()?;
+    let lock_packages = lock_doc
+        .get("package")
+        .and_then(toml_edit::Item::as_array_of_tables)
+        .ok_or("Cargo.lock missing [[package]] array of tables")?;
+    let mut found_lock_version: Option<&str> = None;
+    for pkg in lock_packages {
+        if pkg.get("name").and_then(toml_edit::Item::as_str) == Some("quality-guard") {
+            found_lock_version = pkg.get("version").and_then(toml_edit::Item::as_str);
+            break;
+        }
+    }
+    assert_eq!(
+        found_lock_version,
+        Some(EXPECTED_VERSION),
+        "Cargo.lock package 'quality-guard' version must be {EXPECTED_VERSION}"
+    );
+
+    let plugin_json_raw = read_utf8_regular(&plugin_root().join("plugin.json"))?;
+    let plugin_json = parse_json_value_no_duplicates(&plugin_json_raw)?;
+    let plugin_version = plugin_json
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or("plugins/quality-gate/plugin.json missing string 'version'")?;
+    assert_eq!(
+        plugin_version, EXPECTED_VERSION,
+        "plugins/quality-gate/plugin.json version must match Cargo.toml ({EXPECTED_VERSION})"
+    );
+    assert_eq!(plugin_version, cargo_version);
+
+    Ok(())
+}
+
+#[test]
+fn github_codeowners_covers_existing_and_v02_protected_paths() -> TestResult {
+    let raw = read_utf8_regular(&repo_root().join(".github/CODEOWNERS"))?;
+    let mut entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if let Some(pattern) = parts.next() {
+            let owners: Vec<String> = parts.map(str::to_owned).collect();
+            entries.insert(pattern.to_owned(), owners);
+        }
+    }
+
+    let required_paths = [
+        // Existing entries
+        "/.github/",
+        "/.github/CODEOWNERS",
+        "/Cargo.toml",
+        "/Cargo.lock",
+        "/clippy.toml",
+        "/deny.toml",
+        "/scripts/check*.sh",
+        "/Makefile",
+        "/REVIEW.md",
+        "/AGENTS.md",
+        "/.llm-loop.toml",
+        "/.agents/",
+        "/.claude/",
+        "/openspec/config.yaml",
+        "/openspec/config.yml",
+        "/openspec/schemas/",
+        "/openspec/specs/",
+        "/openspec/changes/archive/",
+        // New v0.2.1 dogfooding entries
+        "/.quality-gate.json",
+        "/.quality-gate/",
+        "/scripts/install.sh",
+        "/.opencode/",
+        "/.githooks/",
+        "/policies/",
+        "/templates/",
+        "/skills/",
+        "/plugins/",
+    ];
+
+    for path in required_paths {
+        let owners = entries
+            .get(path)
+            .ok_or_else(|| format!(".github/CODEOWNERS missing required path entry: {path}"))?;
+        assert!(
+            !owners.is_empty() && owners.iter().all(|o| o.starts_with('@')),
+            ".github/CODEOWNERS entry '{path}' must have at least one @owner, got: {owners:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn root_design_md_is_synchronized_with_v02_implementation() -> TestResult {
+    let raw = read_utf8_regular(&repo_root().join("design.md"))?;
+
+    let forbidden_snippets = [
+        "setup-quality-gate -> ../../../skills/setup-quality-gate",
+        "~/.gemini/config/plugins.json",
+        "До Change 3",
+        "добавляется в Change 2",
+    ];
+    for snippet in forbidden_snippets {
+        assert!(
+            !raw.contains(snippet),
+            "root design.md must not contain stale fragment: {snippet:?}"
+        );
+    }
+
+    for lang_dir in ["python/", "go/", "ts/", "rust/"] {
+        let matching_lines: Vec<&str> = raw
+            .lines()
+            .filter(|line| line.contains(&format!("├── {lang_dir}")))
+            .collect();
+        assert!(
+            !matching_lines.is_empty(),
+            "root design.md templates/ tree must list {lang_dir}"
+        );
+        for line in matching_lines {
+            assert!(
+                !line.contains("(v0.2+)"),
+                "root design.md templates/{lang_dir} line must not carry stale (v0.2+) tag: {line}"
+            );
+            assert!(
+                line.contains("(v0.3)"),
+                "root design.md templates/{lang_dir} line must carry (v0.3) tag: {line}"
+            );
+        }
+    }
+
+    assert!(
+        raw.contains("~/.gemini/config/plugins/quality-gate/"),
+        "root design.md must reference ~/.gemini/config/plugins/quality-gate/"
+    );
+
+    let plugins_start = raw
+        .find("├── plugins/")
+        .ok_or("root design.md missing '├── plugins/' tree section")?;
+    let templates_start = raw[plugins_start..]
+        .find("├── templates/")
+        .ok_or("root design.md missing '├── templates/' after plugins/ tree section")?;
+    let plugins_tree = &raw[plugins_start..plugins_start + templates_start];
+    assert!(
+        plugins_tree.contains("run-hook.sh"),
+        "root design.md plugins/quality-gate/ tree must list run-hook.sh"
+    );
+
+    Ok(())
+}
