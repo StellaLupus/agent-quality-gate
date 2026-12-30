@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -1526,5 +1526,588 @@ fn plugin_shim_e2e_fail_closed_when_binary_missing() -> TestResult {
         reason.contains("install.sh"),
         "missing binary deny reason must include zero-auth install.sh hint, got: {reason}"
     );
+    Ok(())
+}
+
+fn copy_regular_tree(src: &Path, dst: &Path) -> TestResult {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink not allowed in test fixture copy: {}",
+            src.display()
+        )
+        .into());
+    }
+    if meta.file_type().is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_regular_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(src, dst)?;
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        fs::set_permissions(dst, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+struct MakeFixture {
+    tmp: TempDir,
+    repo_dir: PathBuf,
+    fake_bin: PathBuf,
+    home_dir: PathBuf,
+}
+
+fn setup_make_fixture(prefix: &str) -> Result<MakeFixture, Box<dyn std::error::Error>> {
+    let tmp = TempDir::new(prefix)?;
+    let repo_dir = tmp.path().join("repo");
+    let fake_bin = tmp.path().join("fake-bin");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&repo_dir)?;
+    fs::create_dir_all(&fake_bin)?;
+    fs::create_dir_all(&home_dir)?;
+
+    let root = repo_root();
+    fs::copy(root.join("Makefile"), repo_dir.join("Makefile"))?;
+    copy_regular_tree(
+        &root.join("templates/shim/run-hook.sh"),
+        &repo_dir.join("templates/shim/run-hook.sh"),
+    )?;
+    copy_regular_tree(
+        &root.join("skills/setup-quality-gate"),
+        &repo_dir.join("skills/setup-quality-gate"),
+    )?;
+    copy_regular_tree(
+        &root.join("plugins/quality-gate"),
+        &repo_dir.join("plugins/quality-gate"),
+    )?;
+
+    // Poison scripts/check.sh and cargo so any accidental invocation fails loudly.
+    let scripts_dir = repo_dir.join("scripts");
+    fs::create_dir_all(&scripts_dir)?;
+    let check_sh = scripts_dir.join("check.sh");
+    fs::write(
+        &check_sh,
+        "#!/bin/sh\necho 'check.sh must not be invoked' >&2\nexit 99\n",
+    )?;
+    let fake_cargo = fake_bin.join("cargo");
+    fs::write(
+        &fake_cargo,
+        "#!/bin/sh\necho 'cargo must not be invoked' >&2\nexit 98\n",
+    )?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&check_sh, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755))?;
+    }
+
+    Ok(MakeFixture {
+        tmp,
+        repo_dir,
+        fake_bin,
+        home_dir,
+    })
+}
+
+fn run_make(
+    repo_dir: &Path,
+    fake_bin: &Path,
+    home: &str,
+    target: &str,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    let path_env = format!("{}:{sys_path}", fake_bin.display());
+    Ok(Command::new("make")
+        .arg(target)
+        .current_dir(repo_dir)
+        .env("PATH", path_env)
+        .env("HOME", home)
+        .output()?)
+}
+
+fn dir_entry_names(dir: &Path) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        names.insert(entry.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names)
+}
+
+fn assert_trees_equal(expected: &Path, actual: &Path, label: &str) -> TestResult {
+    let expected_map = collect_relative_tree_bytes(expected)?;
+    let actual_map = collect_relative_tree_bytes(actual)?;
+    assert_eq!(
+        expected_map.keys().collect::<Vec<_>>(),
+        actual_map.keys().collect::<Vec<_>>(),
+        "{label}: relative file sets differ"
+    );
+    for (rel, exp_bytes) in &expected_map {
+        let act_bytes = actual_map
+            .get(rel)
+            .ok_or_else(|| format!("{label}: missing file {}", rel.display()))?;
+        assert_eq!(
+            act_bytes,
+            exp_bytes,
+            "{label}: byte mismatch at {}",
+            rel.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn make_sync_plugin_updates_files_removes_stale_and_skips_cargo() -> TestResult {
+    let fx = setup_make_fixture("make-sync-plugin")?;
+
+    // Corrupt plugin shim (content + mode), modify synced SKILL.md, and plant stale + read-only files.
+    let plugin_shim = fx.repo_dir.join("plugins/quality-gate/run-hook.sh");
+    fs::write(&plugin_shim, "#!/bin/sh\necho outdated\n")?;
+    #[cfg(unix)]
+    fs::set_permissions(&plugin_shim, fs::Permissions::from_mode(0o644))?;
+
+    let plugin_skill_dir = fx
+        .repo_dir
+        .join("plugins/quality-gate/skills/setup-quality-gate");
+    fs::write(
+        plugin_skill_dir.join("SKILL.md"),
+        "outdated skill content\n",
+    )?;
+    fs::write(plugin_skill_dir.join("stale.md"), "stale file\n")?;
+    let ro_stale = plugin_skill_dir.join("readonly-stale.md");
+    fs::write(&ro_stale, "readonly stale\n")?;
+    #[cfg(unix)]
+    fs::set_permissions(&ro_stale, fs::Permissions::from_mode(0o444))?;
+
+    let home_str = fx.home_dir.to_string_lossy().into_owned();
+    let out = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, "sync-plugin")?;
+    assert!(
+        out.status.success(),
+        "make sync-plugin failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Shim updated 1:1 with mode 0755.
+    let expected_shim = fs::read(fx.repo_dir.join("templates/shim/run-hook.sh"))?;
+    let actual_shim = fs::read(&plugin_shim)?;
+    assert_eq!(
+        actual_shim, expected_shim,
+        "run-hook.sh must match template 1:1"
+    );
+    #[cfg(unix)]
+    {
+        let mode = fs::symlink_metadata(&plugin_shim)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "run-hook.sh must be 0755, got {mode:04o}");
+        let dir_mode = fs::symlink_metadata(&plugin_skill_dir)?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o755,
+            "synced plugin skill root dir must be 0755, got {dir_mode:04o}"
+        );
+    }
+
+    // Skill directory matches 1:1, stale files removed, no nested or staging leftovers.
+    assert_trees_equal(
+        &fx.repo_dir.join("skills/setup-quality-gate"),
+        &plugin_skill_dir,
+        "synced plugin skill",
+    )?;
+    assert!(
+        !plugin_skill_dir.join("stale.md").exists(),
+        "stale.md must be removed"
+    );
+    assert!(
+        !plugin_skill_dir.join("setup-quality-gate").exists(),
+        "nested setup-quality-gate/setup-quality-gate must not exist"
+    );
+    let skills_parent_entries = dir_entry_names(&fx.repo_dir.join("plugins/quality-gate/skills"))?;
+    assert_eq!(
+        skills_parent_entries,
+        BTreeSet::from(["setup-quality-gate".to_owned()]),
+        "no leftover staging/backup dirs in plugins/quality-gate/skills"
+    );
+    let plugin_entries = dir_entry_names(&fx.repo_dir.join("plugins/quality-gate"))?;
+    for name in &plugin_entries {
+        assert!(
+            !name.starts_with('.'),
+            "unexpected hidden/staging entry in plugins/quality-gate: {name}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn make_sync_plugin_rejects_symlinks_in_target_and_source() -> TestResult {
+    // Case 1: target skill dir is a symlink to external dir.
+    {
+        let fx = setup_make_fixture("make-sync-symlink-target")?;
+        let external = fx.tmp.path().join("external-target");
+        fs::create_dir_all(&external)?;
+        fs::write(external.join("sentinel.txt"), "untouched\n")?;
+
+        let plugin_skill_dir = fx
+            .repo_dir
+            .join("plugins/quality-gate/skills/setup-quality-gate");
+        fs::remove_dir_all(&plugin_skill_dir)?;
+        symlink(&external, &plugin_skill_dir)?;
+
+        let home_str = fx.home_dir.to_string_lossy().into_owned();
+        let out = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, "sync-plugin")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("sync-plugin:"),
+            "make sync-plugin must fail-closed with sync-plugin diagnostic when target dir is a symlink (stderr: {stderr})"
+        );
+        assert_eq!(
+            fs::read_to_string(external.join("sentinel.txt"))?,
+            "untouched\n",
+            "external symlink target must not be modified"
+        );
+        assert!(
+            !external.join("SKILL.md").exists(),
+            "must not write through target symlink"
+        );
+    }
+
+    // Case 2: target run-hook.sh is a symlink.
+    {
+        let fx = setup_make_fixture("make-sync-symlink-shim")?;
+        let external_file = fx.tmp.path().join("external-shim.sh");
+        fs::write(&external_file, "original-external\n")?;
+        let plugin_shim = fx.repo_dir.join("plugins/quality-gate/run-hook.sh");
+        fs::remove_file(&plugin_shim)?;
+        symlink(&external_file, &plugin_shim)?;
+
+        let home_str = fx.home_dir.to_string_lossy().into_owned();
+        let out = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, "sync-plugin")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("sync-plugin:"),
+            "make sync-plugin must fail-closed when target run-hook.sh is a symlink (stderr: {stderr})"
+        );
+        assert_eq!(
+            fs::read_to_string(&external_file)?,
+            "original-external\n",
+            "external shim symlink target must not be overwritten"
+        );
+    }
+
+    // Case 3: symlink inside source skill dir.
+    {
+        let fx = setup_make_fixture("make-sync-symlink-src")?;
+        let external_file = fx.tmp.path().join("secret.txt");
+        fs::write(&external_file, "secret\n")?;
+        symlink(
+            &external_file,
+            fx.repo_dir.join("skills/setup-quality-gate/evil-link.md"),
+        )?;
+
+        let home_str = fx.home_dir.to_string_lossy().into_owned();
+        let out = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, "sync-plugin")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("sync-plugin:"),
+            "make sync-plugin must fail-closed when source contains a symlink (stderr: {stderr})"
+        );
+        assert!(
+            !fx.repo_dir
+                .join("plugins/quality-gate/skills/setup-quality-gate/evil-link.md")
+                .exists(),
+            "evil-link.md must not be copied into synced plugin skill dir"
+        );
+    }
+    Ok(())
+}
+
+fn assert_installed_global_state(fx: &MakeFixture, label: &str) -> TestResult {
+    let dst_plugin = fx.home_dir.join(".gemini/config/plugins/quality-gate");
+    let dst_agents_skill = fx.home_dir.join(".agents/skills/setup-quality-gate");
+    let dst_claude_skill = fx.home_dir.join(".claude/skills/setup-quality-gate");
+
+    assert!(
+        !fx.home_dir.join(".local/bin/quality-guard").exists(),
+        "{label}: install-global must not create ~/.local/bin/quality-guard"
+    );
+    assert!(!dst_plugin.join("quality-gate").exists());
+    assert!(!dst_agents_skill.join("setup-quality-gate").exists());
+    assert!(!dst_claude_skill.join("setup-quality-gate").exists());
+
+    assert_eq!(
+        dir_entry_names(&fx.home_dir.join(".gemini/config/plugins"))?,
+        BTreeSet::from(["quality-gate".to_owned()]),
+        "{label}: no leftover staging/backup entries in ~/.gemini/config/plugins"
+    );
+    assert_eq!(
+        dir_entry_names(&fx.home_dir.join(".agents/skills"))?,
+        BTreeSet::from(["setup-quality-gate".to_owned()]),
+        "{label}: no leftover staging/backup entries in ~/.agents/skills"
+    );
+    assert_eq!(
+        dir_entry_names(&fx.home_dir.join(".claude/skills"))?,
+        BTreeSet::from(["setup-quality-gate".to_owned()]),
+        "{label}: no leftover staging/backup entries in ~/.claude/skills"
+    );
+    assert_trees_equal(
+        &fx.repo_dir.join("plugins/quality-gate"),
+        &dst_plugin,
+        &format!("{label} plugin"),
+    )?;
+    assert_trees_equal(
+        &fx.repo_dir.join("skills/setup-quality-gate"),
+        &dst_agents_skill,
+        &format!("{label} .agents skill"),
+    )?;
+    assert_trees_equal(
+        &fx.repo_dir.join("skills/setup-quality-gate"),
+        &dst_claude_skill,
+        &format!("{label} .claude skill"),
+    )?;
+    #[cfg(unix)]
+    {
+        let mode = fs::symlink_metadata(dst_plugin.join("run-hook.sh"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "{label}: installed run-hook.sh must have mode 0755, got {mode:04o}"
+        );
+        for root_dir in [&dst_plugin, &dst_agents_skill, &dst_claude_skill] {
+            let dir_mode = fs::symlink_metadata(root_dir)?.permissions().mode() & 0o777;
+            assert_eq!(
+                dir_mode,
+                0o755,
+                "{label}: installed root dir {} must have mode 0755, got {dir_mode:04o}",
+                root_dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn make_install_global_initial_and_idempotent_reinstall() -> TestResult {
+    let fx = setup_make_fixture("make-install-global")?;
+    let home_str = fx.home_dir.to_string_lossy().into_owned();
+
+    // 1. Initial install into empty HOME.
+    let out = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, "install-global")?;
+    assert!(
+        out.status.success(),
+        "initial make install-global failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_installed_global_state(&fx, "initial")?;
+
+    // 2. Plant stale markers + read-only file in all 3 targets, then reinstall.
+    let targets = [
+        fx.home_dir.join(".gemini/config/plugins/quality-gate"),
+        fx.home_dir.join(".agents/skills/setup-quality-gate"),
+        fx.home_dir.join(".claude/skills/setup-quality-gate"),
+    ];
+    for dir in &targets {
+        fs::write(dir.join("stale-marker.txt"), "stale\n")?;
+        let ro = dir.join("readonly-stale.txt");
+        fs::write(&ro, "readonly\n")?;
+        #[cfg(unix)]
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o444))?;
+    }
+
+    let out2 = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, "install-global")?;
+    assert!(
+        out2.status.success(),
+        "reinstall make install-global failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        out2.status,
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    for dir in &targets {
+        assert!(
+            !dir.join("stale-marker.txt").exists(),
+            "stale-marker.txt must be removed from {}",
+            dir.display()
+        );
+        assert!(
+            !dir.join("readonly-stale.txt").exists(),
+            "readonly-stale.txt must be removed from {}",
+            dir.display()
+        );
+    }
+    assert_installed_global_state(&fx, "reinstall")?;
+    Ok(())
+}
+
+#[test]
+fn make_install_global_rejects_empty_and_relative_home() -> TestResult {
+    let fx = setup_make_fixture("make-install-bad-home")?;
+    for bad_home in ["", "relative/home/path"] {
+        let out = run_make(&fx.repo_dir, &fx.fake_bin, bad_home, "install-global")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("install-global: HOME"),
+            "make install-global must fail with HOME diagnostic for HOME={bad_home:?} (stderr: {stderr})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn seed_existing_global_targets_1_2(home: &Path) -> TestResult {
+    let dst1 = home.join(".gemini/config/plugins/quality-gate");
+    let dst2 = home.join(".agents/skills/setup-quality-gate");
+    fs::create_dir_all(&dst1)?;
+    fs::create_dir_all(&dst2)?;
+    fs::write(dst1.join("existing1.txt"), "orig1\n")?;
+    fs::write(dst2.join("existing2.txt"), "orig2\n")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_existing_global_targets_1_2_intact(home: &Path) -> TestResult {
+    let dst1 = home.join(".gemini/config/plugins/quality-gate");
+    let dst2 = home.join(".agents/skills/setup-quality-gate");
+    assert_eq!(fs::read_to_string(dst1.join("existing1.txt"))?, "orig1\n");
+    assert_eq!(fs::read_to_string(dst2.join("existing2.txt"))?, "orig2\n");
+    assert_eq!(
+        dir_entry_names(&home.join(".gemini/config/plugins"))?,
+        BTreeSet::from(["quality-gate".to_owned()])
+    );
+    assert_eq!(
+        dir_entry_names(&home.join(".agents/skills"))?,
+        BTreeSet::from(["setup-quality-gate".to_owned()])
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn make_install_global_fail_closed_on_symlink_target_ancestor_or_file() -> TestResult {
+    // Case 1: target path is a symlink -> external dir untouched.
+    {
+        let fx = setup_make_fixture("make-install-symlink-target")?;
+        let external = fx.tmp.path().join("ext-plugin");
+        fs::create_dir_all(&external)?;
+        fs::write(external.join("keep.txt"), "keep\n")?;
+
+        let plugins_parent = fx.home_dir.join(".gemini/config/plugins");
+        fs::create_dir_all(&plugins_parent)?;
+        symlink(&external, plugins_parent.join("quality-gate"))?;
+
+        let home_str = fx.home_dir.to_string_lossy().into_owned();
+        let out = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, "install-global")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("symlink target"),
+            "must fail with symlink target diagnostic (stderr: {stderr})"
+        );
+        assert_eq!(fs::read_to_string(external.join("keep.txt"))?, "keep\n");
+        assert!(!external.join("plugin.json").exists());
+    }
+
+    // Case 2: ancestor of 3rd target is a symlink; pre-existing 1st & 2nd targets stay intact.
+    {
+        let fx = setup_make_fixture("make-install-symlink-ancestor")?;
+        seed_existing_global_targets_1_2(&fx.home_dir)?;
+
+        let external = fx.tmp.path().join("ext-claude-skills");
+        fs::create_dir_all(&external)?;
+        fs::create_dir_all(fx.home_dir.join(".claude"))?;
+        symlink(&external, fx.home_dir.join(".claude/skills"))?;
+
+        let home_str = fx.home_dir.to_string_lossy().into_owned();
+        let out = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, "install-global")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("symlink ancestor"),
+            "must fail with symlink ancestor diagnostic (stderr: {stderr})"
+        );
+        assert!(!external.join("setup-quality-gate").exists());
+        assert_existing_global_targets_1_2_intact(&fx.home_dir)?;
+    }
+
+    // Case 3: 3rd target is a regular file; pre-existing 1st & 2nd targets stay intact.
+    {
+        let fx = setup_make_fixture("make-install-regular-file-target")?;
+        seed_existing_global_targets_1_2(&fx.home_dir)?;
+
+        let claude_skills = fx.home_dir.join(".claude/skills");
+        fs::create_dir_all(&claude_skills)?;
+        let blocking_file = claude_skills.join("setup-quality-gate");
+        fs::write(&blocking_file, "regular file\n")?;
+
+        let home_str = fx.home_dir.to_string_lossy().into_owned();
+        let out = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, "install-global")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("not a directory"),
+            "must fail with non-directory target diagnostic (stderr: {stderr})"
+        );
+        assert_eq!(fs::read_to_string(&blocking_file)?, "regular file\n");
+        assert_existing_global_targets_1_2_intact(&fx.home_dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn make_install_global_rejects_symlink_home_with_trailing_slash() -> TestResult {
+    let fx = setup_make_fixture("make-install-symlink-home")?;
+    let real_home = fx.tmp.path().join("real-home");
+    fs::create_dir_all(&real_home)?;
+    let link_home = fx.tmp.path().join("link-home");
+    symlink(&real_home, &link_home)?;
+
+    let trailing = format!("{}/", link_home.display());
+    let out = run_make(&fx.repo_dir, &fx.fake_bin, &trailing, "install-global")?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("install-global: HOME"),
+        "make install-global must reject symlink HOME with trailing slash (stderr: {stderr})"
+    );
+    assert!(
+        !real_home.join(".gemini").exists(),
+        "must not write through symlinked HOME"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn make_targets_fail_closed_when_find_fails() -> TestResult {
+    for target in ["sync-plugin", "install-global"] {
+        let fx = setup_make_fixture(&format!("make-find-fail-{target}"))?;
+        let fake_find = fx.fake_bin.join("find");
+        fs::write(
+            &fake_find,
+            "#!/bin/sh\necho 'simulated find failure' >&2\nexit 1\n",
+        )?;
+        fs::set_permissions(&fake_find, fs::Permissions::from_mode(0o755))?;
+
+        let home_str = fx.home_dir.to_string_lossy().into_owned();
+        let out = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, target)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "make {target} must fail-closed when find fails"
+        );
+        assert!(
+            stderr.contains("simulated find failure"),
+            "make {target} must surface find stderr instead of hiding it (stderr: {stderr})"
+        );
+    }
     Ok(())
 }
