@@ -331,14 +331,10 @@ jobs:
           esac
 
           tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/qg-policy-guard.XXXXXX")"
-          cleanup() {
-            git worktree remove --force "$tmp_dir/base-src" >/dev/null 2>&1 || true
-            rm -rf "$tmp_dir"
-          }
-          trap 'cleanup' EXIT
-          trap 'cleanup; exit 129' HUP
-          trap 'cleanup; exit 130' INT
-          trap 'cleanup; exit 143' TERM
+          trap 'git worktree remove --force "$tmp_dir/base-src" >/dev/null 2>&1 || true; rm -rf "$tmp_dir"' EXIT
+          trap 'git worktree remove --force "$tmp_dir/base-src" >/dev/null 2>&1 || true; rm -rf "$tmp_dir"; exit 129' HUP
+          trap 'git worktree remove --force "$tmp_dir/base-src" >/dev/null 2>&1 || true; rm -rf "$tmp_dir"; exit 130' INT
+          trap 'git worktree remove --force "$tmp_dir/base-src" >/dev/null 2>&1 || true; rm -rf "$tmp_dir"; exit 143' TERM
 
           git worktree add --detach "$tmp_dir/base-src" "$base_ref"
           (cd "$tmp_dir/base-src" && cargo build --locked --target-dir /tmp/qg-base-target --bin quality-guard)
