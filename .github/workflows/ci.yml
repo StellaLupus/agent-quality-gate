@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  merge_group:
 
 permissions: {}
 
@@ -25,6 +26,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run repository checks
         run: ./scripts/check.sh
+      - name: Build quality-guard and run self-checks
+        run: |
+          set -eu
+          cargo build --locked --bin quality-guard
+          ./target/debug/quality-guard doctor
+          ./target/debug/quality-guard verify --skip-check
 
   rust-audit:
     name: rust-audit
@@ -60,8 +67,19 @@ jobs:
           tool: shfmt
       - name: Lint shell scripts
         run: |
-          shellcheck scripts/*.sh
-          shfmt -d scripts/*.sh
+          set -eu
+          set -- scripts/*.sh templates/shim/run-hook.sh plugins/quality-gate/run-hook.sh
+          if [ -f ".quality-gate.json" ]; then
+            set -- "$@" .quality-gate/run-hook.sh .githooks/pre-commit .githooks/commit-msg
+          else
+            for extra in .quality-gate/run-hook.sh .githooks/pre-commit .githooks/commit-msg; do
+              if [ -f "$extra" ]; then
+                set -- "$@" "$extra"
+              fi
+            done
+          fi
+          shellcheck "$@"
+          shfmt -d "$@"
 
   openspec-validate:
     name: openspec-validate
@@ -78,7 +96,7 @@ jobs:
           OPENSPEC_VERSION: "v2.4.2"
           OPENSPEC_SHA256: "4443afb24a83aa30750f7ea4c3baff4c9bf0873babc6f4548560003cd776e875"
         run: |
-          set -euo pipefail
+          set -eu
           install_dir="${RUNNER_TEMP}/openspec-bin"
           archive="${RUNNER_TEMP}/openspec-linux-x64.tar.gz"
           mkdir -p "${install_dir}"
@@ -98,31 +116,273 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Run gitleaks
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_COMMENTS: "false"
-      - name: Run actionlint
-        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
-      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+      - name: Install actionlint and zizmor
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
-          tool: zizmor
-      - name: Run zizmor
+          tool: actionlint,zizmor
+      - name: Run actionlint and zizmor
+        run: |
+          set -eu
+          actionlint
+          zizmor --offline .github/workflows
+      - name: Run gitleaks
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: zizmor .github/workflows
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256_X64: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          GITLEAKS_SHA256_ARM64: "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -eu
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64|amd64)
+              gl_arch="x64"
+              gl_sha="${GITLEAKS_SHA256_X64}"
+              ;;
+            aarch64|arm64)
+              gl_arch="arm64"
+              gl_sha="${GITLEAKS_SHA256_ARM64}"
+              ;;
+            *)
+              printf 'ci-security: unsupported architecture for gitleaks: %s\n' "$arch" >&2
+              exit 1
+              ;;
+          esac
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          trap 'rm -rf "$tmp_dir"; exit 129' HUP
+          trap 'rm -rf "$tmp_dir"; exit 130' INT
+          trap 'rm -rf "$tmp_dir"; exit 143' TERM
+
+          gl_archive="${tmp_dir}/gitleaks.tar.gz"
+          gl_url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${gl_arch}.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$gl_archive" -- "$gl_url"
+          printf '%s  %s\n' "$gl_sha" "$gl_archive" | sha256sum -c - >/dev/null
+          gl_dir="${tmp_dir}/bin"
+          mkdir -p "$gl_dir"
+          tar -xzof "$gl_archive" -C "$gl_dir" gitleaks
+          if [ ! -f "${gl_dir}/gitleaks" ] || [ -L "${gl_dir}/gitleaks" ]; then
+            printf 'ci-security: extracted gitleaks is missing or not a regular file\n' >&2
+            exit 1
+          fi
+          chmod 0700 "${gl_dir}/gitleaks"
+          PATH="${gl_dir}:${PATH}"
+
+          zero_sha="0000000000000000000000000000000000000000"
+          base_ref=""
+          single_commit_root=0
+          case "${EVENT_NAME:-}" in
+            pull_request)
+              if [ -n "${PR_BASE_REF:-}" ] && git rev-parse --verify --quiet "refs/remotes/origin/${PR_BASE_REF}^{commit}" >/dev/null; then
+                base_ref="refs/remotes/origin/${PR_BASE_REF}"
+              elif [ -n "${PR_BASE_SHA:-}" ] && [ "${PR_BASE_SHA}" != "$zero_sha" ] && git rev-parse --verify --quiet "${PR_BASE_SHA}^{commit}" >/dev/null; then
+                base_ref="${PR_BASE_SHA}"
+              else
+                printf 'ci-security: unable to resolve reachable pull_request base\n' >&2
+                exit 1
+              fi
+              ;;
+            merge_group)
+              if [ -n "${MERGE_GROUP_BASE_SHA:-}" ] && [ "${MERGE_GROUP_BASE_SHA}" != "$zero_sha" ] && git rev-parse --verify --quiet "${MERGE_GROUP_BASE_SHA}^{commit}" >/dev/null; then
+                base_ref="${MERGE_GROUP_BASE_SHA}"
+              else
+                printf 'ci-security: unable to resolve reachable merge_group base SHA\n' >&2
+                exit 1
+              fi
+              ;;
+            push)
+              default_ref=""
+              if [ -n "${DEFAULT_BRANCH:-}" ]; then
+                default_ref="refs/heads/${DEFAULT_BRANCH}"
+              fi
+              if [ -n "${DEFAULT_BRANCH:-}" ] && [ -n "${PUSH_REF:-}" ] && [ "${PUSH_REF}" != "$default_ref" ] && git rev-parse --verify --quiet "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}" >/dev/null; then
+                base_ref="refs/remotes/origin/${DEFAULT_BRANCH}"
+                if ! git merge-base "$base_ref" HEAD >/dev/null 2>&1; then
+                  printf 'ci-security: branch has no common ancestor with %s (orphan branch rejected)\n' "$base_ref" >&2
+                  exit 1
+                fi
+              elif [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "${PUSH_BEFORE_SHA}" != "$zero_sha" ]; then
+                if git rev-parse --verify --quiet "${PUSH_BEFORE_SHA}^{commit}" >/dev/null; then
+                  base_ref="${PUSH_BEFORE_SHA}"
+                else
+                  printf 'ci-security: push before SHA is not reachable locally\n' >&2
+                  exit 1
+                fi
+              elif git rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null; then
+                base_ref="HEAD~1"
+              else
+                is_shallow="$(git rev-parse --is-shallow-repository 2>/dev/null || echo true)"
+                if [ "$is_shallow" != "false" ]; then
+                  printf 'ci-security: shallow clone rejected when resolving root commit\n' >&2
+                  exit 1
+                fi
+                single_commit_root=1
+              fi
+              ;;
+            *)
+              printf 'ci-security: unsupported event_name: %s\n' "${EVENT_NAME:-}" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ "$single_commit_root" -eq 1 ]; then
+            gitleaks git --no-banner --redact
+          else
+            commit_count="$(git rev-list --count "${base_ref}..HEAD")"
+            if [ "$commit_count" -gt 0 ]; then
+              gitleaks git --no-banner --redact --log-opts="${base_ref}..HEAD"
+            fi
+          fi
+
+  policy-guard:
+    name: policy-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-directories: /tmp/qg-base-target
+          cache-targets: false
+          shared-key: "policy-guard-base"
+      - name: Run policy-guard from trusted base worktree
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CFG_FAIL_ON_PROTECTED: ${{ vars.QUALITY_GATE_FAIL_ON_PROTECTED }}
+        run: |
+          set -eu
+          fail_on_protected="${QUALITY_GATE_FAIL_ON_PROTECTED:-${CFG_FAIL_ON_PROTECTED:-}}"
+          zero_sha="0000000000000000000000000000000000000000"
+          base_ref=""
+
+          case "${EVENT_NAME:-}" in
+            pull_request)
+              if [ -n "${PR_BASE_REF:-}" ] && git rev-parse --verify --quiet "refs/remotes/origin/${PR_BASE_REF}^{commit}" >/dev/null; then
+                base_ref="refs/remotes/origin/${PR_BASE_REF}"
+              elif [ -n "${PR_BASE_SHA:-}" ] && [ "${PR_BASE_SHA}" != "$zero_sha" ] && git rev-parse --verify --quiet "${PR_BASE_SHA}^{commit}" >/dev/null; then
+                base_ref="${PR_BASE_SHA}"
+              else
+                printf 'policy-guard: unable to resolve reachable pull_request base\n' >&2
+                exit 1
+              fi
+              ;;
+            merge_group)
+              if [ -n "${MERGE_GROUP_BASE_SHA:-}" ] && [ "${MERGE_GROUP_BASE_SHA}" != "$zero_sha" ] && git rev-parse --verify --quiet "${MERGE_GROUP_BASE_SHA}^{commit}" >/dev/null; then
+                base_ref="${MERGE_GROUP_BASE_SHA}"
+              else
+                printf 'policy-guard: unable to resolve reachable merge_group base SHA\n' >&2
+                exit 1
+              fi
+              ;;
+            push)
+              default_ref=""
+              if [ -n "${DEFAULT_BRANCH:-}" ]; then
+                default_ref="refs/heads/${DEFAULT_BRANCH}"
+              fi
+              if [ -n "${DEFAULT_BRANCH:-}" ] && [ -n "${PUSH_REF:-}" ] && [ "${PUSH_REF}" != "$default_ref" ] && git rev-parse --verify --quiet "refs/remotes/origin/${DEFAULT_BRANCH}^{commit}" >/dev/null; then
+                base_ref="refs/remotes/origin/${DEFAULT_BRANCH}"
+                if ! git merge-base "$base_ref" HEAD >/dev/null 2>&1; then
+                  printf 'policy-guard: branch has no common ancestor with %s (orphan branch rejected)\n' "$base_ref" >&2
+                  exit 1
+                fi
+              elif [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "${PUSH_BEFORE_SHA}" != "$zero_sha" ]; then
+                if git rev-parse --verify --quiet "${PUSH_BEFORE_SHA}^{commit}" >/dev/null; then
+                  base_ref="${PUSH_BEFORE_SHA}"
+                else
+                  printf 'policy-guard: push before SHA is not reachable locally (fail-closed)\n' >&2
+                  exit 1
+                fi
+              elif git rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null; then
+                base_ref="HEAD~1"
+              else
+                printf 'policy-guard: unable to resolve reachable push base (fail-closed)\n' >&2
+                exit 1
+              fi
+              ;;
+            *)
+              printf 'policy-guard: unsupported event_name: %s\n' "${EVENT_NAME:-}" >&2
+              exit 1
+              ;;
+          esac
+
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/qg-policy-guard.XXXXXX")"
+          cleanup() {
+            git worktree remove --force "$tmp_dir/base-src" >/dev/null 2>&1 || true
+            rm -rf "$tmp_dir"
+          }
+          trap 'cleanup' EXIT
+          trap 'cleanup; exit 129' HUP
+          trap 'cleanup; exit 130' INT
+          trap 'cleanup; exit 143' TERM
+
+          git worktree add --detach "$tmp_dir/base-src" "$base_ref"
+          (cd "$tmp_dir/base-src" && cargo build --locked --target-dir /tmp/qg-base-target --bin quality-guard)
+          qg_bin="/tmp/qg-base-target/debug/quality-guard"
+
+          report_file="${tmp_dir}/report.txt"
+          rc=0
+          "$qg_bin" check-diff --base "$base_ref" --format text 2>"$report_file" || rc=$?
+
+          if [ -s "$report_file" ]; then
+            cat "$report_file" >&2
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                printf '### Policy Guard Report (exit %s)\n\n' "$rc"
+                sed 's/^/    /' "$report_file"
+                printf '\n'
+              } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+            fi
+          fi
+
+          case "$rc" in
+            0)
+              exit 0
+              ;;
+            3)
+              case "$fail_on_protected" in
+                1|true|TRUE|True)
+                  printf 'policy-guard: protected changes blocked by QUALITY_GATE_FAIL_ON_PROTECTED=%s\n' "$fail_on_protected" >&2
+                  exit 1
+                  ;;
+                *)
+                  printf '::warning title=Policy Guard::Protected or review-required changes detected (exit 3); see Step Summary and CODEOWNERS review.\n'
+                  exit 0
+                  ;;
+              esac
+              ;;
+            *)
+              exit 1
+              ;;
+          esac
 
   ci-gate:
     name: ci-gate
     if: always()
-    needs: [rust-check, rust-audit, shell-lint, openspec-validate, ci-security]
+    needs: [rust-check, rust-audit, shell-lint, openspec-validate, ci-security, policy-guard]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -133,24 +393,26 @@ jobs:
           SHELL_LINT: ${{ needs.shell-lint.result }}
           OPENSPEC_VALIDATE: ${{ needs.openspec-validate.result }}
           CI_SECURITY: ${{ needs.ci-security.result }}
+          POLICY_GUARD: ${{ needs.policy-guard.result }}
         run: |
-          set -euo pipefail
+          set -eu
           failed=0
           for entry in \
-            "rust-check:${RUST_CHECK}" \
-            "rust-audit:${RUST_AUDIT}" \
-            "shell-lint:${SHELL_LINT}" \
-            "openspec-validate:${OPENSPEC_VALIDATE}" \
-            "ci-security:${CI_SECURITY}"; do
+            "rust-check:${RUST_CHECK:-}" \
+            "rust-audit:${RUST_AUDIT:-}" \
+            "shell-lint:${SHELL_LINT:-}" \
+            "openspec-validate:${OPENSPEC_VALIDATE:-}" \
+            "ci-security:${CI_SECURITY:-}" \
+            "policy-guard:${POLICY_GUARD:-}"; do
             name="${entry%%:*}"
             result="${entry#*:}"
-            echo "${name}: ${result}"
-            if [[ "${result}" != "success" ]]; then
+            printf '%s: %s\n' "${name}" "${result}"
+            if [ "${result}" != "success" ]; then
               failed=1
             fi
           done
-          if [[ "${failed}" -ne 0 ]]; then
-            echo "ci-gate: FAILED"
+          if [ "${failed}" -ne 0 ]; then
+            printf 'ci-gate: FAILED\n' >&2
             exit 1
           fi
-          echo "ci-gate: PASS"
+          printf 'ci-gate: PASS\n'

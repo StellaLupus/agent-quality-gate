@@ -719,6 +719,7 @@ fn optional_actionlint_and_zizmor_pass_on_all_rendered_templates_when_installed(
     }
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for wf in [
+        ".github/workflows/ci.yml",
         ".github/workflows/policy-guard.yml",
         ".github/workflows/release.yml",
     ] {
@@ -1898,6 +1899,653 @@ fn repo_release_workflow_e2e_publish_rejects_invalid_archives_and_assets() -> Te
             "negative case '{name}' must fail closed, got status {:?}",
             out.status.code()
         );
+    }
+    Ok(())
+}
+
+const RUST_CACHE_SHA: &str = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0";
+
+fn assert_ci_all_jobs_security_and_posix(doc: &YamlNode) -> TestResult {
+    let jobs = doc
+        .get("jobs")
+        .and_then(YamlNode::as_map)
+        .ok_or("missing jobs map in ci.yml")?;
+    for (job_key, job_val) in jobs {
+        let key = job_key.as_str().ok_or("non-string job key")?;
+        if let Some(perms) = job_val.get("permissions").and_then(YamlNode::as_map) {
+            for (pk, pv) in perms {
+                assert_ne!(
+                    pv.as_str(),
+                    Some("write"),
+                    "ci.yml/{key}: permission {:?} must not be write",
+                    pk.as_str()
+                );
+            }
+        }
+        let steps = job_val
+            .get("steps")
+            .and_then(YamlNode::as_seq)
+            .ok_or_else(|| format!("ci.yml/{key}: missing steps"))?;
+        for step in steps {
+            if let Some(uses) = step.get("uses").and_then(YamlNode::as_str) {
+                assert!(
+                    is_valid_40_char_sha_uses(uses),
+                    "ci.yml/{key}: uses '{uses}' must be pinned to 40-char SHA"
+                );
+            }
+            if let Some(run) = step.get("run").and_then(YamlNode::as_str) {
+                assert!(
+                    !run.contains("${{"),
+                    "ci.yml/{key}: run: must not contain GitHub expression syntax"
+                );
+                assert!(
+                    !run.contains("pipefail") && !run.contains("[["),
+                    "ci.yml/{key}: run: must be pure POSIX sh without pipefail or [["
+                );
+                let syntax = Command::new("sh").args(["-n", "-c", run]).output()?;
+                assert!(
+                    syntax.status.success(),
+                    "ci.yml/{key}: sh -n failed: {}",
+                    String::from_utf8_lossy(&syntax.stderr)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_ci_rust_check_and_shell_lint(doc: &YamlNode) -> TestResult {
+    let rust_check = doc
+        .get("jobs")
+        .and_then(|j| j.get("rust-check"))
+        .ok_or("missing jobs.rust-check")?;
+    let rc_runs: String = rust_check
+        .get("steps")
+        .and_then(YamlNode::as_seq)
+        .ok_or("missing rust-check steps")?
+        .iter()
+        .filter_map(|s| s.get("run").and_then(YamlNode::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for required in [
+        "./scripts/check.sh",
+        "cargo build --locked --bin quality-guard",
+        "./target/debug/quality-guard doctor",
+        "./target/debug/quality-guard verify --skip-check",
+    ] {
+        assert!(
+            rc_runs.contains(required),
+            "ci.yml/rust-check missing '{required}'"
+        );
+    }
+
+    let shell_lint = doc
+        .get("jobs")
+        .and_then(|j| j.get("shell-lint"))
+        .ok_or("missing jobs.shell-lint")?;
+    let sl_runs: String = shell_lint
+        .get("steps")
+        .and_then(YamlNode::as_seq)
+        .ok_or("missing shell-lint steps")?
+        .iter()
+        .filter_map(|s| s.get("run").and_then(YamlNode::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for required in [
+        "shellcheck",
+        "shfmt -d",
+        "scripts/*.sh",
+        "templates/shim/run-hook.sh",
+        "plugins/quality-gate/run-hook.sh",
+        ".quality-gate.json",
+        ".quality-gate/run-hook.sh",
+        ".githooks/pre-commit",
+        ".githooks/commit-msg",
+    ] {
+        assert!(
+            sl_runs.contains(required),
+            "ci.yml/shell-lint missing '{required}'"
+        );
+    }
+    Ok(())
+}
+
+fn assert_ci_security_and_policy_guard(doc: &YamlNode, raw: &str) -> TestResult {
+    assert!(!raw.contains("gitleaks/gitleaks-action"));
+    let ci_sec = doc
+        .get("jobs")
+        .and_then(|j| j.get("ci-security"))
+        .ok_or("missing jobs.ci-security")?;
+    assert_eq!(
+        ci_sec.get("permissions").and_then(YamlNode::as_map),
+        Some(
+            &[(
+                YamlNode::Str("contents".into()),
+                YamlNode::Str("read".into())
+            )][..]
+        )
+    );
+    let sec_steps = ci_sec
+        .get("steps")
+        .and_then(YamlNode::as_seq)
+        .ok_or("missing ci-security steps")?;
+    let sec_runs: String = sec_steps
+        .iter()
+        .filter_map(|s| s.get("run").and_then(YamlNode::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(sec_runs.contains("actionlint"));
+    assert!(sec_runs.contains("zizmor --offline .github/workflows"));
+    let gl_step = find_step(ci_sec, "gitleaks").ok_or("ci-security missing gitleaks step")?;
+    let gl_env = gl_step
+        .get("env")
+        .ok_or("ci-security gitleaks missing env")?;
+    assert_eq!(
+        gl_env.get("GITLEAKS_VERSION").and_then(YamlNode::as_str),
+        Some("8.30.1")
+    );
+    assert_eq!(
+        gl_env.get("GITLEAKS_SHA256_X64").and_then(YamlNode::as_str),
+        Some("551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb")
+    );
+    assert_eq!(
+        gl_env
+            .get("GITLEAKS_SHA256_ARM64")
+            .and_then(YamlNode::as_str),
+        Some("e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080")
+    );
+
+    assert_ci_policy_guard_job(doc)
+}
+
+fn assert_ci_policy_guard_job(doc: &YamlNode) -> TestResult {
+    let pg = doc
+        .get("jobs")
+        .and_then(|j| j.get("policy-guard"))
+        .ok_or("missing jobs.policy-guard in ci.yml")?;
+    assert_eq!(
+        pg.get("permissions")
+            .and_then(|p| p.get("contents"))
+            .and_then(YamlNode::as_str),
+        Some("read")
+    );
+    let steps = pg
+        .get("steps")
+        .and_then(YamlNode::as_seq)
+        .ok_or("missing policy-guard steps")?;
+    let checkout = steps
+        .iter()
+        .find(|s| s.get("uses").and_then(YamlNode::as_str) == Some(CHECKOUT_SHA))
+        .ok_or("policy-guard missing pinned actions/checkout")?;
+    let co_with = checkout.get("with").ok_or("checkout missing with:")?;
+    assert_eq!(co_with.get("fetch-depth"), Some(&YamlNode::Int(0)));
+    assert_eq!(
+        co_with.get("persist-credentials"),
+        Some(&YamlNode::Bool(false))
+    );
+
+    let cache = steps
+        .iter()
+        .find(|s| s.get("uses").and_then(YamlNode::as_str) == Some(RUST_CACHE_SHA))
+        .ok_or("policy-guard missing pinned Swatinem/rust-cache")?;
+    let cache_with = cache.get("with").ok_or("rust-cache missing with:")?;
+    assert_eq!(
+        cache_with
+            .get("cache-directories")
+            .and_then(YamlNode::as_str),
+        Some("/tmp/qg-base-target")
+    );
+    assert_eq!(
+        cache_with.get("cache-targets"),
+        Some(&YamlNode::Bool(false))
+    );
+    assert_eq!(
+        cache_with.get("shared-key").and_then(YamlNode::as_str),
+        Some("policy-guard-base")
+    );
+
+    let pg_run = extract_job_run_script(doc, "policy-guard", "policy-guard")?;
+    for required in [
+        "${RUNNER_TEMP:-/tmp}",
+        "git worktree add --detach \"$tmp_dir/base-src\" \"$base_ref\"",
+        "git worktree remove --force \"$tmp_dir/base-src\" >/dev/null 2>&1 || true",
+        "rm -rf \"$tmp_dir\"",
+        "(cd \"$tmp_dir/base-src\" && cargo build --locked --target-dir /tmp/qg-base-target --bin quality-guard)",
+        "/tmp/qg-base-target/debug/quality-guard",
+        "check-diff --base \"$base_ref\" --format text",
+    ] {
+        assert!(
+            pg_run.contains(required),
+            "ci.yml/policy-guard missing '{required}'"
+        );
+    }
+    let rm_wt_pos = pg_run
+        .find("git worktree remove --force \"$tmp_dir/base-src\"")
+        .ok_or("missing worktree remove")?;
+    let rm_tmp_pos = pg_run
+        .find("rm -rf \"$tmp_dir\"")
+        .ok_or("missing rm -rf tmp_dir")?;
+    assert!(
+        rm_wt_pos < rm_tmp_pos,
+        "git worktree remove must happen before rm -rf \"$tmp_dir\""
+    );
+    Ok(())
+}
+
+fn assert_ci_gate_job(doc: &YamlNode) -> TestResult {
+    let gate = doc
+        .get("jobs")
+        .and_then(|j| j.get("ci-gate"))
+        .ok_or("missing jobs.ci-gate")?;
+    assert_eq!(gate.get("if").and_then(YamlNode::as_str), Some("always()"));
+    let needs: Vec<&str> = gate
+        .get("needs")
+        .and_then(YamlNode::as_seq)
+        .ok_or("missing ci-gate.needs")?
+        .iter()
+        .filter_map(YamlNode::as_str)
+        .collect();
+    assert_eq!(
+        needs,
+        vec![
+            "rust-check",
+            "rust-audit",
+            "shell-lint",
+            "openspec-validate",
+            "ci-security",
+            "policy-guard",
+        ]
+    );
+    let gate_run = extract_job_run_script(doc, "ci-gate", "Verify")?;
+    for job_name in needs {
+        assert!(
+            gate_run.contains(job_name),
+            "ci-gate run script must check job '{job_name}'"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn repo_ci_workflow_satisfies_structural_and_security_invariants() -> TestResult {
+    let (raw, doc) = read_repo_workflow(".github/workflows/ci.yml")?;
+    assert_eq!(
+        doc.get("permissions").and_then(YamlNode::as_map),
+        Some(&[][..])
+    );
+    let on = doc.get("on").ok_or("missing on:")?;
+    let push_branches = on
+        .get("push")
+        .and_then(|p| p.get("branches"))
+        .and_then(YamlNode::as_seq)
+        .ok_or("missing on.push.branches")?;
+    assert_eq!(push_branches, &[YamlNode::Str("main".into())]);
+    let pr_branches = on
+        .get("pull_request")
+        .and_then(|p| p.get("branches"))
+        .and_then(YamlNode::as_seq)
+        .ok_or("missing on.pull_request.branches")?;
+    assert_eq!(pr_branches, &[YamlNode::Str("main".into())]);
+    assert!(
+        on.get("merge_group").is_some(),
+        "ci.yml missing merge_group:"
+    );
+
+    assert_ci_all_jobs_security_and_posix(&doc)?;
+    assert_ci_rust_check_and_shell_lint(&doc)?;
+    assert_ci_security_and_policy_guard(&doc, &raw)?;
+    assert_ci_gate_job(&doc)
+}
+
+#[cfg(unix)]
+fn write_stub_cargo(stub_bin: &Path, cargo_log: &Path) -> TestResult {
+    write_executable(
+        &stub_bin.join("cargo"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+printf 'PWD=%s ARGS=%s\n' "$PWD" "$*" >> '{}'
+target_dir=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --target-dir) target_dir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "${{target_dir}}/debug"
+if [ -n "${{MOCK_QG_EXIT:-}}" ]; then
+  printf '#!/bin/sh\nprintf "mock-qg exit %s\\n" "%s" >&2\nexit %s\n' "$MOCK_QG_EXIT" "$MOCK_QG_EXIT" "$MOCK_QG_EXIT" > "${{target_dir}}/debug/quality-guard.tmp.$$"
+  chmod 0755 "${{target_dir}}/debug/quality-guard.tmp.$$"
+else
+  cp '{}' "${{target_dir}}/debug/quality-guard.tmp.$$"
+  chmod 0755 "${{target_dir}}/debug/quality-guard.tmp.$$"
+fi
+mv -f "${{target_dir}}/debug/quality-guard.tmp.$$" "${{target_dir}}/debug/quality-guard"
+"#,
+            cargo_log.display(),
+            BIN_PATH
+        ),
+    )
+}
+
+#[cfg(unix)]
+fn run_ci_policy_guard(
+    work: &Path,
+    script: &str,
+    stub_path: &str,
+    runner_temp: &Path,
+    envs: &[(&str, &str)],
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut all_envs = vec![
+        ("PATH", stub_path),
+        ("RUNNER_TEMP", runner_temp.to_str().ok_or("utf8")?),
+    ];
+    all_envs.extend_from_slice(envs);
+    run_policy_guard_script(work, script, &all_envs)
+}
+
+#[cfg(unix)]
+fn assert_ci_pg_base_resolution_and_worktree_cleanup(
+    work: &Path,
+    script: &str,
+    stub_path: &str,
+    runner_temp: &Path,
+    cargo_log: &Path,
+    main_sha: &str,
+) -> TestResult {
+    let dead_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    fs::write(cargo_log, "")?;
+    let out = run_ci_policy_guard(
+        work,
+        script,
+        stub_path,
+        runner_temp,
+        &[
+            ("EVENT_NAME", "pull_request"),
+            ("PR_BASE_REF", "main"),
+            ("PR_BASE_SHA", dead_sha),
+        ],
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "PR run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = fs::read_to_string(cargo_log)?;
+    let expected_prefix = format!("PWD={}/qg-policy-guard.", runner_temp.display());
+    assert!(
+        log.contains(&expected_prefix) && log.contains("/base-src ARGS=build --locked"),
+        "cargo must run inside RUNNER_TEMP/qg-policy-guard.*/base-src, got: {log}"
+    );
+    assert!(
+        !log.contains(&format!("PWD={}", work.display())),
+        "cargo must NOT run in PR workspace root: {log}"
+    );
+    let wt_list = run_git(work, &["worktree", "list", "--porcelain"])?;
+    assert_eq!(
+        wt_list.matches("worktree ").count(),
+        1,
+        "stale worktree leaked: {wt_list}"
+    );
+    assert_eq!(
+        fs::read_dir(runner_temp)?.count(),
+        0,
+        "tmp_dir was not cleaned up inside RUNNER_TEMP"
+    );
+    assert_ci_pg_merge_group_and_push_bases(
+        work,
+        script,
+        stub_path,
+        runner_temp,
+        main_sha,
+        dead_sha,
+    )
+}
+
+#[cfg(unix)]
+fn assert_ci_pg_merge_group_and_push_bases(
+    work: &Path,
+    script: &str,
+    stub_path: &str,
+    runner_temp: &Path,
+    main_sha: &str,
+    dead_sha: &str,
+) -> TestResult {
+    for (envs, expected) in [
+        (
+            vec![
+                ("EVENT_NAME", "merge_group"),
+                ("MERGE_GROUP_BASE_SHA", main_sha),
+            ],
+            Some(0),
+        ),
+        (
+            vec![
+                ("EVENT_NAME", "merge_group"),
+                ("MERGE_GROUP_BASE_SHA", dead_sha),
+            ],
+            Some(1),
+        ),
+        (
+            vec![
+                ("EVENT_NAME", "push"),
+                ("PUSH_BEFORE_SHA", main_sha),
+                ("PUSH_REF", "refs/heads/main"),
+                ("DEFAULT_BRANCH", "main"),
+            ],
+            Some(0),
+        ),
+        (
+            vec![
+                ("EVENT_NAME", "push"),
+                ("PUSH_BEFORE_SHA", dead_sha),
+                ("PUSH_REF", "refs/heads/main"),
+                ("DEFAULT_BRANCH", "main"),
+            ],
+            Some(1),
+        ),
+    ] {
+        let res = run_ci_policy_guard(work, script, stub_path, runner_temp, &envs)?;
+        assert_eq!(
+            res.status.code(),
+            expected,
+            "envs={envs:?} stderr={}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_ci_pg_exit_codes(
+    work: &Path,
+    script: &str,
+    stub_path: &str,
+    runner_temp: &Path,
+    tmp_root: &Path,
+    main_sha: &str,
+) -> TestResult {
+    // Exit 2 (Class A violation) -> exit 1 + Step Summary
+    write_file(&work.join("src/app.py"), "x = 2  # noqa\n")?;
+    run_git(work, &["add", "-A"])?;
+    run_git(work, &["commit", "-q", "-m", "feat: bare noqa"])?;
+    let sum2 = tmp_root.join("ci-pg-sum2.md");
+    let out2 = run_ci_policy_guard(
+        work,
+        script,
+        stub_path,
+        runner_temp,
+        &[
+            ("EVENT_NAME", "pull_request"),
+            ("PR_BASE_SHA", main_sha),
+            ("GITHUB_STEP_SUMMARY", sum2.to_str().ok_or("utf8")?),
+        ],
+    )?;
+    assert_eq!(out2.status.code(), Some(1));
+    assert!(
+        fs::read_to_string(&sum2)?
+            .lines()
+            .any(|l| l.starts_with("    "))
+    );
+
+    // Exit 3 (protected clippy.toml) -> exit 0 + ::warning:: + Step Summary, or exit 1 when flagged
+    run_git(work, &["reset", "--hard", "-q", main_sha])?;
+    write_file(
+        &work.join("clippy.toml"),
+        "cognitive-complexity-threshold = 20\n",
+    )?;
+    run_git(work, &["add", "-A"])?;
+    run_git(work, &["commit", "-q", "-m", "chore: clippy"])?;
+    let sum3 = tmp_root.join("ci-pg-sum3.md");
+    let out3 = run_ci_policy_guard(
+        work,
+        script,
+        stub_path,
+        runner_temp,
+        &[
+            ("EVENT_NAME", "pull_request"),
+            ("PR_BASE_SHA", main_sha),
+            ("GITHUB_STEP_SUMMARY", sum3.to_str().ok_or("utf8")?),
+        ],
+    )?;
+    assert_eq!(out3.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out3.stdout)
+            .matches("::warning")
+            .count(),
+        1
+    );
+    assert!(
+        fs::read_to_string(&sum3)?
+            .lines()
+            .any(|l| l.starts_with("    "))
+    );
+
+    for val in ["1", "true"] {
+        let out_fail = run_ci_policy_guard(
+            work,
+            script,
+            stub_path,
+            runner_temp,
+            &[
+                ("EVENT_NAME", "pull_request"),
+                ("PR_BASE_SHA", main_sha),
+                ("QUALITY_GATE_FAIL_ON_PROTECTED", val),
+            ],
+        )?;
+        assert_eq!(out_fail.status.code(), Some(1));
+    }
+
+    // Unexpected exit code (e.g. 4) -> exit 1
+    let out_other = run_ci_policy_guard(
+        work,
+        script,
+        stub_path,
+        runner_temp,
+        &[
+            ("EVENT_NAME", "pull_request"),
+            ("PR_BASE_SHA", main_sha),
+            ("MOCK_QG_EXIT", "4"),
+        ],
+    )?;
+    assert_eq!(out_other.status.code(), Some(1));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_ci_workflow_e2e_policy_guard_base_worktree_and_exit_codes() -> TestResult {
+    let (_raw, doc) = read_repo_workflow(".github/workflows/ci.yml")?;
+    let script = extract_job_run_script(&doc, "policy-guard", "policy-guard")?;
+    let tmp = TempDir::new("ci-pg-e2e")?;
+
+    let bare = tmp.path().join("origin.git");
+    fs::create_dir_all(&bare)?;
+    run_git(&bare, &["init", "--bare", "-q", "-b", "main"])?;
+
+    let work = tmp.path().join("work");
+    init_git_repo(&work)?;
+    run_git(&work, &["remote", "add", "origin", &bare.to_string_lossy()])?;
+    write_file(&work.join(".quality-gate.json"), &minimal_qg_config())?;
+    write_file(&work.join("src/app.py"), "x = 1\n")?;
+    run_git(&work, &["add", "-A"])?;
+    run_git(&work, &["commit", "-q", "-m", "base"])?;
+    run_git(&work, &["push", "-q", "-u", "origin", "main"])?;
+    let main_sha = run_git(&work, &["rev-parse", "HEAD"])?;
+
+    run_git(&work, &["checkout", "-q", "-b", "feat/clean"])?;
+    write_file(&work.join("src/app.py"), "x = 2\n")?;
+    run_git(&work, &["add", "-A"])?;
+    run_git(&work, &["commit", "-q", "-m", "feat: clean change"])?;
+
+    let stub_bin = tmp.path().join("stub-cargo");
+    let cargo_log = tmp.path().join("cargo.log");
+    write_stub_cargo(&stub_bin, &cargo_log)?;
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let stub_path = format!("{}:{base_path}", stub_bin.display());
+    let runner_temp = tmp.path().join("runner-temp");
+    fs::create_dir_all(&runner_temp)?;
+
+    assert_ci_pg_base_resolution_and_worktree_cleanup(
+        &work,
+        &script,
+        &stub_path,
+        &runner_temp,
+        &cargo_log,
+        &main_sha,
+    )?;
+    assert_ci_pg_exit_codes(
+        &work,
+        &script,
+        &stub_path,
+        &runner_temp,
+        tmp.path(),
+        &main_sha,
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_ci_workflow_e2e_ci_gate() -> TestResult {
+    let (_raw, doc) = read_repo_workflow(".github/workflows/ci.yml")?;
+    let script = extract_job_run_script(&doc, "ci-gate", "Verify")?;
+    let all_vars = [
+        "RUST_CHECK",
+        "RUST_AUDIT",
+        "SHELL_LINT",
+        "OPENSPEC_VALIDATE",
+        "CI_SECURITY",
+        "POLICY_GUARD",
+    ];
+
+    let mut pass_cmd = Command::new("sh");
+    pass_cmd.args(["-c", &script]);
+    for v in all_vars {
+        pass_cmd.env(v, "success");
+    }
+    let pass_out = pass_cmd.output()?;
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "ci-gate all-success failed: {}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+
+    for bad_var in all_vars {
+        for bad_state in ["failure", "skipped", "cancelled"] {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &script]);
+            for v in all_vars {
+                cmd.env(v, if v == bad_var { bad_state } else { "success" });
+            }
+            let out = cmd.output()?;
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "ci-gate must fail when {bad_var}={bad_state}"
+            );
+        }
     }
     Ok(())
 }
