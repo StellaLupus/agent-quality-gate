@@ -307,7 +307,7 @@ pub(crate) fn evaluate_stop_gate(
     }
     check_diff_stop_gate(repo_root, engine)?;
     if mode == ProofOfDoneMode::Receipt && worktree_requires_fresh_check(repo_root, engine)? {
-        verify_claude_receipt(repo_root, engine.env())?;
+        verify_claude_receipt(repo_root, env)?;
     }
     let _ = remove_hybrid_baseline(env, repo_root, session_key)?;
     Ok(())

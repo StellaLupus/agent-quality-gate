@@ -1434,16 +1434,19 @@ fn e2e_claude_stop_retry_cap_and_missing_home_fail_closed() -> Result<(), String
         &run_hook_bin("claude", "repo", &repo, Some(&home), &[], first)?,
         "claude Stop new turn resets counter",
     );
-    for payload in [
-        first,
-        cont,
-        r#"{"hook_event_name":"Stop","session_id":"sess-nohome"}"#,
-    ] {
-        assert_claude_block(
-            &run_hook_bin("claude", "repo", &repo, None, &[], payload)?,
-            "claude Stop missing HOME fail-closed",
-        );
-    }
+    let omitted = r#"{"hook_event_name":"Stop","session_id":"sess-nohome"}"#;
+    assert_claude_block(
+        &run_hook_bin("claude", "repo", &repo, None, &[], first)?,
+        "claude Stop first turn missing HOME fail-closed",
+    );
+    assert_claude_allow(
+        &run_hook_bin("claude", "repo", &repo, None, &[], cont)?,
+        "claude Stop active retry missing HOME must allow",
+    );
+    assert_claude_allow(
+        &run_hook_bin("claude", "repo", &repo, None, &[], omitted)?,
+        "claude Stop omitted stop_hook_active missing HOME must allow",
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1451,9 +1454,9 @@ fn e2e_claude_stop_retry_cap_and_missing_home_fail_closed() -> Result<(), String
         fs::create_dir_all(&ro_home).map_err(|e| e.to_string())?;
         fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o500))
             .map_err(|e| e.to_string())?;
-        let omitted = r#"{"hook_event_name":"Stop","session_id":"sess-ro"}"#;
+        let ro_omitted = r#"{"hook_event_name":"Stop","session_id":"sess-ro"}"#;
         let mut outputs = Vec::new();
-        for payload in [first, cont, omitted] {
+        for payload in [first, cont, ro_omitted] {
             outputs.push(run_hook_bin(
                 "claude",
                 "repo",
@@ -1464,9 +1467,9 @@ fn e2e_claude_stop_retry_cap_and_missing_home_fail_closed() -> Result<(), String
             )?);
         }
         let _ = fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o700));
-        for out in &outputs {
-            assert_claude_block(out, "claude Stop ro HOME fail-closed");
-        }
+        assert_claude_block(&outputs[0], "claude Stop first turn ro HOME fail-closed");
+        assert_claude_allow(&outputs[1], "claude Stop retry ro HOME must allow");
+        assert_claude_allow(&outputs[2], "claude Stop omitted ro HOME must allow");
     }
     Ok(())
 }
@@ -1577,11 +1580,15 @@ fn e2e_agy_stop_missing_home_fail_closed() -> Result<(), String> {
         "continuationActive": "true"
     })
     .to_string();
-    for payload in [&p_new, &p_cont, &p_omitted, &p_nonbool] {
-        assert_agy_continue(
+    assert_agy_continue(
+        &run_hook_bin("agy", "repo", &repo, None, &[], &p_new)?,
+        "agy Stop new turn missing HOME fail-closed",
+    )?;
+    for payload in [&p_cont, &p_omitted, &p_nonbool] {
+        assert_agy_ok(
             &run_hook_bin("agy", "repo", &repo, None, &[], payload)?,
-            "agy Stop missing HOME fail-closed",
-        )?;
+            "agy Stop retry missing HOME must allow",
+        );
     }
     #[cfg(unix)]
     {
@@ -1602,9 +1609,9 @@ fn e2e_agy_stop_missing_home_fail_closed() -> Result<(), String> {
             )?);
         }
         let _ = fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o700));
-        for out in &outputs {
-            assert_agy_continue(out, "agy Stop ro HOME fail-closed")?;
-        }
+        assert_agy_continue(&outputs[0], "agy Stop new turn ro HOME fail-closed")?;
+        assert_agy_ok(&outputs[1], "agy Stop retry ro HOME must allow");
+        assert_agy_ok(&outputs[2], "agy Stop omitted ro HOME must allow");
     }
     Ok(())
 }

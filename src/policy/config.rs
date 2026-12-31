@@ -5,8 +5,7 @@ use std::fmt;
 use globset::GlobBuilder;
 use semver::Version;
 use serde::de::{self, MapAccess, Visitor};
-use serde::ser::SerializeMap;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::PolicyError;
 use super::embedded::{EmbeddedPolicies, build_glob_set};
@@ -94,32 +93,19 @@ pub enum ProofOfDoneMode {
 ///
 /// New configs use `mode`. Legacy v0.2 configs may omit `mode` and use
 /// `require_fresh_check` / `run_check_in_stop_hook`; mixing both is rejected by validation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ProofOfDoneConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<ProofOfDoneMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub require_fresh_check: Option<bool>,
     pub check_cmd_patterns: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub run_check_in_stop_hook: Option<bool>,
+    #[serde(skip)]
     pub(crate) require_fresh_check_present: bool,
+    #[serde(skip)]
     pub(crate) run_check_in_stop_hook_present: bool,
-}
-
-impl Serialize for ProofOfDoneConfig {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        if let Some(mode) = self.mode {
-            map.serialize_entry("mode", &mode)?;
-        } else if let Some(value) = self.require_fresh_check {
-            map.serialize_entry("require_fresh_check", &value)?;
-        }
-        map.serialize_entry("check_cmd_patterns", &self.check_cmd_patterns)?;
-        if self.mode.is_none()
-            && let Some(value) = self.run_check_in_stop_hook
-        {
-            map.serialize_entry("run_check_in_stop_hook", &value)?;
-        }
-        map.end()
-    }
 }
 
 impl ProofOfDoneConfig {

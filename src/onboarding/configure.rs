@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::audit::state_dir::{verify_no_symlink_ancestors, write_file_atomic_with_mode};
+use crate::audit::state_dir::{
+    remove_file_safe, verify_no_symlink_ancestors, write_file_atomic_with_mode,
+};
 use crate::onboarding::init::client_hooks::{
     detect_connected_clients, prepare_client_hook_plans_for_config,
 };
@@ -421,16 +423,11 @@ fn sync_global_hooks(
 ) -> Result<(), String> {
     let (plugin_dir, hooks_path) = global_plugin_paths(home);
     if matches!(perimeter, GlobalPerimeter::Off) {
-        match fs::symlink_metadata(&hooks_path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(format!("failed to stat hooks.json: {err}")),
-            Ok(_) => {
-                fs::remove_file(&hooks_path)
-                    .map_err(|err| format!("failed to remove '{}': {err}", hooks_path.display()))?;
-                removed.push(hooks_path.to_string_lossy().into_owned());
-                return Ok(());
-            }
+        verify_no_symlink_ancestors(home, &hooks_path)?;
+        if remove_file_safe(&plugin_dir, "hooks.json")? {
+            removed.push(hooks_path.to_string_lossy().into_owned());
         }
+        return Ok(());
     }
     if !plugin_installed(&plugin_dir)? {
         warnings.push(format!(
@@ -496,7 +493,8 @@ fn run_repo_configure(
 ) -> Result<ConfigureReport, String> {
     let repo_root = workspace::find_repo_root(cwd)?;
     let embedded = EmbeddedPolicies::load().map_err(|err| err.to_string())?;
-    let mut config = read_project_config(&repo_root)?;
+    let existing = read_project_config(&repo_root)?;
+    let mut config = existing.config;
     validate_project_config(&config, &embedded, env!("CARGO_PKG_VERSION"))
         .map_err(|err| err.to_string())?;
     let effective_proof = proof.unwrap_or_else(|| config.proof_of_done.effective_mode());
@@ -518,12 +516,17 @@ fn run_repo_configure(
     let mut rendered = serde_json::to_string_pretty(&config)
         .map_err(|err| format!("failed to serialize {CONFIG_REL}: {err}"))?;
     rendered.push('\n');
-    let mut writes = vec![PlannedWrite {
-        rel_path: CONFIG_REL.to_owned(),
-        bytes: rendered.into_bytes(),
-        mode: 0o644,
-        existed: true,
-    }];
+    let rendered_bytes = rendered.into_bytes();
+    let config_unchanged = existing.mode_ok && existing.bytes == rendered_bytes;
+    let mut writes = Vec::new();
+    if !config_unchanged {
+        writes.push(PlannedWrite {
+            rel_path: CONFIG_REL.to_owned(),
+            bytes: rendered_bytes,
+            mode: existing.mode,
+            existed: true,
+        });
+    }
     for plan in plans {
         if let Some(bytes) = plan.content {
             writes.push(PlannedWrite {
@@ -556,7 +559,32 @@ fn normalize_proof_of_done(config: &mut ProjectConfig, mode: ProofOfDoneMode) {
     config.proof_of_done.run_check_in_stop_hook_present = false;
 }
 
-fn read_project_config(repo_root: &Path) -> Result<ProjectConfig, String> {
+struct ExistingProjectConfig {
+    config: ProjectConfig,
+    bytes: Vec<u8>,
+    mode: u32,
+    mode_ok: bool,
+}
+
+fn resolve_config_mode(meta: &fs::Metadata) -> (u32, bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o600) == 0o600 && (mode & !0o644) == 0 {
+            (mode, true)
+        } else {
+            (0o644, false)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (0o644, true)
+    }
+}
+
+fn read_project_config(repo_root: &Path) -> Result<ExistingProjectConfig, String> {
     let target = repo_root.join(CONFIG_REL);
     verify_no_symlink_ancestors(repo_root, &target)?;
     let meta = fs::symlink_metadata(&target).map_err(|err| {
@@ -581,10 +609,17 @@ fn read_project_config(repo_root: &Path) -> Result<ProjectConfig, String> {
             ));
         }
     }
+    let (mode, mode_ok) = resolve_config_mode(&meta);
     let bytes = read_verified_regular_bytes(&target, &meta, MAX_CONFIG_BYTES, CONFIG_REL)
         .map_err(|err| err.to_string())?;
-    let raw = String::from_utf8(bytes)
+    let raw = String::from_utf8(bytes.clone())
         .map_err(|err| format!("{CONFIG_REL} is not valid UTF-8 (fail-closed): {err}"))?;
-    parse_json_no_duplicates::<ProjectConfig>(&raw)
-        .map_err(|err| format!("invalid {CONFIG_REL} (fail-closed): {err}"))
+    let config = parse_json_no_duplicates::<ProjectConfig>(&raw)
+        .map_err(|err| format!("invalid {CONFIG_REL} (fail-closed): {err}"))?;
+    Ok(ExistingProjectConfig {
+        config,
+        bytes,
+        mode,
+        mode_ok,
+    })
 }

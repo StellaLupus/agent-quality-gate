@@ -50,8 +50,10 @@ fn baseline_filename(session_key: &str, repo_root: &Path) -> String {
 }
 
 fn parse_fingerprint(bytes: &[u8]) -> Result<String, String> {
-    let baseline: HybridBaseline =
-        serde_json::from_slice(bytes).map_err(|err| format!("invalid baseline JSON: {err}"))?;
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|err| format!("invalid baseline UTF-8 (fail-closed): {err}"))?;
+    let baseline: HybridBaseline = crate::policy::parse_json_no_duplicates::<HybridBaseline>(raw)
+        .map_err(|err| format!("invalid baseline JSON: {err}"))?;
     if !is_sha256_hex(&baseline.fingerprint) {
         return Err("invalid baseline fingerprint (fail-closed)".to_owned());
     }
@@ -158,4 +160,16 @@ pub fn remove_hybrid_baseline(
     };
     let filename = baseline_filename(key, repo_root);
     remove_file_safe(&dir, &filename)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_fingerprint;
+
+    #[test]
+    fn parse_fingerprint_rejects_duplicate_keys() {
+        let fingerprint = "a".repeat(64);
+        let raw = format!(r#"{{"fingerprint":"0000","fingerprint":"{fingerprint}"}}"#);
+        assert!(parse_fingerprint(raw.as_bytes()).is_err());
+    }
 }

@@ -533,13 +533,21 @@ fn handle_stop(
         let _ = reset_stop_retries(env, &retry_key);
         0
     } else {
+        if env.state_home.is_none() {
+            delete_claude_baseline_from_context(obj, &stop_context, env);
+            return claude_allow_response("Stop", None);
+        }
         match load_stop_retries(env, &retry_key) {
             Ok(Some(st)) if st.count >= MAX_STOP_RETRIES => {
                 delete_claude_baseline_from_context(obj, &stop_context, env);
                 return claude_allow_response("Stop", None);
             }
             Ok(Some(st)) => st.count,
-            Ok(None) | Err(_) => 0,
+            Ok(None) => 0,
+            Err(_) => {
+                delete_claude_baseline_from_context(obj, &stop_context, env);
+                return claude_allow_response("Stop", None);
+            }
         }
     };
 
@@ -549,7 +557,11 @@ fn handle_stop(
             let next = StopRetryState {
                 count: current_count.saturating_add(1),
             };
-            let _persisted = save_stop_retries(env, &retry_key, &next);
+            let persisted = save_stop_retries(env, &retry_key, &next);
+            if !matches!(persisted, Ok(true)) && stop_hook_active != Some(false) {
+                delete_claude_baseline_from_context(obj, &stop_context, env);
+                return claude_allow_response("Stop", None);
+            }
             fail_closed_response(Client::Claude, "Stop", &reason)
         }
     }

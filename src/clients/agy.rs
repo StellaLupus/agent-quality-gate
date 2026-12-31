@@ -265,14 +265,14 @@ fn handle_stop(
     if scope == Scope::Global {
         return agy_empty_ok("Stop");
     }
+    if is_agy_subagent(obj) || obj.get("fullyIdle").and_then(Value::as_bool) != Some(true) {
+        return agy_empty_ok("Stop");
+    }
     let stop_context = load_agy_stop_context(obj, process_cwd, env);
     if stop_context
         .as_ref()
         .is_ok_and(|(_, engine)| proof_mode(engine) == ProofOfDoneMode::Off)
     {
-        return agy_empty_ok("Stop");
-    }
-    if is_agy_subagent(obj) || obj.get("fullyIdle").and_then(Value::as_bool) != Some(true) {
         return agy_empty_ok("Stop");
     }
     if obj.get("terminationReason").and_then(Value::as_str) != Some("NO_TOOL_CALL")
@@ -300,19 +300,29 @@ fn handle_stop(
         let _ = reset_stop_retries(env, &retry_key);
         0
     } else {
+        if env.state_home.is_none() {
+            delete_agy_baseline_from_context(obj, &stop_context, env);
+            return agy_empty_ok("Stop");
+        }
         match load_stop_retries(env, &retry_key) {
             Ok(Some(st)) if st.count >= MAX_STOP_RETRIES => {
                 delete_agy_baseline_from_context(obj, &stop_context, env);
                 return agy_empty_ok("Stop");
             }
             Ok(Some(st)) => st.count,
-            Ok(None) | Err(_) => 0,
+            Ok(None) => 0,
+            Err(_) => {
+                delete_agy_baseline_from_context(obj, &stop_context, env);
+                return agy_empty_ok("Stop");
+            }
         }
     };
 
     match evaluate_agy_stop(&stop_context, obj, env) {
         Ok(()) => agy_empty_ok("Stop"),
-        Err(reason) => agy_continue_and_increment(env, &retry_key, current_count, &reason),
+        Err(reason) => {
+            agy_continue_and_increment(env, obj, &stop_context, &retry_key, current_count, &reason)
+        }
     }
 }
 
@@ -372,6 +382,8 @@ fn evaluate_agy_stop(
 
 fn agy_continue_and_increment(
     env: &GuardEnv,
+    obj: &Map<String, Value>,
+    stop_context: &Result<(PathBuf, PolicyEngine), String>,
     retry_key: &str,
     current_count: u32,
     reason: &str,
@@ -379,7 +391,12 @@ fn agy_continue_and_increment(
     let next = StopRetryState {
         count: current_count.saturating_add(1),
     };
-    let _persisted = save_stop_retries(env, retry_key, &next);
+    let persisted = save_stop_retries(env, retry_key, &next);
+    let continuation_active = obj.get("continuationActive").and_then(Value::as_bool);
+    if !matches!(persisted, Ok(true)) && continuation_active != Some(false) {
+        delete_agy_baseline_from_context(obj, stop_context, env);
+        return agy_empty_ok("Stop");
+    }
     let escaped = escape_json_string(reason);
     HookResponse {
         exit_code: 0,

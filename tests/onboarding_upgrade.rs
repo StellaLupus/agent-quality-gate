@@ -1198,3 +1198,59 @@ fn configure_repo_rejects_hardlinked_client_configs_before_writes() -> TestResul
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn configure_global_off_rejects_symlink_and_hardlink_hooks_json() -> TestResult {
+    for kind in ["symlink", "hardlink"] {
+        let tmp = TempDir::new(&format!("configure-global-hooks-{kind}"))?;
+        let home = tmp.path().join("home");
+        let plugin_dir = home.join(".gemini/config/plugins/quality-gate");
+        fs::create_dir_all(&plugin_dir)?;
+        let hooks_path = plugin_dir.join("hooks.json");
+        let external = tmp.path().join("external-hooks.json");
+        fs::write(&external, "{}")?;
+        if kind == "symlink" {
+            symlink(&external, &hooks_path)?;
+        } else {
+            fs::hard_link(&external, &hooks_path)?;
+        }
+        let out = run_configure_cli(
+            tmp.path(),
+            &home,
+            &["configure", "--global", "--perimeter", "off", "--json"],
+        )?;
+        assert_json_error_exit_2(&out, kind)?;
+        assert!(fs::symlink_metadata(&hooks_path).is_ok());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn configure_repo_preserves_private_config_mode_and_is_idempotent() -> TestResult {
+    let tmp = TempDir::new("configure-repo-mode")?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home)?;
+    let repo = setup_initialized_repo(&tmp, "repo", &InitOptions::default())?;
+    let cfg_path = repo.join(".quality-gate.json");
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))?;
+    let args = [
+        "configure",
+        "--perimeter",
+        "repo-hardened",
+        "--proof-of-done",
+        "receipt",
+        "--json",
+    ];
+    let first = run_configure_cli(&repo, &home, &args)?;
+    parse_configure_ok(&first, "first configure")?;
+    assert_eq!(fs::metadata(&cfg_path)?.permissions().mode() & 0o777, 0o600);
+    let content_after_first = fs::read(&cfg_path)?;
+    let second = run_configure_cli(&repo, &home, &args)?;
+    let val = parse_configure_ok(&second, "second configure")?;
+    assert_eq!(val["updated"].as_array().map(Vec::len), Some(0));
+    assert_eq!(fs::metadata(&cfg_path)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&cfg_path)?, content_after_first);
+    Ok(())
+}
