@@ -1261,7 +1261,9 @@ fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
     }
     let lower = code.to_ascii_lowercase();
     let js_indicator = js_mode
-        && (has_word_token(&lower, "open")
+        && (["open", "rm", "cp", "mv", "link"]
+            .iter()
+            .any(|name| has_word_token(&lower, name))
             || has_word_token(&lower, "object")
             || has_word_token(&lower, "constructor")
             || lower.contains("reflect")
@@ -1272,13 +1274,14 @@ fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
             || has_dynamic_bracket_access(&lower));
     js_indicator
         || has_python_reflection_token(&lower)
+        || (!js_mode && has_python_module_indicator(&lower))
         || has_mode_literal(&lower)
         || WRITE_OR_EXEC_INDICATORS
             .iter()
             .any(|needle| lower.contains(needle))
         || has_octal_escape(code)
         || has_ws_dotted_open(&lower)
-        || has_ws_before_paren_call(&lower, js_mode)
+        || (!js_mode && has_ws_before_paren_call(&lower))
 }
 
 fn has_python_reflection_token(lower: &str) -> bool {
@@ -1302,29 +1305,60 @@ fn has_word_token(haystack: &str, needle: &str) -> bool {
     })
 }
 
-fn has_ws_dotted_open(lower: &str) -> bool {
-    lower.match_indices('.').any(|(idx, _)| {
-        let mut rest = &lower[idx + 1..];
-        loop {
-            rest = rest.trim_start();
-            if let Some(after) = rest
-                .strip_prefix("\\\r\n")
-                .or_else(|| rest.strip_prefix("\\\n"))
-                .or_else(|| rest.strip_prefix("\\\r"))
-            {
-                rest = after;
-                continue;
-            }
-            if let Some(after_hash) = rest.strip_prefix('#')
-                && let Some(newline) = after_hash.find(['\n', '\r'])
-            {
-                rest = &after_hash[newline + 1..];
-                continue;
-            }
-            break;
+fn has_python_module_indicator(lower: &str) -> bool {
+    ["posix", "nt"]
+        .iter()
+        .any(|needle| has_word_token(lower, needle))
+}
+
+fn skip_dot_trivia(bytes: &[u8], idx: usize) -> Option<usize> {
+    let b = bytes[idx];
+    if b.is_ascii_whitespace() {
+        return Some(idx + 1);
+    }
+    if b == b'\\' {
+        if bytes.get(idx + 1) == Some(&b'\r') && bytes.get(idx + 2) == Some(&b'\n') {
+            return Some(idx + 3);
         }
-        rest.starts_with("open")
-    })
+        if matches!(bytes.get(idx + 1), Some(b'\n' | b'\r')) {
+            return Some(idx + 2);
+        }
+        return None;
+    }
+    if b == b'#' {
+        let mut next = idx + 1;
+        while next < bytes.len() && !matches!(bytes[next], b'\n' | b'\r') {
+            next += 1;
+        }
+        if next < bytes.len() {
+            next += 1;
+        }
+        return Some(next);
+    }
+    None
+}
+
+fn has_ws_dotted_open(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut idx = 0;
+    let mut after_dot = false;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if after_dot {
+            if let Some(next) = skip_dot_trivia(bytes, idx) {
+                idx = next;
+                continue;
+            }
+            if bytes[idx..].starts_with(b"open") {
+                return true;
+            }
+            after_dot = b == b'.';
+        } else if b == b'.' {
+            after_dot = true;
+        }
+        idx += 1;
+    }
+    false
 }
 
 fn has_dynamic_bracket_access(code: &str) -> bool {
@@ -1349,13 +1383,8 @@ fn has_octal_escape(code: &str) -> bool {
         .any(|pair| pair[0] == b'\\' && matches!(pair[1], b'0'..=b'7'))
 }
 
-fn has_ws_before_paren_call(lower: &str, js_mode: bool) -> bool {
-    let names: &[&str] = if js_mode {
-        &["rm", "cp", "mv", "link", "open"]
-    } else {
-        &["rm", "cp", "mv", "link"]
-    };
-    names.iter().any(|name| {
+fn has_ws_before_paren_call(lower: &str) -> bool {
+    ["rm", "cp", "mv", "link"].iter().any(|name| {
         lower.match_indices(name).any(|(idx, _)| {
             let before_ok = lower[..idx]
                 .chars()

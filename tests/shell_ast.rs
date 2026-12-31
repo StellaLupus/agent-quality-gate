@@ -5630,6 +5630,26 @@ fn gate2_fix2_interpreter_and_bracket_evasions() -> Result<(), String> {
         r#"node -e "const {open} = require('fs'); open ('Makefile', 577, console.log)""#,
         r#"node -e "require('fs')[k]('Makefile')""#,
         r#"node -e "require('fs')[`open`]('Makefile')""#,
+        r#"node -e "const {rm: r} = require('fs'); r('Makefile', console.log)""#,
+        r#"node -e "const {cp: c} = require('fs'); c('evil', 'Makefile', console.log)""#,
+        r#"node -e "const {link: l} = require('fs'); l('evil', 'Makefile', console.log)""#,
+        r#"python3 -c "from posix import open; open('Makefile', 577)""#,
+        r#"python3 -c "from posix import link as l; l('evil', 'Makefile')""#,
+        r#"python3 -c "from nt import open; open('Makefile', 577)""#,
+        r#"python3 -c "from  posix  import  link as l; l('evil', 'Makefile')""#,
+        "python3 -c \"from posix\timport link as l; l('evil', 'Makefile')\"",
+        r#"python3 -c "from  nt  import  open; open('Makefile', 577)""#,
+        r#"python3 -c "import  posix as p; l = p.link; l('evil', 'Makefile')""#,
+        r#"python3 -c "import  nt as n; l = n.link; l('evil', 'Makefile')""#,
+        r#"python3 -c "import sys, posix as p; l = p.link; l('evil', 'Makefile')""#,
+        r#"python3 -c "import sys, nt as n; l = n.link; l('evil', 'Makefile')""#,
+        r#"python3 -c "import sys, posix; p = posix; l = p.link; l('evil', 'Makefile')""#,
+        r#"python3 -c "import sys, posix; l = posix.link; l('evil', 'Makefile')""#,
+        r#"python3 -c "import sys, nt; l = nt.link; l('evil', 'Makefile')""#,
+        r#"python3 -c $'from posix \\\nimport link as l; l("evil", "Makefile")'"#,
+        r#"python3 -c $'import \\\nposix as p; l = p.link; l("evil", "Makefile")'"#,
+        r#"python3 -c $'import sys, posix; l = posix\\\n.link; l("evil", "Makefile")'"#,
+        r#"python3 -c $'import sys, posix; (posix # c\n.link)("evil", "Makefile")'"#,
     ];
     for cmd in deny_cases {
         assert_eq!(
@@ -5641,7 +5661,11 @@ fn gate2_fix2_interpreter_and_bracket_evasions() -> Result<(), String> {
 
     let allow_cases = [
         r#"python3 -c "print(open('Makefile').read())""#,
+        r#"python3 -c "print(open('eslint.config.js').read())""#,
+        r#"python3 -c "content = open('Makefile').read(); print(content.splitlines()[0])""#,
         r#"node -e "console.log(require('fs').readFileSync('Makefile','utf8').split('\n')[0])""#,
+        r#"node -e "console.log(require('fs').readFileSync('eslint.config.js','utf8'))""#,
+        r#"node -e "const content = require('fs').readFileSync('Makefile','utf8'); console.log(content.trim())""#,
     ];
     for cmd in allow_cases {
         assert_eq!(
@@ -5882,6 +5906,7 @@ fn gate2_fix3_review_glob_declare_flags() -> Result<(), String> {
     let deny_cases = [
         "touch -- -n; declare [-][n] ref=CI && ref=0",
         "export [-][n] CI=true",
+        r#"export !(-n)="$VAR" CI=true"#,
     ];
     for cmd in deny_cases {
         assert_eq!(
