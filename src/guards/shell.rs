@@ -75,6 +75,7 @@ pub(super) struct EvalState<'a> {
     pub path_mutated: bool,
     function_scope: FunctionScope,
     func_calls_run_check: Rc<Cell<bool>>,
+    func_mutated_path: Rc<Cell<bool>>,
     pub options: ParserOptions,
 }
 
@@ -92,6 +93,7 @@ impl<'a> EvalState<'a> {
             path_mutated: false,
             function_scope: FunctionScope::TopLevel,
             func_calls_run_check: Rc::new(Cell::new(false)),
+            func_mutated_path: Rc::new(Cell::new(false)),
             options: ParserOptions::default(),
         }
     }
@@ -122,7 +124,10 @@ impl<'a> EvalState<'a> {
     }
 
     fn check_deferred_run_check(&self) -> Decision {
-        if self.calls_run_check() && self.path_mutated {
+        if self.path_mutated && self.function_scope == FunctionScope::InsideFunction {
+            self.func_mutated_path.set(true);
+        }
+        if self.calls_run_check() && (self.path_mutated || self.func_mutated_path.get()) {
             Decision::deny(
                 "quality-guard run-check in shell function after PATH mutation is denied (Level 1)",
             )
@@ -345,37 +350,53 @@ fn visit_compound_with_redirects(
     state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    let mut verdict = Decision::allow();
     let mut collected_heredocs = Vec::new();
+    if isolate_state {
+        let mut isolated = state.clone();
+        isolated.function_scope = FunctionScope::InsideFunction;
+        let redir_verdict =
+            visit_redirect_list(redirects, &mut collected_heredocs, &mut isolated, engine);
+        if redir_verdict.kind() == DecisionKind::Deny {
+            state.path_mutated |= isolated.path_mutated;
+            return redir_verdict;
+        }
+        isolated.inherited_heredocs.extend(collected_heredocs);
+        isolated.inherited_pipe = pipe.clone();
+        let body_verdict = visit_compound_command(compound, &mut isolated, engine);
+        state.path_mutated |= isolated.path_mutated;
+        return strictest(redir_verdict, body_verdict);
+    }
 
+    let redir_verdict = visit_redirect_list(redirects, &mut collected_heredocs, state, engine);
+    if redir_verdict.kind() == DecisionKind::Deny {
+        return redir_verdict;
+    }
+    let prev_len = state.inherited_heredocs.len();
+    let prev_pipe = std::mem::replace(&mut state.inherited_pipe, pipe.clone());
+    state.inherited_heredocs.extend(collected_heredocs);
+    let body_verdict = visit_compound_command(compound, state, engine);
+    state.inherited_heredocs.truncate(prev_len);
+    state.inherited_pipe = prev_pipe;
+    strictest(redir_verdict, body_verdict)
+}
+
+fn visit_redirect_list(
+    redirects: Option<&ast::RedirectList>,
+    heredocs: &mut Vec<HeredocInput>,
+    state: &mut EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut verdict = Decision::allow();
     if let Some(redir_list) = redirects {
         for redir in &redir_list.0 {
-            let d = visit_redirect(redir, &mut collected_heredocs, state, engine);
+            let d = visit_redirect(redir, heredocs, state, engine);
             verdict = strictest(verdict, d);
             if verdict.kind() == DecisionKind::Deny {
                 return verdict;
             }
         }
     }
-
-    let body_verdict = if isolate_state {
-        let mut isolated = state.clone();
-        isolated.function_scope = FunctionScope::InsideFunction;
-        isolated.inherited_heredocs.extend(collected_heredocs);
-        isolated.inherited_pipe = pipe.clone();
-        let d = visit_compound_command(compound, &mut isolated, engine);
-        state.path_mutated |= isolated.path_mutated;
-        d
-    } else {
-        let prev_len = state.inherited_heredocs.len();
-        let prev_pipe = std::mem::replace(&mut state.inherited_pipe, pipe.clone());
-        state.inherited_heredocs.extend(collected_heredocs);
-        let d = visit_compound_command(compound, state, engine);
-        state.inherited_heredocs.truncate(prev_len);
-        state.inherited_pipe = prev_pipe;
-        d
-    };
-    strictest(verdict, body_verdict)
+    verdict
 }
 
 fn visit_compound_command(

@@ -113,12 +113,18 @@ fn check_declare_like(
 
     for arg in args {
         let s = arg.literal.as_str();
-        if !end_of_flags && s == "--" {
+        if !end_of_flags && !arg.has_dynamic && !arg.glob_flags.has_brace_or_extglob && s == "--" {
             end_of_flags = true;
             before_assignment = false;
             continue;
         }
-        if !end_of_flags && before_assignment && arg.has_dynamic && could_be_declare_flag(arg) {
+        if !end_of_flags
+            && before_assignment
+            && (arg.has_dynamic
+                || arg.glob_flags.has_brace_or_extglob
+                || arg.glob_flags.has_unquoted_glob)
+            && could_be_declare_flag(arg)
+        {
             if supports_nameref_and_int {
                 return Decision::deny(
                     "dynamic flag to declare/typeset/local is denied (fail-closed)",
@@ -162,7 +168,9 @@ fn could_be_declare_flag(arg: &EvaluatedWord) -> bool {
     let s = arg.literal.as_str();
     !s.contains('=')
         || s.starts_with(['-', '+'])
-        || arg.glob_pattern.starts_with(['*', '?', '[', '-', '+'])
+        || arg.glob_pattern.starts_with(['*', '?', '[', '{', '-', '+'])
+        || arg.glob_pattern.starts_with("@(")
+        || arg.glob_pattern.starts_with("!(")
 }
 
 fn check_declare_assignment(

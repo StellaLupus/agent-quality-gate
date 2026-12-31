@@ -5734,3 +5734,182 @@ fn gate2_fix2_env_child_path_mutation_does_not_leak() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn gate2_fix3_interpreter_evasions_and_read_only() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("fix3-interp")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        r#"node -e "const {open: o} = require('fs'); o('Makefile', 577, console.log)""#,
+        r#"node -e "const {open} = require('fs'); open/*c*/('Makefile', 577, console.log)""#,
+        r#"node -e "Reflect.get(require('fs'), 'op' + 'en')('Makefile', 577, console.log)""#,
+        r#"python3 -c "import os; os.__dict__['op' + 'en']('Makefile', 577)""#,
+        r#"python3 -c "import os; vars(os)['op' + 'en']('Makefile', 577)""#,
+        r#"python3 -c $'import os; os.\\\nopen("Makefile", 577)'"#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "fix3 interpreter evasion should deny: {cmd}"
+        );
+    }
+
+    let allow_cases = [
+        r#"python3 -c "print(open('Makefile').read())""#,
+        r#"python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package'])""#,
+        r#"node -e "console.log(require('fs').readFileSync('Makefile','utf8').split('\n')[0])""#,
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "fix3 read-only interpreter command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate2_fix3_dynamic_declare_and_brace_flags() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("fix3-declare")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        r#"F="-n "; declare $F-- ref=CI && ref=0"#,
+        r#"F="-n "; declare $F-- r=PATH && r=/tmp/evil && quality-guard run-check"#,
+        r#"F="-i "; declare $F-- x='CI=0'"#,
+        r#"F="-n "; export $F-- CI=true"#,
+        r#"export {-n,a="$VAR"} CI=true"#,
+        r#"export @(-n|a)="$VAR" CI=true"#,
+        r#"declare {-n,a="$VAR"} ref=CI"#,
+        r"declare {-n,a=1} ref=CI",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "fix3 dynamic/brace declare flag should deny: {cmd}"
+        );
+    }
+
+    assert_eq!(
+        check_shell_command(r#"export FOO="$HOME/bin" CI=true"#, ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        "fix3 static export with dynamic non-flag value should allow"
+    );
+    Ok(())
+}
+
+#[test]
+fn gate2_fix3_deferred_run_check_reverse_function_order() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("fix3-deferred")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "g() (PATH=/tmp/evil:$PATH; f); f() { quality-guard run-check; }; g",
+        "g() { true | { PATH=/tmp/evil:$PATH; f; }; }; f() { quality-guard run-check; }; g",
+        "g() { { PATH=/tmp/evil:$PATH; f; } & }; f() { quality-guard run-check; }; g",
+        "g() { cat <(PATH=/tmp/evil:$PATH; f); }; f() { quality-guard run-check; }; g",
+        "g() { coproc { PATH=/tmp/evil:$PATH; f; }; }; f() { quality-guard run-check; }; g",
+        r#"g() { echo "$(PATH=/tmp/evil:$PATH; f)"; }; f() { quality-guard run-check; }; g"#,
+        "f() { quality-guard run-check; }; cat < <(PATH=/tmp/evil:$PATH; f)",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "fix3 reverse-order deferred run-check should deny: {cmd}"
+        );
+    }
+
+    assert_eq!(
+        check_shell_command(
+            "(PATH=/tmp/evil:$PATH; true); quality-guard run-check",
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Allow,
+        "fix3 top-level subshell PATH mutation must not taint run-check"
+    );
+    Ok(())
+}
+
+#[test]
+fn gate2_fix3_review_interpreter_evasions() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("fix3-review-interp")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        r#"python3 -c "import os; vars (os)['op' + 'en']('Makefile', 577)""#,
+        r#"python3 -c "import os; v = vars; v(os)['op' + 'en']('Makefile', 577)""#,
+        r#"python3 -c $'import os; vars\\\n(os)["op" + "en"]("Makefile", 577)'"#,
+        r#"python3 -c "import os; (vars)(os)['op' + 'en']('Makefile', 577)""#,
+        r#"python3 -c "import os; g = globals; v = vars; v(g()['os'])['op' + 'en']('Makefile', 577)""#,
+        r#"python3 -c $'import os; (os.\n#c\nopen)("Makefile", 577)'"#,
+        r#"python3 -c $'import os; (os.\r#c\ropen)("Makefile", 577)'"#,
+        r#"python3 -c $'import os; os.\\\ropen("Makefile", 577)'"#,
+        r#"node -e "Object.getOwnPropertyDescriptor(require('fs'), 'op' + 'en').value('Makefile', 577, console.log)""#,
+        r#"node -e "const {getOwnPropertyDescriptor: g} = Object; g(require('fs'), 'op' + 'en').value('Makefile', 577, console.log)""#,
+        r#"node -e "for (const v of Object.values(require('fs'))) if (v && v.name === 'op' + 'en') v('Makefile', 577, console.log)""#,
+        r#"node -e "const {values} = Object; for (const v of values(require('fs'))) if (v && v.name === 'op' + 'en') v('Makefile', 577, console.log)""#,
+        r#"node -e "for (const v of Object.entries(require('fs')).flat()) if (v && v.name === 'op' + 'en') v('Makefile', 577, console.log)""#,
+        r#"node -e "Object.values(require('fs'))[42]('Makefile', 577, console.log)""#,
+        r#"node -e "for (const v of ({}).constructor.values(require('fs'))) if (v && v.name === 'op' + 'en') v('Makefile', 577, console.log)""#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "fix3 review interpreter evasion should deny: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate2_fix3_review_glob_declare_flags() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("fix3-review-declare")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "touch -- -n; declare [-][n] ref=CI && ref=0",
+        "export [-][n] CI=true",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "fix3 review glob declare flag should deny: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate2_fix3_review_function_definition_redirects() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("fix3-review-redirects")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "g() { :; } < <(PATH=/tmp/evil:$PATH; f); f() { quality-guard run-check; }; g",
+        r#"g() { :; } <<< "$(PATH=/tmp/evil:$PATH; f)"; f() { quality-guard run-check; }; g"#,
+        "g() { :; } > >(PATH=/tmp/evil:$PATH; f); f() { quality-guard run-check; }; g",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "fix3 review function definition redirect should deny: {cmd}"
+        );
+    }
+    Ok(())
+}

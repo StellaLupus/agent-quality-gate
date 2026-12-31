@@ -1221,7 +1221,8 @@ const WRITE_OR_EXEC_INDICATORS: &[&str] = &[
     "bytes(",
     "bytearray",
     "fromhex",
-    ".open",
+    "__dict__",
+    "__getattribute__",
     "['open']",
     "[\"open\"]",
     "fs.open",
@@ -1259,26 +1260,71 @@ fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
         return true;
     }
     let lower = code.to_ascii_lowercase();
-    if js_mode
-        && (lower.contains("open(")
-            || has_dynamic_bracket_access(&lower)
-            || has_ws_before_paren_call(&lower, true))
-    {
-        return true;
-    }
-    has_mode_literal(&lower)
+    let js_indicator = js_mode
+        && (has_word_token(&lower, "open")
+            || has_word_token(&lower, "object")
+            || has_word_token(&lower, "constructor")
+            || lower.contains("reflect")
+            || lower.contains("/*")
+            || lower.contains("getownpropertydescriptor")
+            || lower.contains("defineproperty")
+            || lower.contains("setprototypeof")
+            || has_dynamic_bracket_access(&lower));
+    js_indicator
+        || has_python_reflection_token(&lower)
+        || has_mode_literal(&lower)
         || WRITE_OR_EXEC_INDICATORS
             .iter()
             .any(|needle| lower.contains(needle))
         || has_octal_escape(code)
         || has_ws_dotted_open(&lower)
-        || has_ws_before_paren_call(&lower, false)
+        || has_ws_before_paren_call(&lower, js_mode)
+}
+
+fn has_python_reflection_token(lower: &str) -> bool {
+    ["vars", "globals", "locals"]
+        .iter()
+        .any(|needle| has_word_token(lower, needle))
+}
+
+fn has_word_token(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(idx, _)| {
+        let before_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
+        let after = &haystack[idx + needle.len()..];
+        let after_ok = after
+            .chars()
+            .next()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
+        before_ok && after_ok
+    })
 }
 
 fn has_ws_dotted_open(lower: &str) -> bool {
-    lower
-        .match_indices('.')
-        .any(|(idx, _)| lower[idx + 1..].trim_start().starts_with("open"))
+    lower.match_indices('.').any(|(idx, _)| {
+        let mut rest = &lower[idx + 1..];
+        loop {
+            rest = rest.trim_start();
+            if let Some(after) = rest
+                .strip_prefix("\\\r\n")
+                .or_else(|| rest.strip_prefix("\\\n"))
+                .or_else(|| rest.strip_prefix("\\\r"))
+            {
+                rest = after;
+                continue;
+            }
+            if let Some(after_hash) = rest.strip_prefix('#')
+                && let Some(newline) = after_hash.find(['\n', '\r'])
+            {
+                rest = &after_hash[newline + 1..];
+                continue;
+            }
+            break;
+        }
+        rest.starts_with("open")
+    })
 }
 
 fn has_dynamic_bracket_access(code: &str) -> bool {
