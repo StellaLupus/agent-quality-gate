@@ -1575,9 +1575,9 @@ fn verify_opencode_plugin(repo_root: &Path) -> (DoctorStatus, Option<String>) {
     }
     if src != init::OPENCODE_PLUGIN_TEMPLATE {
         return (
-            DoctorStatus::Warn,
+            DoctorStatus::Fail,
             Some(
-                "plugin differs from canonical template; run `quality-guard init` to refresh"
+                "plugin differs from canonical OpenCode v2 template; run `quality-guard upgrade` to refresh"
                     .to_owned(),
             ),
         );
