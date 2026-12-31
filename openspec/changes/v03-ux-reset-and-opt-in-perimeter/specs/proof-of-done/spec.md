@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Stateless-проверка Git-диффа на событиях Stop и TaskCompleted
-При `proof_of_done.mode == "off"` (дефолт) и в области `global` `Stop` и `TaskCompleted` MUST немедленно завершаться no-op без вызовов `git`. При `mode` в `diff-only` или `receipt` (после фильтров, лимита `< 3` повторов и проверки Hybrid Baseline) `Stop`/`TaskCompleted` MUST запускать `check-diff`: Class A, Class B1 и `quality_configs`/`extra_globs`/смешанные манифесты блокируют всегда, а `governance_files` и обоснованные security-подавления — только в `strict`.
+При `proof_of_done.mode == "off"` (дефолт) и в области `global` `Stop` и `TaskCompleted` MUST немедленно завершаться no-op без `git`. При `diff-only` или `receipt` (после фильтров, лимита `< 3` повторов и Hybrid Baseline) `Stop`/`TaskCompleted` MUST запускать `check-diff`: в `interactive` из `protected_changes` пропускаются строго `governance_files` и обоснованные `security_suppression`; прочее (вкл. `quality_configs`, манифесты, `submodule_gitlink` `160000`) блокирует всегда.
 
 #### Scenario: Блокировка Class A и Class B1 в любом режиме и Class B2 в режиме strict
 - **WHEN** при `proof_of_done.mode` в `diff-only` или `receipt` и зафиксированном изменении Hybrid Baseline (либо при `state_home == None` / отсутствии ключа сессии) рабочее дерево содержит Class A (`# noqa`, `#[ignore]`), Tier 1A, `quality_configs`/защищённую секцию манифеста (в любом режиме) либо `governance_files` / обоснованное security-подавление в режиме `strict`

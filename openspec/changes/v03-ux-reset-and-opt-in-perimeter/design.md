@@ -87,8 +87,8 @@ Enum `Decision { Allow, Ask, ForceAsk, Deny }` и его fail-closed дегра�
 
 #### §2.1. Выравнивание `Stop: diff-only` по границе `quality_configs` vs `governance_files`
 В режиме `proof_of_done.mode == "diff-only"` (и на шаге `check-diff` в `receipt`), когда Hybrid Baseline зафиксировал мутацию в этой сессии:
-- `hard_violations` (Class A), `self_protection_changes` (Class B1) и `quality_configs` / `extra_globs` / защищённые секции mixed-manifests (часть Class B2) блокируют `Stop` и `TaskCompleted` в обоих режимах (`Interactive` и `Strict`), согласованно с `Deny` в `PreToolUse`.
-- `governance_files` и обоснованные security-подавления (оставшаяся часть Class B2) пропускаются на `Stop`/`TaskCompleted` в `Interactive` и блокируются в `Strict` (в `check-diff --base` / CI все B2 по-прежнему возвращают `exit 3`).
+- В `Interactive` из `protected_changes` (Class B2) пропускаются **строго по allowlist** только `governance_files` и обоснованные `security_suppression`.
+- Всё остальное — `hard_violations` (Class A), `self_protection_changes` (Class B1) и прочие `protected_changes` (`quality_configs`, `extra_globs`, защищённые секции смешанных манифестов и **`submodule_gitlink` `160000`**) — блокирует `Stop` и `TaskCompleted` fail-closed в обоих режимах (`Interactive` и `Strict`). В `Strict` блокируются также `governance_files` и обоснованные `security_suppression` (а в `check-diff --base` / CI все B2 по-прежнему возвращают `exit 3`).
 
 ### 3. `Stop` по умолчанию `off`, 2 правила совместимости `proof_of_done`, `quality-guard run-check` и единый SHA-256 Hybrid Baseline
 
@@ -133,7 +133,10 @@ Enum `Decision { Allow, Ask, ForceAsk, Deny }` и его fail-closed дегра�
 - **`src/git_diff/plumbing.rs` и `verify` без CLI-флагов `-c` и без коллизий `GIT_CONFIG_PARAMETERS`:**
   - `git_cmd_inner` (в обоих режимах `strip_git_env = false | true`) удаляет `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*`, переходит на `.current_dir(repo_root)`, `GIT_PAGER=cat` и задаёт **`GIT_CONFIG_COUNT=4`** (`core.fsmonitor=false`, `core.quotePath=false`, `diff.relative=false`, `log.showSignature=false`) — 100% совместимо с `git-ro` и защищено от перебивания унаследованным `GIT_CONFIG_PARAMETERS`.
   - Добавляется внутренний хелпер `git_cmd_sanitized_with_config(repo_root, extra_pairs)` для `src/onboarding/verify/mod.rs`, переводящий на `GIT_CONFIG_COUNT` как `core.autocrlf=false` (`sanitized_git_cmd`), так и 4 параметра `git commit` (`user.name`, `user.email`, `commit.gpgsign`, `core.hooksPath` в `prepare_contour_b_snapshot`).
-  - В Контуре Б `verify` (Канарейка #6, без запуска реального `check_cmd_patterns[0]` в `/tmp`) при `proof_of_done.mode != "off"` сначала фиксируется Hybrid Baseline мутирующим `PreToolUse` с тем же `conversationId`/`session_id`, проверяется блокировка `Stop` без квитанции и прохождение `Stop` с программно записанной валидной квитанцией (`write_receipt`).
+  - В Контуре Б `verify` (Канарейка #6, без запуска реального `check_cmd_patterns[0]` в `/tmp`) ветвление строго соответствует `proof_of_done.mode`:
+    - `off`: `Stop` возвращает no-op (`{}` / `exit 0`);
+    - `diff-only` и `receipt` (**Part 6a**): фиксация Hybrid Baseline мутирующим `PreToolUse` с тем же `conversationId`/`session_id` → запись файла с Class A нарушением → проверка блокировки `Stop` (`bare_suppression`);
+    - строго `receipt` (**Part 6b**): фиксация Hybrid Baseline → запись чистого грязного кодового файла → проверка блокировки `Stop` без квитанции → программная запись валидной квитанции (`write_receipt`) → проверка прохождения `Stop` без запуска проектного `check_cmd_patterns[0]`.
 - **Точечные послабления Shell/MCP:**
   - `git commit`: разрешает `-m "$VAR"`, `$(cat <<'EOF'...)`, `--amend --no-edit`, `-F`/`-t`/`-C` в `PreToolUse` (AST-разбор `$(...)` и `Deny` на литеральный `[ci skip]`/`--no-verify`/`core.hooksPath` сохраняются; динамическое сообщение проверяют `.githooks/commit-msg` и CI).
   - `CI`, `LLM_LOOP_RUN`, `AGY_AUTONOMOUS`: монотонный allow только на `=` со статическим truthy (`1`/`true`/`yes`/`on`); `+=`, массивы, `unset`, `env -u`/`-i`, `export -n`, falsy и динамика → `Deny`.
@@ -148,7 +151,7 @@ Enum `Decision { Allow, Ask, ForceAsk, Deny }` и его fail-closed дегра�
 - **Таблица автодетекта `--clients` в `quality-guard init` (когда `--clients` не указан явно):**
   - `agy` — `.agents/`; `claude` — `.claude/`; `opencode` — `.opencode/` или `opencode.json*`.
   - При `0` найденных клиентов без `--clients`: клиентские хуки не создаются и выводится подсказка с `--clients agy,claude,opencode`; остальные артефакты (`check.sh`, `.quality-gate.json`, `.githooks/*`, `CODEOWNERS`, `REVIEW.md`, `AGENTS.md`, CI) создаются штатно.
-  - При повторном запуске `init` в репо с уже существующим `.quality-gate.json` (без явных `--perimeter`/`--proof-of-done`) клиентские хуки генерируются по эффективным `perimeter` и `proof_of_done.mode` **сохранённого** конфига (не сбрасывая `repo-hardened`/`receipt` обратно на `off`).
+  - При повторном запуске `init` в репо с уже существующим `.quality-gate.json` клиентские хуки **всегда** рендерятся по эффективным `perimeter` и `proof_of_done.mode` **сохранённого** конфига (не перезаписывая конфиг и не создавая рассинхрона); если пользователь передал явные `--perimeter` или `--proof-of-done`, отличающиеся от сохранённого конфига, выводится явное предупреждение с подсказкой использовать `quality-guard configure`.
 - **Config-aware `doctor` (`src/onboarding/doctor.rs`):**
   - `0` файлов клиентских хуков → **`"warn"`** с подсказкой `quality-guard init --clients agy,claude,opencode` (`exit 0`, гарантирует чистый `init -> doctor` в пустом репо).
   - Неполный или устаревший список `Edit(/...)` в `.claude/settings.json` `permissions.deny` при наличии валидного `PreToolUse`-хука → **`"warn"`** с подсказкой `quality-guard upgrade` (`exit 0`, гарантирует зелёный CI `rust-check` в PR #1 и плавный `self-update -> upgrade` внешних репо v0.2); отсутствие/битый `PreToolUse`, битый JSON, `allowManagedHooksOnly`/`disableAllHooks` и `Stop timeout <= 120` при активном `Stop` остаются **`"fail"`** (`exit 2`).
@@ -156,7 +159,7 @@ Enum `Decision { Allow, Ask, ForceAsk, Deny }` и его fail-closed дегра�
 - **Единый источник правды для синхронизации `hooks.json` ↔ `config.json` в `scripts/install.sh --global` и `make install-global`:**
   - `plugins/quality-gate/` поставляется без `hooks.json`, поэтому `backup-swap` сам по себе атомарно удаляет устаревший `hooks.json` из v0.2.
   - В `scripts/install.sh --global`: проверка `$HOME/.config`, `$HOME/.config/agent-quality-gate` и `$HOME/.config/agent-quality-gate/config.json` (отклоняя симлинки/не-обычные файлы) выполняется **в `verify_global_home_paths` строго до `mv` бинаря и до `backup-swap`**; далее при наличии `config.json` вызывается проверенный `"$staging"` (или совпадающий `/usr/local/bin/quality-guard`) с `configure --global --sync` **после `backup-swap`, но строго до `mv` бинаря и до `g_done_ok=1`**, поэтому любой битый/FIFO `config.json` откатывает `backup-swap` (восстанавливая прежний `hooks.json`) и не перезаписывает бинарь (`exit 2`).
-  - В `Makefile` `install-global`: аналогично — проверка `$HOME/.config` / `config.json` выполняется до `backup-swap`, а при наличии `config.json` до завершения свопа вызывается установленный `quality-guard configure --global --sync`; если бинарь `quality-guard` не найден или `configure` возвращает ошибку, выполняется откат `backup-swap` и fail-closed `exit 2`.
+  - В `Makefile` `install-global`: аналогично — проверка `$HOME/.config` / `config.json` выполняется до `backup-swap`, а при наличии `config.json` до завершения свопа ищется обычный исполняемый не-симлинк бинарь `quality-guard` в порядке доверия `/usr/local/bin/quality-guard` → `$(HOME)/.local/bin/quality-guard` → `command -v quality-guard` и вызывается `configure --global --sync`; если бинарь не найден или `configure` возвращает ошибку, выполняется откат `backup-swap` и fail-closed `exit 2`.
 
 ## Risks / Trade-offs
 

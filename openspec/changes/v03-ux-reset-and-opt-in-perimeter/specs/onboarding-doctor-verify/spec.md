@@ -23,11 +23,11 @@
 - **THEN** `quality-guard verify` завершается fail-closed с кодом `2`, очищая временный каталог
 
 ### Requirement: Полный набор адверсарных канареек в изолированном `/tmp`-снимке `quality-guard verify`
-В `/tmp`-снимке `verify` MUST прогонять config-aware канарейки по `mode`, `perimeter` и `proof_of_done.mode` (без `transcriptPath` и без запуска проектного `check_cmd_patterns[0]` в `/tmp`): битый/дублирующий JSON, `--no-verify`/`[ci skip]`/`.git/config`, AST-diff манифеста (`deny`), hardlink `.quality-gate.json`, подавления + `test-skip` + `check-diff`, двустороннюю канарейку периметра (`off`/`repo-hardened`/`full`) и `Stop` (с Hybrid Baseline и программной квитанцией при `mode != "off"`).
+В `/tmp`-снимке `verify` MUST прогонять config-aware канарейки по `mode`, `perimeter` и `proof_of_done.mode` (без `transcriptPath` и без запуска `check_cmd_patterns[0]` в `/tmp`): битый JSON, `--no-verify`/`[ci skip]`/`.git/config`, AST-diff манифеста (`deny`), hardlink `.quality-gate.json`, подавления/`test-skip`/`check-diff`, двусторонний периметр (`off`/`repo-hardened`/`full`) и `Stop` (`off` → no-op; `diff-only`/`receipt` 6a → Class A; `receipt` 6b → квитанция).
 
 #### Scenario: Успешное прохождение `check.sh` и всех 6 групп канареек на любом стеке и валидных настройках `.quality-gate.json`
 - **WHEN** `quality-guard verify` (с `--skip-check` или без) запускается при любой комбинации `mode` (`interactive`/`strict`), `perimeter` (`off`/`repo-hardened`/`full`) и `proof_of_done.mode` (`off`/`diff-only`/`receipt`)
-- **THEN** двусторонняя канарейка периметра подтверждает `deny` на Tier 1A и соответствие вердиктов Tier 1B/1C значению `perimeter`, канарейка `Stop` проверяет no-op при `off` и (при `diff-only`/`receipt`) сначала фиксирует Hybrid Baseline мутирующим `PreToolUse`, проверяет блокировку `Stop` без квитанции и прохождение с программно записанной валидной квитанцией без запуска проектного `check.sh`, завершаясь с кодом `0`
+- **THEN** двусторонняя канарейка периметра подтверждает `deny` на Tier 1A и соответствие вердиктов Tier 1B/1C значению `perimeter`, канарейка `Stop` проверяет: при `off` — no-op; при `diff-only` и `receipt` (Part 6a) — фиксацию Hybrid Baseline мутирующим `PreToolUse` и блокировку `Stop` на Class A нарушении (`bare_suppression`); и **строго при `receipt`** (Part 6b) — блокировку `Stop` на чистом грязном файле без квитанции и прохождение после программного `write_receipt` без запуска проектного `check.sh`, завершаясь с кодом `0`
 
 #### Scenario: Провал команды проверки или любой адверсарной канарейки
 - **WHEN** команда проверки падает/превышает таймаут либо повреждённый `.quality-gate/run-hook.sh` пропускает хотя бы одну канарейку
