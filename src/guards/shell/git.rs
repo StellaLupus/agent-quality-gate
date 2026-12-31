@@ -12,7 +12,7 @@ use super::globs::{
 use super::interpreters::{PipedPayload, extract_piped_payload};
 use super::words::EvaluatedWord;
 use super::wrappers::apply_dir_change;
-use super::{EvalState, HeredocInput, PipeInput, level2_if_active};
+use super::{EvalState, HeredocInput, PipeInput};
 
 struct GitCtx<'a> {
     cwd: &'a Path,
@@ -139,17 +139,17 @@ fn parse_git_global_flag(
         apply_dir_change(dir, false, git_cwd, git_cwd_unknown);
         return Decision::allow();
     }
-    if (s == "-c" || s == "--config-env") && !arg.has_dynamic {
+    if s == "--config-env" || s.starts_with("--config-env=") {
+        return Decision::deny("git --config-env override is denied (Level 1)");
+    }
+    if s == "-c" && !arg.has_dynamic {
         *idx += 1;
         if let Some(kv) = args.get(*idx) {
             return check_git_config_kv(&kv.literal, kv.has_dynamic);
         }
         return Decision::allow();
     }
-    if let Some(kv) = s
-        .strip_prefix("-c")
-        .or_else(|| s.strip_prefix("--config-env="))
-    {
+    if let Some(kv) = s.strip_prefix("-c") {
         return check_git_config_kv(kv, arg.has_dynamic);
     }
     if is_forbidden_git_global_flag(s) {
@@ -272,12 +272,39 @@ fn check_git_config_kv(kv: &str, has_dynamic: bool) -> Decision {
     if has_dynamic {
         return Decision::deny("dynamic git config override is denied (Level 1)");
     }
-    let key = kv.split_once('=').map_or(kv, |(k, _)| k).trim();
+    let (key, value) = kv.split_once('=').map_or((kv, None), |(k, v)| (k, Some(v)));
+    let key = key.trim();
+    let lower = key.to_ascii_lowercase();
+    if lower == "core.pager" {
+        if value.is_some_and(is_safe_core_pager_value) {
+            return Decision::allow();
+        }
+        return Decision::deny(format!("overriding git config '{key}' is denied (Level 1)"));
+    }
+    if let Some(cmd) = lower.strip_prefix("pager.") {
+        if !cmd.is_empty()
+            && cmd
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && value.is_some_and(is_safe_pager_value)
+        {
+            return Decision::allow();
+        }
+        return Decision::deny(format!("overriding git config '{key}' is denied (Level 1)"));
+    }
     if is_forbidden_git_config_key(key) {
         Decision::deny(format!("overriding git config '{key}' is denied (Level 1)"))
     } else {
         Decision::allow()
     }
+}
+
+fn is_safe_core_pager_value(value: &str) -> bool {
+    value.is_empty() || value == "cat"
+}
+
+fn is_safe_pager_value(value: &str) -> bool {
+    matches!(value, "" | "cat" | "false" | "off" | "no" | "0")
 }
 
 fn check_git_commit(
@@ -287,8 +314,6 @@ fn check_git_commit(
     engine: &PolicyEngine,
 ) -> Decision {
     let mut verdict = Decision::allow();
-    let mut has_amend = false;
-    let mut has_no_edit = false;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -300,27 +325,12 @@ fn check_git_commit(
         if is_no_verify_flag(s) {
             return Decision::deny("git commit --no-verify is denied (Level 1)");
         }
-        let step = check_commit_arg(
-            args,
-            &mut idx,
-            heredocs,
-            pipe,
-            engine,
-            &mut has_amend,
-            &mut has_no_edit,
-        );
+        let step = check_commit_arg(args, &mut idx, heredocs, pipe, engine);
         verdict = strictest(verdict, step);
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
         }
         idx += 1;
-    }
-
-    if has_amend && has_no_edit {
-        verdict = strictest(
-            verdict,
-            level2_if_active(engine, "git commit --amend --no-edit requires approval"),
-        );
     }
     verdict
 }
@@ -331,15 +341,13 @@ fn check_commit_arg(
     heredocs: &[HeredocInput],
     pipe: &PipeInput,
     engine: &PolicyEngine,
-    has_amend: &mut bool,
-    has_no_edit: &mut bool,
 ) -> Decision {
     let arg = &args[*idx];
     let s = arg.literal.as_str();
     if let Some(msg) = split_git_long_flag_eq(s, "--message", 3)
         .or_else(|| split_git_long_flag_eq(s, "--trailer", 4))
     {
-        return check_commit_message(msg, arg.has_dynamic, engine);
+        return check_commit_message(msg, engine);
     }
     if s.starts_with('-') && !s.starts_with("--") {
         return check_commit_short_flags(args, idx, heredocs, pipe, engine);
@@ -348,17 +356,15 @@ fn check_commit_arg(
         return Decision::deny(format!("dynamic git commit flag '{s}' is denied (Level 1)"));
     }
     if is_git_long_flag(s, "--amend", 4) {
-        *has_amend = true;
         return Decision::allow();
     }
     if is_git_long_flag(s, "--no-edit", 6) {
-        *has_no_edit = true;
         return Decision::allow();
     }
     if is_git_long_flag(s, "--message", 3) || is_git_long_flag(s, "--trailer", 4) {
         *idx += 1;
         if let Some(msg) = args.get(*idx) {
-            return check_commit_message(&msg.literal, msg.has_dynamic, engine);
+            return check_commit_message(&msg.literal, engine);
         }
         return Decision::allow();
     }
@@ -374,10 +380,7 @@ fn check_commit_arg(
         if takes_next {
             *idx += 1;
         }
-        return level2_if_active(
-            engine,
-            format!("non-static git commit message source '{s}' requires approval"),
-        );
+        return Decision::allow();
     }
     Decision::allow()
 }
@@ -420,14 +423,13 @@ fn check_commit_short_flags(
         match ch {
             'n' => return Decision::deny("git commit -n (--no-verify) is denied (Level 1)"),
             'm' => {
-                let (msg, is_dynamic) = if rest.is_empty() && !cluster_dynamic {
+                let msg = if rest.is_empty() && !cluster_dynamic {
                     *idx += 1;
-                    args.get(*idx)
-                        .map_or(("", false), |w| (w.literal.as_str(), w.has_dynamic))
+                    args.get(*idx).map_or("", |w| w.literal.as_str())
                 } else {
-                    (rest, cluster_dynamic)
+                    rest
                 };
-                return check_commit_message(msg, is_dynamic, engine);
+                return check_commit_message(msg, engine);
             }
             'F' => {
                 if cluster_dynamic {
@@ -450,10 +452,7 @@ fn check_commit_short_flags(
                 if rest.is_empty() {
                     *idx += 1;
                 }
-                return level2_if_active(
-                    engine,
-                    format!("non-static git commit message flag '-{ch}' requires approval"),
-                );
+                return Decision::allow();
             }
             _ => {}
         }
@@ -464,15 +463,8 @@ fn check_commit_short_flags(
     Decision::allow()
 }
 
-fn check_commit_message(msg: &str, has_dynamic: bool, engine: &PolicyEngine) -> Decision {
-    let ci_check = check_ci_skip_message(msg, engine);
-    if ci_check.kind() == DecisionKind::Deny {
-        return ci_check;
-    }
-    if has_dynamic {
-        return level2_if_active(engine, "dynamic git commit message requires approval");
-    }
-    Decision::allow()
+fn check_commit_message(msg: &str, engine: &PolicyEngine) -> Decision {
+    check_ci_skip_message(msg, engine)
 }
 
 fn check_commit_file_arg(
@@ -488,34 +480,14 @@ fn check_commit_file_arg(
                 return d;
             }
         }
-        if heredocs.iter().any(|doc| doc.has_dynamic) {
-            return level2_if_active(
-                engine,
-                "git commit -F - with dynamic heredoc/here-string requires approval",
-            );
-        }
-        return match extract_piped_payload(pipe) {
-            PipedPayload::Static(msg) => check_ci_skip_message(&msg, engine),
-            PipedPayload::Opaque => level2_if_active(
-                engine,
-                "git commit -F - with dynamic stdin requires approval",
-            ),
-            PipedPayload::None => {
-                if heredocs.is_empty() {
-                    level2_if_active(
-                        engine,
-                        "git commit -F - with dynamic stdin requires approval",
-                    )
-                } else {
-                    Decision::allow()
-                }
+        if let PipedPayload::Static(msg) = extract_piped_payload(pipe) {
+            let d = check_ci_skip_message(&msg, engine);
+            if d.kind() == DecisionKind::Deny {
+                return d;
             }
-        };
+        }
     }
-    level2_if_active(
-        engine,
-        format!("non-static git commit message file '{file}' requires approval"),
-    )
+    Decision::allow()
 }
 
 fn check_ci_skip_message(msg: &str, engine: &PolicyEngine) -> Decision {
@@ -784,7 +756,7 @@ fn check_hook_subcmd_arg(
     if hctx.check_merge_msg
         && let Some(msg) = split_git_long_flag_eq(s, "--message", 3)
     {
-        return check_commit_message(msg, arg.has_dynamic, hctx.engine);
+        return check_commit_message(msg, hctx.engine);
     }
     if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 {
         return check_hook_subcmd_short(hctx, args, idx);
@@ -799,7 +771,7 @@ fn check_hook_subcmd_arg(
         if is_git_long_flag(s, "--message", 3) {
             *idx += 1;
             if let Some(msg) = args.get(*idx) {
-                return check_commit_message(&msg.literal, msg.has_dynamic, hctx.engine);
+                return check_commit_message(&msg.literal, hctx.engine);
             }
             return Decision::allow();
         }
@@ -828,14 +800,13 @@ fn check_hook_subcmd_short(
             return Decision::deny(format!("git {} -n is denied (Level 1)", hctx.subcmd));
         }
         if ch == 'm' && hctx.check_merge_msg {
-            let (msg, is_dynamic) = if rest.is_empty() && !cluster_dynamic {
+            let msg = if rest.is_empty() && !cluster_dynamic {
                 *idx += 1;
-                args.get(*idx)
-                    .map_or(("", false), |w| (w.literal.as_str(), w.has_dynamic))
+                args.get(*idx).map_or("", |w| w.literal.as_str())
             } else {
-                (rest, cluster_dynamic)
+                rest
             };
-            return check_commit_message(msg, is_dynamic, hctx.engine);
+            return check_commit_message(msg, hctx.engine);
         }
         if ch == 'F' && hctx.check_merge_msg {
             if cluster_dynamic {

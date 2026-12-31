@@ -29,13 +29,15 @@ use crate::{Decision, DecisionKind};
 pub use preparse::{MAX_AST_DEPTH, MAX_SHELL_CMD_BYTES, MAX_SHELL_NESTING};
 pub use shim_audit::{audit_posix_shell_script, audit_posix_shim_script};
 
-use env_vars::{check_env_var_name, mark_path_env_var};
+use env_vars::{
+    check_env_var_name, is_monotonic_env_var, is_static_truthy_value, mark_path_env_var,
+};
 use globs::{check_shell_path_target, contains_glob_meta};
 use mutators::check_command_invocation;
 use preparse::check_preparse_limits;
-use words::{
-    EvaluatedWord, arithmetic_mutates_path, check_arithmetic_expr, evaluate_heredoc, evaluate_word,
-};
+use words::{EvaluatedWord, check_arithmetic_expr, evaluate_heredoc, evaluate_word};
+
+use crate::audit::state_dir::verify_no_symlink_ancestors;
 
 /// Upstream pipeline context passed into each command in a pipeline.
 #[derive(Debug, Clone, Default)]
@@ -106,16 +108,6 @@ impl<'a> EvalState<'a> {
 pub fn check_shell_command(command: &str, ctx: PathContext<'_>, engine: &PolicyEngine) -> Decision {
     let mut state = EvalState::new(ctx);
     eval_shell_program(command, &mut state, engine)
-}
-
-/// Escalates to Level 2 when active (`Interactive` -> `ForceAsk`, `Strict` -> `Deny`),
-/// or returns `Allow` in `Scope::Global`.
-pub(super) fn level2_if_active(engine: &PolicyEngine, reason: impl Into<String>) -> Decision {
-    if engine.is_level2_active() {
-        engine.level2_decision(reason)
-    } else {
-        Decision::allow()
-    }
 }
 
 /// Evaluates a nested shell command in an isolated child state (`sh -c`, `$(...)`, backticks, `env -S`).
@@ -562,9 +554,19 @@ fn visit_extended_test(
                         return d;
                     }
                 };
-                d = strictest(d, check_bracket_subscript_arith(&word.value, engine));
+                d = strictest(
+                    d,
+                    check_bracket_subscript_arith(&word.value, engine, &mut state.path_mutated),
+                );
                 if eval_w.literal != word.value {
-                    d = strictest(d, check_bracket_subscript_arith(&eval_w.literal, engine));
+                    d = strictest(
+                        d,
+                        check_bracket_subscript_arith(
+                            &eval_w.literal,
+                            engine,
+                            &mut state.path_mutated,
+                        ),
+                    );
                 }
                 d
             } else {
@@ -588,13 +590,14 @@ fn visit_extended_test(
             };
             let mut d = strictest(d_lhs, d_rhs);
             if is_arith_binary_predicate(pred) {
-                if arithmetic_mutates_path(&eval_lhs.literal)
-                    || arithmetic_mutates_path(&eval_rhs.literal)
-                {
-                    state.path_mutated = true;
-                }
-                d = strictest(d, check_arithmetic_expr(&eval_lhs.literal, engine));
-                d = strictest(d, check_arithmetic_expr(&eval_rhs.literal, engine));
+                d = strictest(
+                    d,
+                    check_arithmetic_expr(&eval_lhs.literal, engine, &mut state.path_mutated),
+                );
+                d = strictest(
+                    d,
+                    check_arithmetic_expr(&eval_rhs.literal, engine, &mut state.path_mutated),
+                );
             }
             d
         }
@@ -625,9 +628,18 @@ fn visit_simple_command(
     let mut words = Vec::new();
     let mut heredocs = state.inherited_heredocs.clone();
 
+    let has_command_word = simple.word_or_name.is_some();
     if let Some(prefix) = &simple.prefix {
         for item in &prefix.0 {
-            let d = visit_prefix_or_suffix(item, true, &mut words, &mut heredocs, state, engine);
+            let d = visit_prefix_or_suffix(
+                item,
+                true,
+                has_command_word,
+                &mut words,
+                &mut heredocs,
+                state,
+                engine,
+            );
             verdict = strictest(verdict, d);
             if verdict.kind() == DecisionKind::Deny {
                 return (verdict, words);
@@ -650,7 +662,15 @@ fn visit_simple_command(
 
     if let Some(suffix) = &simple.suffix {
         for item in &suffix.0 {
-            let d = visit_prefix_or_suffix(item, false, &mut words, &mut heredocs, state, engine);
+            let d = visit_prefix_or_suffix(
+                item,
+                false,
+                has_command_word,
+                &mut words,
+                &mut heredocs,
+                state,
+                engine,
+            );
             verdict = strictest(verdict, d);
             if verdict.kind() == DecisionKind::Deny {
                 return (verdict, words);
@@ -669,6 +689,7 @@ fn visit_simple_command(
 fn visit_prefix_or_suffix(
     item: &CommandPrefixOrSuffixItem,
     is_prefix: bool,
+    has_command_word: bool,
     words: &mut Vec<EvaluatedWord>,
     heredocs: &mut Vec<HeredocInput>,
     state: &mut EvalState<'_>,
@@ -692,7 +713,13 @@ fn visit_prefix_or_suffix(
                 let mut verdict = match &assign.name {
                     AssignmentName::VariableName(n) => {
                         mark_path_env_var(n, state);
-                        check_env_var_name(n, engine)
+                        check_prefix_assignment_name(
+                            n,
+                            assign,
+                            is_prefix && has_command_word,
+                            state,
+                            engine,
+                        )
                     }
                     AssignmentName::ArrayElementName(n, subscript) => {
                         mark_path_env_var(n, state);
@@ -725,6 +752,115 @@ fn visit_prefix_or_suffix(
             d
         }
     }
+}
+
+fn check_prefix_assignment_name(
+    name: &str,
+    assign: &ast::Assignment,
+    is_prefix_command_assignment: bool,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    if is_monotonic_env_var(name) {
+        let static_truthy = static_assignment_scalar(assign, state, engine)
+            .is_some_and(|value| is_static_truthy_value(&value));
+        return if !assign.append && static_truthy {
+            Decision::allow()
+        } else {
+            check_env_var_name(name, engine)
+        };
+    }
+    if name == "PYTHONPATH" {
+        return check_pythonpath_assignment(assign, is_prefix_command_assignment, state, engine);
+    }
+    check_env_var_name(name, engine)
+}
+
+fn static_assignment_scalar(
+    assign: &ast::Assignment,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Option<String> {
+    let AssignmentValue::Scalar(word) = &assign.value else {
+        return None;
+    };
+    let eval = evaluate_word(&word.value, &state.options, engine).ok()?;
+    if eval.has_dynamic || !eval.embedded_commands.is_empty() {
+        return None;
+    }
+    Some(eval.literal)
+}
+
+fn check_pythonpath_assignment(
+    assign: &ast::Assignment,
+    has_command_word: bool,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    if !has_command_word {
+        return Decision::deny("standalone PYTHONPATH assignment is denied (Level 1)");
+    }
+    let Some(value) = static_assignment_scalar(assign, state, engine) else {
+        return Decision::deny("dynamic/array/append PYTHONPATH assignment is denied (Level 1)");
+    };
+    if assign.append {
+        return Decision::deny("dynamic/array/append PYTHONPATH assignment is denied (Level 1)");
+    }
+    check_pythonpath_value(&value, state)
+}
+
+fn check_pythonpath_value(value: &str, state: &EvalState<'_>) -> Decision {
+    if state.cwd_unknown {
+        return Decision::deny("PYTHONPATH after dynamic directory change is denied (fail-closed)");
+    }
+    if value.is_empty() {
+        return Decision::deny("empty PYTHONPATH assignment is denied (Level 1)");
+    }
+    for segment in value.split(':') {
+        if let Err(reason) = validate_pythonpath_segment(segment, state) {
+            return Decision::deny(reason);
+        }
+    }
+    Decision::allow()
+}
+
+fn validate_pythonpath_segment(segment: &str, state: &EvalState<'_>) -> Result<(), String> {
+    if segment.is_empty() {
+        return Err("empty PYTHONPATH segment is denied (Level 1)".to_owned());
+    }
+    if segment.starts_with('/') || segment.starts_with('~') {
+        return Err(format!(
+            "absolute or tilde PYTHONPATH segment '{segment}' is denied (Level 1)"
+        ));
+    }
+    for part in segment.split(['/', '\\']) {
+        if part == ".." {
+            return Err(format!(
+                "parent-traversal PYTHONPATH segment '{segment}' is denied (Level 1)"
+            ));
+        }
+        if part == ".git" || part.starts_with(".quality-gate") {
+            return Err(format!(
+                "protected PYTHONPATH segment '{segment}' is denied (Level 1)"
+            ));
+        }
+    }
+    let target = state.cwd.join(segment);
+    verify_no_symlink_ancestors(state.ctx.repo_root, &target)?;
+    let rel = target.strip_prefix(state.ctx.repo_root).map_err(|_| {
+        format!("PYTHONPATH segment '{segment}' escapes repository root (fail-closed)")
+    })?;
+    for comp in rel.components() {
+        if let std::path::Component::Normal(part) = comp {
+            let name = part.to_string_lossy();
+            if name == ".git" || name.starts_with(".quality-gate") {
+                return Err(format!(
+                    "protected PYTHONPATH target '{segment}' is denied (Level 1)"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn eval_assignment_value(
@@ -1041,22 +1177,19 @@ fn eval_raw_word_for_embedded(
 }
 
 fn eval_arith_raw_word(raw: &str, state: &mut EvalState<'_>, engine: &PolicyEngine) -> Decision {
-    let mut verdict = check_arithmetic_expr(raw, engine);
+    let mut verdict = check_arithmetic_expr(raw, engine, &mut state.path_mutated);
     if verdict.kind() == DecisionKind::Deny {
         return verdict;
-    }
-    if arithmetic_mutates_path(raw) {
-        state.path_mutated = true;
     }
     match evaluate_word(raw, &state.options, engine) {
         Ok(eval_w) => {
             if eval_w.literal != raw {
-                verdict = strictest(verdict, check_arithmetic_expr(&eval_w.literal, engine));
+                verdict = strictest(
+                    verdict,
+                    check_arithmetic_expr(&eval_w.literal, engine, &mut state.path_mutated),
+                );
                 if verdict.kind() == DecisionKind::Deny {
                     return verdict;
-                }
-                if arithmetic_mutates_path(&eval_w.literal) {
-                    state.path_mutated = true;
                 }
             }
             apply_word_path_mutation(&eval_w, state);
@@ -1069,12 +1202,16 @@ fn eval_arith_raw_word(raw: &str, state: &mut EvalState<'_>, engine: &PolicyEngi
     }
 }
 
-fn check_bracket_subscript_arith(raw: &str, engine: &PolicyEngine) -> Decision {
+fn check_bracket_subscript_arith(
+    raw: &str,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+) -> Decision {
     let Some((_, rest)) = raw.split_once('[') else {
         return Decision::allow();
     };
     let idx = rest.strip_suffix(']').unwrap_or(rest);
-    check_arithmetic_expr(idx, engine)
+    check_arithmetic_expr(idx, engine, path_mutated)
 }
 
 fn run_embedded_commands(

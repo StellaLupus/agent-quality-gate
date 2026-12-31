@@ -442,21 +442,15 @@ fn inspect_arith_word(
     depth: usize,
     out: &mut EvaluatedWord,
 ) -> Result<(), Decision> {
-    let d_raw = check_arithmetic_expr(raw, engine);
+    let d_raw = check_arithmetic_expr(raw, engine, &mut out.path_mutated);
     if d_raw.kind() == DecisionKind::Deny {
         return Err(d_raw);
     }
-    if arithmetic_mutates_path(raw) {
-        out.path_mutated = true;
-    }
     let decoded = inspect_nested_word(raw, ctx, options, engine, depth, out)?;
     if decoded != raw {
-        let d_dec = check_arithmetic_expr(&decoded, engine);
+        let d_dec = check_arithmetic_expr(&decoded, engine, &mut out.path_mutated);
         if d_dec.kind() == DecisionKind::Deny {
             return Err(d_dec);
-        }
-        if arithmetic_mutates_path(&decoded) {
-            out.path_mutated = true;
         }
     }
     Ok(())
@@ -479,82 +473,13 @@ fn inspect_nested_word(
     Ok(nested.literal)
 }
 
-/// Returns `true` if the arithmetic expression assigns to, increments, or decrements `PATH`.
-pub(super) fn arithmetic_mutates_path(expr: &str) -> bool {
-    if expr.trim().is_empty() {
-        return false;
-    }
-    let normalized: std::borrow::Cow<'_, str> = if expr.contains("\\\n") {
-        std::borrow::Cow::Owned(expr.replace("\\\n", ""))
-    } else {
-        std::borrow::Cow::Borrowed(expr)
-    };
-    if check_arith_preparse_depth(&normalized).is_err() {
-        return true;
-    }
-    match brush_parser::arithmetic::parse(&normalized) {
-        Ok(ast_expr) => arith_ast_mutates_path(&ast_expr, 0),
-        Err(_) => arith_fallback_mutates_path(&normalized),
-    }
-}
-
-fn arith_ast_mutates_path(expr: &ArithmeticExpr, depth: usize) -> bool {
-    if depth > MAX_AST_DEPTH {
-        return true;
-    }
-    match expr {
-        ArithmeticExpr::Literal(_) => false,
-        ArithmeticExpr::Reference(target) => arith_target_index_mutates_path(target, depth + 1),
-        ArithmeticExpr::UnaryOp(_, inner) => arith_ast_mutates_path(inner, depth + 1),
-        ArithmeticExpr::BinaryOp(_, lhs, rhs) => {
-            arith_ast_mutates_path(lhs, depth + 1) || arith_ast_mutates_path(rhs, depth + 1)
-        }
-        ArithmeticExpr::Conditional(cond, then_e, else_e) => {
-            arith_ast_mutates_path(cond, depth + 1)
-                || arith_ast_mutates_path(then_e, depth + 1)
-                || arith_ast_mutates_path(else_e, depth + 1)
-        }
-        ArithmeticExpr::Assignment(target, rhs)
-        | ArithmeticExpr::BinaryAssignment(_, target, rhs) => {
-            arith_target_mutates_path(target)
-                || arith_target_index_mutates_path(target, depth + 1)
-                || arith_ast_mutates_path(rhs, depth + 1)
-        }
-        ArithmeticExpr::UnaryAssignment(_, target) => {
-            arith_target_mutates_path(target) || arith_target_index_mutates_path(target, depth + 1)
-        }
-    }
-}
-
-fn arith_target_mutates_path(target: &ArithmeticTarget) -> bool {
-    match target {
-        ArithmeticTarget::Variable(name) | ArithmeticTarget::ArrayElement(name, _) => {
-            name == "PATH"
-        }
-    }
-}
-
-fn arith_target_index_mutates_path(target: &ArithmeticTarget, depth: usize) -> bool {
-    match target {
-        ArithmeticTarget::ArrayElement(_, idx) => arith_ast_mutates_path(idx, depth),
-        ArithmeticTarget::Variable(_) => false,
-    }
-}
-
-fn arith_fallback_mutates_path(expr: &str) -> bool {
-    let mut mutated = false;
-    let result = visit_arith_assignment_names(expr, |name| {
-        if name == "PATH" {
-            mutated = true;
-        }
-    });
-    result.is_err() || mutated
-}
-
 /// Checks an arithmetic expression for assignments (`=`, `+=`, `++`, `--`, etc.) to protected
-/// environment variables. Falls back to a conservative lexical scan when dynamic syntax prevents
-/// static arithmetic parsing.
-pub(super) fn check_arithmetic_expr(expr: &str, engine: &PolicyEngine) -> Decision {
+/// environment variables, and records `PATH` mutation in a single traversal.
+pub(super) fn check_arithmetic_expr(
+    expr: &str,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+) -> Decision {
     if expr.trim().is_empty() {
         return Decision::allow();
     }
@@ -564,11 +489,12 @@ pub(super) fn check_arithmetic_expr(expr: &str, engine: &PolicyEngine) -> Decisi
         std::borrow::Cow::Borrowed(expr)
     };
     if let Err(d) = check_arith_preparse_depth(&normalized) {
+        *path_mutated = true;
         return d;
     }
     match brush_parser::arithmetic::parse(&normalized) {
-        Ok(ast_expr) => walk_arith_expr(&ast_expr, engine, 0),
-        Err(_) => scan_arith_assignments_fallback(&normalized, engine),
+        Ok(ast_expr) => walk_arith_expr(&ast_expr, engine, path_mutated, 0),
+        Err(_) => scan_arith_assignments_fallback(&normalized, engine, path_mutated),
     }
 }
 
@@ -593,8 +519,14 @@ fn check_arith_preparse_depth(expr: &str) -> Result<(), Decision> {
     Ok(())
 }
 
-fn walk_arith_expr(expr: &ArithmeticExpr, engine: &PolicyEngine, depth: usize) -> Decision {
+fn walk_arith_expr(
+    expr: &ArithmeticExpr,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+    depth: usize,
+) -> Decision {
     if depth > MAX_AST_DEPTH {
+        *path_mutated = true;
         return Decision::deny(format!(
             "arithmetic expression nesting depth exceeds maximum limit of {MAX_AST_DEPTH} (fail-closed)"
         ));
@@ -603,44 +535,72 @@ fn walk_arith_expr(expr: &ArithmeticExpr, engine: &PolicyEngine, depth: usize) -
         ArithmeticExpr::Literal(_) => Decision::allow(),
         ArithmeticExpr::Reference(target) => match target {
             ArithmeticTarget::Variable(_) => Decision::allow(),
-            ArithmeticTarget::ArrayElement(_, idx) => walk_arith_expr(idx, engine, depth + 1),
+            ArithmeticTarget::ArrayElement(_, idx) => {
+                walk_arith_expr(idx, engine, path_mutated, depth + 1)
+            }
         },
-        ArithmeticExpr::UnaryOp(_, inner) => walk_arith_expr(inner, engine, depth + 1),
+        ArithmeticExpr::UnaryOp(_, inner) => {
+            walk_arith_expr(inner, engine, path_mutated, depth + 1)
+        }
         ArithmeticExpr::BinaryOp(_, lhs, rhs) => strictest(
-            walk_arith_expr(lhs, engine, depth + 1),
-            walk_arith_expr(rhs, engine, depth + 1),
+            walk_arith_expr(lhs, engine, path_mutated, depth + 1),
+            walk_arith_expr(rhs, engine, path_mutated, depth + 1),
         ),
         ArithmeticExpr::Conditional(cond, then_e, else_e) => {
             let d = strictest(
-                walk_arith_expr(cond, engine, depth + 1),
-                walk_arith_expr(then_e, engine, depth + 1),
+                walk_arith_expr(cond, engine, path_mutated, depth + 1),
+                walk_arith_expr(then_e, engine, path_mutated, depth + 1),
             );
-            strictest(d, walk_arith_expr(else_e, engine, depth + 1))
+            strictest(d, walk_arith_expr(else_e, engine, path_mutated, depth + 1))
         }
         ArithmeticExpr::Assignment(target, rhs)
         | ArithmeticExpr::BinaryAssignment(_, target, rhs) => strictest(
-            check_arith_target(target, engine, depth + 1),
-            walk_arith_expr(rhs, engine, depth + 1),
+            check_arith_target(target, engine, path_mutated, depth + 1),
+            walk_arith_expr(rhs, engine, path_mutated, depth + 1),
         ),
-        ArithmeticExpr::UnaryAssignment(_, target) => check_arith_target(target, engine, depth + 1),
+        ArithmeticExpr::UnaryAssignment(_, target) => {
+            check_arith_target(target, engine, path_mutated, depth + 1)
+        }
     }
 }
 
-fn check_arith_target(target: &ArithmeticTarget, engine: &PolicyEngine, depth: usize) -> Decision {
+fn check_arith_target(
+    target: &ArithmeticTarget,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+    depth: usize,
+) -> Decision {
     match target {
-        ArithmeticTarget::Variable(name) => check_env_var_name(name, engine),
-        ArithmeticTarget::ArrayElement(name, idx) => strictest(
-            check_env_var_name(name, engine),
-            walk_arith_expr(idx, engine, depth + 1),
-        ),
+        ArithmeticTarget::Variable(name) => {
+            if name == "PATH" {
+                *path_mutated = true;
+            }
+            check_env_var_name(name, engine)
+        }
+        ArithmeticTarget::ArrayElement(name, idx) => {
+            if name == "PATH" {
+                *path_mutated = true;
+            }
+            strictest(
+                check_env_var_name(name, engine),
+                walk_arith_expr(idx, engine, path_mutated, depth + 1),
+            )
+        }
     }
 }
 
 /// Conservative identifier scanner for arithmetic expressions that fail static parsing
 /// (e.g. containing `$var` or `$(...)`).
-fn scan_arith_assignments_fallback(expr: &str, engine: &PolicyEngine) -> Decision {
+fn scan_arith_assignments_fallback(
+    expr: &str,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+) -> Decision {
     let mut denied: Option<Decision> = None;
     let result = visit_arith_assignment_names(expr, |name| {
+        if name == "PATH" {
+            *path_mutated = true;
+        }
         if denied.is_none() {
             let d = check_env_var_name(name, engine);
             if d.kind() == DecisionKind::Deny {
@@ -649,6 +609,7 @@ fn scan_arith_assignments_fallback(expr: &str, engine: &PolicyEngine) -> Decisio
         }
     });
     if let Err(d) = result {
+        *path_mutated = true;
         return d;
     }
     match denied {

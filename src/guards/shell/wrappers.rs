@@ -7,7 +7,9 @@ use crate::guards::paths::{PathOp, strictest};
 use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
-use super::env_vars::{check_env_var_name, mark_path_env_var};
+use super::env_vars::{
+    check_env_assignment, check_env_var_name, is_monotonic_env_var, mark_path_env_var,
+};
 use super::globs::{check_shell_path_target, contains_glob_meta};
 use super::interpreters::check_nested_shell;
 use super::mutators::{cmd_basename, reject_dynamic_flag};
@@ -516,11 +518,14 @@ fn unwrap_sudo<'a>(
             idx += 1;
             continue;
         }
-        if let Some((lhs, _)) = s.split_once('=')
-            && is_env_var_identifier(lhs)
+        if let Some((lhs, rhs)) = s.split_once('=')
+            && is_env_var_identifier(split_append_suffix(lhs).0)
         {
-            mark_path_env_var(lhs, state);
-            verdict = strictest(verdict, check_env_var_name(lhs, engine));
+            mark_path_env_var(split_append_suffix(lhs).0, state);
+            verdict = strictest(
+                verdict,
+                check_wrapper_env_assignment(lhs, rhs, args[idx].has_dynamic, engine),
+            );
             if verdict.kind() == DecisionKind::Deny {
                 return (&[], verdict);
             }
@@ -709,10 +714,13 @@ fn unwrap_env<'a>(
                     Decision::deny("env -i clears protected environment variables (Level 1)"),
                 );
             }
-            if let Some((lhs, _)) = s.split_once('=') {
+            if let Some((lhs, rhs)) = s.split_once('=') {
                 saw_assignment = true;
-                mark_path_env_var(lhs, state);
-                verdict = strictest(verdict, check_env_var_name(lhs, engine));
+                mark_path_env_var(split_append_suffix(lhs).0, state);
+                verdict = strictest(
+                    verdict,
+                    check_wrapper_env_assignment(lhs, rhs, args[idx].has_dynamic, engine),
+                );
                 if verdict.kind() == DecisionKind::Deny {
                     return (&[], verdict);
                 }
@@ -811,10 +819,13 @@ fn handle_env_arg<'a>(
         if consumed_tail {
             return Some((&[], verdict.clone()));
         }
-    } else if let Some((lhs, _)) = s.split_once('=') {
+    } else if let Some((lhs, rhs)) = s.split_once('=') {
         *saw_assignment = true;
-        mark_path_env_var(lhs, state);
-        *verdict = strictest(verdict.clone(), check_env_var_name(lhs, engine));
+        mark_path_env_var(split_append_suffix(lhs).0, state);
+        *verdict = strictest(
+            verdict.clone(),
+            check_wrapper_env_assignment(lhs, rhs, args[*idx].has_dynamic, engine),
+        );
     } else {
         return Some((args.get(*idx..).unwrap_or(&[]), verdict.clone()));
     }
@@ -1021,6 +1032,27 @@ pub(super) fn apply_dir_change(
 
 pub(super) fn apply_local_chdir(dir: &str, has_dynamic: bool, state: &mut EvalState<'_>) {
     apply_dir_change(dir, has_dynamic, &mut state.cwd, &mut state.cwd_unknown);
+}
+
+fn split_append_suffix(raw: &str) -> (&str, bool) {
+    match raw.strip_suffix('+') {
+        Some(name) => (name, true),
+        None => (raw, false),
+    }
+}
+
+fn check_wrapper_env_assignment(
+    raw_lhs: &str,
+    rhs: &str,
+    has_dynamic: bool,
+    engine: &PolicyEngine,
+) -> Decision {
+    let (name, is_append) = split_append_suffix(raw_lhs);
+    if is_monotonic_env_var(name) {
+        check_env_assignment(name, Some(rhs), is_append, has_dynamic, engine)
+    } else {
+        check_env_var_name(name, engine)
+    }
 }
 
 fn is_env_var_identifier(s: &str) -> bool {

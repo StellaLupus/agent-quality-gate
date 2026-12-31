@@ -5,7 +5,7 @@ use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
 use super::EvalState;
-use super::words::{EvaluatedWord, arithmetic_mutates_path, check_arithmetic_expr};
+use super::words::{EvaluatedWord, check_arithmetic_expr};
 
 /// Returns `true` if `name` matches any pattern in `hard_invariants.protected_env_vars`.
 pub(super) fn is_protected_env_var(name: &str, engine: &PolicyEngine) -> bool {
@@ -21,6 +21,39 @@ pub(super) fn mark_path_env_var(name: &str, state: &mut EvalState<'_>) {
     if name == "PATH" {
         state.path_mutated = true;
     }
+}
+
+/// Returns `true` when `name` is one of the monotonic truthy opt-in variables.
+pub(super) fn is_monotonic_env_var(name: &str) -> bool {
+    matches!(name, "CI" | "LLM_LOOP_RUN" | "AGY_AUTONOMOUS")
+}
+
+/// Returns `true` for the statically accepted truthy values (`1`/`true`/`yes`/`on`).
+pub(super) fn is_static_truthy_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+}
+
+/// Checks an environment assignment, allowing only simple static truthy `=` for monotonic
+/// opt-in variables.
+pub(super) fn check_env_assignment(
+    name: &str,
+    rhs: Option<&str>,
+    is_append: bool,
+    is_dynamic: bool,
+    engine: &PolicyEngine,
+) -> Decision {
+    if is_monotonic_env_var(name)
+        && !is_append
+        && !is_dynamic
+        && rhs.is_some_and(|v| !v.starts_with('(') && is_static_truthy_value(v))
+    {
+        return Decision::allow();
+    }
+    check_env_var_name(name, engine)
 }
 
 /// Checks a variable assignment or unset targeting `name`.
@@ -73,6 +106,7 @@ fn check_declare_like(
 ) -> Decision {
     let mut has_nameref = false;
     let mut has_integer = false;
+    let mut has_blocking_flag = false;
     let mut end_of_flags = false;
     let mut verdict = Decision::allow();
 
@@ -83,6 +117,12 @@ fn check_declare_like(
             continue;
         }
         if !end_of_flags && (s.starts_with('-') || s.starts_with('+')) && s.len() > 1 {
+            if s.starts_with('+')
+                || (s.starts_with('-')
+                    && s[1..].chars().any(|ch| matches!(ch, 'n' | 'a' | 'A' | 'f')))
+            {
+                has_blocking_flag = true;
+            }
             if supports_nameref_and_int && s.starts_with('-') {
                 if s[1..].contains('n') {
                     has_nameref = true;
@@ -95,15 +135,25 @@ fn check_declare_like(
         }
 
         let (raw_lhs, rhs) = split_assignment_outside_brackets(s);
+        let is_append = raw_lhs.ends_with('+');
         let lhs_raw = raw_lhs.strip_suffix('+').unwrap_or(raw_lhs);
         mark_path_target(lhs_raw, path_mutated);
-        verdict = strictest(verdict, check_var_target(lhs_raw, engine));
+        let target_decision = if is_monotonic_env_var(lhs_raw)
+            && !has_nameref
+            && !has_integer
+            && !has_blocking_flag
+        {
+            check_env_assignment(lhs_raw, rhs, is_append, arg.has_dynamic, engine)
+        } else {
+            check_var_target(lhs_raw, engine, path_mutated)
+        };
+        verdict = strictest(verdict, target_decision);
 
         if has_nameref {
             let nr_decision = match rhs {
                 Some(target) if !arg.has_dynamic && !target.is_empty() => {
                     mark_path_target(target, path_mutated);
-                    check_var_target(target, engine)
+                    check_var_target(target, engine, path_mutated)
                 }
                 _ => {
                     Decision::deny("dynamic or unbound nameref declaration is denied (fail-closed)")
@@ -113,13 +163,16 @@ fn check_declare_like(
         }
 
         if has_integer && let Some(expr) = rhs {
-            verdict = strictest(verdict, check_arithmetic_expr(expr, engine));
+            verdict = strictest(verdict, check_arithmetic_expr(expr, engine, path_mutated));
         }
 
         if let Some(val) = rhs
             && val.starts_with('(')
         {
-            verdict = strictest(verdict, check_compound_array_subscripts(val, engine));
+            verdict = strictest(
+                verdict,
+                check_compound_array_subscripts(val, engine, path_mutated),
+            );
         }
 
         if verdict.kind() == DecisionKind::Deny {
@@ -141,7 +194,7 @@ fn check_unset(args: &[EvaluatedWord], engine: &PolicyEngine, path_mutated: &mut
             continue;
         }
         mark_path_target(s, path_mutated);
-        let d = check_var_target(s, engine);
+        let d = check_var_target(s, engine, path_mutated);
         if d.kind() == DecisionKind::Deny {
             return d;
         }
@@ -163,7 +216,7 @@ fn check_printf(
         if s == "-v" {
             if let Some(target) = args.get(i + 1) {
                 mark_path_target(&target.literal, path_mutated);
-                let d = check_var_target(&target.literal, engine);
+                let d = check_var_target(&target.literal, engine, path_mutated);
                 if d.kind() == DecisionKind::Deny {
                     return d;
                 }
@@ -173,7 +226,7 @@ fn check_printf(
         }
         if let Some(inline_target) = s.strip_prefix("-v") {
             mark_path_target(inline_target, path_mutated);
-            let d = check_var_target(inline_target, engine);
+            let d = check_var_target(inline_target, engine, path_mutated);
             if d.kind() == DecisionKind::Deny {
                 return d;
             }
@@ -203,7 +256,7 @@ fn check_read(args: &[EvaluatedWord], engine: &PolicyEngine, path_mutated: &mut 
             continue;
         }
         mark_path_target(s, path_mutated);
-        let d = check_var_target(s, engine);
+        let d = check_var_target(s, engine, path_mutated);
         if d.kind() == DecisionKind::Deny {
             return d;
         }
@@ -230,7 +283,7 @@ fn inspect_read_flag(
                     args.get(*i).map_or("", |w| w.literal.as_str())
                 };
                 mark_path_target(target, path_mutated);
-                return Some(check_var_target(target, engine));
+                return Some(check_var_target(target, engine, path_mutated));
             }
             b'd' | b'i' | b'n' | b'N' | b'p' | b't' | b'u' => {
                 if j + 1 == bytes.len() {
@@ -274,7 +327,7 @@ fn check_mapfile(
             continue;
         }
         mark_path_target(s, path_mutated);
-        let d = check_var_target(s, engine);
+        let d = check_var_target(s, engine, path_mutated);
         if d.kind() == DecisionKind::Deny {
             return d;
         }
@@ -289,18 +342,22 @@ fn check_let(args: &[EvaluatedWord], engine: &PolicyEngine, path_mutated: &mut b
         if idx == 0 && arg.literal == "--" {
             continue;
         }
-        verdict = strictest(verdict, check_arithmetic_expr(&arg.literal, engine));
+        verdict = strictest(
+            verdict,
+            check_arithmetic_expr(&arg.literal, engine, path_mutated),
+        );
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
-        }
-        if arithmetic_mutates_path(&arg.literal) {
-            *path_mutated = true;
         }
     }
     verdict
 }
 
-fn check_compound_array_subscripts(rhs: &str, engine: &PolicyEngine) -> Decision {
+fn check_compound_array_subscripts(
+    rhs: &str,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+) -> Decision {
     let after_open = rhs.strip_prefix('(').unwrap_or(rhs);
     let inner = after_open.strip_suffix(')').unwrap_or(after_open);
     let bytes = inner.as_bytes();
@@ -315,8 +372,10 @@ fn check_compound_array_subscripts(rhs: &str, engine: &PolicyEngine) -> Decision
                     let is_assign = bytes.get(i + 1) == Some(&b'=')
                         || (bytes.get(i + 1) == Some(&b'+') && bytes.get(i + 2) == Some(&b'='));
                     if is_assign && start <= i {
-                        verdict =
-                            strictest(verdict, check_arithmetic_expr(&inner[start..i], engine));
+                        verdict = strictest(
+                            verdict,
+                            check_arithmetic_expr(&inner[start..i], engine, path_mutated),
+                        );
                         if verdict.kind() == DecisionKind::Deny {
                             return verdict;
                         }
@@ -346,7 +405,7 @@ fn split_assignment_outside_brackets(s: &str) -> (&str, Option<&str>) {
     (s, None)
 }
 
-fn check_var_target(raw: &str, engine: &PolicyEngine) -> Decision {
+fn check_var_target(raw: &str, engine: &PolicyEngine, path_mutated: &mut bool) -> Decision {
     let Some((base, rest)) = raw.split_once('[') else {
         return check_env_var_name(raw, engine);
     };
@@ -355,7 +414,7 @@ fn check_var_target(raw: &str, engine: &PolicyEngine) -> Decision {
         return d;
     }
     let idx = rest.strip_suffix(']').unwrap_or(rest);
-    check_arithmetic_expr(idx, engine)
+    check_arithmetic_expr(idx, engine, path_mutated)
 }
 
 /// Simple deterministic `*`-wildcard matcher (no regex needed).

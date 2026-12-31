@@ -285,6 +285,14 @@ impl PolicyEngine {
         matches!(self.scope, Scope::Repo) && self.project.is_some()
     }
 
+    /// Returns a clone with Level 2 project rules disabled so only Tier 1 applies.
+    #[must_use]
+    pub(crate) fn tier1_only(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.project = None;
+        cloned
+    }
+
     /// Returns `true` when Tier 1B project perimeter is active (`repo-hardened` or `full`).
     #[must_use]
     pub const fn tier_1b_active(&self) -> bool {
@@ -392,18 +400,6 @@ impl PolicyEngine {
             Decision::allow()
         } else {
             Decision::deny(reason)
-        }
-    }
-
-    /// Builds a Level 2 decision (`ForceAsk` in `Interactive`, `Deny` in `Strict`).
-    ///
-    /// Kept temporarily until all legacy Level 2 calls are migrated to
-    /// `quality_config_decision` / `governance_decision` / `perimeter_1b_decision`.
-    #[must_use]
-    pub fn level2_decision(&self, reason: impl Into<String>) -> Decision {
-        match self.effective_mode {
-            GuardMode::Interactive => Decision::force_ask(reason),
-            GuardMode::Strict => Decision::deny(reason),
         }
     }
 }

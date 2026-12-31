@@ -313,6 +313,9 @@ fn is_forbidden_pre_or_check_cmd(argv: &[String]) -> bool {
     let Some(first) = argv.first() else {
         return true;
     };
+    if cmd_basename(first) == "git" {
+        return !is_allowed_readonly_git(&argv[1..]);
+    }
     matches!(
         cmd_basename(first),
         "cd" | "pushd"

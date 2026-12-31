@@ -68,8 +68,11 @@ const NORMALIZED_PATH_KEYS: &[&str] = &[
     "paths",
     "file",
     "files",
+    "filename",
+    "filenames",
     "filepath",
     "filepaths",
+    "fileuri",
     "targetfile",
     "targetpath",
     "sourcepath",
@@ -319,13 +322,15 @@ fn check_mcp_path(
     engine: &PolicyEngine,
     first_target: &mut Option<String>,
 ) -> Decision {
-    if raw.trim().is_empty() || raw.contains('\0') {
-        return Decision::deny("empty or NUL-containing path in tool arguments (fail-closed)");
-    }
+    let normalized = match normalize_mcp_path_input(raw) {
+        Ok(Some(path)) => path,
+        Ok(None) => return Decision::allow(),
+        Err(decision) => return decision,
+    };
     if first_target.is_none() {
         *first_target = Some(raw.to_owned());
     }
-    let path = Path::new(raw);
+    let path = Path::new(&normalized);
     let mut verdict = check_path(path, PathOp::DestructiveOrMove, ctx, engine);
     if verdict.kind() == crate::DecisionKind::Deny {
         return verdict;
@@ -334,6 +339,105 @@ fn check_mcp_path(
         verdict = strictest(verdict, check_manifest_path_tier(path, ctx, engine));
     }
     verdict
+}
+
+fn normalize_mcp_path_input(raw: &str) -> Result<Option<String>, Decision> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(Decision::deny(
+            "empty or NUL-containing path in tool arguments (fail-closed)",
+        ));
+    }
+    let candidate = raw.trim_start();
+    let lower = candidate.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(None);
+    }
+    if lower.starts_with("file:") {
+        let path_part = extract_file_uri_path(&candidate[5..])?;
+        if path_part.contains('?') || path_part.contains('#') {
+            return Err(Decision::deny(
+                "file URI query/fragment is denied (fail-closed)",
+            ));
+        }
+        let decoded = decode_file_uri_path(&path_part)?;
+        if decoded.trim().is_empty() || decoded.contains('\0') {
+            return Err(Decision::deny(
+                "empty or NUL-containing file URI path (fail-closed)",
+            ));
+        }
+        return Ok(Some(decoded));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+fn extract_file_uri_path(rest: &str) -> Result<String, Decision> {
+    if let Some(after_slashes) = rest.strip_prefix("//") {
+        let Some((authority, tail)) = after_slashes.split_once('/') else {
+            return Err(Decision::deny(
+                "file URI without absolute path is denied (fail-closed)",
+            ));
+        };
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            return Err(Decision::deny(
+                "file URI with non-local authority is denied (fail-closed)",
+            ));
+        }
+        return Ok(format!("/{tail}"));
+    }
+    if !rest.starts_with('/') {
+        return Err(Decision::deny(
+            "file URI without absolute path is denied (fail-closed)",
+        ));
+    }
+    Ok(rest.to_owned())
+}
+
+fn decode_file_uri_path(input: &str) -> Result<String, Decision> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return Err(Decision::deny(
+                    "truncated percent-encoding in file URI is denied (fail-closed)",
+                ));
+            }
+            let Some(hi) = hex_value(bytes[idx + 1]) else {
+                return Err(Decision::deny(
+                    "invalid percent-encoding in file URI is denied (fail-closed)",
+                ));
+            };
+            let Some(lo) = hex_value(bytes[idx + 2]) else {
+                return Err(Decision::deny(
+                    "invalid percent-encoding in file URI is denied (fail-closed)",
+                ));
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return Err(Decision::deny(
+                    "NUL percent-encoding in file URI is denied (fail-closed)",
+                ));
+            }
+            out.push(decoded);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        Decision::deny("invalid UTF-8 percent-encoding in file URI is denied (fail-closed)")
+    })
+}
+
+const fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub(crate) fn check_manifest_path_tier(

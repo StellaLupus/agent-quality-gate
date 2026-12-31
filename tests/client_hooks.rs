@@ -4078,3 +4078,90 @@ console.log(JSON.stringify({
         assert_opencode_e2e_output(&out, &rec_log, &rec_repo)
     }
 }
+
+#[test]
+fn mcp_filename_and_fileuri_path_keys_enforce_protected_paths() -> TestResult {
+    let env = HookEnv::new("mcp-fileuri-keys", "interactive")?;
+    fs::write(env.repo.join("Makefile"), "all:\n")?;
+    let qualify = env.repo.join(".quality-gate.json");
+    let uri_encoded = format!("FILE://{}", qualify.to_string_lossy().replace('.', "%2e"));
+    let uri_localhost = format!(
+        "file://LOCALHOST{}",
+        env.repo.join("Makefile").to_string_lossy()
+    );
+    let uri_single = format!("file:{}", env.repo.join("Cargo.toml").to_string_lossy());
+
+    let deny_cases = [
+        ("filename", json!(".quality-gate.json")),
+        ("filenames", json!(["Makefile"])),
+        ("fileuri", json!(uri_encoded)),
+        ("fileuri", json!(uri_localhost)),
+    ];
+    for (key, value) in deny_cases {
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "mcp__fs__mutate",
+                "tool_input": {key: value}
+            }),
+        )?;
+        assert_claude_deny(&out)?;
+    }
+
+    let out = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__fs__mutate",
+            "tool_input": {"fileUri": uri_single}
+        }),
+    )?;
+    assert_claude_deny(&out)?;
+
+    for value in [
+        json!("HTTPS://example.com/.quality-gate.json"),
+        json!("http://example.com/Makefile"),
+        json!("normal.txt"),
+    ] {
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "mcp__fs__mutate",
+                "tool_input": {"filename": value}
+            }),
+        )?;
+        assert_claude_allow(&out);
+    }
+    Ok(())
+}
+
+#[test]
+fn mcp_fileuri_fails_closed_on_authority_query_fragment_and_bad_percent() -> TestResult {
+    let env = HookEnv::new("mcp-fileuri-failclosed", "interactive")?;
+    let repo = env.repo.to_string_lossy().to_string();
+    let bad_values = [
+        "file://evil/repo/.quality-gate.json".to_owned(),
+        format!("file://{repo}/Makefile?x=1"),
+        format!("file://{repo}/Makefile#frag"),
+        format!(" file://{repo}/.quality-gate.json"),
+        format!("file:{repo}/%ZZ"),
+        format!("file:{repo}/%2"),
+        format!("file://{repo}/%00"),
+        format!("file://{repo}/%FF"),
+        "file:relative.txt".to_owned(),
+    ];
+    for value in bad_values {
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "mcp__fs__mutate",
+                "tool_input": {"fileuri": value}
+            }),
+        )?;
+        assert_claude_deny(&out)?;
+    }
+    Ok(())
+}

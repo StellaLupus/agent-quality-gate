@@ -524,7 +524,11 @@ fn mode_monotonicity_and_invalid_quality_guard_mode() -> Result<(), String> {
             .map_err(|err| err.to_string())?;
         assert_eq!(engine.effective_mode(), GuardMode::Strict);
         assert_eq!(
-            engine.level2_decision("protected").kind(),
+            engine.quality_config_decision("protected").kind(),
+            DecisionKind::Deny
+        );
+        assert_eq!(
+            engine.governance_decision("protected").kind(),
             DecisionKind::Deny
         );
     }

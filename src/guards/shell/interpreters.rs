@@ -1,5 +1,7 @@
 //! Nested shells, `eval`, and scripting interpreters (`python*`, `node`, `bun`, `deno`, `perl`, `ruby`).
 
+use std::borrow::Cow;
+
 use crate::guards::paths::{PathOp, strictest};
 use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
@@ -1049,6 +1051,11 @@ pub(super) fn scan_code_for_paths(
     state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    let scan_engine: Cow<'_, PolicyEngine> = if has_write_or_exec_indicator(code) {
+        Cow::Borrowed(engine)
+    } else {
+        Cow::Owned(engine.tier1_only())
+    };
     let mut verdict = Decision::allow();
     for raw_token in code.split(|c: char| {
         c.is_whitespace()
@@ -1093,7 +1100,7 @@ pub(super) fn scan_code_for_paths(
             &state.cwd,
             state.cwd_unknown,
             state.ctx,
-            engine,
+            scan_engine.as_ref(),
         );
         verdict = strictest(verdict, d);
         if verdict.kind() == DecisionKind::Deny {
@@ -1104,5 +1111,131 @@ pub(super) fn scan_code_for_paths(
 }
 
 fn looks_like_path_token(tok: &str) -> bool {
-    tok.contains('/') || tok.contains('\\') || tok.contains('.')
+    tok.contains('/')
+        || tok.contains('\\')
+        || tok.contains('.')
+        || is_protected_extensionless_name(tok)
+}
+
+fn is_protected_extensionless_name(tok: &str) -> bool {
+    [
+        "Makefile",
+        "GNUmakefile",
+        "justfile",
+        "CODEOWNERS",
+        "pylintrc",
+    ]
+    .iter()
+    .any(|name| tok.eq_ignore_ascii_case(name))
+}
+
+const WRITE_OR_EXEC_INDICATORS: &[&str] = &[
+    "\"w\"",
+    "'w'",
+    "\"a\"",
+    "'a'",
+    "\"x\"",
+    "'x'",
+    "\"r+\"",
+    "'r+'",
+    "\"w+\"",
+    "'w+'",
+    "\"a+\"",
+    "'a+'",
+    "\"x+\"",
+    "'x+'",
+    "\"wb\"",
+    "'wb'",
+    "\"ab\"",
+    "'ab'",
+    "\"xb\"",
+    "'xb'",
+    "file=",
+    "fileinput",
+    "inplace",
+    "shutil",
+    "os.open",
+    "opensync",
+    "o_wronly",
+    "o_rdwr",
+    "o_append",
+    "o_trunc",
+    "o_creat",
+    "append",
+    "copy",
+    "cpsync",
+    "cp(",
+    "write",
+    "truncate",
+    "unlink",
+    "remove",
+    "rmdir",
+    "rmtree",
+    "rmsync",
+    "rm_",
+    "rm(",
+    "rename",
+    "replace",
+    "chmod",
+    "chown",
+    "symlink",
+    "link(",
+    "linksync",
+    "mkdir",
+    "system",
+    "popen",
+    "subprocess",
+    "child_process",
+    "spawn",
+    "exec",
+    "eval",
+    "compile",
+    "getattr",
+    "setattr",
+    "__import__",
+    "importlib",
+    "builtins",
+    "chr",
+    "fromcharcode",
+    "function",
+    "ctypes",
+];
+
+fn has_write_or_exec_indicator(code: &str) -> bool {
+    if code.contains('>') {
+        return true;
+    }
+    let lower = code.to_ascii_lowercase();
+    has_mode_literal(&lower)
+        || WRITE_OR_EXEC_INDICATORS
+            .iter()
+            .any(|needle| lower.contains(needle))
+}
+
+fn has_mode_literal(lower: &str) -> bool {
+    for quote in ['\'', '"'] {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(quote) {
+            let open = search_from + rel;
+            let content_start = open + quote.len_utf8();
+            let Some(close_rel) = lower[content_start..].find(quote) else {
+                break;
+            };
+            let mode = &lower[content_start..content_start + close_rel];
+            if is_write_mode_literal(mode) {
+                return true;
+            }
+            search_from = content_start;
+        }
+    }
+    false
+}
+
+fn is_write_mode_literal(mode: &str) -> bool {
+    !mode.is_empty()
+        && mode.len() <= 5
+        && mode
+            .bytes()
+            .all(|b| matches!(b, b'r' | b'w' | b'a' | b'x' | b'b' | b't' | b'u' | b'+'))
+        && (mode.bytes().any(|b| matches!(b, b'w' | b'a' | b'x')) || mode.contains('+'))
 }
