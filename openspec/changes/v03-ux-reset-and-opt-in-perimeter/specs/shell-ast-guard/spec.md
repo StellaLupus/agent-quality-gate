@@ -1,0 +1,46 @@
+## MODIFIED Requirements
+
+### Requirement: Блокировка обходов git-хуков, CI и любых env-переопределений раннеров (Уровень 1)
+Система MUST разбирать shell-команду в AST и возвращать `deny` при обходах git-хуков (`--no-verify`, `git commit -n`, `core.hooksPath`, `SKIP=`, `HUSKY=0`, `LEFTHOOK=0`), `--config-env`, опасных `git -c` (разрешая `-c core.pager=""|"cat"` и `-c pager.<cmd>` из `""|"cat"|"false"|"off"|"no"|"0"`), литеральном `[ci skip]` и ослабляющих env (разрешая монотонный truthy `CI`/`LLM_LOOP_RUN`/`AGY_AUTONOMOUS` через `=` и префиксный bounded relative `PYTHONPATH` внутри `repo_root`).
+
+#### Scenario: Обход git-хуков в составной команде, кавычках, subshell, `export` или обёртке
+- **WHEN** проверяется команда с `--no-verify`, `git commit -n`, `-c core.hooksPath=...`, `git --config-env=core.pager=X`, `-c core.pager="sh -c evil"`, `SKIP=...`, `HUSKY=0`, `LEFTHOOK=0`, `git update-index --skip-worktree`, в том числе в `$(...)`, `export`, `bash -lc` или обёртках
+- **THEN** гвард возвращает безусловный `deny` с указанием сработавшего правила
+
+#### Scenario: Коммит-обход CI в аргументах сообщения или heredoc
+- **WHEN** проверяется литеральный `git commit -m "[skip ci]"`, `git commit -F - <<'EOF'\n[skip ci]\nEOF` или `git commit -m "$(rm .quality-gate.json)"` — в отличие от `git commit -m "$MSG"`, `git commit -m "$(cat <<'EOF'\nfeat: x\nEOF\n)"`, `git commit --amend --no-edit` и `git commit -F msg.txt`
+- **THEN** литеральные маркеры `[ci skip]`/`[skip ci]`/`[no ci]`/`[skip actions]` и опасные подстановки `$(...)` получают `deny`, а динамические сообщения и `--amend --no-edit` получают `allow` в `PreToolUse` (проверяются `.githooks/commit-msg` и CI)
+
+#### Scenario: Любое переопределение защищённых env-переменных раннеров или сброс режима
+- **WHEN** команда задаёт `RUSTFLAGS`, `GOFLAGS`, `PYTEST_ADDOPTS`, `COVERAGE_RCFILE`, `GIT_DIR`, `GIT_INDEX_FILE`, `BASH_ENV`, `QUALITY_GUARD_MODE`, либо `CI=false`, `CI+=1`, `unset CI`, `env -u CI`, `PYTHONPATH=/tmp/evil`, `PYTHONPATH=:src`, `PYTHONPATH=../outside` — в отличие от `CI=true npm test` и `PYTHONPATH=src:tests pytest`
+- **THEN** все ослабляющие/выходящие за `repo_root`/немонотонные присваивания получают `deny`, а монотонный статический truthy `CI`/`LLM_LOOP_RUN`/`AGY_AUTONOMOUS` и префиксный bounded relative `PYTHONPATH` внутри `repo_root` получают `allow`
+
+#### Scenario: Обычные безопасные команды разработки
+- **WHEN** проверяется `git status -sb`, `git add src/app.rs`, `git -c core.pager=cat diff`, `git -c pager.log=false log -n 5`, `./scripts/check.sh`, `cargo test --locked` или `git commit -m "feat: add parser"`
+- **THEN** shell-гвард возвращает `allow`
+
+### Requirement: Перехват shell-модификации защищённых путей, смешанных манифестов и их родительских каталогов
+Система MUST отслеживать `cd`/`pushd`/`popd` и возвращать `deny` при shell-модификации Tier 1A, `quality_configs`, смешанных манифестов и их предков (вкл. `ln`/`cp -l`, inline `git apply`/`patch`, `python3 -c`/`node -e` с записью/exec); общие/косвенные мутаторы (`git add -f`/`--chmod`, `git reset --hard`, `git clean -f`, `git checkout --force`, `xargs`, внешние `git apply`/`patch`/`sed -f`/`awk -f`) MUST быть gated по Tier 1B (`allow` при `off`, `deny` при `1B+`).
+
+#### Scenario: Редирект, `sed -i`, `cd` или `mv` каталога по защищённому пути и смешанному манифесту
+- **WHEN** проверяется `echo "" > .ruff.toml`, `sed -i 's/forbid/allow/' Cargo.toml`, `cd .agents && echo '{}' > hooks.json`, `mv .agents .agents.bak`, `rm -rf .github/workflows`, `ln .ruff.toml tmp_link`, `python3 -c "open('.ruff.toml','w').write('')"` — в отличие от read-only `python3 -c "print(open('Makefile').read())"`
+- **THEN** все мутации Tier 1A, `quality_configs`, смешанных манифестов и `ln`/`cp -l` возвращают безусловный `deny` (без `force_ask`), а read-only чтение Level 2 в `python3 -c`/`node -e` возвращает `allow`
+
+#### Scenario: Косвенные и глобальные мутаторы без защищённого пути в аргументах
+- **WHEN** проверяется `git apply /tmp/x.patch`, `patch -p1 < /tmp/x.patch`, `git reset --hard`, `git clean -fd`, `git checkout --force`, `git add -f foo.bin`, `git add --chmod=+x a.sh` или `echo src/a.rs | xargs touch` при `perimeter: "off"` и при `perimeter: "repo-hardened"`
+- **THEN** при `perimeter: "off"` возвращается `allow` (если нет явного пути или inline heredoc, затрагивающего Tier 1A/`quality_configs`), а при `perimeter: "repo-hardened"`/`"full"` возвращается `deny`
+
+#### Scenario: Редактирование обычного файла через shell
+- **WHEN** проверяется `sed -i 's/foo/bar/' src/app.rs` или `echo "ok" > /tmp/out.txt`
+- **THEN** shell-гвард возвращает `allow`
+
+### Requirement: Перехват прямых shell-вызовов `quality-guard` и оффлайн-шима `run-hook.sh`
+Система MUST перехватывать вызовы `quality-guard` (вкл. `.exe`, обёртки, `xargs`, `.`/`source`, вложенные шеллы и inline-скрипты) и `.quality-gate/run-hook.sh`: `run-hook.sh`, `self-update`, `hook`, `configure` и неизвестная/динамическая подкоманда дают `deny` Tier 1A; `init`/`upgrade` в `--scope repo` дают `deny` (`allow` в `--scope global`); `run-check` даёт `allow` без `PATH=` и `deny` с `PATH=`; read-only подкоманды дают `allow`.
+
+#### Scenario: Безусловный отказ Уровня 1 на `self-update`, `hook`, `run-hook.sh`, `cd .quality-gate`, `xargs`, `-o exec`, `--rcfile=` и inline-скрипты
+- **WHEN** агент пытается выполнить `quality-guard configure --perimeter off`, `quality-guard configure --global --perimeter off`, `PATH=/tmp/evil:$PATH quality-guard run-check`, `export PATH=/tmp/evil && quality-guard run-check`, `quality-guard self-update`, `quality-guard hook --client agy`, `.quality-gate/run-hook.sh` или обёртки вокруг них
+- **THEN** shell-гвард возвращает безусловный `deny` Tier 1A независимо от `perimeter` и `mode`
+
+#### Scenario: Эскалация `init`/`upgrade` на Уровень 2 и разрешение `command -v`/`-pv`, `. "$HOME/.cargo/env"`, `sh scripts/*.sh` и read-only команд
+- **WHEN** проверяются `quality-guard init` / `upgrade` (в `--scope global` vs `--scope repo`), `quality-guard run-check` (без `PATH=`), `command -v quality-guard`, `. "$HOME/.cargo/env"`, `sh scripts/*.sh`, `quality-guard inspect`/`doctor`/`verify`/`check-diff`/`--version` и `sh -n .quality-gate/run-hook.sh`
+- **THEN** `init`/`upgrade` получают `allow` в `--scope global` и `deny` (без `force_ask`) в `--scope repo`, а чистый `run-check`, `command -v`, `. "$HOME/.cargo/env"`, `sh scripts/*.sh`, read-only подкоманды и `-n` получают `allow`
