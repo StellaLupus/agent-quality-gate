@@ -1217,6 +1217,7 @@ const WRITE_OR_EXEC_INDICATORS: &[&str] = &[
     "creat",
     "\\x",
     "\\u",
+    "\\n{",
     "bytes(",
     "bytearray",
     "fromhex",
@@ -1258,7 +1259,11 @@ fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
         return true;
     }
     let lower = code.to_ascii_lowercase();
-    if js_mode && lower.contains("open(") {
+    if js_mode
+        && (lower.contains("open(")
+            || has_dynamic_bracket_access(&lower)
+            || has_ws_before_paren_call(&lower, true))
+    {
         return true;
     }
     has_mode_literal(&lower)
@@ -1266,7 +1271,30 @@ fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
             .iter()
             .any(|needle| lower.contains(needle))
         || has_octal_escape(code)
-        || has_ws_before_paren_call(&lower)
+        || has_ws_dotted_open(&lower)
+        || has_ws_before_paren_call(&lower, false)
+}
+
+fn has_ws_dotted_open(lower: &str) -> bool {
+    lower
+        .match_indices('.')
+        .any(|(idx, _)| lower[idx + 1..].trim_start().starts_with("open"))
+}
+
+fn has_dynamic_bracket_access(code: &str) -> bool {
+    let mut rest = code;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(']') else {
+            return true;
+        };
+        let inner = after[..close].trim();
+        if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        rest = &after[close + 1..];
+    }
+    false
 }
 
 fn has_octal_escape(code: &str) -> bool {
@@ -1275,8 +1303,13 @@ fn has_octal_escape(code: &str) -> bool {
         .any(|pair| pair[0] == b'\\' && matches!(pair[1], b'0'..=b'7'))
 }
 
-fn has_ws_before_paren_call(lower: &str) -> bool {
-    ["rm", "cp", "mv", "link"].iter().any(|name| {
+fn has_ws_before_paren_call(lower: &str, js_mode: bool) -> bool {
+    let names: &[&str] = if js_mode {
+        &["rm", "cp", "mv", "link", "open"]
+    } else {
+        &["rm", "cp", "mv", "link"]
+    };
+    names.iter().any(|name| {
         lower.match_indices(name).any(|(idx, _)| {
             let before_ok = lower[..idx]
                 .chars()

@@ -118,7 +118,12 @@ fn check_declare_like(
             before_assignment = false;
             continue;
         }
-        if !end_of_flags && before_assignment && arg.has_dynamic {
+        if !end_of_flags && before_assignment && arg.has_dynamic && could_be_declare_flag(arg) {
+            if supports_nameref_and_int {
+                return Decision::deny(
+                    "dynamic flag to declare/typeset/local is denied (fail-closed)",
+                );
+            }
             has_blocking_flag = true;
         }
         if !end_of_flags && (s.starts_with('-') || s.starts_with('+')) && s.len() > 1 {
@@ -151,6 +156,13 @@ fn check_declare_like(
         }
     }
     verdict
+}
+
+fn could_be_declare_flag(arg: &EvaluatedWord) -> bool {
+    let s = arg.literal.as_str();
+    !s.contains('=')
+        || s.starts_with(['-', '+'])
+        || arg.glob_pattern.starts_with(['*', '?', '[', '-', '+'])
 }
 
 fn check_declare_assignment(

@@ -5615,3 +5615,122 @@ fn gate3_function_run_check_propagates_across_ast_branches() -> Result<(), Strin
     }
     Ok(())
 }
+
+#[test]
+fn gate2_fix2_interpreter_and_bracket_evasions() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("fix2-interp")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        r#"python3 -c "import os; os. open('Makefile', 577)""#,
+        r#"python3 -c "open('Makefile', '\N{LATIN SMALL LETTER W}')""#,
+        r#"node -e "require('fs')['op' + 'en']('Makefile', 577, console.log)""#,
+        r#"node -e "require('fs')['rm' + 'Sync']('Makefile')""#,
+        r#"node -e "const {open} = require('fs'); open ('Makefile', 577, console.log)""#,
+        r#"node -e "require('fs')[k]('Makefile')""#,
+        r#"node -e "require('fs')[`open`]('Makefile')""#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "fix2 interpreter evasion should deny: {cmd}"
+        );
+    }
+
+    let allow_cases = [
+        r#"python3 -c "print(open('Makefile').read())""#,
+        r#"node -e "console.log(require('fs').readFileSync('Makefile','utf8').split('\n')[0])""#,
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "fix2 read-only interpreter command should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate2_fix2_deferred_run_check_in_isolated_branches() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("fix2-deferred")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "f() { quality-guard run-check; }; (PATH=/tmp/evil:$PATH; f)",
+        "f() { quality-guard run-check; }; true | { PATH=/tmp/evil:$PATH; f; }",
+        "f() { quality-guard run-check; }; { PATH=/tmp/evil:$PATH; f; } &",
+        "f() { quality-guard run-check; }; cat <(PATH=/tmp/evil:$PATH; f)",
+        "f() { quality-guard run-check; }; coproc { PATH=/tmp/evil:$PATH; f; }",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "fix2 deferred run-check should deny: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate2_fix2_dynamic_declare_flags_and_export_false_positive() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("fix2-declare")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        r#"F=-n; declare "$F" ref=CI && ref=0"#,
+        r#"F=-n; declare "$F" r=PATH && r=/tmp/evil && quality-guard run-check"#,
+        r#"F=-i; declare "$F" x='CI=0'"#,
+        r#"F=n; declare -"$F" ref=CI && ref=0"#,
+        r#"F=n; declare -g"$F" ref=CI && ref=0"#,
+        r#"F=-n; export "$F" CI=true"#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "fix2 dynamic declare flag should deny: {cmd}"
+        );
+    }
+
+    assert_eq!(
+        check_shell_command(r#"export FOO="$HOME/bin" CI=true"#, ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        "fix2 static export with dynamic non-flag value should allow"
+    );
+    Ok(())
+}
+
+#[test]
+fn gate2_fix2_env_child_path_mutation_does_not_leak() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("fix2-env-leak")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    assert_eq!(
+        check_shell_command(
+            "env PATH=/tmp/evil true && quality-guard run-check",
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Allow,
+        "env child PATH mutation must not leak to parent shell"
+    );
+    assert_eq!(
+        check_shell_command(
+            "env PATH=/tmp/evil quality-guard run-check",
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Deny,
+        "env with PATH mutation and quality-guard must deny"
+    );
+    Ok(())
+}

@@ -47,7 +47,7 @@ pub(super) fn is_self_exec_target(word: &EvaluatedWord, state: &EvalState<'_>) -
 pub(super) fn check_direct_invocation(
     cmd_word: &EvaluatedWord,
     args: &[EvaluatedWord],
-    state: &mut EvalState<'_>,
+    state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     let is_literal = is_literal_word(cmd_word);
@@ -220,7 +220,7 @@ fn is_script_like_word(word: &EvaluatedWord) -> bool {
 
 fn check_quality_guard_subcommand(
     args: &[EvaluatedWord],
-    state: &mut EvalState<'_>,
+    state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     let Some(sub) = args.first() else {

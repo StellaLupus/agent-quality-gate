@@ -120,6 +120,16 @@ impl<'a> EvalState<'a> {
     fn calls_run_check(&self) -> bool {
         self.func_calls_run_check.get()
     }
+
+    fn check_deferred_run_check(&self) -> Decision {
+        if self.calls_run_check() && self.path_mutated {
+            Decision::deny(
+                "quality-guard run-check in shell function after PATH mutation is denied (Level 1)",
+            )
+        } else {
+            Decision::allow()
+        }
+    }
 }
 
 /// Evaluates a shell command string using a deterministic POSIX/Bash AST + `word::parse`.
@@ -201,12 +211,7 @@ fn eval_shell_program(command: &str, state: &mut EvalState<'_>, engine: &PolicyE
             return verdict;
         }
     }
-    if state.calls_run_check() && state.path_mutated {
-        return Decision::deny(
-            "quality-guard run-check in shell function after PATH mutation is denied (Level 1)",
-        );
-    }
-    verdict
+    strictest(verdict, state.check_deferred_run_check())
 }
 
 fn visit_compound_list(
@@ -221,7 +226,8 @@ fn visit_compound_list(
     for item in &list.0 {
         let d = if matches!(item.1, ast::SeparatorOperator::Async) {
             let mut async_state = state.clone();
-            visit_and_or_list(&item.0, &mut async_state, engine)
+            let d = visit_and_or_list(&item.0, &mut async_state, engine);
+            strictest(d, async_state.check_deferred_run_check())
         } else {
             visit_and_or_list(&item.0, state, engine)
         };
@@ -275,7 +281,11 @@ fn visit_pipeline(
         let (d, words) = if in_pipeline {
             let mut cmd_state = state.clone();
             cmd_state.inherited_pipe = PipeInput::default();
-            visit_command(cmd, &pipe_input, &mut cmd_state, engine)
+            let (cmd_decision, words) = visit_command(cmd, &pipe_input, &mut cmd_state, engine);
+            (
+                strictest(cmd_decision, cmd_state.check_deferred_run_check()),
+                words,
+            )
         } else {
             visit_command(cmd, &pipe_input, state, engine)
         };
@@ -377,7 +387,8 @@ fn visit_compound_command(
         CompoundCommand::BraceGroup(bg) => visit_compound_list(&bg.list, state, engine),
         CompoundCommand::Subshell(sub) => {
             let mut sub_state = state.clone();
-            visit_compound_list(&sub.list, &mut sub_state, engine)
+            let d = visit_compound_list(&sub.list, &mut sub_state, engine);
+            strictest(d, sub_state.check_deferred_run_check())
         }
         CompoundCommand::IfClause(if_clause) => visit_if_clause(if_clause, state, engine),
         CompoundCommand::WhileClause(clause) | CompoundCommand::UntilClause(clause) => {
@@ -461,9 +472,10 @@ fn visit_coprocess(
     }
     let mut sub_state = state.clone();
     let no_pipe = PipeInput::default();
+    let body_decision = visit_command(&coproc.body, &no_pipe, &mut sub_state, engine).0;
     strictest(
         verdict,
-        visit_command(&coproc.body, &no_pipe, &mut sub_state, engine).0,
+        strictest(body_decision, sub_state.check_deferred_run_check()),
     )
 }
 
@@ -780,7 +792,7 @@ fn visit_prefix_or_suffix(
             let mut sub_state = state.clone();
             let d = visit_compound_list(&sub.list, &mut sub_state, engine);
             words.push(EvaluatedWord::dynamic_procsub());
-            d
+            strictest(d, sub_state.check_deferred_run_check())
         }
     }
 }
@@ -1011,7 +1023,8 @@ fn visit_file_redirect(
         }
         IoFileRedirectTarget::ProcessSubstitution(_, sub) => {
             let mut sub_state = state.clone();
-            visit_compound_list(&sub.list, &mut sub_state, engine)
+            let d = visit_compound_list(&sub.list, &mut sub_state, engine);
+            strictest(d, sub_state.check_deferred_run_check())
         }
         IoFileRedirectTarget::Fd(_) => Decision::allow(),
         IoFileRedirectTarget::Duplicate(word) => {

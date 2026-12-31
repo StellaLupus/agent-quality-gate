@@ -203,17 +203,8 @@ pub(super) fn check_command_invocation(
             check_eval(args, &mut local_state, engine)
         }
     } else {
-        dispatch_command(
-            cmd_word,
-            cmd,
-            args,
-            heredocs,
-            pipe,
-            &mut local_state,
-            engine,
-        )
+        dispatch_command(cmd_word, cmd, args, heredocs, pipe, &local_state, engine)
     };
-    state.path_mutated |= local_state.path_mutated;
     strictest(wrapper_decision, inner_decision)
 }
 
@@ -223,7 +214,7 @@ fn dispatch_command(
     args: &[EvaluatedWord],
     heredocs: &[HeredocInput],
     pipe: &PipeInput,
-    state: &mut EvalState<'_>,
+    state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     let self_exec_decision = check_direct_invocation(cmd_word, args, state, engine);
