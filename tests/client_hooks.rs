@@ -95,6 +95,24 @@ impl HookEnv {
     }
 }
 
+fn write_full_perimeter_config(env: &HookEnv) -> TestResult {
+    let cfg = json!({
+        "schema_version": 1,
+        "min_engine_version": "0.1.0",
+        "mode": "interactive",
+        "perimeter": "full",
+        "protect": {
+            "extra_globs": [],
+            "ignore_suppression_paths": ["notebooks/ignored/*.ipynb"]
+        }
+    });
+    fs::write(
+        env.repo.join(".quality-gate.json"),
+        serde_json::to_string(&cfg)?,
+    )?;
+    Ok(())
+}
+
 fn run_git(repo: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     let out = Command::new("git")
         .arg("-C")
@@ -153,31 +171,6 @@ fn assert_claude_allow(output: &Output) {
         "claude allow must have empty stderr, got {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-fn assert_claude_ask(output: &Output) -> Result<String, Box<dyn std::error::Error>> {
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "claude ask must exit 0, stderr={:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        output.stderr.is_empty(),
-        "claude ask must have empty stderr, got {:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = std::str::from_utf8(&output.stdout)?;
-    assert!(stdout.ends_with('\n'));
-    assert_eq!(stdout.lines().count(), 1);
-    let val: Value = serde_json::from_str(stdout.trim_end_matches('\n'))?;
-    assert_eq!(val["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-    assert_eq!(val["hookSpecificOutput"]["permissionDecision"], "ask");
-    let reason = val["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .ok_or("missing permissionDecisionReason")?;
-    assert_ne!(reason.trim(), "");
-    Ok(reason.to_owned())
 }
 
 fn assert_claude_deny(output: &Output) -> Result<String, Box<dyn std::error::Error>> {
@@ -341,7 +334,7 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
             }
         }),
     )?;
-    assert_eq!(parse_agy_stdout(&out)?["decision"], "force_ask");
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
 
     // Outside git repository in --scope repo -> fail-closed
     let outside = env.tmp.path().join("outside");
@@ -725,7 +718,7 @@ fn client_output_contracts_for_allow_ask_force_ask_deny_and_post_tool_use() -> T
         }),
     )?;
     let parsed = parse_agy_stdout(&out)?;
-    assert_eq!(parsed["decision"], "force_ask");
+    assert_eq!(parsed["decision"], "deny");
     assert!(parsed["reason"].as_str().is_some_and(|r| !r.is_empty()));
 
     let out = env.run_json(
@@ -765,7 +758,7 @@ fn client_output_contracts_for_allow_ask_force_ask_deny_and_post_tool_use() -> T
             "tool_input": {"file_path": "Makefile", "content": "all:\n\techo hi\n"}
         }),
     )?;
-    assert_claude_ask(&out)?;
+    assert_claude_deny(&out)?;
 
     let out = env.run_json(
         &["hook", "--client", "claude"],
@@ -1024,7 +1017,7 @@ fn symlink_anti_bypass_for_manifest_and_code_disguised_as_prose() -> TestResult 
             }
         }),
     )?;
-    assert_eq!(parse_agy_stdout(&out)?["decision"], "force_ask");
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
 
     // Breaking TOML syntax through link.txt -> Cargo.toml triggers unconditional Deny
     let out = env.run_json(
@@ -1537,7 +1530,7 @@ fn mutating_mcp_path_keys_enforce_l1_and_l2() -> TestResult {
             "tool_input": {"edits": [{"filePath": "Cargo.toml"}]}
         }),
     )?;
-    assert_claude_ask(&out)?;
+    assert_claude_deny(&out)?;
 
     // Non-string under scalar path key -> fail-closed Deny
     let out = env.run_json(
@@ -1710,7 +1703,7 @@ fn unix_literal_backslash_symlink_reads_real_before_content() -> TestResult {
             }
         }),
     )?;
-    assert_eq!(parse_agy_stdout(&out)?["decision"], "force_ask");
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
 
     // Append via literal symlink `c\d` -> src/app.py joining "# no" + "qa\n" -> Deny
     let out = env.run_json(
@@ -1824,7 +1817,7 @@ fn notebook_delete_and_symlink_targets() -> TestResult {
                     }
                 }),
             )?;
-            assert_claude_ask(&out)?;
+            assert_claude_deny(&out)?;
         }
 
         let out = env.run_json(
@@ -2232,6 +2225,7 @@ fn gate1_policy_settings_source_roots_self_protection_relative_home_and_hardlink
 #[test]
 fn gate1_policy_settings_symlink_home_codex_and_relative_source_root() -> TestResult {
     let env = HookEnv::new("gate1-policy-ext", "interactive")?;
+    write_full_perimeter_config(&env)?;
 
     // F3: Relative QUALITY_GUARD_SOURCE_ROOT -> exit 2
     let out = run_claude_with_source_root(
@@ -2428,6 +2422,7 @@ fn gate1b_patch_context_diff_nonadjacent_headers_and_tab_prefixes() -> TestResul
 #[test]
 fn gate1b_policy_settings_managed_path_l1_intersections() -> TestResult {
     let env = HookEnv::new("gate1b-policy-managed", "interactive")?;
+    write_full_perimeter_config(&env)?;
     let managed = "/etc/claude-code/managed-settings.json";
     let payload = json!({
         "hook_event_name": "ConfigChange",
@@ -2633,8 +2628,8 @@ mod template_hooks {
     use serde_json::{Value, json};
 
     use super::{
-        HookEnv, TestResult, assert_claude_allow, assert_claude_ask, assert_claude_deny,
-        assert_opencode_allow, assert_opencode_deny, parse_agy_stdout,
+        HookEnv, TestResult, assert_claude_allow, assert_claude_deny, assert_opencode_allow,
+        assert_opencode_deny, parse_agy_stdout,
     };
     use crate::common::TempDir;
 
@@ -3088,7 +3083,7 @@ mod template_hooks {
             r,
             Some(&h),
         )?;
-        assert_claude_ask(&out)?;
+        assert_claude_deny(&out)?;
 
         let out = run_shim_json(
             &shim,

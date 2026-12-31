@@ -463,18 +463,23 @@ fn validate_ignore_suppression_path(
         })?
         .compile_matcher();
 
-    let self_set = embedded.project_self_protection_set();
     let opts = GlobOverlapOpts {
         match_policy_ancestors: false,
         wildcard_matches_leading_dot: true,
         cross_slash_wildcards: false,
     };
-    if self_set.is_match(&normalized)
-        || embedded
-            .hard_invariants
-            .project_globs
-            .iter()
-            .any(|pat| glob_overlaps_policy_pattern(&matcher, &normalized, pat, opts))
+    let overlaps_project = embedded
+        .hard_invariants
+        .project_globs
+        .iter()
+        .chain(embedded.hard_invariants.tier_1b_project_globs.iter())
+        .any(|pat| glob_overlaps_policy_pattern(&matcher, &normalized, pat, opts));
+    let normalized_lower = normalized.to_ascii_lowercase();
+    let covers_git_info_exclude =
+        normalized_lower == ".git/info" || normalized_lower.ends_with("/.git/info");
+    if embedded.project_1b_active_set().is_match(&normalized)
+        || overlaps_project
+        || covers_git_info_exclude
     {
         return Err(PolicyError::new(format!(
             "protect.ignore_suppression_paths entry '{raw_pattern}' cannot weaken Level 1 self-protection"

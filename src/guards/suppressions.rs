@@ -198,7 +198,7 @@ fn path_matches_ignore_globs(
 ) -> Result<bool, Decision> {
     let resolved = resolve_path(path, ctx).map_err(|err| err.to_decision())?;
     let glob_set = build_glob_set(patterns).map_err(|err| err.to_decision())?;
-    let self_set = engine.embedded().project_self_protection_set();
+    let self_set = engine.active_project_self_protection_set();
     let normalized_matched = resolved
         .repo_rel_canonical
         .as_deref()

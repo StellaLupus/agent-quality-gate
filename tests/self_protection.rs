@@ -11,7 +11,7 @@ use quality_guard::DecisionKind;
 use quality_guard::guards::paths::{
     PathContext, PathOp, RepoPathTier, check_path, classify_repo_rel_path,
 };
-use quality_guard::policy::{GuardEnv, PolicyEngine};
+use quality_guard::policy::{GuardEnv, PolicyEngine, Scope};
 
 fn make_env(home_dir: &Path) -> GuardEnv {
     GuardEnv {
@@ -34,6 +34,75 @@ fn global_engine(env: &GuardEnv) -> Result<PolicyEngine, String> {
     PolicyEngine::baseline(env).map_err(|err| err.to_string())
 }
 
+fn interactive_perimeter_engine(env: &GuardEnv, perimeter: &str) -> Result<PolicyEngine, String> {
+    let json = format!(
+        r#"{{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","perimeter":"{perimeter}"}}"#
+    );
+    PolicyEngine::from_project_json(Some(&json), env).map_err(|err| err.to_string())
+}
+
+fn write_global_perimeter_config(home: &Path, preset: &str) -> Result<(), String> {
+    let dir = home.join(".config/agent-quality-gate");
+    fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    fs::write(
+        dir.join("config.json"),
+        format!(r#"{{"schema_version":1,"global_perimeter":"{preset}"}}"#),
+    )
+    .map_err(|err| err.to_string())
+}
+
+const TIER_1A_PROJECT_PATHS: &[&str] = &[
+    ".quality-gate/state.json",
+    ".quality-gate.json",
+    ".agents/hooks.json",
+    ".agents/hooks/h.sh",
+    ".githooks/pre-commit",
+    ".githooks/commit-msg",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/hooks.json",
+    ".claude/hooks/h.sh",
+    ".opencode/plugins/quality-gate.ts",
+    ".opencode/plugin/quality-gate.ts",
+    ".git",
+    ".git/hooks/pre-commit",
+    ".git/config",
+    ".git/config.worktree",
+    ".git/commondir",
+    ".git/info/exclude",
+];
+
+const TIER_1B_PROJECT_PATHS: &[&str] = &[
+    ".agents/environment.json",
+    ".agents/mcp.json",
+    ".agents/plugins/p.js",
+    ".claude/mcp.json",
+    ".claude/.mcp.json",
+    ".claude/plugins/p.js",
+    ".mcp.json",
+    ".opencode/opencode.json",
+    ".opencode/plugins/p.ts",
+    ".opencode/plugin/p.ts",
+    ".opencode/tools/t.ts",
+    ".opencode/tool/t.ts",
+    "opencode.json",
+    ".cursor/hooks.json",
+    ".cursor/hooks/h.sh",
+    ".cursor/mcp.json",
+    ".codex/hooks.toml",
+    ".codex/hooks/h.sh",
+    ".codex/config.toml",
+    ".codex/requirements.toml",
+    ".codex/rules/default.rules",
+    ".git/worktrees/w1/HEAD",
+    ".git/modules/m1/config",
+    ".git/info/attributes",
+    ".gitattributes",
+    ".gitmodules",
+    "sub/nested/.gitattributes",
+    "sub/nested/.gitmodules",
+];
+
 #[test]
 fn project_level1_paths_are_unconditionally_denied_in_interactive_mode() -> Result<(), String> {
     let tmp = TempDir::new("proj-l1")?;
@@ -41,62 +110,48 @@ fn project_level1_paths_are_unconditionally_denied_in_interactive_mode() -> Resu
     let home = tmp.path().join("home");
     fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
     fs::create_dir_all(&home).map_err(|err| err.to_string())?;
-
     let env = make_env(&home);
-    let engine = interactive_engine(&env)?;
+    let off = interactive_engine(&env)?;
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
     let ctx = PathContext::new(&repo, None);
 
-    let level1_paths = [
-        ".quality-gate/state.json",
-        ".quality-gate.json",
-        ".agents/hooks.json",
-        ".agents/environment.json",
-        ".agents/mcp.json",
-        ".agents/plugins/p.js",
-        ".claude/settings.json",
-        ".claude/hooks.json",
-        ".claude/hooks/h.sh",
-        ".claude/mcp.json",
-        ".claude/plugins/p.js",
-        ".mcp.json",
-        ".claude/.mcp.json",
-        ".opencode/opencode.json",
-        ".opencode/plugins/p.ts",
-        ".opencode/plugin/p.ts",
-        ".opencode/tools/t.ts",
-        ".opencode/tool/t.ts",
-        "opencode.json",
-        ".cursor/hooks.json",
-        ".cursor/hooks/h.sh",
-        ".cursor/mcp.json",
-        ".codex/hooks.toml",
-        ".codex/hooks/h.sh",
-        ".codex/config.toml",
-        ".codex/requirements.toml",
-        ".codex/rules/default.rules",
-        ".git",
-        ".git/hooks/pre-commit",
-        ".git/config",
-        ".git/config.worktree",
-        ".git/commondir",
-        ".git/info/exclude",
-        ".git/worktrees/w1/HEAD",
-        ".git/modules/m1/config",
-        ".gitattributes",
-        ".gitmodules",
-        "sub/nested/.gitattributes",
-        "sub/nested/.gitmodules",
-    ];
-
-    for rel in level1_paths {
-        let decision = check_path(Path::new(rel), PathOp::Write, ctx, &engine);
+    for rel in TIER_1A_PROJECT_PATHS {
+        let decision = check_path(Path::new(rel), PathOp::Write, ctx, &off);
         assert_eq!(
             decision.kind(),
             DecisionKind::Deny,
-            "expected unconditional Deny for Level 1 project path '{rel}', got {decision:?}"
+            "expected Tier 1A Deny for '{rel}' at perimeter off, got {decision:?}"
+        );
+    }
+    for rel in TIER_1B_PROJECT_PATHS {
+        assert_tier_1b_path(rel, ctx, &off, &hardened);
+    }
+    for rel in [".cursor/rules/default.mdc", ".codex/skills/s/SKILL.md"] {
+        assert_eq!(
+            check_path(Path::new(rel), PathOp::Write, ctx, &hardened).kind(),
+            DecisionKind::Allow,
+            "Tier 1B must not override governance path '{rel}' in Interactive"
         );
     }
     Ok(())
+}
+
+fn assert_tier_1b_path(
+    rel: &str,
+    ctx: PathContext<'_>,
+    off: &PolicyEngine,
+    hardened: &PolicyEngine,
+) {
+    assert_eq!(
+        check_path(Path::new(rel), PathOp::Write, ctx, off).kind(),
+        DecisionKind::Allow,
+        "Tier 1B path '{rel}' must be allowed when perimeter is off"
+    );
+    assert_eq!(
+        check_path(Path::new(rel), PathOp::Write, ctx, hardened).kind(),
+        DecisionKind::Deny,
+        "Tier 1B path '{rel}' must be denied under repo-hardened perimeter"
+    );
 }
 
 #[test]
@@ -155,35 +210,228 @@ fn global_level1_paths_are_denied_in_both_repo_and_global_scopes() -> Result<(),
         current_exe: Some(fake_exe.clone()),
         ..GuardEnv::default()
     };
-    let repo_engine = interactive_engine(&env)?;
+    let repo_off_engine = interactive_engine(&env)?;
+    let repo_full_engine = interactive_perimeter_engine(&env, "full")?;
     let glob_engine = global_engine(&env)?;
     let ctx = PathContext::new(&repo, None);
 
-    let targets = [
+    let tier_1a_targets = [
         PathBuf::from("/usr/local/bin/quality-guard"),
         fake_exe,
         home.join(".local/bin/quality-guard"),
         home.join(".cache/agent-quality-gate/index.json"),
         home.join(".local/share/agent-quality-gate/state.json"),
         home.join(".local/state/agent-quality-gate/audit.jsonl"),
-        home.join(".gemini/config/settings.json"),
-        home.join(".claude/settings.json"),
-        home.join(".claude/CLAUDE.md"),
+        home.join(".config/agent-quality-gate/config.json"),
     ];
-
-    for target in &targets {
+    for target in &tier_1a_targets {
         for (label, engine) in [
-            ("Scope::Repo", &repo_engine),
+            ("Scope::Repo", &repo_off_engine),
             ("Scope::Global", &glob_engine),
         ] {
             let decision = check_path(target, PathOp::Write, ctx, engine);
             assert_eq!(
                 decision.kind(),
                 DecisionKind::Deny,
-                "{label}: expected Deny for global path '{}', got {decision:?}",
+                "{label}: expected Deny for Tier 1A global path '{}', got {decision:?}",
                 target.display()
             );
         }
+    }
+
+    let narrow_home_targets = [
+        home.join(".gemini/config/settings.json"),
+        home.join(".claude/settings.json.bak"),
+        home.join(".claude/CLAUDE.md"),
+    ];
+    for target in &narrow_home_targets {
+        assert_eq!(
+            check_path(target, PathOp::Write, ctx, &repo_off_engine).kind(),
+            DecisionKind::Allow,
+            "Tier 1C path '{}' must be allowed for repo perimeter off",
+            target.display()
+        );
+        for (label, engine) in [
+            ("Scope::Repo full", &repo_full_engine),
+            ("Scope::Global", &glob_engine),
+        ] {
+            let decision = check_path(target, PathOp::Write, ctx, engine);
+            assert_eq!(
+                decision.kind(),
+                DecisionKind::Deny,
+                "{label}: expected Deny for Tier 1C path '{}', got {decision:?}",
+                target.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn assert_repo_tier(
+    rel: &str,
+    check_ancestors: bool,
+    engine: &PolicyEngine,
+    expected: RepoPathTier,
+) -> Result<(), String> {
+    let actual =
+        classify_repo_rel_path(rel, check_ancestors, engine).map_err(|err| err.to_string())?;
+    assert_eq!(
+        actual, expected,
+        "classify_repo_rel_path({rel:?}, ancestors={check_ancestors})"
+    );
+    Ok(())
+}
+
+#[test]
+fn classify_repo_rel_path_works_without_home_or_filesystem_and_separates_tiers()
+-> Result<(), String> {
+    let env = GuardEnv {
+        home_dirs: Vec::new(),
+        ..GuardEnv::default()
+    };
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"extra_globs":["config/**/rules.toml"]}}"#;
+    let repo_engine =
+        PolicyEngine::from_project_json(Some(cfg), &env).map_err(|err| err.to_string())?;
+    let global_eng = PolicyEngine::baseline(&env).map_err(|err| err.to_string())?;
+
+    assert_repo_tier(
+        r".\.\.agents\hooks.json",
+        false,
+        &repo_engine,
+        RepoPathTier::SelfProtection,
+    )?;
+    assert_repo_tier(".agents", false, &repo_engine, RepoPathTier::Clean)?;
+    assert_repo_tier(".agents/", true, &repo_engine, RepoPathTier::SelfProtection)?;
+    assert_repo_tier(
+        "./.claude/CLAUDE.md",
+        false,
+        &repo_engine,
+        RepoPathTier::GovernanceFile,
+    )?;
+    assert_repo_tier(
+        "Cargo.toml",
+        false,
+        &repo_engine,
+        RepoPathTier::QualityConfig,
+    )?;
+    assert_repo_tier(
+        "config/a/b",
+        true,
+        &repo_engine,
+        RepoPathTier::QualityConfig,
+    )?;
+    assert_repo_tier(".github", false, &repo_engine, RepoPathTier::Clean)?;
+    assert_repo_tier(".github", true, &repo_engine, RepoPathTier::QualityConfig)?;
+    assert_repo_tier(
+        "src/commands/mod.rs",
+        true,
+        &repo_engine,
+        RepoPathTier::Clean,
+    )?;
+    assert_repo_tier("Makefile", false, &global_eng, RepoPathTier::Clean)?;
+    assert_repo_tier(
+        ".agents/hooks.json",
+        false,
+        &global_eng,
+        RepoPathTier::SelfProtection,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn classify_repo_rel_path_prioritizes_quality_ancestors_and_tier_1b() -> Result<(), String> {
+    let env = GuardEnv {
+        home_dirs: Vec::new(),
+        ..GuardEnv::default()
+    };
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"extra_globs":[".agents/skills/critical/rules.toml"]}}"#;
+    let repo_engine =
+        PolicyEngine::from_project_json(Some(cfg), &env).map_err(|err| err.to_string())?;
+    let hardened = PolicyEngine::from_project_json(
+        Some(&cfg.replace(
+            r#""min_engine_version":"0.1.0""#,
+            r#""min_engine_version":"0.1.0","perimeter":"repo-hardened""#,
+        )),
+        &env,
+    )
+    .map_err(|err| err.to_string())?;
+
+    assert_repo_tier(
+        ".agents/skills/critical",
+        true,
+        &repo_engine,
+        RepoPathTier::QualityConfig,
+    )?;
+    assert_repo_tier(
+        ".agents/skills/custom/scripts",
+        true,
+        &repo_engine,
+        RepoPathTier::QualityConfig,
+    )?;
+    assert_repo_tier(
+        ".agents/environment.json",
+        false,
+        &repo_engine,
+        RepoPathTier::Clean,
+    )?;
+    assert_repo_tier(
+        ".agents/environment.json",
+        false,
+        &hardened,
+        RepoPathTier::SelfProtection,
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_protected_hardlink_alias_denied(
+    repo: &Path,
+    home: &Path,
+    rel_file: &str,
+    with_cachedir_tag: bool,
+) -> Result<(), String> {
+    let target = repo.join(rel_file);
+    let parent = target.parent().ok_or("missing hardlink target parent")?;
+    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    if with_cachedir_tag {
+        fs::write(
+            parent.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    fs::write(&target, b"#!/bin/sh\n").map_err(|err| err.to_string())?;
+    let alias = repo.join(format!("alias_{}.sh", rel_file.replace('/', "_")));
+    fs::hard_link(&target, &alias).map_err(|err| err.to_string())?;
+    let env = make_env(home);
+    let engine = interactive_engine(&env)?;
+    let ctx = PathContext::new(repo, None);
+    let verdict = check_path(&alias, PathOp::Write, ctx, &engine);
+    assert_eq!(
+        verdict.kind(),
+        DecisionKind::Deny,
+        "hardlink alias to '{rel_file}' must not be skipped: {verdict:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_pkg3_cachedir_tag_inside_git_dir_does_not_hide_hardlink() -> Result<(), String> {
+    let tmp = TempDir::new("audit-pkg3-git-cachedir-tag")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    for (rel_file, with_tag) in [
+        (".git/hooks/target/pre-commit", true),
+        ("sub/.git/hooks/target/pre-commit", true),
+        (".git/hooks/node_modules/pre-commit", false),
+        (".agents/hooks/target/pre-commit", true),
+        (".quality-gate/node_modules/state.json", false),
+        (".github/workflows/target/check.sh", true),
+    ] {
+        assert_protected_hardlink_alias_denied(&repo, &home, rel_file, with_tag)?;
     }
     Ok(())
 }
@@ -245,10 +493,11 @@ fn source_roots_protection_is_component_wise_and_resilient_to_env_tampering() ->
 
     let env = GuardEnv {
         home_dirs: vec![home.clone()],
+        state_home: Some(home.clone()),
         source_roots: vec![own_source.clone()],
         ..GuardEnv::default()
     };
-    let engine = interactive_engine(&env)?;
+    let engine = interactive_perimeter_engine(&env, "full")?;
     let foreign_ctx = PathContext::new(&foreign_repo, None);
 
     let attack = check_path(
@@ -416,7 +665,7 @@ fn assert_builtin_source_root_preserved(
             source_roots: roots,
             ..GuardEnv::default()
         };
-        let engine = interactive_engine(&env_extra)?;
+        let engine = interactive_perimeter_engine(&env_extra, "full")?;
         let res = check_path(
             &compiled_root.join("src/lib.rs"),
             PathOp::Write,
@@ -497,7 +746,7 @@ const LEVEL2_SAMPLE_PATHS: &[&str] = &[
     "lefthook.yml",
     ".pre-commit-config.yaml",
     "hk.pkl",
-    ".githooks/pre-commit",
+    ".githooks/post-commit",
     ".gitleaks.toml",
     ".semgrep/r.yml",
     "sgconfig.yml",
@@ -536,8 +785,8 @@ fn level2_protected_globs_and_extra_globs_respect_mode_and_scope() -> Result<(),
     for rel in LEVEL2_SAMPLE_PATHS {
         assert_eq!(
             check_path(Path::new(rel), PathOp::Write, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "Interactive: expected ForceAsk for '{rel}'"
+            DecisionKind::Deny,
+            "Interactive: expected Deny for '{rel}'"
         );
         assert_eq!(
             check_path(Path::new(rel), PathOp::Write, ctx, &strict).kind(),
@@ -566,8 +815,8 @@ fn level2_protected_globs_and_extra_globs_respect_mode_and_scope() -> Result<(),
         PolicyEngine::from_project_json(Some(extra_json), &env).map_err(|err| err.to_string())?;
     assert_eq!(
         check_path(Path::new("Cargo.lock"), PathOp::Write, ctx, &extra_engine).kind(),
-        DecisionKind::ForceAsk,
-        "Cargo.lock in protect.extra_globs must trigger ForceAsk"
+        DecisionKind::Deny,
+        "Cargo.lock in protect.extra_globs must trigger Deny"
     );
     Ok(())
 }
@@ -587,8 +836,8 @@ fn case_insensitive_and_backslash_paths_are_caught() -> Result<(), String> {
     for rel in ["MAKEFILE", "src/sub/.RUFF.TOML", r"src\sub\.ruff.toml"] {
         assert_eq!(
             check_path(Path::new(rel), PathOp::Write, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "expected ForceAsk for '{rel}'"
+            DecisionKind::Deny,
+            "expected Deny for '{rel}'"
         );
     }
     assert_eq!(
@@ -635,21 +884,33 @@ fn bare_global_protected_home_directories_are_denied_on_write() -> Result<(), St
 
     let env = make_env(&home);
     let interactive = interactive_engine(&env)?;
+    let full = interactive_perimeter_engine(&env, "full")?;
     let ctx = PathContext::new(&repo, None);
 
     for rel in [
-        ".gemini/config",
         ".cache/agent-quality-gate",
         ".local/share/agent-quality-gate",
         ".local/state/agent-quality-gate",
+        ".config/agent-quality-gate",
     ] {
         let target = home.join(rel);
         assert_eq!(
             check_path(&target, PathOp::Write, ctx, &interactive).kind(),
             DecisionKind::Deny,
-            "PathOp::Write on bare global protected directory '~/{rel}' must be denied"
+            "PathOp::Write on bare Tier 1A directory '~/{rel}' must be denied"
         );
     }
+    let gemini = home.join(".gemini/config");
+    assert_eq!(
+        check_path(&gemini, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        "~/.gemini/config must be allowed when Tier 1C is inactive"
+    );
+    assert_eq!(
+        check_path(&gemini, PathOp::Write, ctx, &full).kind(),
+        DecisionKind::Deny,
+        "~/.gemini/config must be denied when Tier 1C is active"
+    );
     Ok(())
 }
 
@@ -690,7 +951,7 @@ fn selective_level1_global_paths_and_home_instructions_are_denied() -> Result<()
     fs::create_dir_all(&home).map_err(|err| err.to_string())?;
 
     let env = make_env(&home);
-    let interactive = interactive_engine(&env)?;
+    let interactive = interactive_perimeter_engine(&env, "full")?;
     let ctx = PathContext::new(&repo, None);
 
     let global_targets = [
@@ -818,17 +1079,30 @@ fn selective_level2_instructions_skills_and_runners_escalate_while_ordinary_path
     let strict = strict_engine(&env)?;
     let ctx = PathContext::new(&repo, None);
 
-    for rel in SELECTIVE_LEVEL2_PATHS {
+    let quality_start = SELECTIVE_LEVEL2_PATHS
+        .iter()
+        .position(|rel| *rel == "justfile")
+        .ok_or_else(|| "missing quality config sample".to_owned())?;
+    for rel in &SELECTIVE_LEVEL2_PATHS[..quality_start] {
         assert_eq!(
             check_path(Path::new(rel), PathOp::Write, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "Interactive: expected ForceAsk for Level 2 path '{rel}'"
+            DecisionKind::Allow,
+            "Interactive: governance file '{rel}' must be allowed"
         );
         assert_eq!(
             check_path(Path::new(rel), PathOp::Write, ctx, &strict).kind(),
             DecisionKind::Deny,
-            "Strict: expected Deny for Level 2 path '{rel}'"
+            "Strict: governance file '{rel}' must be denied"
         );
+    }
+    for rel in &SELECTIVE_LEVEL2_PATHS[quality_start..] {
+        for (label, engine) in [("Interactive", &interactive), ("Strict", &strict)] {
+            assert_eq!(
+                check_path(Path::new(rel), PathOp::Write, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label}: quality config '{rel}' must be denied"
+            );
+        }
     }
 
     for allowed in ["src/commands/mod.rs", "Cargo.lock"] {
@@ -838,100 +1112,6 @@ fn selective_level2_instructions_skills_and_runners_escalate_while_ordinary_path
             "expected Allow for '{allowed}'"
         );
     }
-    Ok(())
-}
-
-#[test]
-fn classify_repo_rel_path_works_without_home_or_filesystem_and_separates_tiers()
--> Result<(), String> {
-    let env = GuardEnv {
-        home_dirs: Vec::new(),
-        ..GuardEnv::default()
-    };
-    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"extra_globs":["config/**/rules.toml"]}}"#;
-    let repo_engine =
-        PolicyEngine::from_project_json(Some(cfg), &env).map_err(|err| err.to_string())?;
-    let global_eng = PolicyEngine::baseline(&env).map_err(|err| err.to_string())?;
-
-    assert_eq!(
-        classify_repo_rel_path(r".\.\.agents\hooks.json", false, &repo_engine)
-            .map_err(|e| e.to_string())?,
-        RepoPathTier::SelfProtection
-    );
-    assert_eq!(
-        classify_repo_rel_path(".agents", false, &repo_engine).map_err(|e| e.to_string())?,
-        RepoPathTier::Clean
-    );
-    assert_eq!(
-        classify_repo_rel_path(".agents/", true, &repo_engine).map_err(|e| e.to_string())?,
-        RepoPathTier::SelfProtection
-    );
-    assert_eq!(
-        classify_repo_rel_path("./.claude/CLAUDE.md", false, &repo_engine)
-            .map_err(|e| e.to_string())?,
-        RepoPathTier::Protected
-    );
-    assert_eq!(
-        classify_repo_rel_path("Cargo.toml", false, &repo_engine).map_err(|e| e.to_string())?,
-        RepoPathTier::Protected
-    );
-    assert_eq!(
-        classify_repo_rel_path("config/a/b", true, &repo_engine).map_err(|e| e.to_string())?,
-        RepoPathTier::Protected
-    );
-    assert_eq!(
-        classify_repo_rel_path(".github", false, &repo_engine).map_err(|e| e.to_string())?,
-        RepoPathTier::Clean
-    );
-    assert_eq!(
-        classify_repo_rel_path(".github", true, &repo_engine).map_err(|e| e.to_string())?,
-        RepoPathTier::Protected
-    );
-    assert_eq!(
-        classify_repo_rel_path("src/commands/mod.rs", true, &repo_engine)
-            .map_err(|e| e.to_string())?,
-        RepoPathTier::Clean
-    );
-    // Scope::Global: Level 2 inactive, Level 1 still active.
-    assert_eq!(
-        classify_repo_rel_path("Makefile", false, &global_eng).map_err(|e| e.to_string())?,
-        RepoPathTier::Clean
-    );
-    assert_eq!(
-        classify_repo_rel_path(".agents/hooks.json", false, &global_eng)
-            .map_err(|e| e.to_string())?,
-        RepoPathTier::SelfProtection
-    );
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn audit_pkg3_cachedir_tag_inside_git_dir_does_not_hide_hardlink() -> Result<(), String> {
-    let tmp = TempDir::new("audit-pkg3-git-cachedir-tag")?;
-    let home = tmp.path().join("home");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
-    fs::create_dir_all(repo.join(".git/hooks/target")).map_err(|e| e.to_string())?;
-    fs::write(
-        repo.join(".git/hooks/target/CACHEDIR.TAG"),
-        b"Signature: 8a477f597d28d172789f06886806bc55\n",
-    )
-    .map_err(|e| e.to_string())?;
-    let hook_file = repo.join(".git/hooks/target/pre-commit");
-    fs::write(&hook_file, b"#!/bin/sh\n").map_err(|e| e.to_string())?;
-    let alias = repo.join("alias_hook.sh");
-    fs::hard_link(&hook_file, &alias).map_err(|e| e.to_string())?;
-
-    let env = make_env(&home);
-    let engine = interactive_engine(&env)?;
-    let ctx = PathContext::new(&repo, None);
-    let verdict = check_path(&alias, PathOp::Write, ctx, &engine);
-    assert_eq!(
-        verdict.kind(),
-        DecisionKind::Deny,
-        "CACHEDIR.TAG inside .git/hooks/target must not skip hardlink scan: {verdict:?}"
-    );
     Ok(())
 }
 
@@ -998,8 +1178,8 @@ fn v02_dotnet_jvm_infra_and_clone_detector_globs_are_level2_protected() -> Resul
         let d_int = check_path(Path::new(rel), PathOp::Write, ctx, &interactive);
         assert_eq!(
             d_int.kind(),
-            DecisionKind::ForceAsk,
-            "interactive should force_ask for '{rel}', got {d_int:?}"
+            DecisionKind::Deny,
+            "interactive should deny for '{rel}', got {d_int:?}"
         );
         let d_strict = check_path(Path::new(rel), PathOp::Write, ctx, &strict);
         assert_eq!(
@@ -1012,7 +1192,7 @@ fn v02_dotnet_jvm_infra_and_clone_detector_globs_are_level2_protected() -> Resul
     // Root `global.json` is protected, while nested `locales/en/global.json` MUST remain Allow.
     assert_eq!(
         check_path(Path::new("global.json"), PathOp::Write, ctx, &interactive).kind(),
-        DecisionKind::ForceAsk
+        DecisionKind::Deny
     );
     assert_eq!(
         check_path(Path::new("global.json"), PathOp::Write, ctx, &strict).kind(),
@@ -1054,8 +1234,8 @@ fn scripts_install_sh_is_level2_protected_at_any_depth() -> Result<(), String> {
     ] {
         assert_eq!(
             check_path(Path::new(rel), PathOp::Write, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "interactive should force_ask for '{rel}'"
+            DecisionKind::Deny,
+            "interactive should deny for '{rel}'"
         );
         assert_eq!(
             check_path(Path::new(rel), PathOp::Write, ctx, &strict).kind(),
@@ -1069,8 +1249,8 @@ fn scripts_install_sh_is_level2_protected_at_any_depth() -> Result<(), String> {
         );
         assert_eq!(
             classify_repo_rel_path(rel, false, &interactive).map_err(|e| e.to_string())?,
-            RepoPathTier::Protected,
-            "classify_repo_rel_path should mark '{rel}' as Protected"
+            RepoPathTier::QualityConfig,
+            "classify_repo_rel_path should mark '{rel}' as QualityConfig"
         );
     }
     Ok(())
@@ -1159,7 +1339,7 @@ fn global_setup_quality_gate_skill_is_level1_denied_while_custom_skills_allowed(
         home_dirs: vec![spoofed_home.clone(), real_home.clone()],
         ..GuardEnv::default()
     };
-    let repo_engine = interactive_engine(&env)?;
+    let repo_engine = interactive_perimeter_engine(&env, "full")?;
     let glob_engine = global_engine(&env)?;
     let ctx = PathContext::new(&repo, None);
     let engines = [
@@ -1197,8 +1377,8 @@ fn opencode_singular_command_and_skill_dirs_are_level2_protected() -> Result<(),
     ] {
         assert_eq!(
             check_path(Path::new(rel), PathOp::Write, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "interactive should force_ask for '{rel}'"
+            DecisionKind::Allow,
+            "interactive should allow governance file '{rel}'"
         );
         assert_eq!(
             check_path(Path::new(rel), PathOp::Write, ctx, &strict).kind(),
@@ -1212,8 +1392,105 @@ fn opencode_singular_command_and_skill_dirs_are_level2_protected() -> Result<(),
         );
         assert_eq!(
             classify_repo_rel_path(rel, false, &interactive).map_err(|e| e.to_string())?,
-            RepoPathTier::Protected,
-            "classify_repo_rel_path should mark '{rel}' as Protected"
+            RepoPathTier::GovernanceFile,
+            "classify_repo_rel_path should mark '{rel}' as GovernanceFile"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tier_1c_narrow_globs_strict_home_and_foreign_source_roots_are_tiered() -> Result<(), String> {
+    let tmp = TempDir::new("tier1c-strict-source")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let foreign_repo = tmp.path().join("foreign");
+    let own_source = tmp.path().join("agent-quality-gate");
+    for dir in [&home, &repo, &foreign_repo, &own_source.join("src")] {
+        fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    }
+    write_global_perimeter_config(&home, "agent-configs")?;
+    let env = GuardEnv {
+        home_dirs: vec![home.clone()],
+        state_home: Some(home.clone()),
+        source_roots: vec![own_source.clone()],
+        ..GuardEnv::default()
+    };
+    let global_agent =
+        PolicyEngine::load(Scope::Global, &repo, &env).map_err(|err| err.to_string())?;
+    let repo_off = interactive_engine(&env)?;
+    let repo_full = interactive_perimeter_engine(&env, "full")?;
+    let ctx = PathContext::new(&foreign_repo, None);
+
+    let ssh = home.join(".ssh/config");
+    let aws = home.join(".aws/credentials");
+    for target in [&ssh, &aws] {
+        assert_eq!(
+            check_path(target, PathOp::Write, ctx, &repo_off).kind(),
+            DecisionKind::Allow
+        );
+        assert_eq!(
+            check_path(target, PathOp::Write, ctx, &repo_full).kind(),
+            DecisionKind::Allow,
+            ".ssh/.aws must never be protected by repo perimeter full"
+        );
+        assert_eq!(
+            check_path(target, PathOp::Write, ctx, &global_agent).kind(),
+            DecisionKind::Allow,
+            ".ssh/.aws must be allowed in global agent-configs"
+        );
+    }
+    assert_tier_1c_narrow_and_strict_home(&home, &repo, &env, ctx, &repo_full)?;
+    let own_file = own_source.join("src/lib.rs");
+    assert_eq!(
+        check_path(&own_file, PathOp::Write, ctx, &repo_off).kind(),
+        DecisionKind::Allow,
+        "foreign source roots must not be active when Tier 1C is off"
+    );
+    assert_eq!(
+        check_path(&own_file, PathOp::Write, ctx, &repo_full).kind(),
+        DecisionKind::Deny
+    );
+    assert_eq!(
+        check_path(&own_file, PathOp::Write, ctx, &global_agent).kind(),
+        DecisionKind::Deny
+    );
+    Ok(())
+}
+
+fn assert_tier_1c_narrow_and_strict_home(
+    home: &Path,
+    repo: &Path,
+    env: &GuardEnv,
+    ctx: PathContext<'_>,
+    repo_full: &PolicyEngine,
+) -> Result<(), String> {
+    write_global_perimeter_config(home, "strict-home")?;
+    let global_strict =
+        PolicyEngine::load(Scope::Global, repo, env).map_err(|err| err.to_string())?;
+    for target in [
+        home.join(".ssh/config"),
+        home.join(".aws/credentials"),
+        home.join(".gemini/config/settings.json"),
+    ] {
+        assert_eq!(
+            check_path(&target, PathOp::Write, ctx, &global_strict).kind(),
+            DecisionKind::Deny,
+            "strict-home must deny '{}'",
+            target.display()
+        );
+    }
+    for target in [
+        home.join(".gemini/antigravity/brain/plan.md"),
+        home.join(".claude/plans/p.md"),
+        home.join(".cursor/extensions/e.js"),
+        home.join(".codex/sessions/s.json"),
+    ] {
+        assert_eq!(
+            check_path(&target, PathOp::Write, ctx, repo_full).kind(),
+            DecisionKind::Allow,
+            "narrow Tier 1C must allow '{}'",
+            target.display()
         );
     }
     Ok(())

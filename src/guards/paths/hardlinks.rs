@@ -92,11 +92,22 @@ type DirProtectionSignature = Vec<(u8, usize, usize)>;
 
 #[cfg(unix)]
 const MAX_REPO_SYMLINK_DIR_VISITS: usize = 64;
+/// Maximum number of repository entries visited during a repo-local hardlink scan.
+#[cfg(unix)]
+pub(super) const MAX_REPO_HARDLINK_ENTRIES: usize = 50_000;
+/// Maximum directory depth traversed during a repo-local hardlink scan.
+#[cfg(unix)]
+pub(super) const MAX_REPO_HARDLINK_DEPTH: usize = 32;
+#[cfg(unix)]
+const REPO_HARDLINK_SKIP_DIRS: &[&str] = &["node_modules", ".venv", "venv"];
 
 #[cfg(unix)]
 struct RepoWalkState {
     active_dirs: HashSet<(FileId, DirProtectionSignature)>,
     symlink_dir_visits: usize,
+    entries_seen: usize,
+    max_entries: usize,
+    max_depth: usize,
 }
 
 #[cfg(unix)]
@@ -156,11 +167,10 @@ fn check_global_hardlinks(
     targets: &HashSet<FileId>,
     engine: &PolicyEngine,
 ) -> Result<Decision, PolicyError> {
-    let embedded = engine.embedded();
     let env = engine.env();
 
-    for abs in &embedded.hard_invariants.global_absolute_paths {
-        if path_matches_file_id(Path::new(abs), targets)? {
+    for abs in engine.active_global_absolute_paths() {
+        if path_matches_file_id(Path::new(&abs), targets)? {
             return Ok(Decision::deny(format!(
                 "hardlink alias to Level 1 global protected path '{abs}'"
             )));
@@ -174,8 +184,9 @@ fn check_global_hardlinks(
         ));
     }
 
-    let home_set = embedded.global_home_globs_set();
-    let home_globs = &embedded.hard_invariants.global_home_globs;
+    let home_set = engine.active_home_globs_set();
+    let home_globs_owned = engine.active_home_globs();
+    let home_globs = &home_globs_owned;
     let prefixes = extract_home_scan_prefixes(home_globs);
     let scan_ctx = HomeHardlinkCtx {
         targets,
@@ -398,6 +409,14 @@ fn check_roots_hardlinks(
 }
 
 #[cfg(unix)]
+struct RepoWalkEnv<'a> {
+    targets: &'a HashSet<FileId>,
+    extra_globs: Option<&'a GlobSet>,
+    engine: &'a PolicyEngine,
+    active_project_globs: Vec<String>,
+}
+
+#[cfg(unix)]
 fn check_repo_hardlinks(
     targets: &HashSet<FileId>,
     repo_root: &Path,
@@ -415,23 +434,78 @@ fn check_repo_hardlinks(
             )));
         }
     };
-    let root_sig = dir_protection_signature("", engine);
+    let active_project_globs = engine.active_project_globs();
+    let root_sig = dir_protection_signature("", engine, &active_project_globs);
     let mut state = RepoWalkState {
         active_dirs: HashSet::from([((root_meta.dev(), root_meta.ino()), root_sig)]),
         symlink_dir_visits: 0,
+        entries_seen: 0,
+        max_entries: MAX_REPO_HARDLINK_ENTRIES,
+        max_depth: MAX_REPO_HARDLINK_DEPTH,
     };
-    walk_repo_for_hardlinks(&scan_root, "", targets, extra_globs, engine, &mut state)
+    let env = RepoWalkEnv {
+        targets,
+        extra_globs,
+        engine,
+        active_project_globs,
+    };
+    walk_repo_for_hardlinks(&scan_root, "", 0, &env, &mut state)
+}
+
+#[cfg(unix)]
+fn should_skip_repo_hardlink_dir(
+    path: &Path,
+    rel_dir: &str,
+    name: &str,
+    env: &RepoWalkEnv<'_>,
+) -> bool {
+    let inside_git = rel_dir
+        .split('/')
+        .any(|segment| segment.eq_ignore_ascii_case(".git"));
+    let embedded = env.engine.embedded();
+    let protected = env
+        .engine
+        .active_project_self_protection_set()
+        .is_match(rel_dir)
+        || (env.engine.is_level2_active()
+            && (embedded.quality_configs_set().is_match(rel_dir)
+                || embedded.governance_files_set().is_match(rel_dir)
+                || env.extra_globs.is_some_and(|set| set.is_match(rel_dir))));
+    if inside_git || protected {
+        return false;
+    }
+    if REPO_HARDLINK_SKIP_DIRS.contains(&name) {
+        return true;
+    }
+    if name != "target" {
+        return false;
+    }
+    if is_regular_file_no_follow(&path.join("CACHEDIR.TAG")) {
+        return true;
+    }
+    path.parent()
+        .is_some_and(|parent| is_regular_file_no_follow(&parent.join("Cargo.toml")))
+}
+
+#[cfg(unix)]
+fn is_regular_file_no_follow(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
 #[cfg(unix)]
 fn walk_repo_for_hardlinks(
     dir: &Path,
     rel_prefix: &str,
-    targets: &HashSet<FileId>,
-    extra_globs: Option<&GlobSet>,
-    engine: &PolicyEngine,
+    depth: usize,
+    env: &RepoWalkEnv<'_>,
     state: &mut RepoWalkState,
 ) -> Result<Decision, PolicyError> {
+    if depth > state.max_depth {
+        return Ok(Decision::deny(format!(
+            "repository hardlink scan depth limit exceeded at '{}' (fail-closed)",
+            dir.display()
+        )));
+    }
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Decision::allow()),
@@ -445,6 +519,12 @@ fn walk_repo_for_hardlinks(
 
     let mut verdict = Decision::allow();
     for entry_res in entries {
+        state.entries_seen = state.entries_seen.saturating_add(1);
+        if state.entries_seen > state.max_entries {
+            return Ok(Decision::deny(
+                "repository hardlink scan entry budget exceeded (fail-closed)",
+            ));
+        }
         let entry = entry_res.map_err(|err| {
             PolicyError::new(format!(
                 "failed to iterate repository directory '{}' during hardlink check (fail-closed): {err}",
@@ -453,61 +533,14 @@ fn walk_repo_for_hardlinks(
         })?;
         let name = path_to_normalized_string(Path::new(&entry.file_name()));
         let child_rel = if rel_prefix.is_empty() {
-            name
+            name.clone()
         } else {
             format!("{rel_prefix}/{name}")
         };
         if child_rel == ".git/objects" || child_rel.ends_with("/.git/objects") {
             continue;
         }
-
-        let child_path = entry.path();
-        let meta = match fs::symlink_metadata(&child_path) {
-            Ok(m) => m,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(PolicyError::new(format!(
-                    "failed to stat '{}' during hardlink check (fail-closed): {err}",
-                    child_path.display()
-                )));
-            }
-        };
-
-        let child_verdict = if meta.file_type().is_symlink() {
-            check_repo_symlink_entry(
-                &child_path,
-                &child_rel,
-                &meta,
-                targets,
-                extra_globs,
-                engine,
-                state,
-            )?
-        } else if meta.file_type().is_dir() {
-            let key = (
-                (meta.dev(), meta.ino()),
-                dir_protection_signature(&child_rel, engine),
-            );
-            if state.active_dirs.insert(key.clone()) {
-                let res = walk_repo_for_hardlinks(
-                    &child_path,
-                    &child_rel,
-                    targets,
-                    extra_globs,
-                    engine,
-                    state,
-                );
-                state.active_dirs.remove(&key);
-                res?
-            } else {
-                Decision::allow()
-            }
-        } else if meta.nlink() > 1 && targets.contains(&(meta.dev(), meta.ino())) {
-            classify_hardlink_repo_file(&child_rel, extra_globs, engine)
-        } else {
-            Decision::allow()
-        };
-
+        let child_verdict = walk_repo_entry(&entry.path(), &child_rel, &name, depth, env, state)?;
         verdict = strictest(verdict, child_verdict);
         if verdict.kind() == DecisionKind::Deny {
             return Ok(verdict);
@@ -517,18 +550,76 @@ fn walk_repo_for_hardlinks(
 }
 
 #[cfg(unix)]
+fn walk_repo_entry(
+    child_path: &Path,
+    child_rel: &str,
+    name: &str,
+    depth: usize,
+    env: &RepoWalkEnv<'_>,
+    state: &mut RepoWalkState,
+) -> Result<Decision, PolicyError> {
+    let meta = match fs::symlink_metadata(child_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Decision::allow()),
+        Err(err) => {
+            return Err(PolicyError::new(format!(
+                "failed to stat '{}' during hardlink check (fail-closed): {err}",
+                child_path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return check_repo_symlink_entry(child_path, child_rel, depth, &meta, env, state);
+    }
+    if meta.file_type().is_dir() {
+        if should_skip_repo_hardlink_dir(child_path, child_rel, name, env) {
+            return Ok(Decision::allow());
+        }
+        return descend_repo_hardlink_dir(child_path, child_rel, depth, &meta, env, state);
+    }
+    if meta.nlink() > 1 && env.targets.contains(&(meta.dev(), meta.ino())) {
+        return Ok(classify_hardlink_repo_file(
+            child_rel,
+            env.extra_globs,
+            env.engine,
+        ));
+    }
+    Ok(Decision::allow())
+}
+
+#[cfg(unix)]
+fn descend_repo_hardlink_dir(
+    child_path: &Path,
+    child_rel: &str,
+    depth: usize,
+    meta: &fs::Metadata,
+    env: &RepoWalkEnv<'_>,
+    state: &mut RepoWalkState,
+) -> Result<Decision, PolicyError> {
+    let key = (
+        (meta.dev(), meta.ino()),
+        dir_protection_signature(child_rel, env.engine, &env.active_project_globs),
+    );
+    if !state.active_dirs.insert(key.clone()) {
+        return Ok(Decision::allow());
+    }
+    let res = walk_repo_for_hardlinks(child_path, child_rel, depth.saturating_add(1), env, state);
+    state.active_dirs.remove(&key);
+    res
+}
+
+#[cfg(unix)]
 fn check_repo_symlink_entry(
     child_path: &Path,
     child_rel: &str,
+    depth: usize,
     link_meta: &fs::Metadata,
-    targets: &HashSet<FileId>,
-    extra_globs: Option<&GlobSet>,
-    engine: &PolicyEngine,
+    env: &RepoWalkEnv<'_>,
     state: &mut RepoWalkState,
 ) -> Result<Decision, PolicyError> {
     let mut verdict =
-        if link_meta.nlink() > 1 && targets.contains(&(link_meta.dev(), link_meta.ino())) {
-            classify_hardlink_repo_file(child_rel, extra_globs, engine)
+        if link_meta.nlink() > 1 && env.targets.contains(&(link_meta.dev(), link_meta.ino())) {
+            classify_hardlink_repo_file(child_rel, env.extra_globs, env.engine)
         } else {
             Decision::allow()
         };
@@ -548,10 +639,15 @@ fn check_repo_symlink_entry(
     };
 
     if target_meta.file_type().is_dir() {
-        if is_protected_or_ancestor_repo_dir(child_rel, extra_globs, engine) {
+        if is_protected_or_ancestor_repo_dir(
+            child_rel,
+            env.extra_globs,
+            env.engine,
+            &env.active_project_globs,
+        ) {
             let key = (
                 (target_meta.dev(), target_meta.ino()),
-                dir_protection_signature(child_rel, engine),
+                dir_protection_signature(child_rel, env.engine, &env.active_project_globs),
             );
             if state.active_dirs.insert(key.clone()) {
                 state.symlink_dir_visits = state.symlink_dir_visits.saturating_add(1);
@@ -565,17 +661,20 @@ fn check_repo_symlink_entry(
                 let res = walk_repo_for_hardlinks(
                     child_path,
                     child_rel,
-                    targets,
-                    extra_globs,
-                    engine,
+                    depth.saturating_add(1),
+                    env,
                     state,
                 );
                 state.active_dirs.remove(&key);
                 verdict = strictest(verdict, res?);
             }
         }
-    } else if target_meta.nlink() > 1 && targets.contains(&(target_meta.dev(), target_meta.ino())) {
-        let file_verdict = classify_hardlink_repo_file(child_rel, extra_globs, engine);
+    } else if target_meta.nlink() > 1
+        && env
+            .targets
+            .contains(&(target_meta.dev(), target_meta.ino()))
+    {
+        let file_verdict = classify_hardlink_repo_file(child_rel, env.extra_globs, env.engine);
         verdict = strictest(verdict, file_verdict);
     }
 
@@ -591,18 +690,23 @@ fn is_protected_or_ancestor_repo_dir(
     rel_dir: &str,
     extra_globs: Option<&GlobSet>,
     engine: &PolicyEngine,
+    active_project_globs: &[String],
 ) -> bool {
     let embedded = engine.embedded();
-    if embedded.project_self_protection_set().is_match(rel_dir)
-        || is_ancestor_of_any_pattern(rel_dir, &embedded.hard_invariants.project_globs)
+    if engine
+        .active_project_self_protection_set()
+        .is_match(rel_dir)
+        || is_ancestor_of_any_pattern(rel_dir, active_project_globs)
     {
         return true;
     }
     if !engine.is_level2_active() {
         return false;
     }
-    if embedded.protected_globs_set().is_match(rel_dir)
-        || is_ancestor_of_any_pattern(rel_dir, &embedded.protected_globs.globs)
+    if embedded.quality_configs_set().is_match(rel_dir)
+        || embedded.governance_files_set().is_match(rel_dir)
+        || is_ancestor_of_any_pattern(rel_dir, &embedded.protected_globs.quality_configs)
+        || is_ancestor_of_any_pattern(rel_dir, &embedded.protected_globs.governance_files)
         || extra_globs.is_some_and(|set| set.is_match(rel_dir))
     {
         return true;
@@ -619,24 +723,32 @@ fn classify_hardlink_repo_file(
     engine: &PolicyEngine,
 ) -> Decision {
     let embedded = engine.embedded();
-    if embedded.project_self_protection_set().is_match(rel_path) {
+    if engine
+        .active_project_self_protection_set()
+        .is_match(rel_path)
+    {
         return Decision::deny(format!(
-            "hardlink alias to Level 1 self-protected file '{rel_path}'"
+            "hardlink alias to active self-protected file '{rel_path}'"
         ));
     }
     if !engine.is_level2_active() {
         return Decision::allow();
     }
-    if embedded.protected_globs_set().is_match(rel_path)
+    if embedded.quality_configs_set().is_match(rel_path)
         || extra_globs.is_some_and(|set| set.is_match(rel_path))
     {
-        return engine.level2_decision(format!(
-            "hardlink alias to Level 2 protected file '{rel_path}'"
+        return engine.quality_config_decision(format!(
+            "hardlink alias to quality config '{rel_path}' is denied"
         ));
     }
     if classify_mixed_manifest(rel_path).is_some() {
-        return engine.level2_decision(format!(
-            "hardlink alias to protected mixed manifest '{rel_path}'"
+        return engine.quality_config_decision(format!(
+            "hardlink alias to protected mixed manifest '{rel_path}' is denied"
+        ));
+    }
+    if embedded.governance_files_set().is_match(rel_path) {
+        return engine.governance_decision(format!(
+            "hardlink alias to governance file '{rel_path}' is denied in strict mode"
         ));
     }
     Decision::allow()
@@ -845,6 +957,53 @@ mod tests {
             found,
             "hooks/objects/payload must still be scanned under GitWalkPos::Outside even if hooks was previously visited under GitWalkPos::GitDir"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn repo_hardlink_walk_fails_closed_on_entry_and_depth_budgets() -> Result<(), String> {
+        let base = TestDir(std::env::temp_dir().join(format!(
+            "qg-hardlinks-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|err| err.to_string())?
+                .as_nanos()
+        )));
+        let root = base.0.join("repo");
+        fs::create_dir_all(root.join("nested")).map_err(|err| err.to_string())?;
+        fs::write(root.join("a.txt"), "a\n").map_err(|err| err.to_string())?;
+        fs::write(root.join("nested/b.txt"), "b\n").map_err(|err| err.to_string())?;
+        let engine = PolicyEngine::baseline(&crate::policy::GuardEnv::default())
+            .map_err(|e| e.to_string())?;
+        let targets = HashSet::new();
+        let env = RepoWalkEnv {
+            targets: &targets,
+            extra_globs: None,
+            engine: &engine,
+            active_project_globs: engine.active_project_globs(),
+        };
+        let mut entries = RepoWalkState {
+            active_dirs: HashSet::new(),
+            symlink_dir_visits: 0,
+            entries_seen: 0,
+            max_entries: 1,
+            max_depth: MAX_REPO_HARDLINK_DEPTH,
+        };
+        let entry_verdict = walk_repo_for_hardlinks(&root, "", 0, &env, &mut entries)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(entry_verdict.kind(), DecisionKind::Deny);
+
+        let mut depth = RepoWalkState {
+            active_dirs: HashSet::new(),
+            symlink_dir_visits: 0,
+            entries_seen: 0,
+            max_entries: MAX_REPO_HARDLINK_ENTRIES,
+            max_depth: 0,
+        };
+        let depth_verdict = walk_repo_for_hardlinks(&root, "", 0, &env, &mut depth)
+            .map_err(|err| err.to_string())?;
+        assert_eq!(depth_verdict.kind(), DecisionKind::Deny);
         Ok(())
     }
 }

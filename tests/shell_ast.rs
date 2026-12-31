@@ -32,6 +32,13 @@ fn global_engine(env: &GuardEnv) -> Result<PolicyEngine, String> {
     PolicyEngine::baseline(env).map_err(|err| err.to_string())
 }
 
+fn interactive_perimeter_engine(env: &GuardEnv, perimeter: &str) -> Result<PolicyEngine, String> {
+    let json = format!(
+        r#"{{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","perimeter":"{perimeter}"}}"#
+    );
+    PolicyEngine::from_project_json(Some(&json), env).map_err(|err| err.to_string())
+}
+
 fn setup_workspace(
     label: &str,
 ) -> Result<(TempDir, PolicyEngine, PolicyEngine, PolicyEngine), String> {
@@ -320,8 +327,8 @@ fn tracks_cd_subshell_isolation_and_path_mutations() -> Result<(), String> {
     for cmd in level2_mutations {
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "interactive should force_ask: {cmd}"
+            DecisionKind::Deny,
+            "interactive should deny: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &strict).kind(),
@@ -634,27 +641,45 @@ fn regression_mutator_flags_git_globs_and_cwd_tracking() -> Result<(), String> {
     );
 
     // Level 2 regressions (ForceAsk in Interactive, Deny in Strict)
-    let level2_cases = [
+    let protected_cases = [
         "sed -i -fscript.sed Cargo.toml",
         "gawk -i inplace -f script.awk Cargo.toml",
         "git restore .github",
-        r#"git commit -m "$(cat /tmp/msg)""#,
         "rm .github/workflo*/*.yml",
         "rm */Cargo.toml",
     ];
-    for cmd in level2_cases {
+    for cmd in protected_cases {
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "interactive should force_ask: {cmd}"
+            DecisionKind::Deny,
+            "interactive should deny protected target: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &strict).kind(),
             DecisionKind::Deny,
-            "strict should deny: {cmd}"
+            "strict should deny protected target: {cmd}"
         );
     }
+    assert_dynamic_git_commit_message(ctx, &interactive, &strict);
     Ok(())
+}
+
+fn assert_dynamic_git_commit_message(
+    ctx: PathContext<'_>,
+    interactive: &PolicyEngine,
+    strict: &PolicyEngine,
+) {
+    let cmd = r#"git commit -m "$(cat /tmp/msg)""#;
+    assert_eq!(
+        check_shell_command(cmd, ctx, interactive).kind(),
+        DecisionKind::ForceAsk,
+        "interactive git commit dynamic message remains ForceAsk until tier 1B/2.3"
+    );
+    assert_eq!(
+        check_shell_command(cmd, ctx, strict).kind(),
+        DecisionKind::Deny,
+        "strict should deny git commit dynamic message"
+    );
 }
 
 #[test]
@@ -1167,8 +1192,8 @@ fn regression_round6_dup_redirect_env_flags_xargs_args_and_python() -> Result<()
     for cmd in [r#"echo "" >& .ruff.toml"#, r#"echo "" >& Cargo.toml"#] {
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "interactive should force_ask >& redirect: {cmd}"
+            DecisionKind::Deny,
+            "interactive should deny >& redirect: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &strict).kind(),
@@ -2051,8 +2076,12 @@ fn regression_pack6b_git_level2_and_global_isolation() -> Result<(), String> {
     let repo = tmp.path().join("repo");
     let ctx = PathContext::new(&repo, None);
 
+    assert_eq!(
+        check_shell_command("git checkout HEAD Cargo.toml", ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "git checkout targeting protected mixed manifest must be Deny"
+    );
     let level2_cases = [
-        "git checkout HEAD Cargo.toml",
         "git checkout -f main",
         "git checkout --force main",
         "git checkout --fo main",
@@ -2155,8 +2184,6 @@ fn regression_pack6b_globs_hardening() -> Result<(), String> {
         // Exact DP segment overlap (Level 1 paths)
         "rm .claude/settin?s.local.json",
         "rm .claude/settin[g]s.local.json",
-        "rm .cursor/hook?.toml",
-        "rm opencode.jso[n]c",
         // Destructive prefix overlap for Level 1 dirs
         "rm -rf .claud*",
         "rm -rf ~/.claud*",
@@ -2175,6 +2202,29 @@ fn regression_pack6b_globs_hardening() -> Result<(), String> {
             check_shell_command(cmd, ctx, &global).kind(),
             DecisionKind::Deny,
             "pack6b globs global should deny: {cmd}"
+        );
+    }
+
+    // Tier 1B globs are allowed at repo perimeter off and denied when active.
+    let tier_1b_globs = ["rm .cursor/hook?.toml", "rm opencode.jso[n]c"];
+    for cmd in tier_1b_globs {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "Tier 1B glob must be allowed at repo perimeter off: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "Tier 1B glob must be allowed in global scope: {cmd}"
+        );
+    }
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
+    for cmd in tier_1b_globs {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &hardened).kind(),
+            DecisionKind::Deny,
+            "Tier 1B glob must be denied under repo-hardened: {cmd}"
         );
     }
 
@@ -2201,8 +2251,8 @@ fn regression_pack6b_globs_hardening() -> Result<(), String> {
     for cmd in level2_cases {
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "pack6b globs interactive should force_ask: {cmd}"
+            DecisionKind::Deny,
+            "pack6b globs interactive should deny: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &strict).kind(),
@@ -2219,8 +2269,8 @@ fn regression_pack6b_globs_hardening() -> Result<(), String> {
     // 3. project.protect.extra_globs matching in globs.rs
     assert_eq!(
         check_shell_command("rm custom_secre?/app.cfg", ctx, &extra_interactive).kind(),
-        DecisionKind::ForceAsk,
-        "extra_globs should force_ask in interactive"
+        DecisionKind::Deny,
+        "extra_globs should deny in interactive"
     );
 
     // 4. `**` in walk_glob_segments finding deeply nested protected file
@@ -2231,7 +2281,7 @@ fn regression_pack6b_globs_hardening() -> Result<(), String> {
         PolicyEngine::from_project_json(Some(deep_json), &env).map_err(|e| e.to_string())?;
     assert_eq!(
         check_shell_command("rm **/nested.cfg", ctx, &deep_interactive).kind(),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "double-star glob should walk nested directories and match protected file"
     );
 
@@ -2270,15 +2320,45 @@ fn regression_pack6b_review_findings() -> Result<(), String> {
     let ctx = PathContext::new(&repo, None);
 
     // F1/R2, F2/R4, F3/R1, F5, F6: Level 1 denials in both interactive & global
-    let deny_cases = [
-        // F1 & R2: opencode.json* with dot suffix or wildcard extension must remain Level 1 Deny
+    for cmd in ["rm opencode.json.*", "rm *.loca?", "rm *.?", "rm *.[b]ak"] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "glob overlaps always-protected quality config '**/Makefile.*' or '**/*.mk': {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "quality-config overlap must allow in global Level 2-inactive scope: {cmd}"
+        );
+    }
+    let tier_1b_cases = [
         "rm opencode.json.loca?",
-        "rm opencode.json.*",
         "rm opencode.json.ba?",
         "rm opencode.json*.json",
-        "rm *.loca?",
-        "rm *.?",
-        "rm *.[b]ak",
+    ];
+    for cmd in tier_1b_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "Tier 1B opencode glob must allow at perimeter off: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "Tier 1B opencode glob must allow in global scope: {cmd}"
+        );
+    }
+    let home = tmp.path().join("home");
+    let hardened = interactive_perimeter_engine(&make_env(&home), "repo-hardened")?;
+    for cmd in tier_1b_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &hardened).kind(),
+            DecisionKind::Deny,
+            "Tier 1B opencode glob must deny under repo-hardened: {cmd}"
+        );
+    }
+    let deny_cases = [
         // F2 & R4: cross-case char class ranges [Z-o], [Z-z] & escaped ] in [...]
         "rm .quality-gate.jso[Z-o]",
         "rm .quality-gate.jso[Z-z]",
@@ -2316,8 +2396,8 @@ fn regression_pack6b_review_findings() -> Result<(), String> {
     ] {
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "pack6b review interactive should force_ask: {cmd}"
+            DecisionKind::Deny,
+            "pack6b review interactive should deny: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &strict).kind(),
@@ -2367,8 +2447,8 @@ fn regression_pack6b_review_home_and_globstar() -> Result<(), String> {
         PolicyEngine::from_project_json(Some(extra_json), &env).map_err(|e| e.to_string())?;
     assert_eq!(
         check_shell_command("sed -i 's/a/b/' **/not_on_disk.cfg", ctx, &extra_engine).kind(),
-        DecisionKind::ForceAsk,
-        "F7 static ** overlap should force_ask even when file is absent on disk"
+        DecisionKind::Deny,
+        "F7 static ** overlap should deny even when file is absent on disk"
     );
     Ok(())
 }
@@ -2585,8 +2665,8 @@ fn regression_pack6c_scripting_interpreters() -> Result<(), String> {
             &interactive
         )
         .kind(),
-        DecisionKind::ForceAsk,
-        "perl -CSD must not shift cwd away from repo root for Level 2 REVIEW.md"
+        DecisionKind::Deny,
+        "perl -CSD must not shift cwd away from repo root for protected REVIEW.md"
     );
 
     for cmd in ["python3 -m pytest", r#"node -e 'console.log("ok")'"#] {
@@ -2677,8 +2757,8 @@ fn regression_pack6d_mutators_level2_and_safe() -> Result<(), String> {
     for cmd in level2_cases {
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "pack6d mutators interactive should force_ask: {cmd}"
+            DecisionKind::Deny,
+            "pack6d mutators interactive should deny: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &strict).kind(),
@@ -3171,7 +3251,15 @@ fn regression_gate2_globs_tildes_and_interpreters() -> Result<(), String> {
     );
     assert_eq!(
         check_shell_command(r#"ruby -e 'FileUtils.rm_rf(".cursor")'"#, ctx, &interactive).kind(),
-        DecisionKind::Deny
+        DecisionKind::Allow,
+        ".cursor has no active Tier 1A project glob and Tier 1B is off"
+    );
+    let home = tmp.path().join("home");
+    let hardened = interactive_perimeter_engine(&make_env(&home), "repo-hardened")?;
+    assert_eq!(
+        check_shell_command(r#"ruby -e 'FileUtils.rm_rf(".cursor")'"#, ctx, &hardened).kind(),
+        DecisionKind::Deny,
+        ".cursor is an ancestor of active Tier 1B hooks/mcp paths"
     );
     assert_eq!(
         check_shell_command(
@@ -3180,7 +3268,7 @@ fn regression_gate2_globs_tildes_and_interpreters() -> Result<(), String> {
             &interactive
         )
         .kind(),
-        DecisionKind::ForceAsk
+        DecisionKind::Deny
     );
     assert_eq!(
         check_shell_command(
@@ -3204,7 +3292,7 @@ fn regression_gate2_cd_globs_tildes_and_posix_classes() -> Result<(), String> {
     let cd_glob_deny = [
         "cd .agents && echo '{}' > hook*",
         "cd .git/hooks && echo 'exit 0' > pre-commit*",
-        "cd .claude && echo '{}' > settings*.bak",
+        "cd .claude && echo '{}' > settings.json*",
     ];
     for cmd in cd_glob_deny {
         assert_eq!(
@@ -3220,8 +3308,8 @@ fn regression_gate2_cd_globs_tildes_and_posix_classes() -> Result<(), String> {
     for cmd in cd_glob_l2 {
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "gate2 F14 cd+glob Level 2 should ForceAsk (interactive): {cmd}"
+            DecisionKind::Deny,
+            "gate2 F14 cd+glob quality config should Deny (interactive): {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &strict).kind(),
@@ -3231,31 +3319,52 @@ fn regression_gate2_cd_globs_tildes_and_posix_classes() -> Result<(), String> {
     }
 
     // F15: unexpanded ~user/...
-    let tilde_deny = [
-        "rm ~alice/.local/bin/quality-guard",
+    assert_eq!(
+        check_shell_command("rm ~alice/.local/bin/quality-guard", ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "gate2 F15 unexpanded tilde Tier 1A path must deny"
+    );
+    let home = tmp.path().join("home");
+    let full = interactive_perimeter_engine(&make_env(&home), "full")?;
+    let tilde_tier_1c = [
         "rm ~alice/.gemini/config/settings.json",
-        "rm ~alice/.claude/settings.json",
+        "rm ~alice/.claude/settings.json.bak",
     ];
-    for cmd in tilde_deny {
+    for cmd in tilde_tier_1c {
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "gate2 F15 Tier 1C tilde should allow at perimeter off: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &full).kind(),
             DecisionKind::Deny,
-            "gate2 F15 unexpanded tilde should deny: {cmd}"
+            "gate2 F15 Tier 1C tilde should deny under full: {cmd}"
         );
     }
 
     // F8: POSIX char classes in globs
-    let posix_glob_deny = [
-        "rm .claude/settings.local.jso[[:lower:]]",
-        "rm opencode.jso[[:alpha:]]",
-    ];
-    for cmd in posix_glob_deny {
-        assert_eq!(
-            check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::Deny,
-            "gate2 F8 POSIX char class glob should deny: {cmd}"
-        );
-    }
+    assert_eq!(
+        check_shell_command(
+            "rm .claude/settings.local.jso[[:lower:]]",
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Deny,
+        "gate2 F8 POSIX char class Tier 1A glob should deny"
+    );
+    let hardened = interactive_perimeter_engine(&make_env(&home), "repo-hardened")?;
+    assert_eq!(
+        check_shell_command("rm opencode.jso[[:alpha:]]", ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        "Tier 1B POSIX char class glob should allow at perimeter off"
+    );
+    assert_eq!(
+        check_shell_command("rm opencode.jso[[:alpha:]]", ctx, &hardened).kind(),
+        DecisionKind::Deny,
+        "Tier 1B POSIX char class glob should deny under repo-hardened"
+    );
     Ok(())
 }
 
@@ -3383,7 +3492,7 @@ fn regression_gate2_review_findings_f1_to_f7() -> Result<(), String> {
     // F1: negated [:lower:] on mixed manifest Cargo.toml
     assert_eq!(
         check_shell_command("rm [![:lower:]]argo.toml", ctx, &interactive).kind(),
-        DecisionKind::ForceAsk
+        DecisionKind::Deny
     );
     assert_eq!(
         check_shell_command("rm [![:lower:]]argo.toml", ctx, &strict).kind(),
@@ -3580,6 +3689,8 @@ fn regression_gate2b_awk_and_globs() -> Result<(), String> {
     }
 
     // F4: negated single-case ASCII char class on absent file (both upper and lower)
+    let home = tmp.path().join("home");
+    let hardened = interactive_perimeter_engine(&make_env(&home), "repo-hardened")?;
     for cmd in [
         "rm opencode.jso[^A-Z]",
         "rm opencode.jso[^N]",
@@ -3588,21 +3699,26 @@ fn regression_gate2b_awk_and_globs() -> Result<(), String> {
     ] {
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "Tier 1B negated char class should allow at perimeter off: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &hardened).kind(),
             DecisionKind::Deny,
-            "F4 negated char class should deny (interactive): {cmd}"
+            "F4 negated char class should deny under repo-hardened: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &global).kind(),
-            DecisionKind::Deny,
-            "F4 negated char class should deny (global): {cmd}"
+            DecisionKind::Allow,
+            "Tier 1B negated char class should allow in global scope: {cmd}"
         );
     }
 
     // F22: unexpanded tilde target on mixed manifest
     assert_eq!(
         check_shell_command("rm ~alice/repo/Cargo.toml", ctx, &interactive).kind(),
-        DecisionKind::ForceAsk,
-        "F22 rm ~alice/repo/Cargo.toml should ForceAsk in interactive"
+        DecisionKind::Deny,
+        "F22 rm ~alice/repo/Cargo.toml should Deny in interactive"
     );
     assert_eq!(
         check_shell_command("rm ~alice/repo/Cargo.toml", ctx, &strict).kind(),
@@ -3882,7 +3998,7 @@ fn audit_pkg3_git_pathspec_wildmatch_and_leading_dot_regressions() -> Result<(),
     // `git rm '*.sh'` matches `**/scripts/check*.sh` statically (Level 2).
     assert_eq!(
         check_shell_command("git rm '*.sh'", ctx, &interactive).kind(),
-        DecisionKind::ForceAsk
+        DecisionKind::Deny
     );
     assert_eq!(
         check_shell_command("git rm '*.sh'", ctx, &strict).kind(),
@@ -3966,8 +4082,8 @@ fn shell_globs_cover_dotnet_proj_and_maven_pom_xml_manifests() -> Result<(), Str
     for cmd in commands {
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "interactive should force_ask on XML manifest shell glob: {cmd}"
+            DecisionKind::Deny,
+            "interactive should deny on XML manifest shell glob: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &strict).kind(),
@@ -4502,6 +4618,49 @@ fn denies_quality_gate_fail_on_protected_env_override_and_unset() -> Result<(), 
             check_shell_command(cmd, ctx, &global).kind(),
             DecisionKind::Deny,
             "global must unconditionally deny: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn quality_configs_deny_while_governance_files_never_force_ask_in_shell_globs() -> Result<(), String>
+{
+    let (tmp, interactive, strict, global) = setup_workspace("glob-quality-governance")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+    for cmd in ["rm Makefi?e", "rm .ruff.tom?"] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "quality config glob must Deny in interactive: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "quality config glob must Deny in strict: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "quality config glob is Level 2-inactive in global scope: {cmd}"
+        );
+    }
+    for cmd in ["rm AGENT?.md", "rm .cursorrule?"] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "governance glob must Allow in interactive: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "governance glob must Deny in strict: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "governance glob is Level 2-inactive in global scope: {cmd}"
         );
     }
     Ok(())

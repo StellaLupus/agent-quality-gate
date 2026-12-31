@@ -327,8 +327,8 @@ fn check_resolved_manifest_tier(
     for candidate in [&resolved.lexical, &resolved.canonical] {
         let lossy = candidate.to_string_lossy();
         if classify_mixed_manifest(&lossy).is_some() {
-            return engine.level2_decision(format!(
-                "modification of mixed manifest '{}' requires approval",
+            return engine.quality_config_decision(format!(
+                "modification of mixed manifest '{}' is denied",
                 candidate.display()
             ));
         }

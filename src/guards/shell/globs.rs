@@ -186,8 +186,8 @@ fn apply_mixed_manifest_check(
                 "hardlink operation on mixed manifest '{display_target}' is denied (Level 1)"
             ))
         } else {
-            engine.level2_decision(format!(
-                "shell mutation of mixed manifest '{display_target}' requires approval"
+            engine.quality_config_decision(format!(
+                "shell mutation of mixed manifest '{display_target}' is denied"
             ))
         };
         return strictest(verdict, mixed_decision);
@@ -235,8 +235,8 @@ fn check_unexpanded_tilde_target(
 
     if let Ok(rel_matcher) = compile_shell_glob(&rel) {
         let opts = overlap_opts(op, PathTargetMode::PosixShell);
-        for pat in &engine.embedded().hard_invariants.global_home_globs {
-            if glob_overlaps_policy_pattern(&rel_matcher, &rel, pat, opts) {
+        for pat in engine.active_home_globs() {
+            if glob_overlaps_policy_pattern(&rel_matcher, &rel, &pat, opts) {
                 return Decision::deny(format!(
                     "unexpanded tilde path '{target}' matches Level 1 global home path '~/{pat}'"
                 ));
@@ -400,6 +400,7 @@ fn match_glob_against_policies(
 ) -> Decision {
     let opts = overlap_opts(spec.op, spec.mode);
     let repo_candidates = collect_repo_relative_globs(spec.norm_pattern, cwd, ctx);
+    let active_project_globs = engine.active_project_globs();
     for candidate in &repo_candidates {
         let compiled;
         let cand_matcher = if candidate == spec.norm_pattern {
@@ -414,7 +415,7 @@ fn match_glob_against_policies(
             compiled = m;
             &compiled
         };
-        for pat in &engine.embedded().hard_invariants.project_globs {
+        for pat in &active_project_globs {
             if glob_overlaps_policy_pattern(cand_matcher, candidate, pat, opts) {
                 return Decision::deny(format!(
                     "shell glob '{}' may match Level 1 protected path '{pat}'",
@@ -430,8 +431,8 @@ fn match_glob_against_policies(
     }
 
     if spec.norm_pattern.starts_with('/') {
-        for abs_raw in &engine.embedded().hard_invariants.global_absolute_paths {
-            let abs_norm = normalize_separators(abs_raw);
+        for abs_raw in engine.active_global_absolute_paths() {
+            let abs_norm = normalize_separators(&abs_raw);
             if glob_overlaps_policy_pattern(spec.matcher, spec.norm_pattern, &abs_norm, opts) {
                 return Decision::deny(format!(
                     "shell glob '{}' may match Level 1 global protected path '{abs_raw}'",
@@ -524,9 +525,10 @@ fn match_glob_against_home_policies(
     if spec.norm_pattern == "~" && spec.op == PathOp::DestructiveOrMove {
         return Decision::deny("destructive shell glob on home directory '~' is denied (Level 1)");
     }
+    let active_home_globs = engine.active_home_globs();
     if spec.norm_pattern.starts_with('/') {
         for base in collect_home_bases(engine) {
-            for pat in &engine.embedded().hard_invariants.global_home_globs {
+            for pat in &active_home_globs {
                 let full_pat = format!("{base}/{pat}");
                 if glob_overlaps_policy_pattern(spec.matcher, spec.norm_pattern, &full_pat, opts) {
                     return Decision::deny(format!(
@@ -545,7 +547,7 @@ fn match_glob_against_home_policies(
                 spec.raw_pattern
             ));
         };
-        for pat in &engine.embedded().hard_invariants.global_home_globs {
+        for pat in &active_home_globs {
             if glob_overlaps_policy_pattern(&home_matcher, &home_rel, pat, opts) {
                 return Decision::deny(format!(
                     "shell glob '{}' may match Level 1 global home path '~/{pat}'",
@@ -682,14 +684,16 @@ fn match_single_glob_against_level2(
     engine: &PolicyEngine,
 ) -> Decision {
     let opts = overlap_opts(spec.op, spec.mode);
-    for pat in &engine.embedded().protected_globs.globs {
+    let embedded = engine.embedded();
+    for pat in &embedded.protected_globs.quality_configs {
         if glob_overlaps_policy_pattern(matcher, norm_pattern, pat, opts) {
             return level2_or_hardlink_deny(
                 spec.raw_pattern,
                 pat,
-                "Level 2 protected path",
+                "quality config path",
                 spec.hardlink,
                 engine,
+                true,
             );
         }
     }
@@ -702,6 +706,7 @@ fn match_single_glob_against_level2(
                     "protect.extra_globs path",
                     spec.hardlink,
                     engine,
+                    true,
                 );
             }
         }
@@ -714,6 +719,19 @@ fn match_single_glob_against_level2(
                 "mixed manifest",
                 spec.hardlink,
                 engine,
+                true,
+            );
+        }
+    }
+    for pat in &embedded.protected_globs.governance_files {
+        if glob_overlaps_policy_pattern(matcher, norm_pattern, pat, opts) {
+            return level2_or_hardlink_deny(
+                spec.raw_pattern,
+                pat,
+                "governance file path",
+                spec.hardlink,
+                engine,
+                false,
             );
         }
     }
@@ -736,13 +754,18 @@ fn level2_or_hardlink_deny(
     category: &str,
     hardlink: bool,
     engine: &PolicyEngine,
+    is_quality_config: bool,
 ) -> Decision {
     if hardlink {
         Decision::deny(format!(
             "hardlink glob '{raw_pattern}' may match {category} '{target_label}' (Level 1)"
         ))
+    } else if is_quality_config {
+        engine.quality_config_decision(format!(
+            "shell glob '{raw_pattern}' may match {category} '{target_label}'"
+        ))
     } else {
-        engine.level2_decision(format!(
+        engine.governance_decision(format!(
             "shell glob '{raw_pattern}' may match {category} '{target_label}'"
         ))
     }

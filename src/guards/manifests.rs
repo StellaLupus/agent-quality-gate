@@ -35,7 +35,7 @@ impl ManifestDiffOutcome {
     pub fn into_decision(&self, engine: &PolicyEngine) -> Decision {
         match self {
             Self::Clean => Decision::allow(),
-            Self::ProtectedChange(reason) => engine.level2_decision(reason.clone()),
+            Self::ProtectedChange(reason) => engine.quality_config_decision(reason.clone()),
             Self::ParseError(err) => err.to_decision(),
         }
     }

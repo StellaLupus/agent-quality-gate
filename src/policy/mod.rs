@@ -282,10 +282,92 @@ impl PolicyEngine {
         matches!(self.scope, Scope::Repo) && self.project.is_some()
     }
 
+    /// Returns `true` when Tier 1B project perimeter is active (`repo-hardened` or `full`).
+    #[must_use]
+    pub const fn tier_1b_active(&self) -> bool {
+        matches!(
+            self.perimeter,
+            PerimeterPreset::RepoHardened | PerimeterPreset::Full
+        )
+    }
+
+    /// Returns `true` when Tier 1C home/global perimeter is active.
+    #[must_use]
+    pub const fn tier_1c_active(&self) -> bool {
+        match self.scope {
+            Scope::Repo => matches!(self.perimeter, PerimeterPreset::Full),
+            Scope::Global => !matches!(self.global_perimeter, GlobalPerimeter::Off),
+        }
+    }
+
+    /// Returns `true` when the global `strict-home` preset (`~/.ssh`, `~/.aws`) is active.
+    #[must_use]
+    pub const fn strict_home_active(&self) -> bool {
+        matches!(self.scope, Scope::Global)
+            && matches!(self.global_perimeter, GlobalPerimeter::StrictHome)
+    }
+
+    /// Returns the compiled active project self-protection `GlobSet`.
+    #[must_use]
+    pub fn active_project_self_protection_set(&self) -> &globset::GlobSet {
+        if self.tier_1b_active() {
+            self.embedded.project_1b_active_set()
+        } else {
+            self.embedded.project_self_protection_set()
+        }
+    }
+
+    /// Returns the compiled active global home `GlobSet`.
+    #[must_use]
+    pub fn active_home_globs_set(&self) -> &globset::GlobSet {
+        if self.strict_home_active() {
+            self.embedded.global_home_1c_strict_set()
+        } else if self.tier_1c_active() {
+            self.embedded.global_home_1c_set()
+        } else {
+            self.embedded.global_home_globs_set()
+        }
+    }
+
+    /// Returns the active project protection glob patterns.
+    #[must_use]
+    pub fn active_project_globs(&self) -> Vec<String> {
+        let hard = &self.embedded.hard_invariants;
+        let mut globs = hard.project_globs.clone();
+        if self.tier_1b_active() {
+            globs.extend(hard.tier_1b_project_globs.iter().cloned());
+        }
+        globs
+    }
+
+    /// Returns the active global home protection glob patterns.
+    #[must_use]
+    pub fn active_home_globs(&self) -> Vec<String> {
+        let hard = &self.embedded.hard_invariants;
+        let mut globs = hard.global_home_globs.clone();
+        if self.tier_1c_active() {
+            globs.extend(hard.tier_1c_global_home_globs.iter().cloned());
+        }
+        if self.strict_home_active() {
+            globs.extend(hard.tier_1c_strict_home_globs.iter().cloned());
+        }
+        globs
+    }
+
+    /// Returns the active global absolute protection paths.
+    #[must_use]
+    pub fn active_global_absolute_paths(&self) -> Vec<String> {
+        let hard = &self.embedded.hard_invariants;
+        let mut paths = hard.global_absolute_paths.clone();
+        if self.tier_1c_active() {
+            paths.extend(hard.tier_1c_global_absolute_paths.iter().cloned());
+        }
+        paths
+    }
+
     /// Builds a `quality_configs` decision: always `Deny` (never `ForceAsk`).
     #[must_use]
     pub fn quality_config_decision(&self, reason: impl Into<String>) -> Decision {
-        let _ = self.scope();
         Decision::deny(reason)
     }
 

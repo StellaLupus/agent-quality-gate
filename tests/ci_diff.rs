@@ -69,6 +69,16 @@ fn init_repo_with_config(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn set_repo_perimeter(repo: &Path, perimeter: &str) -> Result<(), String> {
+    let raw = format!(
+        r#"{{"schema_version":1,"min_engine_version":"0.1.0","mode":"strict","perimeter":"{perimeter}"}}"#
+    );
+    write_repo_file(repo, ".quality-gate.json", raw.as_bytes())?;
+    run_git(repo, &["add", ".quality-gate.json"])?;
+    run_git(repo, &["commit", "-m", "set repo perimeter"])?;
+    Ok(())
+}
+
 fn write_large_file(
     path: &Path,
     prefix: &[u8],
@@ -2436,6 +2446,7 @@ fn f1_mixed_manifests_inside_l1_dir_preserve_b1_on_edit_and_delete() -> Result<(
     let tmp = TempDir::new("f1-l1-manifest-edit")?;
     let repo = tmp.path();
     init_repo_with_config(repo)?;
+    set_repo_perimeter(repo, "repo-hardened")?;
     write_repo_file(
         repo,
         ".opencode/plugins/p/package.json",
@@ -2471,6 +2482,50 @@ fn f1_mixed_manifests_inside_l1_dir_preserve_b1_on_edit_and_delete() -> Result<(
         report2.protected_changes.is_empty(),
         "L1 mixed manifest deletion must not duplicate into B2 protected_changes: {report2:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn check_diff_base_classifies_tier_1b_by_repo_perimeter() -> Result<(), String> {
+    for perimeter in ["off", "repo-hardened", "full"] {
+        let tmp = TempDir::new(&format!("base-tier1b-{perimeter}"))?;
+        let repo = tmp.path();
+        init_repo(repo)?;
+        let cfg = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","mode":"strict","perimeter":"{perimeter}"}}"#
+        );
+        write_repo_file(repo, ".quality-gate.json", cfg.as_bytes())?;
+        write_repo_file(repo, "src/app.py", b"def ok():\n    return 1\n")?;
+        run_git(repo, &["add", "."])?;
+        run_git(repo, &["commit", "-m", "initial commit"])?;
+        run_git(repo, &["checkout", "-b", "feature"])?;
+        write_repo_file(repo, ".gitattributes", b"* text=auto\n")?;
+        run_git(repo, &["add", ".gitattributes"])?;
+        run_git(repo, &["commit", "-m", "add tier 1b file"])?;
+
+        let report = check_diff(repo, &DiffMode::Base("main".to_owned()), &empty_env());
+        if perimeter == "off" {
+            assert_eq!(
+                report.exit_status(),
+                ExitStatus::Clean,
+                "Tier 1B must be Clean in --base when perimeter is off: {report:?}"
+            );
+            assert_eq!(report.self_protection_changes, Vec::new());
+        } else {
+            assert_eq!(
+                report.exit_status(),
+                ExitStatus::ReviewRequired,
+                "Tier 1B must return exit 3 in --base under {perimeter}: {report:?}"
+            );
+            assert!(
+                report
+                    .self_protection_changes
+                    .iter()
+                    .any(|f| f.path.as_deref() == Some(".gitattributes")),
+                "expected Tier 1B self_protection finding under {perimeter}: {report:?}"
+            );
+        }
+    }
     Ok(())
 }
 

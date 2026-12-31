@@ -125,10 +125,12 @@ fn is_dotnet_project_filename(file_name: &str) -> bool {
 pub enum RepoPathTier {
     /// Not matched by Level 1 self-protection or Level 2 protected rules.
     Clean,
-    /// Matched by Level 1 project self-protection (`Class B1`).
+    /// Matched by active Tier 1A/Tier 1B project self-protection (`Class B1`).
     SelfProtection,
-    /// Matched by Level 2 protected globs, `protect.extra_globs`, or mixed manifests (`Class B2`).
-    Protected,
+    /// Matched by `quality_configs`, `protect.extra_globs`, or mixed manifests (`Class B2`).
+    QualityConfig,
+    /// Matched by `governance_files` (`Class B2`; allowed in interactive `PreToolUse`).
+    GovernanceFile,
 }
 
 /// Classifies a repository-relative path purely against policy globs and mixed-manifest
@@ -178,12 +180,15 @@ pub fn classify_repo_rel_path_with_manifests(
     }
 
     let embedded = engine.embedded();
-    if !trimmed.is_empty() && embedded.project_self_protection_set().is_match(trimmed) {
+    let active_project_globs = engine.active_project_globs();
+    if !trimmed.is_empty()
+        && engine
+            .active_project_self_protection_set()
+            .is_match(trimmed)
+    {
         return Ok(RepoPathTier::SelfProtection);
     }
-    if check_ancestors
-        && is_ancestor_of_any_pattern(trimmed, &embedded.hard_invariants.project_globs)
-    {
+    if check_ancestors && is_ancestor_of_any_pattern(trimmed, &active_project_globs) {
         return Ok(RepoPathTier::SelfProtection);
     }
 
@@ -192,22 +197,33 @@ pub fn classify_repo_rel_path_with_manifests(
     }
 
     let extra_globs = compile_extra_globs(engine)?;
+    let extra_match = extra_globs
+        .as_ref()
+        .is_some_and(|set| set.is_match(trimmed));
     if !trimmed.is_empty()
-        && (embedded.protected_globs_set().is_match(trimmed)
-            || extra_globs
-                .as_ref()
-                .is_some_and(|set| set.is_match(trimmed))
+        && (embedded.quality_configs_set().is_match(trimmed)
+            || extra_match
             || (include_mixed_manifests && classify_mixed_manifest(trimmed).is_some()))
     {
-        return Ok(RepoPathTier::Protected);
+        return Ok(RepoPathTier::QualityConfig);
+    }
+    if check_ancestors {
+        let extra_ancestor = engine
+            .project()
+            .is_some_and(|p| is_ancestor_of_any_pattern(trimmed, &p.protect.extra_globs));
+        if extra_ancestor
+            || is_ancestor_of_any_pattern(trimmed, &embedded.protected_globs.quality_configs)
+        {
+            return Ok(RepoPathTier::QualityConfig);
+        }
+    }
+    if !trimmed.is_empty() && embedded.governance_files_set().is_match(trimmed) {
+        return Ok(RepoPathTier::GovernanceFile);
     }
     if check_ancestors
-        && (is_ancestor_of_any_pattern(trimmed, &embedded.protected_globs.globs)
-            || engine
-                .project()
-                .is_some_and(|p| is_ancestor_of_any_pattern(trimmed, &p.protect.extra_globs)))
+        && is_ancestor_of_any_pattern(trimmed, &embedded.protected_globs.governance_files)
     {
-        return Ok(RepoPathTier::Protected);
+        return Ok(RepoPathTier::GovernanceFile);
     }
 
     Ok(RepoPathTier::Clean)
@@ -476,12 +492,11 @@ fn check_global_level1(
     include_global_absolute: bool,
     engine: &PolicyEngine,
 ) -> Result<Decision, PolicyError> {
-    let embedded = engine.embedded();
     let env = engine.env();
 
     if include_global_absolute {
-        for abs_raw in &embedded.hard_invariants.global_absolute_paths {
-            let abs = Path::new(abs_raw);
+        for abs_raw in engine.active_global_absolute_paths() {
+            let abs = Path::new(&abs_raw);
             let abs_canon = resolve_best_effort(abs)?;
             if matches_path_or_ancestor(resolved, op, &[abs, &abs_canon]) {
                 return Ok(Decision::deny(format!(
@@ -509,9 +524,9 @@ fn check_home_globs_level1(
     op: PathOp,
     engine: &PolicyEngine,
 ) -> Result<Decision, PolicyError> {
-    let embedded = engine.embedded();
-    let home_set = embedded.global_home_globs_set();
-    let home_globs = &embedded.hard_invariants.global_home_globs;
+    let home_set = engine.active_home_globs_set();
+    let home_globs_owned = engine.active_home_globs();
+    let home_globs = &home_globs_owned;
     let prefixes = extract_home_scan_prefixes(home_globs);
 
     for home in &engine.env().home_dirs {
@@ -911,7 +926,7 @@ fn check_git_dirs_level1(resolved: &ResolvedPath, op: PathOp, git_dirs: &[PathBu
 }
 
 fn check_project_level1(resolved: &ResolvedPath, engine: &PolicyEngine) -> Decision {
-    let self_set = engine.embedded().project_self_protection_set();
+    let self_set = engine.active_project_self_protection_set();
     for (candidate, rel_opt) in [
         (&resolved.lexical, resolved.repo_rel_lexical.as_deref()),
         (&resolved.canonical, resolved.repo_rel_canonical.as_deref()),
@@ -947,7 +962,8 @@ fn check_level2(
         return Decision::allow();
     }
 
-    let protected_set = engine.embedded().protected_globs_set();
+    let embedded = engine.embedded();
+    let mut verdict = Decision::allow();
     for rel in [
         resolved.repo_rel_lexical.as_deref(),
         resolved.repo_rel_canonical.as_deref(),
@@ -955,18 +971,26 @@ fn check_level2(
     .into_iter()
     .flatten()
     {
-        if protected_set.is_match(rel) {
-            return engine.level2_decision(format!(
-                "modification of Level 2 protected config '{rel}' requires approval"
+        if extra_globs.is_some_and(|set| set.is_match(rel)) {
+            return engine.quality_config_decision(format!(
+                "modification of protect.extra_globs path '{rel}' is denied"
             ));
         }
-        if extra_globs.is_some_and(|set| set.is_match(rel)) {
-            return engine.level2_decision(format!(
-                "modification of protect.extra_globs path '{rel}' requires approval"
+        if embedded.quality_configs_set().is_match(rel) {
+            return engine.quality_config_decision(format!(
+                "modification of quality config '{rel}' is denied"
             ));
+        }
+        if embedded.governance_files_set().is_match(rel) {
+            verdict = strictest(
+                verdict,
+                engine.governance_decision(format!(
+                    "modification of governance file '{rel}' is denied in strict mode"
+                )),
+            );
         }
     }
-    Decision::allow()
+    verdict
 }
 
 fn collect_source_roots(
@@ -974,6 +998,9 @@ fn collect_source_roots(
     engine: &PolicyEngine,
     include_current_repo: bool,
 ) -> Result<Vec<PathBuf>, PolicyError> {
+    if !include_current_repo && !engine.tier_1c_active() {
+        return Ok(Vec::new());
+    }
     let repo_lex = lexical_normalize(ctx.repo_root);
     let repo_canon = resolve_best_effort(ctx.repo_root)?;
     let cwd_lex = lexical_normalize(ctx.effective_cwd());

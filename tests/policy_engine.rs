@@ -42,8 +42,9 @@ fn embedded_registries_cover_self_protection_and_protected_globs() -> Result<(),
     assert!(
         !embedded
             .protected_globs
-            .globs
+            .quality_configs
             .iter()
+            .chain(embedded.protected_globs.governance_files.iter())
             .any(|g| g.eq_ignore_ascii_case("cargo.lock") || g.ends_with("/Cargo.lock")),
         "Cargo.lock must not be in embedded protected-globs.json"
     );
@@ -60,12 +61,24 @@ fn embedded_registries_cover_self_protection_and_protected_globs() -> Result<(),
     for self_path in [
         ".git/config.worktree",
         "sub/.git/config.worktree",
-        ".gitattributes",
+        ".git/info/exclude",
         ".quality-gate.json",
     ] {
         assert!(
             embedded.project_self_protection_set().is_match(self_path),
-            "expected Level 1 self-protection match for {self_path}"
+            "expected Tier 1A self-protection match for {self_path}"
+        );
+    }
+    for tier_1b_path in [".gitattributes", ".git/info/attributes", ".mcp.json"] {
+        assert!(
+            !embedded
+                .project_self_protection_set()
+                .is_match(tier_1b_path),
+            "Tier 1B path {tier_1b_path} must not be in Tier 1A set"
+        );
+        assert!(
+            embedded.project_1b_active_set().is_match(tier_1b_path),
+            "expected Tier 1B active-set match for {tier_1b_path}"
         );
     }
     Ok(())
@@ -587,6 +600,7 @@ fn ignore_suppression_paths_rejects_whitespace_windows_abs_and_git_dirs() -> Res
         "C:\\\\foo.py",
         ".git/hooks",
         ".git/info",
+        ".GIT/INFO",
         ".git/worktrees",
         ".git/modules",
         "sub/.git/*",
@@ -743,7 +757,14 @@ fn embedded_globs_have_no_braces_and_preserve_bare_home_directories() -> Result<
             "hard_invariants.project_globs",
             &embedded.hard_invariants.project_globs,
         ),
-        ("protected_globs.globs", &embedded.protected_globs.globs),
+        (
+            "protected_globs.quality_configs",
+            &embedded.protected_globs.quality_configs,
+        ),
+        (
+            "protected_globs.governance_files",
+            &embedded.protected_globs.governance_files,
+        ),
     ] {
         for pattern in list {
             assert!(
@@ -757,7 +778,7 @@ fn embedded_globs_have_no_braces_and_preserve_bare_home_directories() -> Result<
         ".cache/agent-quality-gate",
         ".local/share/agent-quality-gate",
         ".local/state/agent-quality-gate",
-        ".gemini/config",
+        ".config/agent-quality-gate",
     ] {
         assert!(
             embedded
@@ -768,6 +789,14 @@ fn embedded_globs_have_no_braces_and_preserve_bare_home_directories() -> Result<
             "bare home directory '{bare_dir}' must be preserved in global_home_globs"
         );
     }
+    assert!(
+        embedded
+            .hard_invariants
+            .tier_1c_global_home_globs
+            .iter()
+            .any(|g| g == ".gemini/config"),
+        "bare .gemini/config must be preserved in tier_1c_global_home_globs"
+    );
     Ok(())
 }
 

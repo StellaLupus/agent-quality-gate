@@ -40,7 +40,7 @@ pub(super) fn check_destructive_ancestors(
     }
 
     let mut verdict = Decision::allow();
-    let project_globs = &engine.embedded().hard_invariants.project_globs;
+    let project_globs = engine.active_project_globs();
     for (candidate, rel_opt) in [
         (&resolved.lexical, resolved.repo_rel_lexical.as_deref()),
         (&resolved.canonical, resolved.repo_rel_canonical.as_deref()),
@@ -52,7 +52,7 @@ pub(super) fn check_destructive_ancestors(
                 ));
             }
             Some(rel) => check_static_repo_ancestors(rel, engine),
-            None => check_external_level1_ancestor(candidate, project_globs),
+            None => check_external_level1_ancestor(candidate, &project_globs),
         };
         verdict = strictest(verdict, step_verdict);
         if verdict.kind() == DecisionKind::Deny {
@@ -100,7 +100,8 @@ pub(super) fn is_ancestor_of_any_pattern(rel_dir: &str, patterns: &[String]) -> 
 
 fn check_static_repo_ancestors(rel_dir: &str, engine: &PolicyEngine) -> Decision {
     let embedded = engine.embedded();
-    if is_ancestor_of_any_pattern(rel_dir, &embedded.hard_invariants.project_globs) {
+    let active_project_globs = engine.active_project_globs();
+    if is_ancestor_of_any_pattern(rel_dir, &active_project_globs) {
         return Decision::deny(format!(
             "directory '{rel_dir}' is an ancestor of Level 1 self-protected paths"
         ));
@@ -110,17 +111,21 @@ fn check_static_repo_ancestors(rel_dir: &str, engine: &PolicyEngine) -> Decision
         return Decision::allow();
     }
 
-    if is_ancestor_of_any_pattern(rel_dir, &embedded.protected_globs.globs) {
-        return engine.level2_decision(format!(
-            "directory '{rel_dir}' is an ancestor of Level 2 protected configs"
-        ));
-    }
-
     if let Some(project) = engine.project()
         && is_ancestor_of_any_pattern(rel_dir, &project.protect.extra_globs)
     {
-        return engine.level2_decision(format!(
+        return engine.quality_config_decision(format!(
             "directory '{rel_dir}' is an ancestor of protect.extra_globs"
+        ));
+    }
+    if is_ancestor_of_any_pattern(rel_dir, &embedded.protected_globs.quality_configs) {
+        return engine.quality_config_decision(format!(
+            "directory '{rel_dir}' is an ancestor of quality configs"
+        ));
+    }
+    if is_ancestor_of_any_pattern(rel_dir, &embedded.protected_globs.governance_files) {
+        return engine.governance_decision(format!(
+            "directory '{rel_dir}' is an ancestor of governance files"
         ));
     }
 
@@ -134,22 +139,29 @@ fn check_static_repo_ancestors(rel_dir: &str, engine: &PolicyEngine) -> Decision
 pub(super) fn dir_protection_signature(
     rel_dir: &str,
     engine: &PolicyEngine,
+    active_project_globs: &[String],
 ) -> Vec<(u8, usize, usize)> {
     let normalized = normalize_separators(rel_dir);
     let dir_segs: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
 
     let mut sig = Vec::new();
     let embedded = engine.embedded();
-    append_pattern_states(
-        &dir_segs,
-        &embedded.hard_invariants.project_globs,
-        0,
-        &mut sig,
-    );
+    append_pattern_states(&dir_segs, active_project_globs, 0, &mut sig);
     if engine.is_level2_active() {
-        append_pattern_states(&dir_segs, &embedded.protected_globs.globs, 1, &mut sig);
+        append_pattern_states(
+            &dir_segs,
+            &embedded.protected_globs.quality_configs,
+            1,
+            &mut sig,
+        );
+        append_pattern_states(
+            &dir_segs,
+            &embedded.protected_globs.governance_files,
+            2,
+            &mut sig,
+        );
         if let Some(project) = engine.project() {
-            append_pattern_states(&dir_segs, &project.protect.extra_globs, 2, &mut sig);
+            append_pattern_states(&dir_segs, &project.protect.extra_globs, 3, &mut sig);
         }
     }
     sig
@@ -327,7 +339,10 @@ fn classify_descendant(
     engine: &PolicyEngine,
 ) -> Decision {
     let embedded = engine.embedded();
-    if embedded.project_self_protection_set().is_match(rel_path) {
+    if engine
+        .active_project_self_protection_set()
+        .is_match(rel_path)
+    {
         return Decision::deny(format!(
             "directory contains Level 1 self-protected path '{rel_path}'"
         ));
@@ -335,17 +350,20 @@ fn classify_descendant(
     if !engine.is_level2_active() {
         return Decision::allow();
     }
-    if embedded.protected_globs_set().is_match(rel_path)
+    if embedded.quality_configs_set().is_match(rel_path)
         || extra_globs.is_some_and(|set| set.is_match(rel_path))
     {
-        return engine.level2_decision(format!(
-            "directory contains Level 2 protected file '{rel_path}'"
-        ));
+        return engine
+            .quality_config_decision(format!("directory contains quality config '{rel_path}'"));
     }
     if classify_mixed_manifest(rel_path).is_some() {
-        return engine.level2_decision(format!(
+        return engine.quality_config_decision(format!(
             "directory contains protected mixed manifest '{rel_path}'"
         ));
+    }
+    if embedded.governance_files_set().is_match(rel_path) {
+        return engine
+            .governance_decision(format!("directory contains governance file '{rel_path}'"));
     }
     Decision::allow()
 }

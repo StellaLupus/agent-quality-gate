@@ -1118,8 +1118,8 @@ fn e2e_dotnet_maven_xml_mixed_manifests_github_greenfield_strict() -> TestResult
     let (csproj_allow, _) = run_agy_write_via_shim(&repo, &tmp, "src/App/App.csproj", csproj_ok)?;
     assert_eq!(csproj_allow, "allow");
 
-    // Shim intercepts Level 2 weakening (<skipTests>true</skipTests> in pom.xml, <NoWarn> in App.csproj).
-    // In interactive mode (default after `init`), Level 2 returns specifically `force_ask` (not L1/parse `deny`).
+    // Shim intercepts quality-config weakening (<skipTests>true</skipTests> in pom.xml, <NoWarn> in App.csproj).
+    // Protection of mixed manifests returns `deny` in interactive mode (never `force_ask`).
     let pom_skip = pom_ok.replace(
         "<java.version>21</java.version>",
         "<java.version>21</java.version>\n    <skipTests>true</skipTests>",
@@ -1127,8 +1127,8 @@ fn e2e_dotnet_maven_xml_mixed_manifests_github_greenfield_strict() -> TestResult
     let (pom_decision, pom_reason) =
         run_agy_write_via_shim(&repo, &tmp, "services/api/pom.xml", &pom_skip)?;
     assert_eq!(
-        pom_decision, "force_ask",
-        "expected Level 2 force_ask for <skipTests>, got {pom_decision} ({pom_reason:?})"
+        pom_decision, "deny",
+        "expected Deny for <skipTests>, got {pom_decision} ({pom_reason:?})"
     );
 
     let csproj_nowarn = csproj_ok.replace(
@@ -1138,8 +1138,8 @@ fn e2e_dotnet_maven_xml_mixed_manifests_github_greenfield_strict() -> TestResult
     let (csproj_decision, csproj_reason) =
         run_agy_write_via_shim(&repo, &tmp, "src/App/App.csproj", &csproj_nowarn)?;
     assert_eq!(
-        csproj_decision, "force_ask",
-        "expected Level 2 force_ask for <NoWarn>, got {csproj_decision} ({csproj_reason:?})"
+        csproj_decision, "deny",
+        "expected Deny for <NoWarn>, got {csproj_decision} ({csproj_reason:?})"
     );
     Ok(())
 }
@@ -1277,8 +1277,8 @@ fn e2e_openspec_repo_github_brownfield_ratchet() -> TestResult {
     let (openspec_decision, openspec_reason) =
         run_agy_write_via_shim(&repo, &tmp, "openspec/config.yaml", "schema: tampered\n")?;
     assert_eq!(
-        openspec_decision, "force_ask",
-        "expected Level 2 force_ask for openspec/config.yaml, got {openspec_decision} ({openspec_reason:?})"
+        openspec_decision, "deny",
+        "expected Deny for openspec/config.yaml, got {openspec_decision} ({openspec_reason:?})"
     );
     let (specs_decision, _) =
         run_agy_write_via_shim(&repo, &tmp, "openspec/specs/core/spec.md", "# Updated\n")?;
