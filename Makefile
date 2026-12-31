@@ -183,6 +183,21 @@ install-global:
 			echo "install-global: target exists and is not a directory: $$tgt" >&2; exit 2; \
 		fi; \
 	done; \
+	g_cfg="$$home_dir/.config/agent-quality-gate/config.json"; \
+	for cfg_dir in "$$home_dir/.config" "$$home_dir/.config/agent-quality-gate"; do \
+		if [ -L "$$cfg_dir" ]; then \
+			echo "install-global: symlink ancestor not allowed: $$cfg_dir" >&2; exit 2; \
+		fi; \
+		if [ -e "$$cfg_dir" ] && [ ! -d "$$cfg_dir" ]; then \
+			echo "install-global: ancestor is not a directory: $$cfg_dir" >&2; exit 2; \
+		fi; \
+	done; \
+	if [ -L "$$g_cfg" ]; then \
+		echo "install-global: symlink config not allowed: $$g_cfg" >&2; exit 2; \
+	fi; \
+	if [ -e "$$g_cfg" ] && [ ! -f "$$g_cfg" ]; then \
+		echo "install-global: config.json is not a regular file: $$g_cfg" >&2; exit 2; \
+	fi; \
 	mkdir -p "$$p1" "$$p2" "$$p3"; \
 	for p in "$$p1" "$$p2" "$$p3"; do \
 		if [ -L "$$p" ] || [ ! -d "$$p" ]; then \
@@ -270,6 +285,31 @@ install-global:
 	mv -- "$$s3" "$$t3"; \
 	s3=""; \
 	placed3=1; \
+	if [ -e "$$g_cfg" ] || [ -L "$$g_cfg" ]; then \
+		qg_bin=""; \
+		for cand in "/usr/local/bin/quality-guard" "$$home_dir/.local/bin/quality-guard"; do \
+			if [ -n "$$cand" ] && [ ! -L "$$cand" ] && [ -f "$$cand" ] && [ -x "$$cand" ]; then \
+				qg_bin="$$cand"; \
+				break; \
+			fi; \
+		done; \
+		if [ -z "$$qg_bin" ]; then \
+			cand="$$(command -v quality-guard 2>/dev/null || true)"; \
+			case "$$cand" in \
+			/*) \
+				if [ -n "$$cand" ] && [ ! -L "$$cand" ] && [ -f "$$cand" ] && [ -x "$$cand" ]; then \
+					qg_bin="$$cand"; \
+				fi; \
+				;; \
+			esac; \
+		fi; \
+		if [ -z "$$qg_bin" ]; then \
+			echo "install-global: quality-guard binary not found for configure --global --sync" >&2; exit 2; \
+		fi; \
+		if ! HOME="$$home_dir" "$$qg_bin" configure --global --sync </dev/null >/dev/null; then \
+			echo "install-global: configure --global --sync failed (fail-closed)" >&2; exit 2; \
+		fi; \
+	fi; \
 	done_ok=1; \
 	for bak in "$$b1" "$$b2" "$$b3"; do \
 		if [ -n "$$bak" ] && [ -e "$$bak" ]; then \

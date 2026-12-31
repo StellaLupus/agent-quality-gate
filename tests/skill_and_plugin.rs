@@ -858,6 +858,15 @@ fn cli_validator_rejects_invalid_invocations() -> TestResult {
         vec!["quality-guard", "check-diff", "--staged", "--base", "main"],
         vec!["quality-guard", "hook", "--help"],
         vec!["quality-guard", "init", "--bogus"],
+        vec!["quality-guard", "configure", "--bogus"],
+        vec![
+            "quality-guard",
+            "configure",
+            "--global",
+            "--perimeter",
+            "invalid",
+        ],
+        vec!["quality-guard", "run-check", "--client", "agy"],
         vec!["quality-guard", "nonexistent"],
     ];
     for case in invalid {
@@ -874,6 +883,42 @@ fn cli_validator_rejects_invalid_invocations() -> TestResult {
     assert_eq!(extracted.len(), 2);
     for inv in extracted {
         validate_quality_guard_invocation(&spec, &inv)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_spec_exposes_v03_configure_run_check_and_init_flags() -> TestResult {
+    let spec = load_real_cli_spec()?;
+    let configure = spec
+        .subcommands
+        .get("configure")
+        .ok_or("CliSpec missing configure subcommand")?;
+    for flag in [
+        "--global",
+        "--perimeter",
+        "--proof-of-done",
+        "--sync",
+        "--json",
+    ] {
+        assert!(
+            configure.flags_with_value.contains_key(flag) || configure.bool_flags.contains(flag),
+            "configure CliSpec missing flag {flag}"
+        );
+    }
+    assert!(
+        spec.subcommands.contains_key("run-check"),
+        "CliSpec missing run-check subcommand"
+    );
+    let init = spec
+        .subcommands
+        .get("init")
+        .ok_or("CliSpec missing init subcommand")?;
+    for flag in ["--perimeter", "--proof-of-done"] {
+        assert!(
+            init.flags_with_value.contains_key(flag),
+            "init CliSpec missing v0.3 flag {flag}"
+        );
     }
     Ok(())
 }
@@ -953,6 +998,23 @@ const REQUIRED_SKILL_MD_SNIPPETS: &[&str] = &[
     "quality-guard init",
     // Phase 4 single-line verify chain
     "quality-guard doctor && quality-guard verify --skip-check && ./scripts/check.sh",
+    // Phase 2 v0.3 defaults
+    "--perimeter",
+    "--proof-of-done",
+    "off",
+    "repo-hardened",
+    "agent-configs",
+    "strict-home",
+    "diff-only",
+    "receipt",
+    ".agents/",
+    ".claude/",
+    ".opencode/",
+    "opencode.json*",
+    // Phase 3 / Phase 5 configure and run-check
+    "quality-guard configure",
+    "quality-guard run-check",
+    "configure --global --perimeter",
     // Phase 5 branch protection & upgrade
     "references/hosting-protection.md",
     "references/stack-hardening.md",
@@ -1092,6 +1154,34 @@ fn collect_relative_tree_bytes(
         map.insert(rel, bytes);
     }
     Ok(map)
+}
+
+fn enable_global_hook_for_shim(home: &Path, perimeter: &str) -> TestResult {
+    let plugin_dir = home.join(".gemini/config/plugins/quality-gate");
+    fs::create_dir_all(&plugin_dir)?;
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        "{\"name\":\"quality-gate\",\"version\":\"0.2.1\"}\n",
+    )?;
+    let out = Command::new(BIN_PATH)
+        .args(["configure", "--global", "--perimeter", perimeter])
+        .current_dir(home)
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        out.status.success(),
+        "configure --global --perimeter {perimeter} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hooks = plugin_dir.join("hooks.json");
+    let raw = read_utf8_regular(&hooks)?;
+    assert!(
+        raw.contains("quality-gate-global")
+            && raw.contains("./run-hook.sh --client agy --scope global"),
+        "configured hooks.json missing canonical global hook: {raw}"
+    );
+    Ok(())
 }
 
 fn run_plugin_shim(
@@ -1256,80 +1346,12 @@ fn plugin_json_strict_schema_and_no_unknown_fields() -> TestResult {
 }
 
 #[test]
-fn plugin_hooks_json_strict_schema_pre_tool_use_only() -> TestResult {
+fn plugin_hooks_json_is_not_shipped_in_repository() {
     let path = plugin_root().join("hooks.json");
-    let raw = read_utf8_regular(&path)?;
-    let val = parse_json_value_no_duplicates(&raw)
-        .map_err(|err| format!("hooks.json failed strict JSON parse: {err}"))?;
-    let root_obj = val
-        .as_object()
-        .ok_or("hooks.json root must be a JSON object")?;
-    assert_exact_json_keys(
-        root_obj,
-        &["quality-gate-global"],
-        "plugins/quality-gate/hooks.json",
+    assert!(
+        !path.exists() && fs::symlink_metadata(&path).is_err(),
+        "plugins/quality-gate/hooks.json must not be shipped; global hooks are opt-in via configure --global"
     );
-
-    let group_obj = root_obj
-        .get("quality-gate-global")
-        .and_then(Value::as_object)
-        .ok_or("hooks.json 'quality-gate-global' must be a JSON object")?;
-    assert_exact_json_keys(
-        group_obj,
-        &["PreToolUse"],
-        "plugins/quality-gate/hooks.json#quality-gate-global",
-    );
-
-    let pre_tool_use = group_obj
-        .get("PreToolUse")
-        .and_then(Value::as_array)
-        .ok_or("hooks.json 'PreToolUse' must be an array")?;
-    assert_eq!(
-        pre_tool_use.len(),
-        1,
-        "hooks.json 'PreToolUse' must contain exactly 1 rule"
-    );
-
-    let rule_obj = pre_tool_use[0]
-        .as_object()
-        .ok_or("PreToolUse[0] must be a JSON object")?;
-    assert_exact_json_keys(
-        rule_obj,
-        &["matcher", "hooks"],
-        "plugins/quality-gate/hooks.json#PreToolUse[0]",
-    );
-    assert_eq!(rule_obj.get("matcher").and_then(Value::as_str), Some("*"));
-
-    let hooks = rule_obj
-        .get("hooks")
-        .and_then(Value::as_array)
-        .ok_or("PreToolUse[0].hooks must be an array")?;
-    assert_eq!(hooks.len(), 1, "PreToolUse[0].hooks must contain 1 entry");
-
-    let hook_obj = hooks[0]
-        .as_object()
-        .ok_or("PreToolUse[0].hooks[0] must be a JSON object")?;
-    for key in hook_obj.keys() {
-        assert!(
-            matches!(key.as_str(), "type" | "command" | "timeout"),
-            "unknown field '{key}' in PreToolUse[0].hooks[0]"
-        );
-    }
-    assert_eq!(
-        hook_obj.get("type").and_then(Value::as_str),
-        Some("command")
-    );
-    assert_eq!(
-        hook_obj.get("command").and_then(Value::as_str),
-        Some("./run-hook.sh --client agy --scope global")
-    );
-    if let Some(timeout) = hook_obj.get("timeout") {
-        let secs = timeout
-            .as_u64()
-            .ok_or("PreToolUse[0].hooks[0].timeout must be a positive integer")?;
-        assert!(secs > 0, "timeout must be > 0");
-    }
-    Ok(())
 }
 
 #[test]
@@ -1448,12 +1470,7 @@ fn plugin_shim_e2e_denies_level1_mutations_with_local_bin_and_minimal_path() -> 
     fs::copy(BIN_PATH, &installed_bin)?;
     #[cfg(unix)]
     fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o755))?;
-    let machine_config_dir = home.join(".config/agent-quality-gate");
-    fs::create_dir_all(&machine_config_dir)?;
-    fs::write(
-        machine_config_dir.join("config.json"),
-        r#"{"schema_version":1,"global_perimeter":"agent-configs"}"#,
-    )?;
+    enable_global_hook_for_shim(&home, "agent-configs")?;
 
     let plugin_dir = plugin_root();
     let shim = prepare_shim_without_usr_local(&plugin_dir.join("run-hook.sh"), &tmp)?;
@@ -1505,6 +1522,8 @@ fn plugin_shim_e2e_fail_closed_when_binary_missing() -> TestResult {
     let home = tmp.path().join("home");
     fs::create_dir_all(&home)?;
 
+    enable_global_hook_for_shim(&home, "strict-home")?;
+
     let plugin_dir = plugin_root();
     let shim_to_run = prepare_shim_without_usr_local(&plugin_dir.join("run-hook.sh"), &tmp)?;
 
@@ -1533,6 +1552,54 @@ fn plugin_shim_e2e_fail_closed_when_binary_missing() -> TestResult {
     assert!(
         reason.contains("install.sh"),
         "missing binary deny reason must include zero-auth install.sh hint, got: {reason}"
+    );
+    Ok(())
+}
+
+#[test]
+fn plugin_shim_e2e_fail_closed_when_active_hook_config_removed() -> TestResult {
+    let tmp = TempDir::new("plugin-shim-config-removed")?;
+    let home = tmp.path().join("home");
+    let local_bin = home.join(".local/bin");
+    fs::create_dir_all(&local_bin)?;
+    let installed_bin = local_bin.join("quality-guard");
+    fs::copy(BIN_PATH, &installed_bin)?;
+    #[cfg(unix)]
+    fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o755))?;
+    enable_global_hook_for_shim(&home, "agent-configs")?;
+    fs::remove_file(home.join(".config/agent-quality-gate/config.json"))?;
+
+    let plugin_dir = plugin_root();
+    let shim = prepare_shim_without_usr_local(&plugin_dir.join("run-hook.sh"), &tmp)?;
+    let payload = json!({
+        "hookEventName": "PreToolUse",
+        "cwd": home.to_string_lossy(),
+        "toolCall": {
+            "name": "write_file",
+            "args": {
+                "Path": home.join("hello.txt").to_string_lossy(),
+                "Content": "hi"
+            }
+        }
+    });
+    let out = run_plugin_shim(&shim, &plugin_dir, &home, &payload)?;
+    let parsed = parse_single_line_agy_json(&out)?;
+    assert_eq!(
+        parsed.get("decision").and_then(Value::as_str),
+        Some("deny"),
+        "removed config.json with active global hook must fail-closed deny"
+    );
+    let reason = parsed
+        .get("reason")
+        .and_then(Value::as_str)
+        .ok_or("removed config deny JSON must include 'reason'")?;
+    assert!(
+        reason.contains("machine config") && reason.contains("config.json"),
+        "deny reason must point at missing machine config, got: {reason}"
+    );
+    assert!(
+        !reason.contains("install.sh"),
+        "deny reason must not be the shim missing-binary fallback: {reason}"
     );
     Ok(())
 }
@@ -1583,7 +1650,13 @@ fn setup_make_fixture(prefix: &str) -> Result<MakeFixture, Box<dyn std::error::E
     fs::create_dir_all(&home_dir)?;
 
     let root = repo_root();
-    fs::copy(root.join("Makefile"), repo_dir.join("Makefile"))?;
+    let disabled_sys = tmp.path().join("disabled-sys-bin/quality-guard");
+    let makefile_raw = fs::read_to_string(root.join("Makefile"))?;
+    let patched_makefile = makefile_raw.replace(
+        "/usr/local/bin/quality-guard",
+        &disabled_sys.to_string_lossy(),
+    );
+    fs::write(repo_dir.join("Makefile"), patched_makefile)?;
     copy_regular_tree(
         &root.join("templates/shim/run-hook.sh"),
         &repo_dir.join("templates/shim/run-hook.sh"),
@@ -1638,6 +1711,97 @@ fn run_make(
         .env("PATH", path_env)
         .env("HOME", home)
         .output()?)
+}
+
+fn run_make_with_path(
+    repo_dir: &Path,
+    fake_bin: &Path,
+    home: &str,
+    target: &str,
+    base_path: &str,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let path_env = format!("{}:{base_path}", fake_bin.display());
+    Ok(Command::new("make")
+        .arg(target)
+        .current_dir(repo_dir)
+        .env("PATH", path_env)
+        .env("HOME", home)
+        .output()?)
+}
+
+fn install_real_quality_guard(home: &Path) -> TestResult {
+    let local_bin = home.join(".local/bin");
+    fs::create_dir_all(&local_bin)?;
+    let dest = local_bin.join("quality-guard");
+    fs::copy(BIN_PATH, &dest)?;
+    #[cfg(unix)]
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+fn write_global_machine_config(home: &Path, perimeter: &str) -> TestResult {
+    let dir = home.join(".config/agent-quality-gate");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("config.json"),
+        format!("{{\"schema_version\":1,\"global_perimeter\":\"{perimeter}\"}}\n"),
+    )?;
+    Ok(())
+}
+
+fn seed_v02_global_targets(home: &Path) -> TestResult {
+    let targets = [
+        (
+            home.join(".gemini/config/plugins/quality-gate"),
+            "hooks.json",
+        ),
+        (home.join(".agents/skills/setup-quality-gate"), "marker.txt"),
+        (home.join(".claude/skills/setup-quality-gate"), "marker.txt"),
+    ];
+    for (dir, name) in targets {
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join(name),
+            if name == "hooks.json" {
+                "{\"old\":true}\n"
+            } else {
+                "orig\n"
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn assert_v02_global_targets_intact(home: &Path) -> TestResult {
+    assert_eq!(
+        fs::read_to_string(home.join(".gemini/config/plugins/quality-gate/hooks.json"))?,
+        "{\"old\":true}\n",
+        "old v0.2 hooks.json must be restored on rollback"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".agents/skills/setup-quality-gate/marker.txt"))?,
+        "orig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".claude/skills/setup-quality-gate/marker.txt"))?,
+        "orig\n"
+    );
+    assert_no_stage_or_bak_entries(&home.join(".gemini/config/plugins"))?;
+    assert_no_stage_or_bak_entries(&home.join(".agents/skills"))?;
+    assert_no_stage_or_bak_entries(&home.join(".claude/skills"))?;
+    Ok(())
+}
+
+fn assert_no_stage_or_bak_entries(parent: &Path) -> TestResult {
+    let entries = dir_entry_names(parent)?;
+    for name in entries {
+        assert!(
+            !name.contains(".stage.") && !name.contains(".bak."),
+            "leftover staging/backup entry in {}: {name}",
+            parent.display()
+        );
+    }
+    Ok(())
 }
 
 fn dir_entry_names(dir: &Path) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
@@ -2347,5 +2511,189 @@ fn live_repo_dogfooding_inspect_all_strong_and_verify_passes() -> TestResult {
         verify_report.checks
     );
 
+    Ok(())
+}
+
+#[test]
+fn make_install_global_without_config_or_off_removes_v02_hooks() -> TestResult {
+    for (label, perimeter) in [("no-config", None), ("off", Some("off"))] {
+        let fx = setup_make_fixture(&format!("make-install-{label}"))?;
+        seed_v02_global_targets(&fx.home_dir)?;
+        if let Some(p) = perimeter {
+            install_real_quality_guard(&fx.home_dir)?;
+            write_global_machine_config(&fx.home_dir, p)?;
+        }
+        let home_str = fx.home_dir.to_string_lossy().into_owned();
+        let out = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, "install-global")?;
+        assert!(
+            out.status.success(),
+            "{label}: make install-global failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !fx.home_dir
+                .join(".gemini/config/plugins/quality-gate/hooks.json")
+                .exists(),
+            "{label}: stale v0.2 hooks.json must be removed"
+        );
+        if perimeter.is_none() {
+            assert_installed_global_state(&fx, label)?;
+        } else {
+            assert_trees_equal(
+                &fx.repo_dir.join("plugins/quality-gate"),
+                &fx.home_dir.join(".gemini/config/plugins/quality-gate"),
+                &format!("{label} plugin"),
+            )?;
+            assert_trees_equal(
+                &fx.repo_dir.join("skills/setup-quality-gate"),
+                &fx.home_dir.join(".agents/skills/setup-quality-gate"),
+                &format!("{label} agents skill"),
+            )?;
+            assert_trees_equal(
+                &fx.repo_dir.join("skills/setup-quality-gate"),
+                &fx.home_dir.join(".claude/skills/setup-quality-gate"),
+                &format!("{label} claude skill"),
+            )?;
+        }
+        assert_no_stage_or_bak_entries(&fx.home_dir.join(".gemini/config/plugins"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn make_install_global_perimeter_presets_create_canonical_hooks() -> TestResult {
+    for (label, perimeter) in [
+        ("agent-configs", "agent-configs"),
+        ("strict-home", "strict-home"),
+    ] {
+        let fx = setup_make_fixture(&format!("make-install-hooks-{label}"))?;
+        install_real_quality_guard(&fx.home_dir)?;
+        write_global_machine_config(&fx.home_dir, perimeter)?;
+        let home_str = fx.home_dir.to_string_lossy().into_owned();
+        let out = run_make(&fx.repo_dir, &fx.fake_bin, &home_str, "install-global")?;
+        assert!(
+            out.status.success(),
+            "{label}: make install-global failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let hooks_path = fx
+            .home_dir
+            .join(".gemini/config/plugins/quality-gate/hooks.json");
+        let hooks = read_utf8_regular(&hooks_path)?;
+        assert!(
+            hooks.contains("\"quality-gate-global\"")
+                && hooks.contains("./run-hook.sh --client agy --scope global"),
+            "{label}: canonical hooks.json expected, got: {hooks}"
+        );
+        assert!(
+            fx.home_dir
+                .join(".gemini/config/plugins/quality-gate/plugin.json")
+                .is_file()
+        );
+        assert!(
+            fx.home_dir
+                .join(".gemini/config/plugins/quality-gate/skills/setup-quality-gate/SKILL.md")
+                .is_file()
+        );
+        assert_no_stage_or_bak_entries(&fx.home_dir.join(".gemini/config/plugins"))?;
+        assert_no_stage_or_bak_entries(&fx.home_dir.join(".agents/skills"))?;
+        assert_no_stage_or_bak_entries(&fx.home_dir.join(".claude/skills"))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn make_install_global_config_without_binary_fails_closed_and_rolls_back() -> TestResult {
+    let fx = setup_make_fixture("make-install-config-no-bin")?;
+    seed_v02_global_targets(&fx.home_dir)?;
+    write_global_machine_config(&fx.home_dir, "agent-configs")?;
+    let home_str = fx.home_dir.to_string_lossy().into_owned();
+    let out = run_make_with_path(
+        &fx.repo_dir,
+        &fx.fake_bin,
+        &home_str,
+        "install-global",
+        "/usr/bin:/bin",
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "config.json without binary must exit 2, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("quality-guard binary not found"),
+        "expected missing binary diagnostic, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_v02_global_targets_intact(&fx.home_dir)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn make_install_global_bad_config_paths_and_broken_json_roll_back() -> TestResult {
+    for case in [
+        "symlink-config-dir",
+        "symlink-gate-dir",
+        "symlink-config-file",
+        "broken-json",
+    ] {
+        let fx = setup_make_fixture(&format!("make-install-badcfg-{case}"))?;
+        seed_v02_global_targets(&fx.home_dir)?;
+        let outside = fx.tmp.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("keep.txt"), "keep\n")?;
+        match case {
+            "symlink-config-dir" => {
+                symlink(&outside, fx.home_dir.join(".config"))?;
+            }
+            "symlink-gate-dir" => {
+                fs::create_dir_all(fx.home_dir.join(".config"))?;
+                symlink(&outside, fx.home_dir.join(".config/agent-quality-gate"))?;
+            }
+            "symlink-config-file" => {
+                let dir = fx.home_dir.join(".config/agent-quality-gate");
+                fs::create_dir_all(&dir)?;
+                symlink(outside.join("keep.txt"), dir.join("config.json"))?;
+            }
+            "broken-json" => {
+                let dir = fx.home_dir.join(".config/agent-quality-gate");
+                fs::create_dir_all(&dir)?;
+                fs::write(dir.join("config.json"), "{not valid json\n")?;
+                install_real_quality_guard(&fx.home_dir)?;
+            }
+            _ => {}
+        }
+        let home_str = fx.home_dir.to_string_lossy().into_owned();
+        let out = run_make_with_path(
+            &fx.repo_dir,
+            &fx.fake_bin,
+            &home_str,
+            "install-global",
+            "/usr/bin:/bin",
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "case '{case}' must exit 2, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_v02_global_targets_intact(&fx.home_dir)?;
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt"))?,
+            "keep\n",
+            "case '{case}' must not write through symlink"
+        );
+        if case != "broken-json" {
+            let entries: Vec<_> = fs::read_dir(&outside)?.collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(
+                entries.len(),
+                1,
+                "case '{case}' must not add files to symlink target"
+            );
+        }
+    }
     Ok(())
 }

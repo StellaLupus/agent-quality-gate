@@ -1190,7 +1190,6 @@ fn valid_assets_entries() -> Vec<TarEntrySpec<'static>> {
             "plugins/quality-gate/plugin.json",
             b"{\"name\":\"quality-gate\",\"version\":\"0.2.1\"}\n",
         ),
-        TarEntrySpec::file("plugins/quality-gate/hooks.json", b"{\"hooks\":{}}\n"),
         // Intentionally 0644 in archive to verify installer normalizes run-hook.sh to 0755.
         TarEntrySpec::file(
             "plugins/quality-gate/run-hook.sh",
@@ -1227,6 +1226,73 @@ fn publish_release_with_assets(
     Ok((bin_sha, assets_sha))
 }
 
+fn publish_release_with_real_binary_and_assets(
+    fx: &OfflineInstallFixture,
+    version: &str,
+    triple: &str,
+    assets_entries: &[TarEntrySpec<'_>],
+) -> TestResult {
+    let staging = fx.tmp.path().join(format!("pkg-real-{version}-{triple}"));
+    fs::create_dir_all(&staging)?;
+    let fake_bin = staging.join("quality-guard");
+    fs::copy(Path::new(env!("CARGO_BIN_EXE_quality-guard")), &fake_bin)?;
+    #[cfg(unix)]
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755))?;
+
+    let release_dir = fx.mirror_root.join(format!("releases/download/v{version}"));
+    fs::create_dir_all(&release_dir)?;
+    let archive_name = format!("quality-guard-{triple}.tar.gz");
+    let archive_path = release_dir.join(&archive_name);
+    let tar_out = Command::new("tar")
+        .arg("-C")
+        .arg(&staging)
+        .arg("-czf")
+        .arg(&archive_path)
+        .arg("quality-guard")
+        .output()?;
+    assert!(
+        tar_out.status.success(),
+        "failed to create real test archive: {}",
+        String::from_utf8_lossy(&tar_out.stderr)
+    );
+    let bin_sha = sha256_hex(&fs::read(&archive_path)?);
+    let assets_path = release_dir.join("quality-guard-assets.tar.gz");
+    build_ustar_archive_gz(assets_entries, &assets_path)?;
+    let assets_sha = sha256_hex(&fs::read(&assets_path)?);
+    let sums = format!(
+        "0000000000000000000000000000000000000000000000000000000000000000  install.sh\n{bin_sha}  {archive_name}\n{assets_sha}  quality-guard-assets.tar.gz\n"
+    );
+    fs::write(release_dir.join("SHA256SUMS"), sums)?;
+    let latest_dir = fx.mirror_root.join("releases/latest/download");
+    fs::create_dir_all(&latest_dir)?;
+    fs::write(latest_dir.join("VERSION"), format!("{version}\n"))?;
+    Ok(())
+}
+
+fn write_machine_config(home: &Path, contents: &[u8]) -> TestResult {
+    let dir = home.join(".config/agent-quality-gate");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("config.json"), contents)?;
+    Ok(())
+}
+
+fn seed_old_global_hooks(home: &Path) -> TestResult {
+    let plugin_dir = home.join(".gemini/config/plugins/quality-gate");
+    fs::create_dir_all(&plugin_dir)?;
+    fs::write(plugin_dir.join("hooks.json"), "{\"v02\":true}\n")?;
+    Ok(())
+}
+
+fn assert_canonical_global_hooks(home: &Path) -> TestResult {
+    let hooks = fs::read_to_string(home.join(".gemini/config/plugins/quality-gate/hooks.json"))?;
+    assert!(
+        hooks.contains("\"quality-gate-global\"")
+            && hooks.contains("./run-hook.sh --client agy --scope global"),
+        "canonical global hooks.json expected, got: {hooks}"
+    );
+    Ok(())
+}
+
 fn assert_no_stage_or_bak_entries(parent: &Path) -> TestResult {
     if !parent.exists() {
         return Ok(());
@@ -1261,7 +1327,6 @@ fn assert_global_asset_modes(home: &Path) -> TestResult {
         agents_skill.join("SKILL.md"),
         claude_skill.join("SKILL.md"),
         gemini_plugin.join("plugin.json"),
-        gemini_plugin.join("hooks.json"),
         gemini_plugin.join("rules/AGENTS.md"),
         gemini_plugin.join("skills/setup-quality-gate/SKILL.md"),
     ] {
@@ -2114,5 +2179,287 @@ fn global_backup_swap_rolls_back_on_second_and_third_swap_failure() -> TestResul
         fx.assert_work_tmp_clean()?;
     }
 
+    Ok(())
+}
+
+#[test]
+fn global_install_without_config_or_off_removes_v02_hooks() -> TestResult {
+    let triple = host_target_triple()?;
+    let version = env!("CARGO_PKG_VERSION");
+    for (label, perimeter) in [("no-config", None), ("off", Some("off"))] {
+        let fx = OfflineInstallFixture::new(&format!("global-hooks-{label}"))?;
+        let (script, _) = fx.isolated_script()?;
+        fx.install_mock_id("1000")?;
+        publish_release_with_real_binary_and_assets(&fx, version, triple, &valid_assets_entries())?;
+        seed_old_global_hooks(&fx.home_dir)?;
+        if let Some(p) = perimeter {
+            write_machine_config(
+                &fx.home_dir,
+                format!("{{\"schema_version\":1,\"global_perimeter\":\"{p}\"}}\n").as_bytes(),
+            )?;
+        }
+        let home = fx.home_dir.to_string_lossy().into_owned();
+        let out = fx.run_script(
+            &script,
+            &["--global", "--version", version],
+            Some(&home),
+            Some("https://mirror.example.test/releases"),
+            None,
+            false,
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label}: install failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            fx.home_dir.join(".local/bin/quality-guard").is_file(),
+            "{label}: binary must be installed"
+        );
+        assert!(
+            !fx.home_dir
+                .join(".gemini/config/plugins/quality-gate/hooks.json")
+                .exists(),
+            "{label}: stale v0.2 hooks.json must be removed"
+        );
+        assert_no_stage_or_bak_entries(&fx.home_dir.join(".gemini/config/plugins"))?;
+        fx.assert_work_tmp_clean()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn global_install_valid_config_syncs_hooks_through_staging() -> TestResult {
+    let triple = host_target_triple()?;
+    let version = env!("CARGO_PKG_VERSION");
+    let cases: [(&str, &[u8]); 2] = [
+        (
+            "agent-configs-multiline",
+            b"{\n  \"schema_version\": 1,\n  \"global_perimeter\": \"agent-configs\"\n}\n",
+        ),
+        (
+            "strict-home",
+            b"{\"schema_version\":1,\"global_perimeter\":\"strict-home\"}\n",
+        ),
+    ];
+    for (label, config) in cases {
+        let fx = OfflineInstallFixture::new(&format!("global-config-{label}"))?;
+        let (script, _) = fx.isolated_script()?;
+        fx.install_mock_id("1000")?;
+        publish_release_with_real_binary_and_assets(&fx, version, triple, &valid_assets_entries())?;
+        write_machine_config(&fx.home_dir, config)?;
+        let home = fx.home_dir.to_string_lossy().into_owned();
+        let out = fx.run_script(
+            &script,
+            &["--global", "--version", version],
+            Some(&home),
+            Some("https://mirror.example.test/releases"),
+            None,
+            false,
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label}: install failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            fx.home_dir.join(".local/bin/quality-guard").is_file(),
+            "{label}: binary must be installed"
+        );
+        assert_canonical_global_hooks(&fx.home_dir)?;
+        assert_no_stage_or_bak_entries(&fx.home_dir.join(".gemini/config/plugins"))?;
+        fx.assert_work_tmp_clean()?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn global_install_bad_or_non_regular_config_fails_closed_without_overwriting_binary() -> TestResult
+{
+    let triple = host_target_triple()?;
+    let version = env!("CARGO_PKG_VERSION");
+    for case in [
+        "broken-json",
+        "symlink-config-dir",
+        "symlink-gate-dir",
+        "symlink-config-file",
+        "fifo-config",
+    ] {
+        let fx = OfflineInstallFixture::new(&format!("global-badcfg-{case}"))?;
+        let (script, _) = fx.isolated_script()?;
+        fx.install_mock_id("1000")?;
+        publish_release_with_real_binary_and_assets(&fx, version, triple, &valid_assets_entries())?;
+        seed_old_global_hooks(&fx.home_dir)?;
+        let existing_bin = fx.home_dir.join(".local/bin/quality-guard");
+        write_executable(&existing_bin, "#!/bin/sh\necho original-binary\n")?;
+        let outside = fx.tmp.path().join("outside");
+        fs::create_dir_all(&outside)?;
+        fs::write(outside.join("keep.txt"), "keep\n")?;
+        let config_dir = fx.home_dir.join(".config/agent-quality-gate");
+        match case {
+            "broken-json" => write_machine_config(&fx.home_dir, b"{broken json\n")?,
+            "symlink-config-dir" => symlink(&outside, fx.home_dir.join(".config"))?,
+            "symlink-gate-dir" => {
+                fs::create_dir_all(fx.home_dir.join(".config"))?;
+                symlink(&outside, &config_dir)?;
+            }
+            "symlink-config-file" => {
+                fs::create_dir_all(&config_dir)?;
+                symlink(outside.join("keep.txt"), config_dir.join("config.json"))?;
+            }
+            "fifo-config" => {
+                fs::create_dir_all(&config_dir)?;
+                let status = Command::new("mkfifo")
+                    .arg(config_dir.join("config.json"))
+                    .status()?;
+                assert!(status.success(), "mkfifo failed for config.json");
+            }
+            _ => {}
+        }
+        let home = fx.home_dir.to_string_lossy().into_owned();
+        let out = fx.run_script(
+            &script,
+            &["--global", "--version", version],
+            Some(&home),
+            Some("https://mirror.example.test/releases"),
+            None,
+            false,
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "case '{case}' must fail with exit 2, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&existing_bin)?,
+            "#!/bin/sh\necho original-binary\n",
+            "case '{case}' must not overwrite existing binary"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                fx.home_dir
+                    .join(".gemini/config/plugins/quality-gate/hooks.json")
+            )?,
+            "{\"v02\":true}\n",
+            "case '{case}' must restore previous hooks.json"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt"))?,
+            "keep\n",
+            "case '{case}' must not modify symlink target"
+        );
+        assert_no_stage_or_bak_entries(&fx.home_dir.join(".gemini/config/plugins"))?;
+        OfflineInstallFixture::assert_no_staging_files(&fx.home_dir.join(".local/bin"))?;
+        fx.assert_work_tmp_clean()?;
+    }
+    Ok(())
+}
+
+fn install_real_binary_at(path: &Path) -> TestResult {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(Path::new(env!("CARGO_BIN_EXE_quality-guard")), path)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn global_usr_local_matching_skips_binary_and_syncs_valid_config() -> TestResult {
+    let triple = host_target_triple()?;
+    let version = env!("CARGO_PKG_VERSION");
+    let fx = OfflineInstallFixture::new("global-usr-local-config")?;
+    let (script, fake_usr_local_bin) = fx.isolated_script()?;
+    fx.install_mock_id("1000")?;
+    publish_release_with_real_binary_and_assets(&fx, version, triple, &valid_assets_entries())?;
+    install_real_binary_at(&fake_usr_local_bin.join("quality-guard"))?;
+    write_machine_config(
+        &fx.home_dir,
+        b"{\"schema_version\":1,\"global_perimeter\":\"agent-configs\"}\n",
+    )?;
+    let home = fx.home_dir.to_string_lossy().into_owned();
+    let out = fx.run_script(
+        &script,
+        &["--global", "--version", version],
+        Some(&home),
+        Some("https://mirror.example.test/releases"),
+        None,
+        false,
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "skip_binary valid config failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !fx.home_dir.join(".local/bin/quality-guard").exists(),
+        "must not install duplicate binary when /usr/local/bin matches"
+    );
+    assert_canonical_global_hooks(&fx.home_dir)?;
+    let curl_log = fs::read_to_string(&fx.curl_log)?;
+    assert!(
+        !curl_log.contains(&format!("quality-guard-{triple}.tar.gz")),
+        "must not download binary archive when /usr/local/bin matches, log:\n{curl_log}"
+    );
+    assert_no_stage_or_bak_entries(&fx.home_dir.join(".gemini/config/plugins"))?;
+    fx.assert_work_tmp_clean()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn global_usr_local_matching_broken_config_fails_closed_and_rolls_back() -> TestResult {
+    let triple = host_target_triple()?;
+    let version = env!("CARGO_PKG_VERSION");
+    let fx = OfflineInstallFixture::new("global-usr-local-bad-config")?;
+    let (script, fake_usr_local_bin) = fx.isolated_script()?;
+    fx.install_mock_id("1000")?;
+    publish_release_with_real_binary_and_assets(&fx, version, triple, &valid_assets_entries())?;
+    let sys_bin = fake_usr_local_bin.join("quality-guard");
+    install_real_binary_at(&sys_bin)?;
+    let sys_bytes = fs::read(&sys_bin)?;
+    seed_old_global_hooks(&fx.home_dir)?;
+    write_machine_config(&fx.home_dir, b"{broken json\n")?;
+    let home = fx.home_dir.to_string_lossy().into_owned();
+    let out = fx.run_script(
+        &script,
+        &["--global", "--version", version],
+        Some(&home),
+        Some("https://mirror.example.test/releases"),
+        None,
+        false,
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "skip_binary broken config must exit 2, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(
+            fx.home_dir
+                .join(".gemini/config/plugins/quality-gate/hooks.json")
+        )?,
+        "{\"v02\":true}\n",
+        "broken config must restore previous hooks.json"
+    );
+    assert!(
+        !fx.home_dir.join(".local/bin/quality-guard").exists(),
+        "must not install duplicate binary when /usr/local/bin matches"
+    );
+    assert_eq!(
+        fs::read(&sys_bin)?,
+        sys_bytes,
+        "existing /usr/local/bin binary must remain unchanged"
+    );
+    assert_no_stage_or_bak_entries(&fx.home_dir.join(".gemini/config/plugins"))?;
+    fx.assert_work_tmp_clean()?;
     Ok(())
 }
