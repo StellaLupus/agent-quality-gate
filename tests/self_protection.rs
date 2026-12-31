@@ -822,6 +822,43 @@ fn level2_protected_globs_and_extra_globs_respect_mode_and_scope() -> Result<(),
 }
 
 #[test]
+fn gitlab_ci_and_gitlab_directory_are_level2_protected() -> Result<(), String> {
+    let tmp = TempDir::new("gitlab-l2")?;
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let strict = strict_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for rel in [
+        ".gitlab/ci/build.yml",
+        "sub/.gitlab/ci.yml",
+        ".gitlab-ci.yml",
+    ] {
+        for (label, engine) in [("Interactive", &interactive), ("Strict", &strict)] {
+            assert_eq!(
+                check_path(Path::new(rel), PathOp::Write, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label}: expected Deny for '{rel}'"
+            );
+        }
+    }
+    for dir in [".gitlab", ".gitlab/ci"] {
+        for (label, engine) in [("Interactive", &interactive), ("Strict", &strict)] {
+            assert_eq!(
+                check_path(Path::new(dir), PathOp::DestructiveOrMove, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label}: expected Deny for DestructiveOrMove on '{dir}'"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn case_insensitive_and_backslash_paths_are_caught() -> Result<(), String> {
     let tmp = TempDir::new("case-backslash")?;
     let repo = tmp.path().join("repo");

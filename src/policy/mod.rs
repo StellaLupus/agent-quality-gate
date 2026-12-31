@@ -89,7 +89,10 @@ pub struct PolicyEngine {
 }
 
 impl PolicyEngine {
-    /// Constructs a Level 1-only engine without reading `.quality-gate.json`.
+    /// Constructs a Level 1-only engine without reading `.quality-gate.json` or `config.json`.
+    ///
+    /// Uses `Scope::Global` with `GlobalPerimeter::AgentConfigs` (Tier 1A + Tier 1C
+    /// without `.ssh`/`.aws`) for tests and built-in scenarios.
     ///
     /// # Errors
     ///

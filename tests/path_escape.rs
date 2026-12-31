@@ -1224,6 +1224,30 @@ fn unix_home_out_of_scope_5000_subdirs_allows_symlink_and_hardlink_checks() -> R
 }
 
 #[cfg(unix)]
+fn nest_deep_dirs(root: &Path, levels: usize) -> Result<PathBuf, String> {
+    let mut deep = root.to_path_buf();
+    for idx in 0..levels {
+        deep = deep.join(format!("d{idx:02}"));
+    }
+    fs::create_dir_all(&deep).map_err(|err| err.to_string())?;
+    Ok(deep)
+}
+
+#[cfg(unix)]
+fn populate_skip_dir_with_watch_budget(root: &Path, outside: &Path) -> Result<(), String> {
+    let links = root.join("links");
+    fs::create_dir_all(&links).map_err(|err| err.to_string())?;
+    nest_deep_dirs(root, 34)?;
+    for idx in 0..65 {
+        let target = outside.join(format!("d{idx:02}"));
+        fs::create_dir_all(&target).map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink(&target, links.join(format!("l{idx:02}")))
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn repo_local_hardlink_scan_skips_build_dirs_and_fails_closed_on_depth_limit() -> Result<(), String>
 {
@@ -1240,19 +1264,22 @@ fn repo_local_hardlink_scan_skips_build_dirs_and_fails_closed_on_depth_limit() -
 
     for skip_dir in ["node_modules", ".venv", "venv", "target", ".git/objects"] {
         let root = repo.join(skip_dir);
-        let links = root.join("links");
-        fs::create_dir_all(&links).map_err(|err| err.to_string())?;
+        fs::create_dir_all(&root).map_err(|err| err.to_string())?;
         if skip_dir == "target" {
             fs::write(root.join("CACHEDIR.TAG"), "Signature: cachedir\n")
                 .map_err(|err| err.to_string())?;
         }
-        for idx in 0..65 {
-            let target = outside.join(format!("d{idx:02}"));
-            fs::create_dir_all(&target).map_err(|err| err.to_string())?;
-            std::os::unix::fs::symlink(&target, links.join(format!("l{idx:02}")))
-                .map_err(|err| err.to_string())?;
-        }
+        populate_skip_dir_with_watch_budget(&root, &outside)?;
     }
+    let cargo_parent = repo.join("crate");
+    let cargo_target = cargo_parent.join("target");
+    fs::create_dir_all(&cargo_target).map_err(|err| err.to_string())?;
+    fs::write(
+        cargo_parent.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .map_err(|err| err.to_string())?;
+    populate_skip_dir_with_watch_budget(&cargo_target, &outside)?;
 
     let env = make_env(&home);
     let interactive = interactive_engine(&env)?;
@@ -1263,15 +1290,102 @@ fn repo_local_hardlink_scan_skips_build_dirs_and_fails_closed_on_depth_limit() -
         "skipped build/git-object dirs must not consume symlink watch budget"
     );
 
-    let mut deep = repo.join("deep");
-    for idx in 0..34 {
-        deep = deep.join(format!("d{idx:02}"));
-    }
-    fs::create_dir_all(&deep).map_err(|err| err.to_string())?;
+    nest_deep_dirs(&repo.join("deep"), 34)?;
     assert_eq!(
         check_path(&alias, PathOp::Write, ctx, &interactive).kind(),
         DecisionKind::Deny,
         "exceeding MAX_REPO_HARDLINK_DEPTH must fail closed to Deny"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_hardlink_to_extra_glob_inside_build_dirs_is_denied() -> Result<(), String> {
+    let tmp = TempDir::new("hardlink-extra-in-skipped")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+
+    fs::create_dir_all(repo.join("target")).map_err(|err| err.to_string())?;
+    fs::write(repo.join("target/CACHEDIR.TAG"), "Signature: cachedir\n")
+        .map_err(|err| err.to_string())?;
+    let alias_target = create_hardlink_fixture(
+        &repo.join("target/policy.toml"),
+        "x = 1\n",
+        &repo.join("alias_target.txt"),
+    )?;
+    fs::create_dir_all(repo.join("crate/target")).map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join("crate/Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .map_err(|err| err.to_string())?;
+    let alias_cargo = create_hardlink_fixture(
+        &repo.join("crate/target/policy.toml"),
+        "x = 1\n",
+        &repo.join("alias_cargo_target.txt"),
+    )?;
+    fs::create_dir_all(repo.join("node_modules/pkg")).map_err(|err| err.to_string())?;
+    let alias_nm = create_hardlink_fixture(
+        &repo.join("node_modules/pkg/rules.toml"),
+        "rule = 1\n",
+        &repo.join("alias_nm.txt"),
+    )?;
+
+    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"extra_globs":["target/policy.toml","crate/target/policy.toml","node_modules/pkg/rules.toml"]}}"#;
+    let env = make_env(&home);
+    let engine =
+        PolicyEngine::from_project_json(Some(json), &env).map_err(|err| err.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+    for (label, alias) in [
+        ("target/ with CACHEDIR.TAG", &alias_target),
+        ("Cargo target with sibling Cargo.toml", &alias_cargo),
+        ("node_modules/", &alias_nm),
+    ] {
+        assert_eq!(
+            check_path(alias, PathOp::Write, ctx, &engine).kind(),
+            DecisionKind::Deny,
+            "hardlink alias to extra_globs file inside {label} must be denied"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_symlink_cachedir_tag_does_not_skip_target_hardlink_scan() -> Result<(), String> {
+    let tmp = TempDir::new("hardlink-symlink-cachedir-tag")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let outside_tag = tmp.path().join("real_cachedir_tag");
+    let ext_gitdir = tmp.path().join("ext_gitdir");
+    let target_dir = ext_gitdir.join("z_dir/target");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&target_dir).map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join(".git"),
+        format!("gitdir: {}\n", ext_gitdir.display()),
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(&outside_tag, "Signature: cachedir\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&outside_tag, target_dir.join("CACHEDIR.TAG"))
+        .map_err(|err| err.to_string())?;
+    let alias = create_hardlink_fixture(
+        &target_dir.join("payload"),
+        "payload\n",
+        &repo.join("alias_payload.txt"),
+    )?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+    assert_eq!(
+        check_path(&alias, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "symlink CACHEDIR.TAG must not hide hardlink inside target/"
     );
     Ok(())
 }

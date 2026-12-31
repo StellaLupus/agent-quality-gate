@@ -758,6 +758,18 @@ fn embedded_globs_have_no_braces_and_preserve_bare_home_directories() -> Result<
             &embedded.hard_invariants.project_globs,
         ),
         (
+            "hard_invariants.tier_1b_project_globs",
+            &embedded.hard_invariants.tier_1b_project_globs,
+        ),
+        (
+            "hard_invariants.tier_1c_global_home_globs",
+            &embedded.hard_invariants.tier_1c_global_home_globs,
+        ),
+        (
+            "hard_invariants.tier_1c_strict_home_globs",
+            &embedded.hard_invariants.tier_1c_strict_home_globs,
+        ),
+        (
             "protected_globs.quality_configs",
             &embedded.protected_globs.quality_configs,
         ),

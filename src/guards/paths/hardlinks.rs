@@ -462,15 +462,12 @@ fn should_skip_repo_hardlink_dir(
     let inside_git = rel_dir
         .split('/')
         .any(|segment| segment.eq_ignore_ascii_case(".git"));
-    let embedded = env.engine.embedded();
-    let protected = env
-        .engine
-        .active_project_self_protection_set()
-        .is_match(rel_dir)
-        || (env.engine.is_level2_active()
-            && (embedded.quality_configs_set().is_match(rel_dir)
-                || embedded.governance_files_set().is_match(rel_dir)
-                || env.extra_globs.is_some_and(|set| set.is_match(rel_dir))));
+    let protected = is_protected_or_ancestor_repo_dir(
+        rel_dir,
+        env.extra_globs,
+        env.engine,
+        &env.active_project_globs,
+    );
     if inside_git || protected {
         return false;
     }
@@ -817,7 +814,7 @@ fn walk_tree_for_any_match(
         } else if meta.file_type().is_dir() {
             if git_pos == GitWalkPos::Outside
                 && name == "target"
-                && path.join("CACHEDIR.TAG").is_file()
+                && is_regular_file_no_follow(&path.join("CACHEDIR.TAG"))
             {
                 continue;
             }
@@ -859,7 +856,9 @@ fn check_tree_symlink_entry(
         }
     };
     if target_meta.file_type().is_dir() {
-        if git_pos == GitWalkPos::Outside && name == "target" && path.join("CACHEDIR.TAG").is_file()
+        if git_pos == GitWalkPos::Outside
+            && name == "target"
+            && is_regular_file_no_follow(&path.join("CACHEDIR.TAG"))
         {
             return Ok(false);
         }
