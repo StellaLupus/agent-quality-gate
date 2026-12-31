@@ -34,7 +34,18 @@ fn run_git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+        ])
         .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_AUTHOR_NAME", "Test")
         .env("GIT_AUTHOR_EMAIL", "test@example.com")
         .env("GIT_COMMITTER_NAME", "Test")
@@ -2960,6 +2971,7 @@ fn run_check_fails_closed_outside_repo_missing_config_and_empty_patterns() -> Re
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn run_check_streams_writes_receipt_and_invalidates_on_one_byte_edit() -> Result<(), String> {
     let (tmp, home) = init_proof_repo(
@@ -3009,6 +3021,7 @@ fn make_script_executable(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn run_check_nonzero_and_mutation_do_not_write_receipt() -> Result<(), String> {
     let (fail_tmp, fail_home) = init_proof_repo(
@@ -3049,6 +3062,7 @@ fn run_check_nonzero_and_mutation_do_not_write_receipt() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn run_check_fails_closed_when_home_missing() -> Result<(), String> {
     let (tmp, _home) = init_proof_repo(
@@ -3299,5 +3313,108 @@ fn matches_check_cmd_git_precommands_allow_readonly_and_reject_unsafe() -> Resul
             "expected matches_check_cmd to reject: {cmd}"
         );
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_run_check_receipt_matches_stop_under_global_gitignore_and_xdg_injection()
+-> Result<(), String> {
+    let (_guard, base) = make_workspace_temp_dir("audit-xdg-gitconfig")?;
+    let (home, repo) = init_run_check_repo_outside_tmp(&base, &["./scripts/check.sh"])?;
+    fs::write(
+        repo.join("scripts/check.sh"),
+        "#!/bin/sh\necho ok\nexit 0\n",
+    )
+    .map_err(|e| e.to_string())?;
+    make_script_executable(&repo.join("scripts/check.sh"))?;
+
+    // Host ~/.gitconfig excludes *.ignored_globally; run-check and verify_claude_receipt must agree.
+    let global_ignore = home.join(".gitignore_global");
+    fs::write(&global_ignore, "*.ignored_globally\n").map_err(|e| e.to_string())?;
+    fs::write(
+        home.join(".gitconfig"),
+        format!("[core]\n\texcludesFile = {}\n", global_ignore.display()),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(repo.join("note.ignored_globally"), "present\n").map_err(|e| e.to_string())?;
+    fs::write(repo.join("src/app.py"), "def ok():\n    return 2\n").map_err(|e| e.to_string())?;
+
+    let xdg_evil = base.join("xdg-evil");
+    fs::create_dir_all(xdg_evil.join("git")).map_err(|e| e.to_string())?;
+    fs::write(xdg_evil.join("git/ignore"), "*\n").map_err(|e| e.to_string())?;
+
+    let xdg_str = xdg_evil
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 xdg_evil".to_owned())?;
+    let out = run_guard_cli(
+        &["run-check"],
+        &repo,
+        Some(&home),
+        &[("XDG_CONFIG_HOME", xdg_str)],
+    )?;
+    assert_eq!(out.code, 0, "run-check failed: {}", out.stderr);
+    let env = make_env(Some(&home));
+    verify_claude_receipt(&repo, &env)?;
+
+    // Mutating check script under XDG_CONFIG_HOME=/evil/git/ignore=* must still be caught.
+    fs::write(
+        repo.join("scripts/check.sh"),
+        "#!/bin/sh\necho bad > untracked_mut.py\nexit 0\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut_out = run_guard_cli(
+        &["run-check"],
+        &repo,
+        Some(&home),
+        &[("XDG_CONFIG_HOME", xdg_str)],
+    )?;
+    assert_eq!(
+        mut_out.code, 2,
+        "XDG_CONFIG_HOME git/ignore=* must not hide untracked mutation in run-check"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_worktree_requires_fresh_check_rejects_fifo_and_finds_worktree_submodule()
+-> Result<(), String> {
+    let tmp = init_git_repo("audit-fifo-wt-sub")?;
+    let repo = tmp.path();
+    fs::write(repo.join("README.md"), "hello\n").map_err(|e| e.to_string())?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-q", "-m", "init"])?;
+
+    let fifo = repo.join("evil.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .map_err(|e| e.to_string())?;
+    assert!(status.success(), "mkfifo failed");
+    let env = make_env(None);
+    let engine = interactive_engine(&env)?;
+    assert!(
+        worktree_requires_fresh_check(repo, &engine).is_err(),
+        "untracked FIFO must fail closed in worktree_requires_fresh_check"
+    );
+    fs::remove_file(&fifo).map_err(|e| e.to_string())?;
+
+    // Pure-Rust find_repo_root must accept submodules inside linked worktrees.
+    let wt_dir = repo.join(".git/worktrees/wt1/modules/sub");
+    fs::create_dir_all(wt_dir.join("objects")).map_err(|e| e.to_string())?;
+    fs::write(wt_dir.join("HEAD"), "ref: refs/heads/main\n").map_err(|e| e.to_string())?;
+    let sub_root = tmp.path().join("linked-sub");
+    fs::create_dir_all(&sub_root).map_err(|e| e.to_string())?;
+    fs::write(
+        sub_root.join(".git"),
+        format!("gitdir: {}\n", wt_dir.display()),
+    )
+    .map_err(|e| e.to_string())?;
+    let found = quality_guard::git_diff::plumbing::find_repo_root(&sub_root)?;
+    assert_eq!(
+        found,
+        fs::canonicalize(&sub_root).map_err(|e| e.to_string())?
+    );
     Ok(())
 }

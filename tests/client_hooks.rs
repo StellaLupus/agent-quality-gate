@@ -2798,7 +2798,8 @@ fn generic_tool_payload(client: &str, tool: &str) -> Result<Vec<u8>, Box<dyn std
 fn read_only_fast_path_skips_context_and_git_for_all_clients() -> TestResult {
     let env = HookEnv::new("ro-fast-path", "interactive")?;
     fs::remove_file(env.repo.join(".quality-gate.json"))?;
-    let path_env = git_wrapper::install_git_wrapper(&env.tmp.path().join("fake_git"), false)?;
+    let path_env =
+        git_wrapper::install_git_wrapper_with_count(&env.tmp.path().join("fake_git"), false, true)?;
     let envs = [("PATH", path_env.as_str())];
     let cases = [
         (
@@ -2874,7 +2875,8 @@ fn read_only_fast_path_skips_context_and_git_for_all_clients() -> TestResult {
 fn mutating_tool_loads_context_and_fails_closed_without_config() -> TestResult {
     let env = HookEnv::new("mutating-fast-path-negative", "interactive")?;
     fs::remove_file(env.repo.join(".quality-gate.json"))?;
-    let path_env = git_wrapper::install_git_wrapper(&env.tmp.path().join("fake_git"), false)?;
+    let path_env =
+        git_wrapper::install_git_wrapper_with_count(&env.tmp.path().join("fake_git"), false, true)?;
     let envs = [("PATH", path_env.as_str())];
     let bytes = generic_tool_payload("claude", "Write")?;
     let out = run_hook_with_env(
@@ -2947,7 +2949,8 @@ fn read_only_mcp_agy_validates_envelope_before_fast_path() -> TestResult {
 #[test]
 fn delegating_tools_load_context_and_allow() -> TestResult {
     let env = HookEnv::new("delegating-tools", "interactive")?;
-    let path_env = git_wrapper::install_git_wrapper(&env.tmp.path().join("git_ro"), true)?;
+    let path_env =
+        git_wrapper::install_git_wrapper_with_count(&env.tmp.path().join("git_ro"), true, true)?;
     let envs = [("PATH", path_env.as_str())];
     let tools = [
         "invoke_subagent",
@@ -2994,7 +2997,8 @@ fn delegating_tools_load_context_and_allow() -> TestResult {
 #[test]
 fn hook_works_with_git_ro_wrapper_and_inherited_git_config_parameters() -> TestResult {
     let env = HookEnv::new("hook-git-ro", "interactive")?;
-    let path_env = git_wrapper::install_git_wrapper(&env.tmp.path().join("git_ro"), true)?;
+    let path_env =
+        git_wrapper::install_git_wrapper_with_count(&env.tmp.path().join("git_ro"), true, true)?;
     let envs = [
         ("PATH", path_env.as_str()),
         (
@@ -4276,5 +4280,49 @@ fn mcp_http_path_traversal_is_denied() -> TestResult {
         }),
     )?;
     assert_claude_allow(&out);
+    Ok(())
+}
+
+#[test]
+fn audit_mcp_compound_mutating_verbs_uri_key_and_tilde_paths() -> TestResult {
+    let env = HookEnv::new("audit-mcp-compound", "interactive")?;
+    let repo = env.repo.display();
+
+    for tool_name in [
+        "mcp__filesystem__search_and_replace",
+        "mcp__filesystem__find_and_replace",
+        "mcp__filesystem__get_or_create_file",
+        "mcp__filesystem__queryWrite",
+    ] {
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool_name,
+                "tool_input": {"path": ".quality-gate.json"}
+            }),
+        )?;
+        assert_claude_deny(&out)?;
+    }
+
+    let uri_out = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__lsp__apply_edit",
+            "tool_input": {"uri": format!("file://{repo}/.quality-gate.json")}
+        }),
+    )?;
+    assert_claude_deny(&uri_out)?;
+
+    let tilde_out = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__filesystem__write_file",
+            "tool_input": {"path": "~/.config/agent-quality-gate/config.json"}
+        }),
+    )?;
+    assert_claude_deny(&tilde_out)?;
     Ok(())
 }

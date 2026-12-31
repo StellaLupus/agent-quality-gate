@@ -552,7 +552,10 @@ fn handle_stop(
     };
 
     match evaluate_claude_stop_or_task_with_context(&stop_context, obj, env) {
-        Ok(()) => claude_allow_response("Stop", None),
+        Ok(()) => {
+            let _ = reset_stop_retries(env, &retry_key);
+            claude_allow_response("Stop", None)
+        }
         Err(reason) => {
             let next = StopRetryState {
                 count: current_count.saturating_add(1),

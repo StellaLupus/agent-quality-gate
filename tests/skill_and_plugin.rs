@@ -2518,6 +2518,7 @@ fn live_repo_dogfooding_inspect_all_strong_and_verify_passes() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn make_install_global_without_config_or_off_removes_v02_hooks() -> TestResult {
     for (label, perimeter) in [("no-config", None), ("off", Some("off"))] {
@@ -2564,6 +2565,7 @@ fn make_install_global_without_config_or_off_removes_v02_hooks() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn make_install_global_perimeter_presets_create_canonical_hooks() -> TestResult {
     for (label, perimeter) in [

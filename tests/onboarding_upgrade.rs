@@ -1432,3 +1432,52 @@ fn configure_rejects_hardlinked_claude_settings_with_duplicate_keys_before_json_
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn audit_configure_global_rollback_idempotency_and_upgrade_mode_preserve() -> TestResult {
+    let tmp = TempDir::new("audit-cfg-rollback")?;
+    let home = tmp.path().join("home");
+    let plugin_dir = home.join(".gemini/config/plugins/quality-gate");
+    fs::create_dir_all(&plugin_dir)?;
+    fs::write(plugin_dir.join("plugin.json"), r#"{"name":"quality-gate"}"#)?;
+
+    let args = [
+        "configure",
+        "--global",
+        "--perimeter",
+        "agent-configs",
+        "--json",
+    ];
+    let first = run_configure_cli(tmp.path(), &home, &args)?;
+    parse_configure_ok(&first, "first global")?;
+    // Repeat with identical preset must be idempotent (0 updated).
+    let repeat = run_configure_cli(tmp.path(), &home, &args)?;
+    let repeat_val = parse_configure_ok(&repeat, "repeat global")?;
+    assert_eq!(repeat_val["updated"].as_array().map(Vec::len), Some(0));
+
+    // Read-only plugin dir causes sync_global_hooks to fail; config.json must roll back to agent-configs.
+    fs::set_permissions(&plugin_dir, fs::Permissions::from_mode(0o555))?;
+    let fail = run_configure_cli(
+        tmp.path(),
+        &home,
+        &["configure", "--global", "--perimeter", "off", "--json"],
+    )?;
+    fs::set_permissions(&plugin_dir, fs::Permissions::from_mode(0o755))?;
+    assert_json_error_exit_2(&fail, "readonly plugin rollback")?;
+    let cfg_text = fs::read_to_string(home.join(".config/agent-quality-gate/config.json"))?;
+    assert!(
+        cfg_text.contains("agent-configs"),
+        "config.json must be rolled back on hooks sync failure, got: {cfg_text}"
+    );
+
+    // Upgrade must preserve 0o600 mode on .quality-gate.json.
+    let repo = setup_initialized_repo(&tmp, "repo", &InitOptions::default())?;
+    let cfg_path = repo.join(".quality-gate.json");
+    let raw = fs::read_to_string(&cfg_path)?.replace(CURRENT_VER, "0.2.0");
+    fs::write(&cfg_path, raw)?;
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))?;
+    upgrade_repo(&repo, false)?;
+    assert_eq!(fs::metadata(&cfg_path)?.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}

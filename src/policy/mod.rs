@@ -11,6 +11,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::Decision;
 
@@ -79,7 +80,7 @@ impl From<PolicyError> for Decision {
 /// Loaded and validated two-tier policy engine.
 #[derive(Debug, Clone)]
 pub struct PolicyEngine {
-    embedded: EmbeddedPolicies,
+    embedded: Arc<EmbeddedPolicies>,
     project: Option<ProjectConfig>,
     scope: Scope,
     effective_mode: GuardMode,
@@ -99,7 +100,7 @@ impl PolicyEngine {
     /// Returns [`PolicyError`] if embedded policies fail to load or `QUALITY_GUARD_MODE`
     /// is invalid.
     pub fn baseline(env: &GuardEnv) -> Result<Self, PolicyError> {
-        let embedded = EmbeddedPolicies::load()?;
+        let embedded = Arc::new(EmbeddedPolicies::load()?);
         let effective_mode = env.resolve_mode(GuardMode::Interactive)?;
         Ok(Self {
             embedded,
@@ -123,7 +124,7 @@ impl PolicyEngine {
     /// Returns [`PolicyError`] if embedded policies fail to load or `QUALITY_GUARD_MODE`
     /// is invalid.
     pub fn strict_repo_baseline(env: &GuardEnv) -> Result<Self, PolicyError> {
-        let embedded = EmbeddedPolicies::load()?;
+        let embedded = Arc::new(EmbeddedPolicies::load()?);
         let effective_mode = env.resolve_mode(GuardMode::Strict)?;
         let project = ProjectConfig {
             schema_version: 1,
@@ -163,7 +164,7 @@ impl PolicyEngine {
         let Some(raw) = project_json else {
             return Self::baseline(env);
         };
-        let embedded = EmbeddedPolicies::load()?;
+        let embedded = Arc::new(EmbeddedPolicies::load()?);
         let project: ProjectConfig = parse_json_no_duplicates(raw)
             .map_err(|err| PolicyError::new(format!("invalid .quality-gate.json: {err}")))?;
         config::validate_project_config(&project, &embedded, env!("CARGO_PKG_VERSION"))?;
@@ -193,7 +194,7 @@ impl PolicyEngine {
     pub fn load(scope: Scope, repo_root: &Path, env: &GuardEnv) -> Result<Self, PolicyError> {
         if scope == Scope::Global {
             let machine = machine_config::load_machine_config(env)?;
-            let embedded = EmbeddedPolicies::load()?;
+            let embedded = Arc::new(EmbeddedPolicies::load()?);
             let effective_mode = env.resolve_mode(GuardMode::Interactive)?;
             return Ok(Self {
                 embedded,
@@ -231,7 +232,7 @@ impl PolicyEngine {
 
     /// Returns the loaded embedded policies.
     #[must_use]
-    pub const fn embedded(&self) -> &EmbeddedPolicies {
+    pub fn embedded(&self) -> &EmbeddedPolicies {
         &self.embedded
     }
 

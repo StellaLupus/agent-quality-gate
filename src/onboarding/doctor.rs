@@ -228,6 +228,16 @@ fn read_repo_diag_file(repo_root: &Path, rel: &str) -> Result<(fs::Metadata, Vec
     verify_no_symlink_ancestors(repo_root, &target)?;
     let meta = fs::symlink_metadata(&target)
         .map_err(|err| format!("missing or unreadable {rel}: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.file_type().is_file() && meta.nlink() != 1 {
+            return Err(format!(
+                "{rel} must not be a hardlink (nlink={})",
+                meta.nlink()
+            ));
+        }
+    }
     let bytes = read_verified_regular_bytes(&target, &meta, MAX_DIAG_FILE_BYTES, rel)
         .map_err(|err| err.to_string())?;
     Ok((meta, bytes))
@@ -1274,11 +1284,17 @@ fn validate_agy_stop(
     qg_obj: &serde_json::Map<String, Value>,
     required: bool,
 ) -> Result<(), String> {
-    let Some(arr) = qg_obj.get("Stop").and_then(Value::as_array) else {
-        if required {
-            return Err("missing flat 'Stop' array in 'quality-gate' group".to_owned());
+    let arr = match qg_obj.get("Stop") {
+        None => {
+            if required {
+                return Err("missing flat 'Stop' array in 'quality-gate' group".to_owned());
+            }
+            return Ok(());
         }
-        return Ok(());
+        Some(val) => match val.as_array() {
+            Some(items) => items,
+            None => return Err("quality-gate.Stop must be an array".to_owned()),
+        },
     };
     let mut found_cmd = false;
     for entry in arr {
@@ -1412,7 +1428,11 @@ fn verify_claude_hooks(
         let check_long_timeout =
             stop_required && matches!(event.as_str(), "Stop" | "TaskCompleted");
         let Some(entries) = val.as_array() else {
-            if json_contains_substring(val, "run-hook.sh") {
+            let is_managed = matches!(
+                event.as_str(),
+                "PreToolUse" | "ConfigChange" | "Stop" | "TaskCompleted" | "PostToolUse"
+            );
+            if is_managed || json_contains_substring(val, "run-hook.sh") {
                 return (
                     DoctorStatus::Fail,
                     Some(format!("hooks.{event} must be an array")),
@@ -1449,6 +1469,9 @@ fn verify_claude_hooks(
             ),
         );
     }
+    if let Err(msg) = validate_claude_permissions_shape(&map) {
+        return (DoctorStatus::Fail, Some(msg));
+    }
     let warnings = collect_claude_hook_warnings(
         &map,
         embedded,
@@ -1461,6 +1484,24 @@ fn verify_claude_hooks(
         return (DoctorStatus::Warn, Some(warnings.join("; ")));
     }
     (DoctorStatus::Ok, None)
+}
+
+fn validate_claude_permissions_shape(map: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let Some(perms_val) = map.get("permissions") else {
+        return Ok(());
+    };
+    let Some(perms) = perms_val.as_object() else {
+        return Err("permissions must be a JSON object".to_owned());
+    };
+    if let Some(deny_val) = perms.get("deny") {
+        let Some(deny) = deny_val.as_array() else {
+            return Err("permissions.deny must be an array of strings".to_owned());
+        };
+        if deny.iter().any(|entry| !entry.is_string()) {
+            return Err("permissions.deny entries must all be strings".to_owned());
+        }
+    }
+    Ok(())
 }
 
 fn collect_claude_hook_warnings(

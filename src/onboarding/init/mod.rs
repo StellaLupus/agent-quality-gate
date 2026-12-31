@@ -489,20 +489,74 @@ fn plan_git_hook_scripts(
     )
 }
 
+struct WriteRollbackEntry {
+    rel_path: String,
+    prior: Option<(Vec<u8>, u32)>,
+}
+
+fn snapshot_write_target(repo_root: &Path, rel_path: &str) -> Option<(Vec<u8>, u32)> {
+    let target = repo_root.join(rel_path);
+    let meta = fs::symlink_metadata(&target).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let bytes = fs::read(&target).ok()?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o777
+    };
+    #[cfg(not(unix))]
+    let mode = 0o644;
+    Some((bytes, mode))
+}
+
+fn rollback_applied_writes(repo_root: &Path, applied: &[WriteRollbackEntry]) {
+    for entry in applied.iter().rev() {
+        match &entry.prior {
+            Some((bytes, mode)) => {
+                let _ = workspace::write_repo_file_atomic(
+                    repo_root,
+                    Path::new(&entry.rel_path),
+                    bytes,
+                    *mode,
+                    false,
+                );
+            }
+            None => {
+                let _ = fs::remove_file(repo_root.join(&entry.rel_path));
+            }
+        }
+    }
+}
+
 pub(crate) fn apply_planned_writes(
     repo_root: &Path,
     writes: Vec<PlannedWrite>,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let mut created = Vec::new();
     let mut updated = Vec::new();
+    let mut applied: Vec<WriteRollbackEntry> = Vec::new();
     for item in writes {
-        workspace::write_repo_file_atomic(
+        let prior = if item.existed {
+            snapshot_write_target(repo_root, &item.rel_path)
+        } else {
+            None
+        };
+        if let Err(err) = workspace::write_repo_file_atomic(
             repo_root,
             Path::new(&item.rel_path),
             &item.bytes,
             item.mode,
             false,
-        )?;
+        ) {
+            rollback_applied_writes(repo_root, &applied);
+            return Err(err);
+        }
+        applied.push(WriteRollbackEntry {
+            rel_path: item.rel_path.clone(),
+            prior,
+        });
         if item.existed {
             updated.push(item.rel_path);
         } else {
@@ -528,6 +582,7 @@ fn plan_project_config(
 
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
+            ensure_not_hardlinked(&meta, rel)?;
             let bytes = read_verified_regular_bytes(&target, &meta, MAX_CONFIG_BYTES, rel)
                 .map_err(|err| err.to_string())?;
             let raw = String::from_utf8(bytes)
@@ -594,20 +649,28 @@ fn plan_project_config(
     }
 }
 
-const fn perimeter_label(perimeter: PerimeterPreset) -> &'static str {
-    match perimeter {
-        PerimeterPreset::Off => "off",
-        PerimeterPreset::RepoHardened => "repo-hardened",
-        PerimeterPreset::Full => "full",
+fn ensure_not_hardlinked(meta: &fs::Metadata, rel: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "{rel} must not be a hardlink (nlink={}) (fail-closed)",
+                meta.nlink()
+            ));
+        }
     }
+    #[cfg(not(unix))]
+    let _ = (meta, rel);
+    Ok(())
+}
+
+const fn perimeter_label(perimeter: PerimeterPreset) -> &'static str {
+    perimeter.as_str()
 }
 
 const fn proof_mode_label(mode: ProofOfDoneMode) -> &'static str {
-    match mode {
-        ProofOfDoneMode::Off => "off",
-        ProofOfDoneMode::DiffOnly => "diff-only",
-        ProofOfDoneMode::Receipt => "receipt",
-    }
+    mode.as_str()
 }
 
 fn build_default_project_config(

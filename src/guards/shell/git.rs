@@ -10,9 +10,10 @@ use super::globs::{
     PathTargetMode, PathTargetOpts, check_shell_path_target, check_shell_path_target_with_mode,
 };
 use super::interpreters::{PipedPayload, extract_piped_payload};
+use super::mutators::check_command_invocation;
 use super::words::EvaluatedWord;
 use super::wrappers::apply_dir_change;
-use super::{EvalState, HeredocInput, PipeInput};
+use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell};
 
 struct GitCtx<'a> {
     cwd: &'a Path,
@@ -90,11 +91,14 @@ pub(super) fn check_git_command(
                     pipe,
                     allow_short_n,
                     check_merge_msg,
+                    state,
                     engine,
                 },
                 sub_args,
             )
         }
+        "bisect" => check_git_bisect(sub_args, heredocs, pipe, state, engine),
+        "submodule" => check_git_submodule(sub_args, state, engine),
         _ => Decision::allow(),
     }
 }
@@ -184,6 +188,8 @@ fn is_forbidden_git_config_key(key: &str) -> bool {
             | "core.pager"
             | "core.editor"
             | "core.askpass"
+            | "core.gitproxy"
+            | "core.alternaterefscommand"
             | "core.attributesfile"
             | "core.excludesfile"
             | "core.commentchar"
@@ -195,12 +201,24 @@ fn is_forbidden_git_config_key(key: &str) -> bool {
             | "diff.external"
             | "clean.requireforce"
             | "include.path"
+            | "uploadpack.packobjectshook"
+            | "sendemail.sendmailcmd"
+            | "imap.tunnel"
+            | "web.browser"
     ) || lower.starts_with("alias.")
         || lower.starts_with("filter.")
         || lower.starts_with("pager.")
         || has_subsection_key(&lower, "includeif.", ".path")
         || has_subsection_key(&lower, "diff.", ".textconv")
         || has_subsection_key(&lower, "diff.", ".command")
+        || has_subsection_key(&lower, "difftool.", ".cmd")
+        || has_subsection_key(&lower, "mergetool.", ".cmd")
+        || has_subsection_key(&lower, "guitool.", ".cmd")
+        || has_subsection_key(&lower, "browser.", ".cmd")
+        || has_subsection_key(&lower, "man.", ".cmd")
+        || has_subsection_key(&lower, "remote.", ".uploadpack")
+        || has_subsection_key(&lower, "remote.", ".receivepack")
+        || has_subsection_key(&lower, "submodule.", ".update")
         || has_subsection_key(&lower, "merge.", ".driver")
         || has_subsection_key(&lower, "credential.", ".helper")
         || (lower.starts_with("gpg.")
@@ -221,6 +239,7 @@ fn is_forbidden_git_config_section(section_raw: &str) -> bool {
         "core"
             | "status"
             | "diff"
+            | "difftool"
             | "clean"
             | "include"
             | "includeif"
@@ -228,6 +247,15 @@ fn is_forbidden_git_config_section(section_raw: &str) -> bool {
             | "filter"
             | "pager"
             | "merge"
+            | "mergetool"
+            | "guitool"
+            | "browser"
+            | "web"
+            | "man"
+            | "uploadpack"
+            | "submodule"
+            | "sendemail"
+            | "imap"
             | "gpg"
             | "init"
             | "sequence"
@@ -737,6 +765,7 @@ struct HookSubcmdCtx<'a> {
     pipe: &'a PipeInput,
     allow_short_n: bool,
     check_merge_msg: bool,
+    state: &'a EvalState<'a>,
     engine: &'a PolicyEngine,
 }
 
@@ -786,6 +815,24 @@ fn check_hook_subcmd_arg(
             hctx.subcmd
         ));
     }
+    if hctx.subcmd == "rebase" {
+        if let Some(exec_cmd) = split_git_long_flag_eq(s, "--exec", 4) {
+            if arg.has_dynamic {
+                return Decision::deny("dynamic git rebase --exec command is denied (Level 1)");
+            }
+            return eval_nested_shell(exec_cmd, hctx.state, hctx.engine);
+        }
+        if is_git_long_flag(s, "--exec", 4) {
+            *idx += 1;
+            let Some(exec_word) = args.get(*idx) else {
+                return Decision::deny("missing git rebase --exec command (fail-closed)");
+            };
+            if exec_word.has_dynamic {
+                return Decision::deny("dynamic git rebase --exec command is denied (Level 1)");
+            }
+            return eval_nested_shell(&exec_word.literal, hctx.state, hctx.engine);
+        }
+    }
     if hctx.check_merge_msg {
         if is_git_long_flag(s, "--message", 3) {
             *idx += 1;
@@ -827,6 +874,23 @@ fn check_hook_subcmd_short(
             };
             return check_commit_message(msg, hctx.engine);
         }
+        if ch == 'x' && hctx.subcmd == "rebase" {
+            let (exec_cmd, is_dyn) = if rest.is_empty() {
+                *idx += 1;
+                match args.get(*idx) {
+                    Some(w) => (w.literal.as_str(), w.has_dynamic || cluster_dynamic),
+                    None => {
+                        return Decision::deny("missing git rebase -x command (fail-closed)");
+                    }
+                }
+            } else {
+                (rest, cluster_dynamic)
+            };
+            if is_dyn {
+                return Decision::deny("dynamic git rebase -x command is denied (Level 1)");
+            }
+            return eval_nested_shell(exec_cmd, hctx.state, hctx.engine);
+        }
         if ch == 'F' && hctx.check_merge_msg {
             if cluster_dynamic {
                 return Decision::deny(format!(
@@ -850,6 +914,79 @@ fn check_hook_subcmd_short(
         ));
     }
     Decision::allow()
+}
+
+fn check_git_bisect(
+    args: &[EvaluatedWord],
+    heredocs: &[HeredocInput],
+    pipe: &PipeInput,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let Some(first) = args.first() else {
+        return Decision::allow();
+    };
+    if first.has_dynamic {
+        return Decision::deny("dynamic git bisect subcommand is denied (Level 1)");
+    }
+    if first.literal != "run" {
+        return Decision::allow();
+    }
+    let cmd_words = args.get(1..).unwrap_or(&[]);
+    if cmd_words.is_empty() {
+        return Decision::deny("empty git bisect run command is denied (fail-closed)");
+    }
+    if cmd_words[0].has_dynamic {
+        return Decision::deny("dynamic git bisect run command is denied (Level 1)");
+    }
+    let mut child = state.clone();
+    check_command_invocation(cmd_words, heredocs, pipe, &mut child, engine)
+}
+
+fn check_git_submodule(
+    args: &[EvaluatedWord],
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut idx = 0;
+    while idx < args.len() && args[idx].literal.starts_with('-') {
+        if args[idx].has_dynamic {
+            return Decision::deny("dynamic git submodule flag is denied (Level 1)");
+        }
+        idx += 1;
+    }
+    let Some(sub) = args.get(idx) else {
+        return Decision::allow();
+    };
+    if sub.has_dynamic {
+        return Decision::deny("dynamic git submodule subcommand is denied (Level 1)");
+    }
+    if sub.literal != "foreach" {
+        return Decision::allow();
+    }
+    let mut cmd_idx = idx + 1;
+    while cmd_idx < args.len() {
+        let s = args[cmd_idx].literal.as_str();
+        if s == "--" {
+            cmd_idx += 1;
+            break;
+        }
+        if s.starts_with('-') {
+            if args[cmd_idx].has_dynamic {
+                return Decision::deny("dynamic git submodule foreach flag is denied (Level 1)");
+            }
+            cmd_idx += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(cmd_word) = args.get(cmd_idx) else {
+        return Decision::deny("missing git submodule foreach command (fail-closed)");
+    };
+    if cmd_word.has_dynamic {
+        return Decision::deny("dynamic git submodule foreach command is denied (Level 1)");
+    }
+    eval_nested_shell(&cmd_word.literal, state, engine)
 }
 
 fn check_git_apply(

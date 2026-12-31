@@ -275,22 +275,23 @@ fn handle_stop(
     {
         return agy_empty_ok("Stop");
     }
-    if obj.get("terminationReason").and_then(Value::as_str) != Some("NO_TOOL_CALL")
-        || obj
-            .get("executionNum")
-            .and_then(Value::as_u64)
-            .is_some_and(|n| n >= u64::from(MAX_STOP_RETRIES))
-    {
-        delete_agy_baseline_from_context(obj, &stop_context, env);
-        return agy_empty_ok("Stop");
-    }
-
     let conv_id = obj
         .get("conversationId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
     let retry_key = format!("agy-{conv_id}");
+    if obj.get("terminationReason").and_then(Value::as_str) != Some("NO_TOOL_CALL")
+        || obj
+            .get("executionNum")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n >= u64::from(MAX_STOP_RETRIES))
+    {
+        let _ = reset_stop_retries(env, &retry_key);
+        delete_agy_baseline_from_context(obj, &stop_context, env);
+        return agy_empty_ok("Stop");
+    }
+
     let continuation_active = obj.get("continuationActive").and_then(Value::as_bool);
     let execution_num = obj.get("executionNum").and_then(Value::as_u64);
     let should_reset = continuation_active == Some(false)
@@ -319,7 +320,10 @@ fn handle_stop(
     };
 
     match evaluate_agy_stop(&stop_context, obj, env) {
-        Ok(()) => agy_empty_ok("Stop"),
+        Ok(()) => {
+            let _ = reset_stop_retries(env, &retry_key);
+            agy_empty_ok("Stop")
+        }
         Err(reason) => {
             agy_continue_and_increment(env, obj, &stop_context, &retry_key, current_count, &reason)
         }

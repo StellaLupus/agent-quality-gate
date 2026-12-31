@@ -466,7 +466,7 @@ fn e2e_check_diff_and_base_work_with_git_ro_and_git_config_parameters() -> Resul
     fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
     init_repo_with_config(&repo)?;
     let wrapper_dir = tmp.path().join("wrapper_bin");
-    let path_env = git_wrapper::install_git_wrapper(&wrapper_dir, true)?;
+    let path_env = git_wrapper::install_git_wrapper_with_count(&wrapper_dir, true, true)?;
     let evil_env = [
         ("PATH", path_env.as_str()),
         (

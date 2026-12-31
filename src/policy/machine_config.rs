@@ -23,6 +23,29 @@ pub enum GlobalPerimeter {
     StrictHome,
 }
 
+impl GlobalPerimeter {
+    /// Returns the canonical kebab-case label for this global perimeter preset.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::AgentConfigs => "agent-configs",
+            Self::StrictHome => "strict-home",
+        }
+    }
+
+    /// Parses a kebab-case global perimeter preset name.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "agent-configs" => Some(Self::AgentConfigs),
+            "strict-home" => Some(Self::StrictHome),
+            _ => None,
+        }
+    }
+}
+
 /// Strict schema of `$HOME/.config/agent-quality-gate/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

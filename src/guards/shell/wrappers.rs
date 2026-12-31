@@ -8,7 +8,8 @@ use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
 use super::env_vars::{
-    check_env_assignment, check_env_var_name, is_monotonic_env_var, mark_path_env_var,
+    check_env_assignment, check_env_var_name, has_dynamic_assignment_lhs, is_monotonic_env_var,
+    mark_path_env_var,
 };
 use super::globs::{check_shell_path_target, contains_glob_meta};
 use super::interpreters::check_nested_shell;
@@ -45,7 +46,10 @@ pub(super) fn unwrap_wrappers<'a>(
         let (next_words, step_decision, step_mutates) = match cmd {
             "command" => unwrap_command_builtin(true, rest_words),
             "builtin" => unwrap_command_builtin(false, rest_words),
-            "nohup" | "setsid" => (skip_simple_flags(rest_words, &[]), Decision::allow(), false),
+            "nohup" | "setsid" => {
+                let (rest, d) = unwrap_simple_wrapper(cmd, rest_words);
+                (rest, d, false)
+            }
             "time" => {
                 let (rest, d) = unwrap_time(rest_words, state, engine);
                 (rest, d, false)
@@ -78,6 +82,18 @@ pub(super) fn unwrap_wrappers<'a>(
         verdict = strictest(verdict, step_decision);
         if verdict.kind() == DecisionKind::Deny {
             return (&[], verdict, false);
+        }
+        if next_words
+            .first()
+            .is_some_and(|w| w.has_dynamic && w.literal.is_empty())
+        {
+            return (
+                &[],
+                Decision::deny(format!(
+                    "dynamic empty command token after {cmd} is denied (fail-closed)"
+                )),
+                false,
+            );
         }
         words = next_words;
     }
@@ -290,14 +306,43 @@ fn parse_time_short_flags(
     Decision::allow()
 }
 
+fn unwrap_simple_wrapper<'a>(
+    cmd: &str,
+    args: &'a [EvaluatedWord],
+) -> (&'a [EvaluatedWord], Decision) {
+    let mut idx = 0;
+    while idx < args.len() {
+        let s = args[idx].literal.as_str();
+        if s.starts_with('-') {
+            if let Err(deny) = reject_dynamic_flag(&args[idx], cmd) {
+                return (&[], deny);
+            }
+            if s == "--" {
+                return (args.get(idx + 1..).unwrap_or(&[]), Decision::allow());
+            }
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    (args.get(idx..).unwrap_or(&[]), Decision::allow())
+}
+
 fn unwrap_exec(args: &[EvaluatedWord]) -> (&[EvaluatedWord], Decision) {
     let mut idx = 0;
     while idx < args.len() {
         let s = args[idx].literal.as_str();
-        if s == "--" {
-            return (args.get(idx + 1..).unwrap_or(&[]), Decision::allow());
-        }
-        if !s.starts_with('-') || s == "-" {
+        if s.starts_with('-') {
+            if let Err(deny) = reject_dynamic_flag(&args[idx], "exec") {
+                return (&[], deny);
+            }
+            if s == "--" {
+                return (args.get(idx + 1..).unwrap_or(&[]), Decision::allow());
+            }
+            if s == "-" {
+                break;
+            }
+        } else {
             break;
         }
         if s.starts_with("--") {
@@ -342,8 +387,20 @@ fn unwrap_nice(args: &[EvaluatedWord]) -> (&[EvaluatedWord], Decision) {
     let mut idx = 0;
     while idx < args.len() {
         let s = args[idx].literal.as_str();
-        if s == "--" {
-            return (args.get(idx + 1..).unwrap_or(&[]), Decision::allow());
+        if s.starts_with('-') {
+            if !s.starts_with("--adjustment=")
+                && let Err(deny) = reject_dynamic_flag(&args[idx], "nice")
+            {
+                return (&[], deny);
+            }
+            if s == "--" {
+                return (args.get(idx + 1..).unwrap_or(&[]), Decision::allow());
+            }
+            if s == "-" {
+                break;
+            }
+        } else {
+            break;
         }
         if s == "--adjustment" {
             idx += 2;
@@ -358,9 +415,6 @@ fn unwrap_nice(args: &[EvaluatedWord]) -> (&[EvaluatedWord], Decision) {
                 &[],
                 Decision::deny(format!("unknown nice flag '{s}' is denied (fail-closed)")),
             );
-        }
-        if !s.starts_with('-') || s == "-" {
-            break;
         }
         let cluster = &s[1..];
         if cluster
@@ -383,8 +437,19 @@ fn unwrap_timeout(args: &[EvaluatedWord]) -> (&[EvaluatedWord], Decision) {
     let mut idx = 0;
     while idx < args.len() {
         let s = args[idx].literal.as_str();
-        if s == "--" {
-            idx += 1;
+        if s.starts_with('-') {
+            let allow_eq_val = s.starts_with("--kill-after=") || s.starts_with("--signal=");
+            if !allow_eq_val && let Err(deny) = reject_dynamic_flag(&args[idx], "timeout") {
+                return (&[], deny);
+            }
+            if s == "--" {
+                idx += 1;
+                break;
+            }
+            if s == "-" {
+                break;
+            }
+        } else {
             break;
         }
         if matches!(s, "--kill-after" | "--signal") {
@@ -408,9 +473,6 @@ fn unwrap_timeout(args: &[EvaluatedWord]) -> (&[EvaluatedWord], Decision) {
                     "unknown timeout flag '{s}' is denied (fail-closed)"
                 )),
             );
-        }
-        if !s.starts_with('-') || s == "-" {
-            break;
         }
         if let Err(d) = parse_short_value_cluster(&s[1..], &mut idx, &['k', 's'], &['v'], "timeout")
         {
@@ -476,6 +538,12 @@ fn unwrap_sudo<'a>(
 
     while idx < args.len() {
         let s = args[idx].literal.as_str();
+        if s.starts_with('-')
+            && !s.contains('=')
+            && let Err(deny) = reject_dynamic_flag(&args[idx], "sudo")
+        {
+            return (&[], deny);
+        }
         if s == "--" {
             idx += 1;
             break;
@@ -518,14 +586,8 @@ fn unwrap_sudo<'a>(
             idx += 1;
             continue;
         }
-        if let Some((lhs, rhs)) = s.split_once('=')
-            && is_env_var_identifier(split_append_suffix(lhs).0)
-        {
-            mark_path_env_var(split_append_suffix(lhs).0, state);
-            verdict = strictest(
-                verdict,
-                check_wrapper_env_assignment(lhs, rhs, args[idx].has_dynamic, engine),
-            );
+        if let Some(d) = check_sudo_env_assignment(&args[idx], state, engine) {
+            verdict = strictest(verdict, d);
             if verdict.kind() == DecisionKind::Deny {
                 return (&[], verdict);
             }
@@ -537,6 +599,31 @@ fn unwrap_sudo<'a>(
 
     let rest = args.get(idx..).unwrap_or(&[]);
     finalize_sudo(rest, is_edit, is_shell, io, state, engine, verdict)
+}
+
+fn check_sudo_env_assignment(
+    word: &EvaluatedWord,
+    state: &mut EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Option<Decision> {
+    let (lhs, rhs) = word.literal.split_once('=')?;
+    if has_dynamic_assignment_lhs(word) {
+        state.path_mutated = true;
+        return Some(Decision::deny(
+            "dynamic sudo environment variable name is denied (fail-closed)",
+        ));
+    }
+    let name = split_append_suffix(lhs).0;
+    if !is_env_var_identifier(name) {
+        return None;
+    }
+    mark_path_env_var(name, state);
+    Some(check_wrapper_env_assignment(
+        lhs,
+        rhs,
+        word.has_dynamic,
+        engine,
+    ))
 }
 
 fn finalize_sudo<'a>(
@@ -715,6 +802,15 @@ fn unwrap_env<'a>(
                 );
             }
             if let Some((lhs, rhs)) = s.split_once('=') {
+                if has_dynamic_assignment_lhs(&args[idx]) {
+                    state.path_mutated = true;
+                    return (
+                        &[],
+                        Decision::deny(
+                            "dynamic env environment variable name is denied (fail-closed)",
+                        ),
+                    );
+                }
                 saw_assignment = true;
                 mark_path_env_var(split_append_suffix(lhs).0, state);
                 verdict = strictest(
@@ -730,6 +826,9 @@ fn unwrap_env<'a>(
             break;
         }
         if s == "--" {
+            if let Err(deny) = reject_dynamic_flag(&args[idx], "env") {
+                return (&[], deny);
+            }
             after_dash = true;
             idx += 1;
             continue;
@@ -763,22 +862,26 @@ fn handle_env_arg<'a>(
     engine: &PolicyEngine,
 ) -> Option<(&'a [EvaluatedWord], Decision)> {
     let s = args[*idx].literal.as_str();
+    if s.starts_with('-')
+        && !s.starts_with("--chdir=")
+        && !s.starts_with("--split-string=")
+        && !s.starts_with("--unset=")
+        && let Err(deny) = reject_dynamic_flag(&args[*idx], "env")
+    {
+        return Some((&[], deny));
+    }
     if s == "-" || s == "--ignore-environment" {
         return Some((
             &[],
             Decision::deny("env -i clears protected environment variables (Level 1)"),
         ));
     }
-    if let Some(var) = s.strip_prefix("--unset=") {
-        mark_path_env_var(var, state);
-        *verdict = strictest(verdict.clone(), check_env_var_name(var, engine));
-    } else if s == "--unset" {
-        *idx += 1;
-        if let Some(var) = args.get(*idx) {
-            mark_path_env_var(&var.literal, state);
-            *verdict = strictest(verdict.clone(), check_env_var_name(&var.literal, engine));
-        }
-    } else if let Some(script) = s.strip_prefix("--split-string=") {
+    match handle_env_unset(args, idx, verdict, state, engine) {
+        EnvUnsetResult::Return(early) => return Some(early),
+        EnvUnsetResult::Handled => return None,
+        EnvUnsetResult::NotUnset => {}
+    }
+    if let Some(script) = s.strip_prefix("--split-string=") {
         let tail = args.get(*idx + 1..).unwrap_or(&[]);
         let d = eval_env_split_string(script, args[*idx].has_dynamic, tail, io, state, engine);
         return Some((&[], strictest(verdict.clone(), d)));
@@ -820,6 +923,13 @@ fn handle_env_arg<'a>(
             return Some((&[], verdict.clone()));
         }
     } else if let Some((lhs, rhs)) = s.split_once('=') {
+        if has_dynamic_assignment_lhs(&args[*idx]) {
+            state.path_mutated = true;
+            return Some((
+                &[],
+                Decision::deny("dynamic env environment variable name is denied (fail-closed)"),
+            ));
+        }
         *saw_assignment = true;
         mark_path_env_var(split_append_suffix(lhs).0, state);
         *verdict = strictest(
@@ -830,6 +940,43 @@ fn handle_env_arg<'a>(
         return Some((args.get(*idx..).unwrap_or(&[]), verdict.clone()));
     }
     None
+}
+
+enum EnvUnsetResult<'a> {
+    NotUnset,
+    Handled,
+    Return((&'a [EvaluatedWord], Decision)),
+}
+
+fn handle_env_unset<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+    verdict: &mut Decision,
+    state: &mut EvalState<'_>,
+    engine: &PolicyEngine,
+) -> EnvUnsetResult<'a> {
+    let s = args[*idx].literal.as_str();
+    let (var, is_dyn) = if let Some(val) = s.strip_prefix("--unset=") {
+        (val, args[*idx].has_dynamic)
+    } else if s == "--unset" {
+        *idx += 1;
+        match args.get(*idx) {
+            Some(word) => (word.literal.as_str(), word.has_dynamic),
+            None => return EnvUnsetResult::Handled,
+        }
+    } else {
+        return EnvUnsetResult::NotUnset;
+    };
+    if is_dyn {
+        state.path_mutated = true;
+        return EnvUnsetResult::Return((
+            &[],
+            Decision::deny("dynamic env --unset target is denied (fail-closed)"),
+        ));
+    }
+    mark_path_env_var(var, state);
+    *verdict = strictest(verdict.clone(), check_env_var_name(var, engine));
+    EnvUnsetResult::Handled
 }
 
 fn is_known_env_noarg_long_flag(s: &str) -> bool {
@@ -957,12 +1104,20 @@ fn parse_env_short_flags(
                 );
             }
             'u' => {
-                let var = if rest.is_empty() {
+                let (var, is_dyn) = if rest.is_empty() {
                     *idx += 1;
-                    args.get(*idx).map_or("", |w| w.literal.as_str())
+                    args.get(*idx)
+                        .map_or(("", false), |w| (w.literal.as_str(), w.has_dynamic))
                 } else {
-                    rest
+                    (rest, cluster_dyn)
                 };
+                if is_dyn {
+                    state.path_mutated = true;
+                    return (
+                        Decision::deny("dynamic env -u target is denied (fail-closed)"),
+                        true,
+                    );
+                }
                 mark_path_env_var(var, state);
                 return (check_env_var_name(var, engine), false);
             }
@@ -1062,26 +1217,4 @@ fn is_env_var_identifier(s: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-pub(super) fn skip_simple_flags<'a>(
-    args: &'a [EvaluatedWord],
-    value_flags: &[&str],
-) -> &'a [EvaluatedWord] {
-    let mut idx = 0;
-    while idx < args.len() {
-        let s = args[idx].literal.as_str();
-        if s == "--" {
-            return args.get(idx + 1..).unwrap_or(&[]);
-        }
-        if !s.starts_with('-') {
-            break;
-        }
-        if value_flags.contains(&s) {
-            idx += 2;
-        } else {
-            idx += 1;
-        }
-    }
-    args.get(idx..).unwrap_or(&[])
 }

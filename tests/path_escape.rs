@@ -1380,3 +1380,34 @@ fn unix_symlink_cachedir_tag_does_not_skip_target_hardlink_scan() -> Result<(), 
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn audit_dir_destructive_check_detects_descendant_hardlink_to_git_hook() -> Result<(), String> {
+    let tmp = TempDir::new("audit-dir-desc-hl")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join(".git/hooks")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("dir/sub")).map_err(|err| err.to_string())?;
+
+    let hook = repo.join(".git/hooks/pre-commit");
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").map_err(|err| err.to_string())?;
+    fs::hard_link(&hook, repo.join("dir/sub/alias")).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+    assert_eq!(
+        check_path(
+            Path::new("dir"),
+            PathOp::DestructiveOrMove,
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Deny,
+        "destructive/chmod op on dir containing hardlink to .git/hooks/pre-commit must deny"
+    );
+    Ok(())
+}

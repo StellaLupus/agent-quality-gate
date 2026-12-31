@@ -180,7 +180,6 @@ pub fn classify_repo_rel_path_with_manifests(
     }
 
     let embedded = engine.embedded();
-    let active_project_globs = engine.active_project_globs();
     if !trimmed.is_empty()
         && engine
             .active_project_self_protection_set()
@@ -188,8 +187,11 @@ pub fn classify_repo_rel_path_with_manifests(
     {
         return Ok(RepoPathTier::SelfProtection);
     }
-    if check_ancestors && is_ancestor_of_any_pattern(trimmed, &active_project_globs) {
-        return Ok(RepoPathTier::SelfProtection);
+    if check_ancestors {
+        let active_project_globs = engine.active_project_globs();
+        if is_ancestor_of_any_pattern(trimmed, &active_project_globs) {
+            return Ok(RepoPathTier::SelfProtection);
+        }
     }
 
     if !engine.is_level2_active() {
@@ -386,7 +388,9 @@ fn check_resolved_path(
     if op == PathOp::DestructiveOrMove {
         let ancestor_verdict = check_destructive_ancestors(
             resolved,
-            check_ctx.path_ctx.repo_root,
+            check_ctx.path_ctx,
+            check_ctx.git_dirs,
+            check_ctx.source_roots,
             check_ctx.extra_globs,
             check_ctx.engine,
         )?;

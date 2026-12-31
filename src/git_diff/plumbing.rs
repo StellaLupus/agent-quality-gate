@@ -1,10 +1,13 @@
 //! Isolated Git plumbing commands and NUL-delimited output parsers.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use crate::proof::remove_runtime_env;
 
 const MAX_MERGE_HEAD_BYTES: u64 = 1024 * 1024;
 const MAX_GITFILE_BYTES: u64 = 64 * 1024;
@@ -80,6 +83,21 @@ pub struct TreeEntry {
     pub oid: String,
 }
 
+/// Execution profile for isolated Git plumbing commands.
+#[derive(Clone, Copy)]
+pub(crate) enum GitExec<'a> {
+    /// Default `git` lookup preserving `GIT_INDEX_FILE` and host config (for `check-diff`).
+    Default,
+    /// Strips inherited `GIT_*` env vars, disables system/global/XDG Git config.
+    SanitizedEnv,
+    /// Invokes an explicit sanitized absolute `git` binary with a filtered `PATH` and
+    /// stripped runtime environment (used by `quality-guard run-check`).
+    Explicit {
+        binary: &'a Path,
+        safe_path: &'a OsStr,
+    },
+}
+
 /// Builds an isolated `git` command pinned to `repo_root`.
 ///
 /// Disables pagers, fsmonitor, path quoting, relative diff paths, commit signature
@@ -87,24 +105,17 @@ pub struct TreeEntry {
 /// preserving `GIT_INDEX_FILE`.
 #[must_use]
 pub fn git_cmd(repo_root: &Path) -> Command {
-    git_cmd_inner(repo_root, false)
+    git_cmd_with(repo_root, GitExec::Default)
 }
 
-/// Variant of [`git_cmd`] that strips inherited `GIT_*` environment variables and
-/// disables global/system Git config while preserving `GIT_NO_LAZY_FETCH=1` and
-/// `GIT_LITERAL_PATHSPECS=1`.
-#[must_use]
-pub(crate) fn git_cmd_sanitized(repo_root: &Path) -> Command {
-    git_cmd_inner(repo_root, true)
-}
-
-/// Variant of [`git_cmd_sanitized`] adding `extra_pairs` via `GIT_CONFIG_COUNT` (no `-c` flags).
+/// Variant of [`git_cmd`] that strips inherited `GIT_*` environment variables,
+/// disables global/system/XDG Git config, and adds `extra_pairs` via `GIT_CONFIG_COUNT` (no `-c` flags).
 #[must_use]
 pub(crate) fn git_cmd_sanitized_with_config(
     repo_root: &Path,
     extra_pairs: &[(&str, &str)],
 ) -> Command {
-    let mut cmd = git_cmd_inner(repo_root, true);
+    let mut cmd = git_cmd_with(repo_root, GitExec::SanitizedEnv);
     let total = 4usize.saturating_add(extra_pairs.len());
     cmd.env("GIT_CONFIG_COUNT", total.to_string());
     for (idx, (key, value)) in extra_pairs.iter().enumerate() {
@@ -115,16 +126,28 @@ pub(crate) fn git_cmd_sanitized_with_config(
     cmd
 }
 
-fn git_cmd_inner(repo_root: &Path, strip_git_env: bool) -> Command {
-    let mut cmd = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        let bytes = key.as_encoded_bytes();
-        let inherited_config = bytes == b"GIT_CONFIG_PARAMETERS"
-            || bytes == b"GIT_CONFIG_COUNT"
-            || bytes.starts_with(b"GIT_CONFIG_KEY_")
-            || bytes.starts_with(b"GIT_CONFIG_VALUE_");
-        if inherited_config || (strip_git_env && bytes.starts_with(b"GIT_")) {
-            cmd.env_remove(&key);
+pub(crate) fn git_cmd_with(repo_root: &Path, exec: GitExec<'_>) -> Command {
+    let mut cmd = match exec {
+        GitExec::Default | GitExec::SanitizedEnv => Command::new("git"),
+        GitExec::Explicit { binary, .. } => Command::new(binary),
+    };
+    let strip_git_env = !matches!(exec, GitExec::Default);
+    match exec {
+        GitExec::Explicit { safe_path, .. } => {
+            remove_runtime_env(&mut cmd);
+            cmd.env("PATH", safe_path);
+        }
+        GitExec::Default | GitExec::SanitizedEnv => {
+            for (key, _) in std::env::vars_os() {
+                let bytes = key.as_encoded_bytes();
+                let inherited_config = env_eq(bytes, b"GIT_CONFIG_PARAMETERS")
+                    || env_eq(bytes, b"GIT_CONFIG_COUNT")
+                    || env_starts_with(bytes, b"GIT_CONFIG_KEY_")
+                    || env_starts_with(bytes, b"GIT_CONFIG_VALUE_");
+                if inherited_config || (strip_git_env && env_starts_with(bytes, b"GIT_")) {
+                    cmd.env_remove(&key);
+                }
+            }
         }
     }
     cmd.current_dir(repo_root)
@@ -148,8 +171,34 @@ fn git_cmd_inner(repo_root: &Path, strip_git_env: bool) -> Command {
     if strip_git_env {
         cmd.env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        #[cfg(unix)]
+        cmd.env("XDG_CONFIG_HOME", "/dev/null");
+        #[cfg(not(unix))]
+        cmd.env_remove("XDG_CONFIG_HOME");
     }
     cmd
+}
+
+#[cfg(unix)]
+fn env_eq(left: &[u8], right: &[u8]) -> bool {
+    left == right
+}
+
+#[cfg(not(unix))]
+fn env_eq(left: &[u8], right: &[u8]) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+#[cfg(unix)]
+fn env_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.starts_with(prefix)
+}
+
+#[cfg(not(unix))]
+fn env_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 /// Resolves the canonical repository root by walking the filesystem, without invoking `git`.
@@ -379,11 +428,21 @@ fn validate_submodule_gitdir(target: &Path) -> Result<(), String> {
         .map(std::path::Component::as_os_str)
         .collect();
     let inside_modules = components.iter().enumerate().any(|(idx, comp)| {
-        *comp == ".git"
+        let direct_modules = *comp == ".git"
             && components
                 .get(idx + 1)
                 .is_some_and(|next| *next == "modules")
+            && components.get(idx + 2).is_some();
+        let worktree_modules = *comp == ".git"
+            && components
+                .get(idx + 1)
+                .is_some_and(|next| *next == "worktrees")
             && components.get(idx + 2).is_some()
+            && components
+                .get(idx + 3)
+                .is_some_and(|next| *next == "modules")
+            && components.get(idx + 4).is_some();
+        direct_modules || worktree_modules
     });
     if !inside_modules {
         return Err(format!(
@@ -489,18 +548,14 @@ pub fn validate_base_ref(raw: &str) -> Result<(), String> {
 ///
 /// Returns an error if the revision does not resolve to a valid commit SHA.
 pub fn resolve_commit(repo_root: &Path, rev: &str) -> Result<String, String> {
-    resolve_commit_inner(repo_root, rev, false)
+    resolve_commit_inner(repo_root, rev, GitExec::Default)
 }
 
-fn resolve_commit_inner(
-    repo_root: &Path,
-    rev: &str,
-    strip_git_env: bool,
-) -> Result<String, String> {
+fn resolve_commit_inner(repo_root: &Path, rev: &str, exec: GitExec<'_>) -> Result<String, String> {
     let target = format!("{rev}^{{commit}}");
-    let out = run_git_bytes_inner(
+    let out = run_git_bytes_with(
         repo_root,
-        strip_git_env,
+        exec,
         &[
             "rev-parse",
             "--verify",
@@ -529,7 +584,7 @@ pub fn merge_base(repo_root: &Path, base_sha: &str, head_sha: &str) -> Result<St
 ///
 /// Returns an error if `HEAD` is neither a valid commit nor a valid unborn symbolic ref.
 pub fn head_or_empty_tree(repo_root: &Path) -> Result<HeadState, String> {
-    head_or_empty_tree_inner(repo_root, false)
+    head_or_empty_tree_with(repo_root, GitExec::Default)
 }
 
 /// Variant of [`head_or_empty_tree`] that strips inherited `GIT_*` environment variables and
@@ -539,15 +594,18 @@ pub fn head_or_empty_tree(repo_root: &Path) -> Result<HeadState, String> {
 ///
 /// Returns an error if `HEAD` is neither a valid commit nor a valid unborn symbolic ref.
 pub(crate) fn head_or_empty_tree_sanitized(repo_root: &Path) -> Result<HeadState, String> {
-    head_or_empty_tree_inner(repo_root, true)
+    head_or_empty_tree_with(repo_root, GitExec::SanitizedEnv)
 }
 
-fn head_or_empty_tree_inner(repo_root: &Path, strip_git_env: bool) -> Result<HeadState, String> {
-    if let Ok(sha) = resolve_commit_inner(repo_root, "HEAD", strip_git_env) {
+pub(crate) fn head_or_empty_tree_with(
+    repo_root: &Path,
+    exec: GitExec<'_>,
+) -> Result<HeadState, String> {
+    if let Ok(sha) = resolve_commit_inner(repo_root, "HEAD", exec) {
         return Ok(HeadState::Commit(sha));
     }
     // Confirm HEAD is a legitimate unborn symbolic ref rather than a corrupt ref/repository.
-    let sym = git_cmd_inner(repo_root, strip_git_env)
+    let sym = git_cmd_with(repo_root, exec)
         .args(["symbolic-ref", "--quiet", "HEAD"])
         .output()
         .map_err(|err| format!("failed to run git symbolic-ref HEAD: {err}"))?;
@@ -562,19 +620,19 @@ fn head_or_empty_tree_inner(repo_root: &Path, strip_git_env: bool) -> Result<Hea
     if symref.is_empty() {
         return Err("git symbolic-ref HEAD returned empty ref (fail-closed)".to_owned());
     }
-    verify_symref_is_truly_unborn(repo_root, symref, strip_git_env)?;
+    verify_symref_is_truly_unborn(repo_root, symref, exec)?;
 
-    let empty_tree_oid = compute_empty_tree_oid(repo_root, strip_git_env)?;
+    let empty_tree_oid = compute_empty_tree_oid(repo_root, exec)?;
     Ok(HeadState::Unborn { empty_tree_oid })
 }
 
 fn verify_symref_is_truly_unborn(
     repo_root: &Path,
     symref: &str,
-    strip_git_env: bool,
+    exec: GitExec<'_>,
 ) -> Result<(), String> {
     // 1. Loose ref file must not exist (if it exists while HEAD failed to resolve, it is corrupt).
-    let loose_path = resolve_git_path(repo_root, symref, strip_git_env)?;
+    let loose_path = resolve_git_path(repo_root, symref, exec)?;
     match fs::symlink_metadata(&loose_path) {
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Ok(_) => {
@@ -590,10 +648,10 @@ fn verify_symref_is_truly_unborn(
     }
 
     // 2. Packed refs must either not exist or be a readable regular UTF-8 file without symref.
-    check_packed_refs_absent(repo_root, symref, strip_git_env)?;
+    check_packed_refs_absent(repo_root, symref, exec)?;
 
     // 3. Git's ref backend (including reftable or non-commit targets) must not resolve symref.
-    let verify = git_cmd_inner(repo_root, strip_git_env)
+    let verify = git_cmd_with(repo_root, exec)
         .args([
             "rev-parse",
             "--verify",
@@ -615,9 +673,9 @@ fn verify_symref_is_truly_unborn(
 fn check_packed_refs_absent(
     repo_root: &Path,
     symref: &str,
-    strip_git_env: bool,
+    exec: GitExec<'_>,
 ) -> Result<(), String> {
-    let packed_path = resolve_git_path(repo_root, "packed-refs", strip_git_env)?;
+    let packed_path = resolve_git_path(repo_root, "packed-refs", exec)?;
     let meta = match fs::symlink_metadata(&packed_path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Ok(m) => m,
@@ -655,13 +713,9 @@ fn check_packed_refs_absent(
 fn resolve_git_path(
     repo_root: &Path,
     sub_path: &str,
-    strip_git_env: bool,
+    exec: GitExec<'_>,
 ) -> Result<PathBuf, String> {
-    let raw = run_git_bytes_inner(
-        repo_root,
-        strip_git_env,
-        &["rev-parse", "--git-path", sub_path],
-    )?;
+    let raw = run_git_bytes_with(repo_root, exec, &["rev-parse", "--git-path", sub_path])?;
     let text = String::from_utf8(raw)
         .map_err(|err| format!("git --git-path '{sub_path}' returned invalid UTF-8: {err}"))?;
     let trimmed = text.trim_end_matches(['\r', '\n']);
@@ -673,8 +727,8 @@ fn resolve_git_path(
     }
 }
 
-fn compute_empty_tree_oid(repo_root: &Path, strip_git_env: bool) -> Result<String, String> {
-    let mut child = git_cmd_inner(repo_root, strip_git_env)
+fn compute_empty_tree_oid(repo_root: &Path, exec: GitExec<'_>) -> Result<String, String> {
+    let mut child = git_cmd_with(repo_root, exec)
         .args(["hash-object", "-t", "tree", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -954,7 +1008,7 @@ pub fn scan_base_commits_for_ci_skip(
 /// Returns an error if `MERGE_HEAD` is a symlink, directory, empty, non-UTF-8,
 /// or contains invalid/unresolvable commit SHAs.
 pub fn load_merge_heads(repo_root: &Path) -> Result<Option<Vec<String>>, String> {
-    load_merge_heads_inner(repo_root, false)
+    load_merge_heads_with(repo_root, GitExec::Default)
 }
 
 /// Variant of [`load_merge_heads`] that strips inherited `GIT_*` environment variables and
@@ -965,14 +1019,14 @@ pub fn load_merge_heads(repo_root: &Path) -> Result<Option<Vec<String>>, String>
 /// Returns an error if `MERGE_HEAD` is a symlink, directory, empty, non-UTF-8,
 /// or contains invalid/unresolvable commit SHAs.
 pub(crate) fn load_merge_heads_sanitized(repo_root: &Path) -> Result<Option<Vec<String>>, String> {
-    load_merge_heads_inner(repo_root, true)
+    load_merge_heads_with(repo_root, GitExec::SanitizedEnv)
 }
 
-fn load_merge_heads_inner(
+pub(crate) fn load_merge_heads_with(
     repo_root: &Path,
-    strip_git_env: bool,
+    exec: GitExec<'_>,
 ) -> Result<Option<Vec<String>>, String> {
-    let full_path = resolve_git_path(repo_root, "MERGE_HEAD", strip_git_env)?;
+    let full_path = resolve_git_path(repo_root, "MERGE_HEAD", exec)?;
 
     let meta = match fs::symlink_metadata(&full_path) {
         Ok(m) => m,
@@ -1014,7 +1068,7 @@ fn load_merge_heads_inner(
                 "invalid commit SHA '{trimmed_line}' in MERGE_HEAD (fail-closed)"
             ));
         }
-        let resolved = resolve_commit_inner(repo_root, trimmed_line, strip_git_env)?;
+        let resolved = resolve_commit_inner(repo_root, trimmed_line, exec)?;
         parents.push(resolved);
     }
     if parents.is_empty() {
@@ -1033,6 +1087,15 @@ pub fn ls_tree_entries(
     treeish: &str,
     paths: &[&str],
 ) -> Result<HashMap<String, TreeEntry>, String> {
+    ls_tree_entries_with(repo_root, GitExec::Default, treeish, paths)
+}
+
+pub(crate) fn ls_tree_entries_with(
+    repo_root: &Path,
+    exec: GitExec<'_>,
+    treeish: &str,
+    paths: &[&str],
+) -> Result<HashMap<String, TreeEntry>, String> {
     let mut result = HashMap::new();
     if paths.is_empty() {
         return Ok(result);
@@ -1040,7 +1103,7 @@ pub fn ls_tree_entries(
     for chunk in paths.chunks(LS_TREE_CHUNK_SIZE) {
         let mut args = vec!["ls-tree", "-z", treeish, "--"];
         args.extend_from_slice(chunk);
-        let out = run_git_bytes(repo_root, &args)?;
+        let out = run_git_bytes_with(repo_root, exec, &args)?;
         for raw in out.split(|&b| b == 0) {
             if raw.is_empty() {
                 continue;
@@ -1078,7 +1141,15 @@ pub fn ls_files_stage_entry(
     repo_root: &Path,
     path: &str,
 ) -> Result<Option<(String, String)>, String> {
-    let out = run_git_bytes(repo_root, &["ls-files", "--stage", "-z", "--", path])?;
+    ls_files_stage_entry_with(repo_root, GitExec::Default, path)
+}
+
+pub(crate) fn ls_files_stage_entry_with(
+    repo_root: &Path,
+    exec: GitExec<'_>,
+    path: &str,
+) -> Result<Option<(String, String)>, String> {
+    let out = run_git_bytes_with(repo_root, exec, &["ls-files", "--stage", "-z", "--", path])?;
     for raw in out.split(|&b| b == 0) {
         if raw.is_empty() {
             continue;
@@ -1107,15 +1178,15 @@ pub fn is_zero_oid(oid: &str) -> bool {
 }
 
 fn run_git_bytes(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    run_git_bytes_inner(repo_root, false, args)
+    run_git_bytes_with(repo_root, GitExec::Default, args)
 }
 
-fn run_git_bytes_inner(
+pub(crate) fn run_git_bytes_with(
     repo_root: &Path,
-    strip_git_env: bool,
+    exec: GitExec<'_>,
     args: &[&str],
 ) -> Result<Vec<u8>, String> {
-    let out = git_cmd_inner(repo_root, strip_git_env)
+    let out = git_cmd_with(repo_root, exec)
         .args(args)
         .output()
         .map_err(|err| format!("failed to execute git {args:?}: {err}"))?;

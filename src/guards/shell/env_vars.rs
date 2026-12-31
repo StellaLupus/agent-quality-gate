@@ -173,6 +173,32 @@ fn could_be_declare_flag(arg: &EvaluatedWord) -> bool {
         || arg.glob_pattern.starts_with("!(")
 }
 
+pub(super) fn has_dynamic_assignment_lhs(arg: &EvaluatedWord) -> bool {
+    if !arg.has_dynamic {
+        return false;
+    }
+    let lhs_glob = match arg.glob_pattern.split_once('=') {
+        Some((lhs, _)) => lhs,
+        None => arg.glob_pattern.as_str(),
+    };
+    let mut escaped = false;
+    for ch in lhs_glob.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '*' {
+            return true;
+        }
+    }
+    let (raw_lhs, _) = split_assignment_outside_brackets(&arg.literal);
+    raw_lhs.trim_end_matches('+').is_empty()
+}
+
 fn check_declare_assignment(
     arg: &EvaluatedWord,
     has_nameref: bool,
@@ -181,6 +207,12 @@ fn check_declare_assignment(
     engine: &PolicyEngine,
     path_mutated: &mut bool,
 ) -> Decision {
+    if has_dynamic_assignment_lhs(arg) {
+        *path_mutated = true;
+        return Decision::deny(
+            "dynamic variable name in declare/export/readonly is denied (fail-closed)",
+        );
+    }
     let s = arg.literal.as_str();
     let (raw_lhs, rhs) = split_assignment_outside_brackets(s);
     let is_append = raw_lhs.ends_with('+');
@@ -222,12 +254,20 @@ fn check_unset(args: &[EvaluatedWord], engine: &PolicyEngine, path_mutated: &mut
     let mut end_of_flags = false;
     for arg in args {
         let s = arg.literal.as_str();
-        if !end_of_flags && s == "--" {
+        if !end_of_flags && !arg.has_dynamic && s == "--" {
             end_of_flags = true;
             continue;
         }
         if !end_of_flags && s.starts_with('-') {
+            if arg.has_dynamic {
+                *path_mutated = true;
+                return Decision::deny("dynamic unset flag is denied (fail-closed)");
+            }
             continue;
+        }
+        if arg.has_dynamic {
+            *path_mutated = true;
+            return Decision::deny("dynamic variable name in unset is denied (fail-closed)");
         }
         mark_path_target(s, path_mutated);
         let d = check_var_target(s, engine, path_mutated);
@@ -246,11 +286,25 @@ fn check_printf(
     let mut i = 0;
     while i < args.len() {
         let s = args[i].literal.as_str();
-        if s == "--" || !s.starts_with('-') || s == "-" {
+        if s == "--" && !args[i].has_dynamic {
+            break;
+        }
+        if !s.starts_with('-') {
+            break;
+        }
+        if args[i].has_dynamic {
+            *path_mutated = true;
+            return Decision::deny("dynamic printf flag or -v target is denied (fail-closed)");
+        }
+        if s == "-" {
             break;
         }
         if s == "-v" {
             if let Some(target) = args.get(i + 1) {
+                if target.has_dynamic {
+                    *path_mutated = true;
+                    return Decision::deny("dynamic printf -v target is denied (fail-closed)");
+                }
                 mark_path_target(&target.literal, path_mutated);
                 let d = check_var_target(&target.literal, engine, path_mutated);
                 if d.kind() == DecisionKind::Deny {
@@ -277,19 +331,29 @@ fn check_read(args: &[EvaluatedWord], engine: &PolicyEngine, path_mutated: &mut 
     let mut end_of_flags = false;
     while i < args.len() {
         let s = args[i].literal.as_str();
-        if !end_of_flags && s == "--" {
+        if !end_of_flags && !args[i].has_dynamic && s == "--" {
             end_of_flags = true;
             i += 1;
             continue;
         }
-        if !end_of_flags && s.starts_with('-') && s.len() > 1 {
-            if let Some(decision) = inspect_read_flag(args, &mut i, engine, path_mutated)
-                && decision.kind() == DecisionKind::Deny
-            {
-                return decision;
+        if !end_of_flags && s.starts_with('-') {
+            if args[i].has_dynamic {
+                *path_mutated = true;
+                return Decision::deny("dynamic read flag is denied (fail-closed)");
             }
-            i += 1;
-            continue;
+            if s.len() > 1 {
+                if let Some(decision) = inspect_read_flag(args, &mut i, engine, path_mutated)
+                    && decision.kind() == DecisionKind::Deny
+                {
+                    return decision;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if args[i].has_dynamic {
+            *path_mutated = true;
+            return Decision::deny("dynamic variable name in read is denied (fail-closed)");
         }
         mark_path_target(s, path_mutated);
         let d = check_var_target(s, engine, path_mutated);
@@ -316,7 +380,17 @@ fn inspect_read_flag(
                     &args[*i].literal[j + 1..]
                 } else {
                     *i += 1;
-                    args.get(*i).map_or("", |w| w.literal.as_str())
+                    if let Some(next) = args.get(*i) {
+                        if next.has_dynamic {
+                            *path_mutated = true;
+                            return Some(Decision::deny(
+                                "dynamic read -a target is denied (fail-closed)",
+                            ));
+                        }
+                        next.literal.as_str()
+                    } else {
+                        ""
+                    }
                 };
                 mark_path_target(target, path_mutated);
                 return Some(check_var_target(target, engine, path_mutated));
@@ -342,25 +416,35 @@ fn check_mapfile(
     let mut end_of_flags = false;
     while i < args.len() {
         let s = args[i].literal.as_str();
-        if !end_of_flags && s == "--" {
+        if !end_of_flags && !args[i].has_dynamic && s == "--" {
             end_of_flags = true;
             i += 1;
             continue;
         }
-        if !end_of_flags && s.starts_with('-') && s.len() > 1 {
-            let bytes = s.as_bytes();
-            let mut j = 1;
-            while j < bytes.len() {
-                if matches!(bytes[j], b'd' | b'n' | b'O' | b's' | b'u' | b'C' | b'c') {
-                    if j + 1 == bytes.len() {
-                        i += 1;
-                    }
-                    break;
-                }
-                j += 1;
+        if !end_of_flags && s.starts_with('-') {
+            if args[i].has_dynamic {
+                *path_mutated = true;
+                return Decision::deny("dynamic mapfile flag is denied (fail-closed)");
             }
-            i += 1;
-            continue;
+            if s.len() > 1 {
+                let bytes = s.as_bytes();
+                let mut j = 1;
+                while j < bytes.len() {
+                    if matches!(bytes[j], b'd' | b'n' | b'O' | b's' | b'u' | b'C' | b'c') {
+                        if j + 1 == bytes.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if args[i].has_dynamic {
+            *path_mutated = true;
+            return Decision::deny("dynamic variable name in mapfile is denied (fail-closed)");
         }
         mark_path_target(s, path_mutated);
         let d = check_var_target(s, engine, path_mutated);

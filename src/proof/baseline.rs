@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::audit::state_dir::{
-    read_file_bounded, remove_file_safe, resolve_state_dir, write_file_atomic,
+    read_file_bounded, remove_file_safe, resolve_state_dir, write_file_atomic_create_new,
 };
 use crate::policy::GuardEnv;
 
-use super::{compute_receipt_fingerprint, hash_key_hex};
+use super::{compute_receipt_fingerprint_sanitized_env, hash_key_hex};
 
 const BASELINES_SUBDIR: &str = "baselines";
 const MAX_BASELINE_BYTES: u64 = 64 * 1024;
@@ -109,11 +109,18 @@ pub fn record_hybrid_baseline(
         parse_fingerprint(&bytes)?;
         return Ok(true);
     }
-    let fingerprint = compute_receipt_fingerprint(repo_root)?;
+    let fingerprint = compute_receipt_fingerprint_sanitized_env(repo_root)?;
     let payload = HybridBaseline { fingerprint };
     let bytes = serde_json::to_vec(&payload)
         .map_err(|err| format!("failed to serialize baseline: {err}"))?;
-    write_file_atomic(&dir, &filename, &bytes)?;
+    if !write_file_atomic_create_new(&dir, &filename, &bytes)? {
+        let Some(existing) = read_file_bounded(&dir, &filename, MAX_BASELINE_BYTES)? else {
+            return Err(
+                "concurrent baseline disappeared before validation (fail-closed)".to_owned(),
+            );
+        };
+        parse_fingerprint(&existing)?;
+    }
     Ok(true)
 }
 
@@ -146,7 +153,7 @@ pub fn baseline_allows_stop(
         return Ok(true);
     };
     let saved = parse_fingerprint(&bytes)?;
-    let current = compute_receipt_fingerprint(repo_root)?;
+    let current = compute_receipt_fingerprint_sanitized_env(repo_root)?;
     if saved != current {
         return Ok(false);
     }

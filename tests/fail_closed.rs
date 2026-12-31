@@ -1084,6 +1084,11 @@ fn configure_repo_mode_fails_closed_outside_git_missing_config_and_symlink() -> 
         let status = Command::new(args[0])
             .args(&args[1..])
             .current_dir(&repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .status()?;
         assert!(status.success());
     }

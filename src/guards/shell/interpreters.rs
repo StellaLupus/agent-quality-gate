@@ -7,11 +7,14 @@ use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
 use super::globs::check_shell_path_target;
-use super::mutators::{check_path_slice, cmd_basename};
+use super::mutators::{check_path_slice, cmd_basename, reject_dynamic_flag};
 use super::self_exec::{check_inline_self_exec_token, check_script_target, is_pure_syntax_check};
 use super::words::EvaluatedWord;
 use super::wrappers::apply_local_chdir;
-use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell, eval_nested_shell_mut};
+use super::{
+    EvalState, HeredocInput, PipeInput, eval_nested_shell, eval_nested_shell_mut,
+    eval_nested_shell_with_args,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScanMode {
@@ -158,6 +161,29 @@ pub(super) fn check_nested_shell(
     strictest(verdict, alt_verdict)
 }
 
+fn reject_dynamic_interp_opt_or_empty(
+    word: &EvaluatedWord,
+    cmd: &str,
+    allow_plus: bool,
+) -> Result<(), Decision> {
+    let s = word.literal.as_str();
+    let is_flag = s.starts_with('-') || (allow_plus && s.starts_with('+'));
+    if is_flag {
+        if !s.contains('=') {
+            return reject_dynamic_flag(word, cmd);
+        }
+        let flag_glob = word.glob_pattern.split_once('=').map_or("", |(lhs, _)| lhs);
+        if flag_glob.contains('*') {
+            return reject_dynamic_flag(word, cmd);
+        }
+    } else if s.is_empty() && word.has_dynamic {
+        return Err(Decision::deny(format!(
+            "dynamic empty argument before {cmd} command/script is denied (fail-closed)"
+        )));
+    }
+    Ok(())
+}
+
 fn eval_posix_shell_pass(
     cmd: &str,
     args: &[EvaluatedWord],
@@ -178,6 +204,9 @@ fn eval_posix_shell_pass(
     while idx < args.len() {
         let s = args[idx].literal.as_str();
         if !after_dash {
+            if let Err(deny) = reject_dynamic_interp_opt_or_empty(&args[idx], cmd, true) {
+                return (deny, saw_attached_o);
+            }
             if s == "--" || s == "-" {
                 after_dash = true;
                 idx += 1;
@@ -219,33 +248,78 @@ fn eval_posix_shell_pass(
     if verdict.kind() == DecisionKind::Deny {
         return (verdict, saw_attached_o);
     }
-    if saw_c && let Some(script) = positional {
-        verdict = strictest(verdict, eval_nested_shell(&script.literal, state, engine));
-        if verdict.kind() == DecisionKind::Deny {
-            return (verdict, saw_attached_o);
-        }
-    } else if !saw_c && let Some(script_word) = positional {
+    let body = PosixShellBody {
+        cmd,
+        args,
+        pos_idx: idx,
+        saw_c,
+        saw_s,
+        positional,
+        heredocs,
+        pipe,
+    };
+    verdict = strictest(verdict, eval_posix_shell_body(&body, state, engine));
+    (verdict, saw_attached_o)
+}
+
+struct PosixShellBody<'a> {
+    cmd: &'a str,
+    args: &'a [EvaluatedWord],
+    pos_idx: usize,
+    saw_c: bool,
+    saw_s: bool,
+    positional: Option<&'a EvaluatedWord>,
+    heredocs: &'a [HeredocInput],
+    pipe: &'a PipeInput,
+}
+
+fn eval_posix_shell_body(
+    body: &PosixShellBody<'_>,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut verdict = Decision::allow();
+    if body.saw_c
+        && let Some(script) = body.positional
+    {
+        let trailing = body.args.get(body.pos_idx + 1..).unwrap_or(&[]).to_vec();
         verdict = strictest(
             verdict,
-            check_shell_positional_script(cmd, args, script_word, heredocs, pipe, state),
+            eval_nested_shell_with_args(&script.literal, trailing, state, engine),
         );
         if verdict.kind() == DecisionKind::Deny {
-            return (verdict, saw_attached_o);
+            return verdict;
+        }
+    } else if !body.saw_c
+        && let Some(script_word) = body.positional
+    {
+        verdict = strictest(
+            verdict,
+            check_shell_positional_script(
+                body.cmd,
+                body.args,
+                script_word,
+                body.heredocs,
+                body.pipe,
+                state,
+            ),
+        );
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
         }
     }
-
-    for doc in heredocs {
+    for doc in body.heredocs {
         verdict = strictest(verdict, eval_nested_shell(&doc.literal, state, engine));
         if verdict.kind() == DecisionKind::Deny {
-            return (verdict, saw_attached_o);
+            return verdict;
         }
     }
-
-    let reads_stdin = !saw_c && (saw_s || positional.is_none_or(|w| w.literal == "-"));
+    let reads_stdin =
+        !body.saw_c && (body.saw_s || body.positional.is_none_or(|w| w.literal == "-"));
     if reads_stdin {
-        verdict = strictest(verdict, eval_piped_shell_stdin(pipe, state, engine));
+        verdict = strictest(verdict, eval_piped_shell_stdin(body.pipe, state, engine));
     }
-    (verdict, saw_attached_o)
+    verdict
 }
 
 fn check_fish_shell(
@@ -264,6 +338,9 @@ fn check_fish_shell(
     while idx < args.len() {
         let s = args[idx].literal.as_str();
         if !after_dash {
+            if let Err(deny) = reject_dynamic_interp_opt_or_empty(&args[idx], "fish", false) {
+                return deny;
+            }
             if s == "--" {
                 after_dash = true;
                 idx += 1;
@@ -484,6 +561,9 @@ pub(super) fn check_python(
 
     while idx < args.len() {
         let s = args[idx].literal.as_str();
+        if let Err(deny) = reject_dynamic_interp_opt_or_empty(&args[idx], "python", false) {
+            return deny;
+        }
         if s == "--" {
             positional = args.get(idx + 1).map(|w| w.literal.as_str());
             break;
@@ -586,6 +666,9 @@ pub(super) fn check_js_interpreter(
 
     while idx < args.len() {
         let s = args[idx].literal.as_str();
+        if let Err(deny) = reject_dynamic_interp_opt_or_empty(&args[idx], cmd, false) {
+            return deny;
+        }
         if s == "--" {
             positional = args.get(idx + 1).map(|w| w.literal.as_str());
             break;
@@ -606,11 +689,9 @@ pub(super) fn check_js_interpreter(
             idx += 1;
             continue;
         }
-        if cmd == "bun" && handle_bun_cwd_flag(args, &mut idx, &mut local_state) {
-            idx += 1;
-            continue;
-        }
-        if is_print_eval_pair(args, idx) {
+        if (cmd == "bun" && handle_bun_cwd_flag(args, &mut idx, &mut local_state))
+            || is_print_eval_pair(args, idx)
+        {
             idx += 1;
             continue;
         }
@@ -671,6 +752,9 @@ fn check_deno_eval(
     while idx < args.len() {
         let s = args[idx].literal.as_str();
         if !after_dash {
+            if let Err(deny) = reject_dynamic_interp_opt_or_empty(&args[idx], "deno", false) {
+                return deny;
+            }
             if s == "--" {
                 after_dash = true;
                 idx += 1;
@@ -891,6 +975,9 @@ pub(super) fn check_perl_or_ruby(
 
     while idx < args.len() {
         let s = args[idx].literal.as_str();
+        if let Err(deny) = reject_dynamic_interp_opt_or_empty(&args[idx], cmd, false) {
+            return deny;
+        }
         if s == "--" {
             files.extend(
                 args.get(idx + 1..)
@@ -1229,7 +1316,11 @@ const WRITE_OR_EXEC_INDICATORS: &[&str] = &[
     "fs/promises",
     "fileio",
     "symlink",
+    "hardlink",
     "linksync",
+    "deno.command",
+    "sys.stdout",
+    "sys.stderr",
     "mkdir",
     "system",
     "popen",
@@ -1271,12 +1362,109 @@ fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
             .any(|name| has_word_token(&lower, name))
         || has_python_reflection_token(&lower)
         || (!js_mode && has_python_module_indicator(&lower))
+        || (!js_mode && has_python_non_readonly_open(&lower))
+        || has_ws_file_kwarg(&lower)
         || has_mode_literal(&lower)
         || WRITE_OR_EXEC_INDICATORS
             .iter()
             .any(|needle| lower.contains(needle))
         || has_octal_escape(code)
         || has_ws_dotted_open(&lower)
+}
+
+fn has_ws_file_kwarg(lower: &str) -> bool {
+    lower.match_indices("file").any(|(idx, _)| {
+        let before_ok = lower[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
+        if !before_ok {
+            return false;
+        }
+        let after = lower[idx + 4..].trim_start();
+        after.starts_with('=') && !after.starts_with("==")
+    })
+}
+
+fn has_python_non_readonly_open(lower: &str) -> bool {
+    lower.match_indices("open").any(|(idx, _)| {
+        let before_ok = lower[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
+        if !before_ok {
+            return false;
+        }
+        let after = lower[idx + 4..].trim_start();
+        let Some(inside) = after.strip_prefix('(') else {
+            return false;
+        };
+        let Some(args) = split_top_level_call_args(inside) else {
+            return true;
+        };
+        for (arg_idx, raw_arg) in args.iter().enumerate() {
+            let trimmed = raw_arg.trim();
+            if let Some(after_mode) = trimmed.strip_prefix("mode") {
+                let after_ws = after_mode.trim_start();
+                if let Some(val) = after_ws.strip_prefix('=') {
+                    if !is_static_readonly_mode_literal(val.trim()) {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+            if arg_idx == 1 && !trimmed.contains('=') && !is_static_readonly_mode_literal(trimmed) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn is_static_readonly_mode_literal(expr: &str) -> bool {
+    matches!(
+        expr,
+        "'r'" | "'rb'" | "'rt'" | "\"r\"" | "\"rb\"" | "\"rt\""
+    )
+}
+
+fn split_top_level_call_args(inside: &str) -> Option<Vec<&str>> {
+    let bytes = inside.as_bytes();
+    let mut args = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' if depth == 0 => {
+                args.push(&inside[start..i]);
+                return Some(args);
+            }
+            b']' | b'}' | b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                args.push(&inside[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn has_python_reflection_token(lower: &str) -> bool {

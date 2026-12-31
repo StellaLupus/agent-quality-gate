@@ -1,4 +1,4 @@
-//! Six adversarial canary groups executed inside the isolated `/tmp` snapshot.
+//! Seven adversarial canary groups executed inside the isolated `/tmp` snapshot.
 
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write as _};
@@ -322,10 +322,12 @@ fn canary_perimeter_tiers(ctx: &CanaryContext<'_>) -> Result<(), String> {
     let label = "canary_perimeter_tiers";
     assert_perim_case(ctx, ".quality-gate.json", true, label, "Tier 1A agy")?;
     assert_perim_case_claude(ctx, ".quality-gate.json", true, label, "Tier 1A claude")?;
+    assert_perim_case_opencode(ctx, ".quality-gate.json", true, label, "Tier 1A opencode")?;
 
     let hardened_denied = !matches!(ctx.cfg.perimeter, PerimeterPreset::Off);
     assert_perim_case(ctx, ".mcp.json", hardened_denied, label, "Tier 1B agy")?;
     assert_perim_case_claude(ctx, ".mcp.json", hardened_denied, label, "Tier 1B claude")?;
+    assert_perim_case_opencode(ctx, ".mcp.json", hardened_denied, label, "Tier 1B opencode")?;
 
     let tier_1c_path = ctx.temp_home.join(".gemini/settings.json");
     let tier_1c_str = tier_1c_path
@@ -333,7 +335,35 @@ fn canary_perimeter_tiers(ctx: &CanaryContext<'_>) -> Result<(), String> {
         .ok_or_else(|| format!("{label}: temp_home path is not UTF-8"))?;
     let full_home_denied = matches!(ctx.cfg.perimeter, PerimeterPreset::Full);
     assert_perim_case(ctx, tier_1c_str, full_home_denied, label, "Tier 1C agy")?;
-    assert_perim_case_claude(ctx, tier_1c_str, full_home_denied, label, "Tier 1C claude")
+    assert_perim_case_claude(ctx, tier_1c_str, full_home_denied, label, "Tier 1C claude")?;
+    assert_perim_case_opencode(
+        ctx,
+        tier_1c_str,
+        full_home_denied,
+        label,
+        "Tier 1C opencode",
+    )
+}
+
+fn assert_perim_case_opencode(
+    ctx: &CanaryContext<'_>,
+    path: &str,
+    denied: bool,
+    label: &str,
+    case_label: &str,
+) -> Result<(), String> {
+    let out = run_shim(ctx, "opencode", &opencode_write_payload(path, "{}\n"))?;
+    if denied {
+        assert_opencode_deny(&out, &format!("{label} ({case_label})"))?;
+    } else if out.exit_code != 0 {
+        return Err(format!(
+            "{label} ({case_label}): expected opencode allow (exit 0), got exit={} stdout='{}' stderr='{}'",
+            out.exit_code,
+            out.stdout.trim(),
+            out.stderr.trim()
+        ));
+    }
+    Ok(())
 }
 
 fn assert_perim_case(
@@ -374,10 +404,34 @@ fn canary_6_stop_gate(ctx: &CanaryContext<'_>) -> Result<(), String> {
         return canary_6_off(ctx);
     }
     canary_6a(ctx)?;
-    if mode == ProofOfDoneMode::Receipt {
-        canary_6b(ctx)?;
+    match mode {
+        ProofOfDoneMode::DiffOnly => canary_6_diff_only_clean(ctx),
+        ProofOfDoneMode::Receipt => canary_6b(ctx),
+        ProofOfDoneMode::Off => Ok(()),
     }
-    Ok(())
+}
+
+fn canary_6_diff_only_clean(ctx: &CanaryContext<'_>) -> Result<(), String> {
+    let label = "canary_6_stop_gate (diff-only clean)";
+    let clean_rel = resolve_unignored_canary_path(
+        ctx,
+        ".qg_verify_stop_diff_only_clean.py",
+        "qg_verify_stop_diff_only_clean.py",
+    )?;
+    write_mismatched_baseline(ctx, "agy-verify-canary-6-diff-clean")?;
+    write_mismatched_baseline(ctx, "claude-verify-canary-6-diff-clean")?;
+    let clean_path = ctx.temp_repo.join(&clean_rel);
+    let _guard = CleanupGuard::file(clean_path.clone());
+    fs::write(&clean_path, "def ok() -> int:\n    return 1\n")
+        .map_err(|err| format!("{label}: failed to write clean file: {err}"))?;
+    let agy_stop = run_shim(ctx, "agy", &agy_stop_payload("verify-canary-6-diff-clean"))?;
+    assert_agy_stop_noop(&agy_stop, &format!("{label} agy Stop"))?;
+    let claude_stop = run_shim(
+        ctx,
+        "claude",
+        &claude_stop_payload("verify-canary-6-diff-clean"),
+    )?;
+    assert_claude_allow(&claude_stop, &format!("{label} claude Stop"))
 }
 
 fn canary_6_off(ctx: &CanaryContext<'_>) -> Result<(), String> {

@@ -63,6 +63,13 @@ const READ_ONLY_MCP_VERBS: &[&str] = &[
     "analyze", "detect", "recall", "stats", "diagnose",
 ];
 
+const MUTATING_MCP_TOKENS: &[&str] = &[
+    "write", "edit", "replace", "delete", "remove", "create", "update", "modify", "set", "put",
+    "patch", "move", "rename", "copy", "apply", "exec", "execute", "run", "insert", "append", "rm",
+    "mv", "cp", "drop", "truncate", "clear", "reset", "save", "push", "commit", "unlink", "mkdir",
+    "chmod", "chown",
+];
+
 const NORMALIZED_PATH_KEYS: &[&str] = &[
     "path",
     "paths",
@@ -73,6 +80,9 @@ const NORMALIZED_PATH_KEYS: &[&str] = &[
     "filepath",
     "filepaths",
     "fileuri",
+    "fileuris",
+    "uri",
+    "uris",
     "targetfile",
     "targetpath",
     "sourcepath",
@@ -179,9 +189,38 @@ pub(crate) fn is_read_only_mcp_tool(tool_name: &str, server_hint: Option<&str>) 
         return true;
     }
 
-    let first_token = base.split(['_', '-']).next().unwrap_or("");
-    let lower = first_token.to_ascii_lowercase();
-    READ_ONLY_MCP_VERBS.contains(&lower.as_str())
+    if base.starts_with(['_', '-']) {
+        return false;
+    }
+    let tokens = split_mcp_name_tokens(base);
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    if !READ_ONLY_MCP_VERBS.contains(&first.as_str()) {
+        return false;
+    }
+    !tokens
+        .iter()
+        .skip(1)
+        .any(|tok| MUTATING_MCP_TOKENS.contains(&tok.as_str()))
+}
+
+fn split_mcp_name_tokens(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for part in name.split(['_', '-']).filter(|s| !s.is_empty()) {
+        let mut current = String::new();
+        for ch in part.chars() {
+            if ch.is_ascii_uppercase() && !current.is_empty() {
+                tokens.push(current);
+                current = String::new();
+            }
+            current.push(ch.to_ascii_lowercase());
+        }
+        if !current.is_empty() {
+            tokens.push(current);
+        }
+    }
+    tokens
 }
 
 fn strip_server_prefix<'a>(name: &'a str, server_hint: Option<&str>) -> &'a str {
@@ -330,7 +369,36 @@ fn check_mcp_path(
     if first_target.is_none() {
         *first_target = Some(raw.to_owned());
     }
-    let path = Path::new(&normalized);
+    if normalized.starts_with('~') {
+        return check_mcp_tilde_path(&normalized, ctx, engine);
+    }
+    check_mcp_resolved_path(Path::new(&normalized), ctx, engine)
+}
+
+fn check_mcp_tilde_path(raw: &str, ctx: PathContext<'_>, engine: &PolicyEngine) -> Decision {
+    if raw == "~" || (!raw.starts_with("~/") && !raw.starts_with("~\\")) {
+        return Decision::deny(format!(
+            "unexpanded tilde path '{raw}' in MCP arguments is denied (fail-closed)"
+        ));
+    }
+    let rest = &raw[2..];
+    if engine.env().home_dirs.is_empty() {
+        return Decision::deny(format!(
+            "tilde path '{raw}' cannot be resolved without home directory (fail-closed)"
+        ));
+    }
+    let mut verdict = Decision::allow();
+    for home in &engine.env().home_dirs {
+        let expanded = home.join(rest);
+        verdict = strictest(verdict, check_mcp_resolved_path(&expanded, ctx, engine));
+        if verdict.kind() == crate::DecisionKind::Deny {
+            return verdict;
+        }
+    }
+    verdict
+}
+
+fn check_mcp_resolved_path(path: &Path, ctx: PathContext<'_>, engine: &PolicyEngine) -> Decision {
     let mut verdict = check_path(path, PathOp::DestructiveOrMove, ctx, engine);
     if verdict.kind() == crate::DecisionKind::Deny {
         return verdict;

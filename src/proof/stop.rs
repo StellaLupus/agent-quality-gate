@@ -8,16 +8,17 @@ use sha2::{Digest as _, Sha256};
 
 use crate::audit::state_dir::verify_no_symlink_ancestors;
 use crate::git_diff::plumbing::{
-    git_cmd, head_or_empty_tree, load_merge_heads, load_merge_heads_sanitized,
-    ls_files_stage_entry, ls_tree_entries,
+    GitExec, git_cmd_with, head_or_empty_tree_sanitized, load_merge_heads,
+    load_merge_heads_sanitized, load_merge_heads_with, ls_files_stage_entry_with,
+    ls_tree_entries_with,
 };
 use crate::git_diff::{DiffMode, DiffReport, Finding, check_diff};
 use crate::guards::paths::{RepoPathTier, classify_mixed_manifest, classify_repo_rel_path};
 use crate::policy::{GuardEnv, GuardMode, PolicyEngine, ProofOfDoneMode};
 
-use super::git_sanitized::SanitizedGit;
 use super::worktree::{
-    compute_worktree_sha256_sanitized, compute_worktree_sha256_sanitized_with_git, encode_hex,
+    compute_worktree_sha256_sanitized, compute_worktree_sha256_with, encode_hex,
+    reject_non_ignored_special_files,
 };
 use super::{baseline_allows_stop, compute_worktree_sha256, read_receipt, remove_hybrid_baseline};
 
@@ -32,7 +33,8 @@ const MAX_REASON_FINDINGS: usize = 5;
 ///
 /// Returns an error if `git status` fails or `MERGE_HEAD` is inaccessible/corrupt.
 pub fn is_worktree_dirty(repo_root: &Path) -> Result<bool, String> {
-    let stdout = run_git_status_porcelain_z(repo_root, &["--untracked-files=normal"])?;
+    let stdout =
+        run_git_status_porcelain_z(repo_root, GitExec::Default, &["--untracked-files=normal"])?;
     if !stdout.is_empty() {
         return Ok(true);
     }
@@ -40,8 +42,12 @@ pub fn is_worktree_dirty(repo_root: &Path) -> Result<bool, String> {
     load_merge_heads(repo_root).map(|mh| mh.is_some())
 }
 
-fn run_git_status_porcelain_z(repo_root: &Path, extra_args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut cmd = git_cmd(repo_root);
+fn run_git_status_porcelain_z(
+    repo_root: &Path,
+    exec: GitExec<'_>,
+    extra_args: &[&str],
+) -> Result<Vec<u8>, String> {
+    let mut cmd = git_cmd_with(repo_root, exec);
     cmd.args(["status", "--porcelain=v1", "-z"])
         .args(extra_args);
     let status_out = cmd
@@ -80,15 +86,17 @@ pub fn worktree_requires_fresh_check(
     repo_root: &Path,
     engine: &PolicyEngine,
 ) -> Result<bool, String> {
-    if load_merge_heads(repo_root)?.is_some() {
+    if load_merge_heads_sanitized(repo_root)?.is_some() {
         return Ok(true);
     }
 
     let stdout = run_git_status_porcelain_z(
         repo_root,
+        GitExec::SanitizedEnv,
         &["--untracked-files=all", "--ignore-submodules=none"],
     )?;
     if stdout.is_empty() {
+        reject_non_ignored_special_files(repo_root, true)?;
         return Ok(false);
     }
 
@@ -96,6 +104,7 @@ pub fn worktree_requires_fresh_check(
         return Ok(true);
     };
     if paths.is_empty() {
+        reject_non_ignored_special_files(repo_root, true)?;
         return Ok(false);
     }
 
@@ -105,10 +114,11 @@ pub fn worktree_requires_fresh_check(
         }
     }
 
-    let head_state = head_or_empty_tree(repo_root)?;
+    let head_state = head_or_empty_tree_sanitized(repo_root)?;
     if let Some(head_sha) = head_state.commit_sha() {
         let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let head_entries = ls_tree_entries(repo_root, head_sha, &path_refs)?;
+        let head_entries =
+            ls_tree_entries_with(repo_root, GitExec::SanitizedEnv, head_sha, &path_refs)?;
         for path in &paths {
             if let Some(entry) = head_entries.get(path.as_str())
                 && !is_regular_git_file_mode(&entry.mode)
@@ -119,13 +129,14 @@ pub fn worktree_requires_fresh_check(
     }
 
     for path in &paths {
-        if let Some((mode, _)) = ls_files_stage_entry(repo_root, path)?
+        if let Some((mode, _)) = ls_files_stage_entry_with(repo_root, GitExec::SanitizedEnv, path)?
             && !is_regular_git_file_mode(&mode)
         {
             return Ok(true);
         }
     }
 
+    reject_non_ignored_special_files(repo_root, true)?;
     Ok(false)
 }
 
@@ -408,17 +419,17 @@ pub(crate) fn compute_receipt_fingerprint_sanitized_env(
 }
 
 /// Computes the receipt fingerprint with inherited `GIT_*` env stripped and an explicit
-/// sanitized absolute `git` binary.
+/// [`GitExec`] profile.
 ///
 /// # Errors
 ///
 /// Returns an error if worktree hashing or `MERGE_HEAD` loading fails.
-pub(crate) fn compute_receipt_fingerprint_sanitized(
+pub(crate) fn compute_receipt_fingerprint_with(
     repo_root: &Path,
-    git: &SanitizedGit<'_>,
+    exec: GitExec<'_>,
 ) -> Result<String, String> {
-    let wt_sha = compute_worktree_sha256_sanitized_with_git(repo_root, git)?;
-    let merge_heads = git.load_merge_heads()?;
+    let wt_sha = compute_worktree_sha256_with(repo_root, exec)?;
+    let merge_heads = load_merge_heads_with(repo_root, exec)?;
     Ok(combine_receipt_fingerprint(&wt_sha, merge_heads))
 }
 
@@ -446,7 +457,7 @@ fn combine_receipt_fingerprint(wt_sha: &str, merge_heads: Option<Vec<String>>) -
 ///
 /// Returns an error if the receipt is missing, unreadable, or stale.
 pub fn verify_claude_receipt(repo_root: &Path, env: &GuardEnv) -> Result<(), String> {
-    let current_sha = compute_receipt_fingerprint(repo_root)?;
+    let current_sha = compute_receipt_fingerprint_sanitized_env(repo_root)?;
     let Some(receipt) = read_receipt(env, repo_root)? else {
         return Err(
             "fresh check receipt not found for dirty worktree; run the repository check command before stopping"

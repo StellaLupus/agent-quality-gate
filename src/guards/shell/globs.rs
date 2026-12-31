@@ -277,19 +277,37 @@ fn is_mixed_manifest_target(target: &str, target_path: &Path, eff_ctx: PathConte
     if classify_mixed_manifest(target).is_some() {
         return true;
     }
-    if let Ok(resolved) = resolve_path(target_path, eff_ctx) {
-        if let Some(rel) = resolved.repo_rel_canonical.as_deref()
-            && classify_mixed_manifest(rel).is_some()
-        {
-            return true;
-        }
-        if let Some(name) = resolved.canonical.file_name().and_then(|n| n.to_str())
-            && classify_mixed_manifest(name).is_some()
-        {
-            return true;
-        }
+    if resolved_is_mixed_manifest(&resolve_path(target_path, eff_ctx)) {
+        return true;
+    }
+    #[cfg(unix)]
+    if target.contains('\\')
+        && resolved_is_mixed_manifest(&crate::guards::paths::resolve_path_literal(
+            target_path,
+            eff_ctx,
+        ))
+    {
+        return true;
     }
     false
+}
+
+fn resolved_is_mixed_manifest(
+    resolved: &Result<crate::guards::paths::ResolvedPath, crate::policy::PolicyError>,
+) -> bool {
+    let Ok(resolved) = resolved else {
+        return false;
+    };
+    if let Some(rel) = resolved.repo_rel_canonical.as_deref()
+        && classify_mixed_manifest(rel).is_some()
+    {
+        return true;
+    }
+    resolved
+        .canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| classify_mixed_manifest(name).is_some())
 }
 
 fn check_glob_target(
@@ -756,7 +774,9 @@ fn level2_or_hardlink_deny(
     engine: &PolicyEngine,
     is_quality_config: bool,
 ) -> Decision {
-    if hardlink {
+    if hardlink
+        && (is_quality_config || engine.effective_mode() == crate::policy::GuardMode::Strict)
+    {
         Decision::deny(format!(
             "hardlink glob '{raw_pattern}' may match {category} '{target_label}' (Level 1)"
         ))

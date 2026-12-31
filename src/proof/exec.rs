@@ -1,5 +1,4 @@
-//! Direct check-command execution with hard timeout for `AGY_STOP_CHECK=1` /
-//! `proof_of_done.run_check_in_stop_hook`.
+//! Sanitized check-command execution for `quality-guard run-check` and `verify` Contour A.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -12,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::audit::current_timestamp_ms;
 use crate::audit::state_dir::verify_no_symlink_ancestors;
+use crate::git_diff::plumbing::GitExec;
 use crate::onboarding::workspace::find_repo_root;
 use crate::policy::config::validate_project_config;
 use crate::policy::{
@@ -19,11 +19,11 @@ use crate::policy::{
     read_verified_regular_bytes,
 };
 
-use super::git_sanitized::{SanitizedGit, remove_runtime_env};
-use super::stop::compute_receipt_fingerprint_sanitized;
+use super::git_sanitized::remove_runtime_env;
+use super::stop::compute_receipt_fingerprint_with;
 use super::{DEFAULT_CHECK_CMD_PATTERNS, Receipt, write_receipt};
 
-/// Default timeout (`120` seconds) for direct check-command execution in `Stop`.
+/// Default timeout (`120` seconds) for bounded check-command execution (used by `verify` Contour A).
 pub const DEFAULT_STOP_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -171,11 +171,14 @@ pub fn run_checked_command(cwd: &Path, env: &GuardEnv) -> Result<(), String> {
         );
     }
     let safe_path = build_safe_path(std::env::var_os("PATH").as_deref(), &repo_root)?;
-    let git_bin = resolve_safe_git(&safe_path)?;
-    let safe_git = SanitizedGit::new(&repo_root, &git_bin, &safe_path);
-    let sha_before = compute_receipt_fingerprint_sanitized(&repo_root, &safe_git)?;
+    let git_bin = resolve_safe_git(&safe_path, &repo_root)?;
+    let git_exec = GitExec::Explicit {
+        binary: &git_bin,
+        safe_path: &safe_path,
+    };
+    let sha_before = compute_receipt_fingerprint_with(&repo_root, git_exec)?;
     run_streaming_shell(&repo_root, cmd, &safe_path)?;
-    let sha_after = compute_receipt_fingerprint_sanitized(&repo_root, &safe_git)?;
+    let sha_after = compute_receipt_fingerprint_with(&repo_root, git_exec)?;
     if sha_before != sha_after {
         return Err(format!(
             "check command '{cmd}' mutated repository worktree (fail-closed)"
@@ -278,38 +281,54 @@ fn configure_sanitized_env(command: &mut Command, safe_path: &OsStr) {
     command.env("PATH", safe_path);
 }
 
-fn resolve_safe_git(safe_path: &OsStr) -> Result<std::path::PathBuf, String> {
+fn resolve_safe_git(safe_path: &OsStr, repo_root: &Path) -> Result<std::path::PathBuf, String> {
+    let canonical_repo = match fs::canonicalize(repo_root) {
+        Ok(path) => path,
+        Err(_) => repo_root.to_path_buf(),
+    };
     let exe = if cfg!(windows) { "git.exe" } else { "git" };
     for dir in std::env::split_paths(safe_path) {
         let candidate = dir.join(exe);
-        if is_safe_git_binary(&candidate) {
-            return Ok(candidate);
+        if let Some(resolved) = resolve_safe_git_binary(&candidate, repo_root, &canonical_repo) {
+            return Ok(resolved);
         }
     }
     Err("unable to locate safe absolute git executable in sanitized PATH (fail-closed)".to_owned())
 }
 
-fn is_safe_git_binary(path: &Path) -> bool {
+fn resolve_safe_git_binary(
+    path: &Path,
+    repo_root: &Path,
+    canonical_repo: &Path,
+) -> Option<std::path::PathBuf> {
     if !path.is_absolute() {
-        return false;
+        return None;
     }
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
+    let meta = fs::symlink_metadata(path).ok()?;
+    let (resolved, target_meta) = if meta.file_type().is_symlink() {
+        let canonical = fs::canonicalize(path).ok()?;
+        if canonical.starts_with(repo_root)
+            || canonical.starts_with(canonical_repo)
+            || is_under_unsafe_path_root(&canonical)
+        {
+            return None;
+        }
+        let canon_meta = fs::metadata(&canonical).ok()?;
+        (canonical, canon_meta)
+    } else {
+        (path.to_path_buf(), meta)
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return false;
+    if !target_meta.file_type().is_file() {
+        return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return false;
-        }
-        if is_world_writable(&meta) {
-            return false;
+        if target_meta.permissions().mode() & 0o111 == 0 || is_world_writable(&target_meta) {
+            return None;
         }
     }
-    true
+    Some(resolved)
 }
 
 fn build_safe_path(original: Option<&OsStr>, repo_root: &Path) -> Result<OsString, String> {
@@ -474,16 +493,37 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("qg-safe-git-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
         let git = dir.join("git");
+        let fake_repo = dir.join("repo");
         fs::write(&git, "#!/bin/sh\nexit 0\n").map_err(|err| err.to_string())?;
         fs::set_permissions(&git, fs::Permissions::from_mode(0o777))
             .map_err(|err| err.to_string())?;
         assert!(
-            !is_safe_git_binary(&git),
+            resolve_safe_git_binary(&git, &fake_repo, &fake_repo).is_none(),
             "world-writable git must be rejected"
         );
         fs::set_permissions(&git, fs::Permissions::from_mode(0o755))
             .map_err(|err| err.to_string())?;
-        assert!(is_safe_git_binary(&git), "regular executable git allowed");
+        assert!(
+            resolve_safe_git_binary(&git, &fake_repo, &fake_repo).is_some(),
+            "regular executable git allowed"
+        );
+        // Symlink pointing into /tmp (unsafe root) must be rejected.
+        let bad_link = dir.join("git-link-tmp");
+        std::os::unix::fs::symlink(&git, &bad_link).map_err(|err| err.to_string())?;
+        assert!(
+            resolve_safe_git_binary(&bad_link, &fake_repo, &fake_repo).is_none(),
+            "symlink to /tmp git must be rejected"
+        );
+        // Symlink pointing to safe system git (e.g. /usr/bin/git) must be allowed.
+        let sys_git = Path::new("/usr/bin/git");
+        if sys_git.is_file() {
+            let good_link = dir.join("git-link-sys");
+            std::os::unix::fs::symlink(sys_git, &good_link).map_err(|err| err.to_string())?;
+            assert!(
+                resolve_safe_git_binary(&good_link, &fake_repo, &fake_repo).is_some(),
+                "symlink to safe system git must be allowed"
+            );
+        }
         fs::remove_dir_all(&dir).map_err(|err| err.to_string())?;
         Ok(())
     }

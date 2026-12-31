@@ -7,11 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::git_diff::plumbing::{
-    HeadState, git_cmd, git_cmd_sanitized, head_or_empty_tree, head_or_empty_tree_sanitized,
-};
-
-use super::git_sanitized::SanitizedGit;
+use crate::git_diff::plumbing::{GitExec, HeadState, head_or_empty_tree_with, run_git_bytes_with};
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -30,48 +26,39 @@ type WorktreePathSets = (PathBytesSet, PathBytesSet);
 /// Returns an error if Git commands fail, paths cannot be stat'd/read, or a FIFO/special
 /// file is encountered in the working tree.
 pub fn compute_worktree_sha256(repo_root: &Path) -> Result<String, String> {
-    compute_worktree_sha256_inner(repo_root, false, None)
+    compute_worktree_sha256_with(repo_root, GitExec::Default)
 }
 
 /// Variant of [`compute_worktree_sha256`] that strips inherited `GIT_*` environment variables
-/// before invoking Git, used by `verify` Contour A under potentially poisoned environments.
+/// before invoking Git, used by `verify` Contour A and `Stop` under potentially poisoned environments.
 ///
 /// # Errors
 ///
 /// Returns an error if Git commands fail, paths cannot be stat'd/read, or a FIFO/special
 /// file is encountered in the working tree.
 pub(crate) fn compute_worktree_sha256_sanitized(repo_root: &Path) -> Result<String, String> {
-    compute_worktree_sha256_inner(repo_root, true, None)
+    compute_worktree_sha256_with(repo_root, GitExec::SanitizedEnv)
 }
 
-/// Variant of [`compute_worktree_sha256`] that runs an explicit sanitized absolute `git` binary.
+/// Variant of [`compute_worktree_sha256`] using a specific [`GitExec`] profile.
 ///
 /// # Errors
 ///
 /// Returns an error if Git commands fail, paths cannot be stat'd/read, or a FIFO/special
 /// file is encountered in the working tree.
-pub(crate) fn compute_worktree_sha256_sanitized_with_git(
+pub(crate) fn compute_worktree_sha256_with(
     repo_root: &Path,
-    git: &SanitizedGit<'_>,
-) -> Result<String, String> {
-    compute_worktree_sha256_inner(repo_root, true, Some(git))
-}
-
-fn compute_worktree_sha256_inner(
-    repo_root: &Path,
-    strip_git_env: bool,
-    git: Option<&SanitizedGit<'_>>,
+    exec: GitExec<'_>,
 ) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    let head = resolve_head(repo_root, strip_git_env, git)?;
+    let head = head_or_empty_tree_with(repo_root, exec)?;
     match &head {
         HeadState::Commit(sha) => update_tagged(&mut hasher, b"HEAD:COMMIT", sha.as_bytes()),
         HeadState::Unborn { empty_tree_oid } => {
             update_tagged(&mut hasher, b"HEAD:UNBORN", empty_tree_oid.as_bytes());
         }
     }
-    let (mut tracked_paths, untracked_paths) =
-        hash_git_state(&mut hasher, repo_root, strip_git_env, git, &head)?;
+    let (mut tracked_paths, untracked_paths) = hash_git_state(&mut hasher, repo_root, exec, &head)?;
     update_tagged(&mut hasher, b"SECTION", b"TRACKED_WT");
     for rel_bytes in std::mem::take(&mut tracked_paths) {
         hash_worktree_entry(&mut hasher, repo_root, &rel_bytes)?;
@@ -80,35 +67,19 @@ fn compute_worktree_sha256_inner(
     for rel_bytes in untracked_paths {
         hash_worktree_entry(&mut hasher, repo_root, &rel_bytes)?;
     }
-    reject_non_ignored_special_files_inner(repo_root, strip_git_env, git)?;
+    reject_non_ignored_special_files_with(repo_root, exec)?;
     Ok(encode_hex(&hasher.finalize()))
-}
-
-fn resolve_head(
-    repo_root: &Path,
-    strip_git_env: bool,
-    git: Option<&SanitizedGit<'_>>,
-) -> Result<HeadState, String> {
-    if let Some(git) = git {
-        git.head_or_empty_tree()
-    } else if strip_git_env {
-        head_or_empty_tree_sanitized(repo_root)
-    } else {
-        head_or_empty_tree(repo_root)
-    }
 }
 
 fn hash_git_state(
     hasher: &mut Sha256,
     repo_root: &Path,
-    strip_git_env: bool,
-    git: Option<&SanitizedGit<'_>>,
+    exec: GitExec<'_>,
     head: &HeadState,
 ) -> Result<WorktreePathSets, String> {
-    let cached_diff = run_git_bytes(
+    let cached_diff = run_git_bytes_with(
         repo_root,
-        strip_git_env,
-        git,
+        exec,
         &[
             "diff",
             "--raw",
@@ -124,17 +95,11 @@ fn hash_git_state(
         ],
     )?;
     update_tagged(hasher, b"CACHED_DIFF", &cached_diff);
-    let ls_files_v = run_git_bytes(
-        repo_root,
-        strip_git_env,
-        git,
-        &["ls-files", "-v", "--cached", "-z"],
-    )?;
+    let ls_files_v = run_git_bytes_with(repo_root, exec, &["ls-files", "-v", "--cached", "-z"])?;
     update_tagged(hasher, b"LS_FILES_V", &ls_files_v);
-    let diff_files = run_git_bytes(
+    let diff_files = run_git_bytes_with(
         repo_root,
-        strip_git_env,
-        git,
+        exec,
         &[
             "diff-files",
             "--raw",
@@ -146,10 +111,9 @@ fn hash_git_state(
     )?;
     update_tagged(hasher, b"DIFF_FILES_RAW", &diff_files);
     let tracked_paths = parse_diff_files_paths(&diff_files)?;
-    let untracked_out = run_git_bytes(
+    let untracked_out = run_git_bytes_with(
         repo_root,
-        strip_git_env,
-        git,
+        exec,
         &[
             "ls-files",
             "--others",
@@ -171,15 +135,19 @@ pub(crate) fn reject_non_ignored_special_files(
     repo_root: &Path,
     strip_git_env: bool,
 ) -> Result<(), String> {
-    reject_non_ignored_special_files_inner(repo_root, strip_git_env, None)
+    let exec = if strip_git_env {
+        GitExec::SanitizedEnv
+    } else {
+        GitExec::Default
+    };
+    reject_non_ignored_special_files_with(repo_root, exec)
 }
 
-fn reject_non_ignored_special_files_inner(
+fn reject_non_ignored_special_files_with(
     repo_root: &Path,
-    strip_git_env: bool,
-    git: Option<&SanitizedGit<'_>>,
+    exec: GitExec<'_>,
 ) -> Result<(), String> {
-    let skip_entries = collect_ignored_and_gitlink_paths(repo_root, strip_git_env, git)?;
+    let skip_entries = collect_ignored_and_gitlink_paths(repo_root, exec)?;
 
     let mut stack: Vec<(PathBuf, Vec<u8>)> = vec![(repo_root.to_path_buf(), Vec::new())];
     while let Some((dir, rel_prefix)) = stack.pop() {
@@ -231,13 +199,11 @@ fn reject_non_ignored_special_files_inner(
 
 fn collect_ignored_and_gitlink_paths(
     repo_root: &Path,
-    strip_git_env: bool,
-    git: Option<&SanitizedGit<'_>>,
+    exec: GitExec<'_>,
 ) -> Result<HashSet<Vec<u8>>, String> {
-    let ignored_out = run_git_bytes(
+    let ignored_out = run_git_bytes_with(
         repo_root,
-        strip_git_env,
-        git,
+        exec,
         &[
             "ls-files",
             "--others",
@@ -255,12 +221,7 @@ fn collect_ignored_and_gitlink_paths(
             skip.insert(trimmed.to_vec());
         }
     }
-    let stage_out = run_git_bytes(
-        repo_root,
-        strip_git_env,
-        git,
-        &["ls-files", "--stage", "-z"],
-    )?;
+    let stage_out = run_git_bytes_with(repo_root, exec, &["ls-files", "--stage", "-z"])?;
     for raw in stage_out.split(|&b| b == 0) {
         if raw.starts_with(b"160000 ")
             && let Some(tab_pos) = raw.iter().position(|&b| b == b'\t')
@@ -439,39 +400,6 @@ fn update_tagged(hasher: &mut Sha256, tag: &[u8], data: &[u8]) {
     hasher.update(tag);
     hasher.update((data.len() as u64).to_be_bytes());
     hasher.update(data);
-}
-
-fn worktree_git_cmd(repo_root: &Path, strip_git_env: bool) -> std::process::Command {
-    if strip_git_env {
-        git_cmd_sanitized(repo_root)
-    } else {
-        git_cmd(repo_root)
-    }
-}
-
-fn run_git_bytes(
-    repo_root: &Path,
-    strip_git_env: bool,
-    git: Option<&SanitizedGit<'_>>,
-    args: &[&str],
-) -> Result<Vec<u8>, String> {
-    let out = match git {
-        Some(git) => git.command().args(args).output(),
-        None => worktree_git_cmd(repo_root, strip_git_env)
-            .args(args)
-            .output(),
-    }
-    .map_err(|err| format!("failed to execute git {args:?}: {err}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "git {} failed ({}): {}",
-            args.first().copied().unwrap_or(""),
-            out.status,
-            stderr.trim()
-        ));
-    }
-    Ok(out.stdout)
 }
 
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {

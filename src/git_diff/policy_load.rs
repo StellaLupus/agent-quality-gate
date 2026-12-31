@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::policy::{
-    EmbeddedPolicies, GuardEnv, PolicyEngine, read_file_utf8_bounded,
+    EmbeddedPolicies, GuardEnv, PolicyEngine, read_verified_regular_bytes,
     validate_candidate_project_config,
 };
 
@@ -207,8 +207,10 @@ fn read_regular_config_from_disk(repo_root: &Path) -> Result<Option<String>, Str
                 .to_owned(),
         );
     }
-    let raw = read_file_utf8_bounded(&path, MAX_CONFIG_BYTES, CONFIG_REL_PATH)
+    let bytes = read_verified_regular_bytes(&path, &meta, MAX_CONFIG_BYTES, CONFIG_REL_PATH)
         .map_err(|err| err.to_string())?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|err| format!("{CONFIG_REL_PATH} is not valid UTF-8 (fail-closed): {err}"))?;
     Ok(Some(raw))
 }
 

@@ -83,25 +83,25 @@ pub(crate) fn prepare_client_hook_plans(
 /// malformed JSON, or has duplicate keys.
 pub(crate) fn detect_connected_clients(repo_root: &Path) -> Result<Vec<Client>, String> {
     let mut connected = Vec::new();
-    if preflight_optional_json_target(repo_root, AGY_HOOKS_REL)?
+    if preflight_optional_regular_file(repo_root, AGY_HOOKS_REL)?
         && let Some(agy_map) = read_existing_json_object(repo_root, AGY_HOOKS_REL)?
         && agy_map.map.contains_key("quality-gate")
     {
         connected.push(Client::Agy);
     }
-    if preflight_optional_json_target(repo_root, CLAUDE_SETTINGS_REL)?
+    if preflight_optional_regular_file(repo_root, CLAUDE_SETTINGS_REL)?
         && let Some(claude_map) = read_existing_json_object(repo_root, CLAUDE_SETTINGS_REL)?
         && claude_json_has_quality_gate_hook(&claude_map.map)
     {
         connected.push(Client::Claude);
     }
-    if opencode_plugin_exists(repo_root)? {
+    if preflight_optional_regular_file(repo_root, OPENCODE_PLUGIN_REL)? {
         connected.push(Client::OpenCode);
     }
     Ok(connected)
 }
 
-fn preflight_optional_json_target(repo_root: &Path, rel_path: &str) -> Result<bool, String> {
+fn preflight_optional_regular_file(repo_root: &Path, rel_path: &str) -> Result<bool, String> {
     let target = repo_root.join(rel_path);
     verify_no_symlink_ancestors(repo_root, &target)?;
     match fs::symlink_metadata(&target) {
@@ -142,34 +142,6 @@ fn claude_json_has_quality_gate_hook(root: &Map<String, Value>) -> bool {
             })
         })
     })
-}
-
-fn opencode_plugin_exists(repo_root: &Path) -> Result<bool, String> {
-    let target = repo_root.join(OPENCODE_PLUGIN_REL);
-    verify_no_symlink_ancestors(repo_root, &target)?;
-    match fs::symlink_metadata(&target) {
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(format!(
-                    "target '{OPENCODE_PLUGIN_REL}' must be a regular file (fail-closed)"
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-                if meta.nlink() != 1 {
-                    return Err(format!(
-                        "target '{OPENCODE_PLUGIN_REL}' must not be a hardlink (fail-closed)"
-                    ));
-                }
-            }
-            Ok(true)
-        }
-        Err(err) => Err(format!(
-            "failed to stat '{OPENCODE_PLUGIN_REL}' (fail-closed): {err}"
-        )),
-    }
 }
 
 fn prepare_agy_hooks(repo_root: &Path, include_stop: bool) -> Result<ClientHookPlan, String> {

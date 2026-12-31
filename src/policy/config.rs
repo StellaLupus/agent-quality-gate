@@ -79,6 +79,29 @@ pub enum PerimeterPreset {
     Full,
 }
 
+impl PerimeterPreset {
+    /// Returns the canonical kebab-case label for this preset.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::RepoHardened => "repo-hardened",
+            Self::Full => "full",
+        }
+    }
+
+    /// Parses a kebab-case perimeter preset name.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "repo-hardened" => Some(Self::RepoHardened),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
 /// Proof-of-done stop-gate mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -87,6 +110,29 @@ pub enum ProofOfDoneMode {
     Off,
     DiffOnly,
     Receipt,
+}
+
+impl ProofOfDoneMode {
+    /// Returns the canonical kebab-case label for this mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::DiffOnly => "diff-only",
+            Self::Receipt => "receipt",
+        }
+    }
+
+    /// Parses a kebab-case proof-of-done mode name.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "diff-only" => Some(Self::DiffOnly),
+            "receipt" => Some(Self::Receipt),
+            _ => None,
+        }
+    }
 }
 
 /// Proof-of-done configuration under `proof_of_done` in `.quality-gate.json`.

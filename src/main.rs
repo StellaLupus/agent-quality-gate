@@ -168,28 +168,24 @@ fn parse_init_options(args: &InitArgs) -> Result<InitOptions, String> {
             ));
         }
     };
-    let perimeter = match args.perimeter.as_deref() {
-        None => None,
-        Some("off") => Some(PerimeterPreset::Off),
-        Some("repo-hardened") => Some(PerimeterPreset::RepoHardened),
-        Some("full") => Some(PerimeterPreset::Full),
-        Some(other) => {
-            return Err(format!(
-                "unsupported --perimeter '{other}' (expected off, repo-hardened, or full)"
-            ));
-        }
-    };
-    let proof_of_done = match args.proof_of_done.as_deref() {
-        None => None,
-        Some("off") => Some(ProofOfDoneMode::Off),
-        Some("diff-only") => Some(ProofOfDoneMode::DiffOnly),
-        Some("receipt") => Some(ProofOfDoneMode::Receipt),
-        Some(other) => {
-            return Err(format!(
-                "unsupported --proof-of-done '{other}' (expected off, diff-only, or receipt)"
-            ));
-        }
-    };
+    let perimeter = args
+        .perimeter
+        .as_deref()
+        .map(|raw| {
+            PerimeterPreset::parse(raw).ok_or_else(|| {
+                format!("unsupported --perimeter '{raw}' (expected off, repo-hardened, or full)")
+            })
+        })
+        .transpose()?;
+    let proof_of_done = args
+        .proof_of_done
+        .as_deref()
+        .map(|raw| {
+            ProofOfDoneMode::parse(raw).ok_or_else(|| {
+                format!("unsupported --proof-of-done '{raw}' (expected off, diff-only, or receipt)")
+            })
+        })
+        .transpose()?;
     Ok(InitOptions {
         profile,
         forge,

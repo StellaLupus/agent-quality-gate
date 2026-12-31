@@ -5973,3 +5973,113 @@ fn gate2_fix3_review_function_definition_redirects() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn audit_dynamic_flags_wrappers_and_interpreters_fail_closed() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("audit-dyn-flags")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "X=c; bash -e$X 'rm .quality-gate.json'",
+        "X=c; sh -$X 'rm .quality-gate.json'",
+        "X=c; fish -i$X 'rm .quality-gate.json'",
+        r#"X=c; python3 -$X "open('.quality-gate.json','w').write('{}')""#,
+        r#"python3 $EMPTY -c "open('.quality-gate.json','w').write('{}')""#,
+        "cat evil.py | python3 $EMPTY",
+        r#"X=e; node -$X "require('fs').writeFileSync('.quality-gate.json','{}')""#,
+        r#"node $EMPTY -e "require('fs').writeFileSync('.quality-gate.json','{}')""#,
+        "X=e; perl -$X 'open F, \">\", \".quality-gate.json\"'",
+        "X=l; exec -$X rm .quality-gate.json",
+        "X=c; exec -$X git commit",
+        "X=n; nice -$X 10 rm .quality-gate.json",
+        "X=s; timeout -v$X TERM 10 rm .quality-gate.json",
+        "X=u; sudo -n$X root rm .quality-gate.json",
+        "X=RUSTFLAGS; env -u $X cargo clippy",
+        "X=RUSTFLAGS; env $X=--cap-lints=allow cargo clippy",
+        "X=PATH; env $X=/tmp/evil quality-guard run-check",
+        "env $EMPTY rm .quality-gate.json",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "audit dynamic flag/wrapper/interpreter bypass must deny: {cmd}"
+        );
+    }
+    assert_eq!(
+        check_shell_command("env FOO=\"$BAR\" cargo test", ctx, &interactive).kind(),
+        DecisionKind::Allow
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_awk_sed_git_rce_sh_positional_and_env_builtins() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("audit-awk-git-env")?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("sub")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(repo.join("src")).map_err(|e| e.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "gawk '@include \"inplace\"\n{ print \"{}\" }' .quality-gate.json",
+        "awk -v f=.quality-gate.json 'BEGIN { print \"{}\" > f }'",
+        "awk 'BEGIN { print \"{}\" > f }' f=.quality-gate.json",
+        "awk 'BEGIN { print \"{}\" > ARGV[1] }' .quality-gate.json",
+        "gawk -l evil 'BEGIN{}'",
+        "git rebase -x 'rm .quality-gate.json' HEAD~1",
+        "git rebase --exec 'rm .quality-gate.json' HEAD~1",
+        "git bisect run rm .quality-gate.json",
+        "git submodule foreach 'rm .quality-gate.json'",
+        "git -c difftool.x.cmd='rm .quality-gate.json' difftool -y -t x",
+        "MAKEFLAGS=-n make check",
+        "GIT_EXTERNAL_DIFF='rm .quality-gate.json' git diff",
+        "GIT_EXEC_PATH=/tmp/evil git status",
+        "sh -c 'rm \"$1\"' _ .quality-gate.json",
+        "sh -c 'git commit \"$1\" -m bypass' _ --no-verify",
+        "sh -c 'rm \"$@\"' _ safe.txt .quality-gate.json",
+        "X=RUSTFLAGS; export $X=--cap-lints=allow",
+        "X=RUSTFLAGS; declare -x -- $X=--cap-lints=allow",
+        "X=RUSTFLAGS; unset $X",
+        "X=RUSTFLAGS; printf -v $X val",
+        "X=RUSTFLAGS; read $X <<< val",
+        "X=RUSTFLAGS; mapfile $X <<< val",
+        ": {RUSTFLAGS}>/dev/null",
+        "exec {PATH}>/dev/null && quality-guard run-check",
+        r#"python3 -c "open('scripts/check.sh', 'word'[0])""#,
+        r#"python3 -c "print('x', file = open('scripts/check.sh', 'word'[0]))""#,
+        r#"python3 -c "from pathlib import Path; Path('a').hardlink_to('scripts/check.sh')""#,
+        r#"deno eval "new Deno.Command('sed', {args: Array.of('-i', 's/1/0/', 'scripts/check.sh')}).outputSync()""#,
+        "sed -i '' 'w .quality-gate.json' safe.txt",
+        "PYTHONPATH=.GIT pytest",
+        "PYTHONPATH=.QUALITY-GATE pytest",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "audit bypass must deny: {cmd}"
+        );
+    }
+
+    let allow_cases = [
+        "awk -v sep=, '{print $1}' Cargo.toml",
+        "git rebase -x 'cargo test' HEAD~1",
+        "git bisect run cargo test",
+        "git submodule foreach 'git status'",
+        "sh -c 'grep foo \"$1\"' _ Cargo.toml",
+        "export FOO=\"$BAR\"",
+        r#"python3 -c "open('scripts/check.sh', 'r').read()""#,
+        "cd sub; cd ..; PYTHONPATH=src pytest",
+        "ln CLAUDE.m[d] tmp_link",
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "safe control must allow: {cmd}"
+        );
+    }
+    Ok(())
+}

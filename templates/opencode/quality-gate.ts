@@ -36,6 +36,20 @@ function isRegularFile(filePath) {
 }
 
 /**
+ * Check whether `dirPath` exists and is a real directory (never following symlinks).
+ *
+ * @param {string} dirPath
+ * @returns {boolean}
+ */
+function isNonSymlinkDir(dirPath) {
+  try {
+    return lstatSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Check whether `entryPath` exists as any directory entry (including dangling symlinks).
  *
  * @param {string} entryPath
@@ -65,8 +79,9 @@ function findLocalShim(startDir) {
     if (hasEntry(path.join(current, ".git"))) {
       let cursor = resolvedStart;
       while (true) {
-        const candidate = path.join(cursor, ".quality-gate", "run-hook.sh");
-        if (isRegularFile(candidate)) {
+        const dir = path.join(cursor, ".quality-gate");
+        const candidate = path.join(dir, "run-hook.sh");
+        if (isNonSymlinkDir(dir) && isRegularFile(candidate)) {
           return candidate;
         }
         if (cursor === current) {
@@ -77,8 +92,9 @@ function findLocalShim(startDir) {
     }
     const parent = path.dirname(current);
     if (parent === current) {
-      const direct = path.join(resolvedStart, ".quality-gate", "run-hook.sh");
-      return isRegularFile(direct) ? direct : null;
+      const dir = path.join(resolvedStart, ".quality-gate");
+      const direct = path.join(dir, "run-hook.sh");
+      return isNonSymlinkDir(dir) && isRegularFile(direct) ? direct : null;
     }
     current = parent;
   }

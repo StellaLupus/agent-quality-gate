@@ -171,12 +171,30 @@ pub(super) fn evaluate_word(
     options: &ParserOptions,
     engine: &PolicyEngine,
 ) -> Result<EvaluatedWord, Decision> {
-    evaluate_word_with_depth(raw, WordContext::Unquoted, options, engine, 0)
+    evaluate_word_with_args(raw, &[], options, engine)
+}
+
+/// Parses and inspects a shell word with optional static positional parameters (`$0`, `$1..`, `$@`).
+pub(super) fn evaluate_word_with_args(
+    raw: &str,
+    positional_args: &[EvaluatedWord],
+    options: &ParserOptions,
+    engine: &PolicyEngine,
+) -> Result<EvaluatedWord, Decision> {
+    evaluate_word_with_depth(
+        raw,
+        WordContext::Unquoted,
+        positional_args,
+        options,
+        engine,
+        0,
+    )
 }
 
 fn evaluate_word_with_depth(
     raw: &str,
     ctx: WordContext,
+    positional_args: &[EvaluatedWord],
     options: &ParserOptions,
     engine: &PolicyEngine,
     depth: usize,
@@ -203,7 +221,15 @@ fn evaluate_word_with_depth(
         ))
     })?;
     let mut out = EvaluatedWord::default();
-    walk_pieces(&pieces, ctx, options, engine, depth + 1, &mut out)?;
+    walk_pieces(
+        &pieces,
+        ctx,
+        positional_args,
+        options,
+        engine,
+        depth + 1,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -223,13 +249,22 @@ pub(super) fn evaluate_heredoc(
         ))
     })?;
     let mut out = EvaluatedWord::default();
-    walk_pieces(&pieces, WordContext::Heredoc, options, engine, 1, &mut out)?;
+    walk_pieces(
+        &pieces,
+        WordContext::Heredoc,
+        &[],
+        options,
+        engine,
+        1,
+        &mut out,
+    )?;
     Ok(out)
 }
 
 fn walk_pieces(
     pieces: &[WordPieceWithSource],
     ctx: WordContext,
+    positional_args: &[EvaluatedWord],
     options: &ParserOptions,
     engine: &PolicyEngine,
     depth: usize,
@@ -269,6 +304,7 @@ fn walk_pieces(
                 walk_pieces(
                     inner,
                     WordContext::DoubleQuoted,
+                    positional_args,
                     options,
                     engine,
                     depth + 1,
@@ -287,12 +323,51 @@ fn walk_pieces(
                 inspect_arith_word(&expr.value, ctx, options, engine, depth + 1, out)?;
             }
             WordPiece::ParameterExpansion(param_expr) => {
-                mark_dynamic(out);
+                if !try_expand_positional(param_expr, ctx, positional_args, out) {
+                    mark_dynamic(out);
+                }
                 walk_parameter_expr(param_expr, ctx, options, engine, depth + 1, out)?;
             }
         }
     }
     Ok(())
+}
+
+fn try_expand_positional(
+    expr: &ParameterExpr,
+    ctx: WordContext,
+    positional_args: &[EvaluatedWord],
+    out: &mut EvaluatedWord,
+) -> bool {
+    if positional_args.is_empty() {
+        return false;
+    }
+    let ParameterExpr::Parameter { parameter, .. } = expr else {
+        return false;
+    };
+    match parameter {
+        Parameter::Positional(n) => {
+            let Some(bound) = positional_args.get(*n as usize) else {
+                return false;
+            };
+            push_literal_text(&bound.literal, ctx == WordContext::Unquoted, out);
+            !bound.has_dynamic
+        }
+        Parameter::Special(word::SpecialParameter::AllPositionalParameters { .. }) => {
+            let rest = positional_args.get(1..).unwrap_or(&[]);
+            if rest.is_empty() {
+                return false;
+            }
+            let joined = rest
+                .iter()
+                .map(|w| w.literal.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            push_literal_text(&joined, ctx == WordContext::Unquoted, out);
+            !rest.iter().any(|w| w.has_dynamic)
+        }
+        _ => false,
+    }
 }
 
 fn expand_tilde(tilde: &TildeExpr, engine: &PolicyEngine, out: &mut EvaluatedWord) {
@@ -473,7 +548,7 @@ fn inspect_nested_word(
     if raw.is_empty() {
         return Ok(String::new());
     }
-    let nested = evaluate_word_with_depth(raw, ctx, options, engine, depth)?;
+    let nested = evaluate_word_with_depth(raw, ctx, &[], options, engine, depth)?;
     out.path_mutated |= nested.path_mutated;
     out.embedded_commands.extend(nested.embedded_commands);
     Ok(nested.literal)

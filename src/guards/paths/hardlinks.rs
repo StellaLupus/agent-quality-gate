@@ -46,26 +46,45 @@ pub(super) fn check_hardlinks(
     engine: &PolicyEngine,
 ) -> Result<Decision, PolicyError> {
     let targets = collect_target_file_ids(resolved)?;
+    check_file_ids_hardlinks(
+        &targets,
+        ctx,
+        git_dirs,
+        foreign_source_roots,
+        extra_globs,
+        engine,
+    )
+}
+
+#[cfg(unix)]
+pub(super) fn check_file_ids_hardlinks(
+    targets: &HashSet<FileId>,
+    ctx: PathContext<'_>,
+    git_dirs: &[PathBuf],
+    foreign_source_roots: &[PathBuf],
+    extra_globs: Option<&GlobSet>,
+    engine: &PolicyEngine,
+) -> Result<Decision, PolicyError> {
     if targets.is_empty() {
         return Ok(Decision::allow());
     }
 
-    let global_verdict = check_global_hardlinks(&targets, engine)?;
+    let global_verdict = check_global_hardlinks(targets, engine)?;
     if global_verdict.kind() == DecisionKind::Deny {
         return Ok(global_verdict);
     }
 
-    let git_verdict = check_git_dirs_hardlinks(&targets, git_dirs)?;
+    let git_verdict = check_git_dirs_hardlinks(targets, git_dirs)?;
     if git_verdict.kind() == DecisionKind::Deny {
         return Ok(git_verdict);
     }
 
-    let src_verdict = check_source_roots_hardlinks(&targets, foreign_source_roots)?;
+    let src_verdict = check_source_roots_hardlinks(targets, foreign_source_roots)?;
     if src_verdict.kind() == DecisionKind::Deny {
         return Ok(src_verdict);
     }
 
-    let repo_verdict = check_repo_hardlinks(&targets, ctx.repo_root, extra_globs, engine)?;
+    let repo_verdict = check_repo_hardlinks(targets, ctx.repo_root, extra_globs, engine)?;
     Ok(strictest(
         strictest(global_verdict, git_verdict),
         strictest(src_verdict, repo_verdict),

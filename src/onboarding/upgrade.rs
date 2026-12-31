@@ -8,14 +8,11 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::Serialize;
-use serde_json::{Map, Value};
 
-use crate::Client;
 use crate::audit::state_dir::verify_no_symlink_ancestors;
 use crate::onboarding::init::ci;
 use crate::onboarding::init::client_hooks::{
-    AGY_HOOKS_REL, CLAUDE_SETTINGS_REL, MAX_CLIENT_HOOK_BYTES, OPENCODE_PLUGIN_REL,
-    is_quality_gate_claude_hook, prepare_client_hook_plans,
+    detect_connected_clients, prepare_client_hook_plans, resolve_existing_json_mode,
 };
 use crate::onboarding::init::{
     PlannedWrite, RUN_HOOK_SH_TEMPLATE, apply_planned_writes, check_unix_mode,
@@ -25,8 +22,7 @@ use crate::onboarding::init::{
 use crate::onboarding::{inspect, workspace};
 use crate::policy::config::validate_project_config;
 use crate::policy::{
-    EmbeddedPolicies, Forge, ProjectConfig, parse_json_no_duplicates,
-    parse_json_value_no_duplicates, read_verified_regular_bytes,
+    EmbeddedPolicies, Forge, ProjectConfig, parse_json_no_duplicates, read_verified_regular_bytes,
 };
 
 const CONFIG_REL: &str = ".quality-gate.json";
@@ -249,10 +245,11 @@ fn plan_project_config_upgrade(
 
     let patched =
         json_patch::patch_top_level_min_engine_version(&raw, &cfg, embedded, target_version)?;
+    let (target_mode, _) = resolve_existing_json_mode(&meta);
     writes.push(PlannedWrite {
         rel_path: CONFIG_REL.to_owned(),
         bytes: patched.into_bytes(),
-        mode: 0o644,
+        mode: target_mode,
         existed: true,
     });
     Ok(cfg)
@@ -425,7 +422,7 @@ fn plan_client_hooks_upgrade(
     client_writes: &mut Vec<PlannedWrite>,
     preserved: &mut Vec<String>,
 ) -> Result<(), String> {
-    let connected = detect_and_preflight_connected_clients(repo_root)?;
+    let connected = detect_connected_clients(repo_root)?;
     if connected.is_empty() {
         return Ok(());
     }
@@ -443,89 +440,6 @@ fn plan_client_hooks_upgrade(
         }
     }
     Ok(())
-}
-
-fn detect_and_preflight_connected_clients(repo_root: &Path) -> Result<Vec<Client>, String> {
-    let mut connected = Vec::new();
-
-    if let Some(agy_map) = preflight_optional_json_object(repo_root, AGY_HOOKS_REL)?
-        && agy_map.contains_key("quality-gate")
-    {
-        connected.push(Client::Agy);
-    }
-
-    if let Some(claude_map) = preflight_optional_json_object(repo_root, CLAUDE_SETTINGS_REL)?
-        && claude_settings_has_quality_gate_hook(&claude_map)
-    {
-        connected.push(Client::Claude);
-    }
-
-    if preflight_opencode_plugin_exists(repo_root)? {
-        connected.push(Client::OpenCode);
-    }
-
-    Ok(connected)
-}
-
-fn preflight_optional_json_object(
-    repo_root: &Path,
-    rel_path: &str,
-) -> Result<Option<Map<String, Value>>, String> {
-    let target = repo_root.join(rel_path);
-    verify_no_symlink_ancestors(repo_root, &target)?;
-
-    match fs::symlink_metadata(&target) {
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("failed to stat '{rel_path}' (fail-closed): {err}")),
-        Ok(meta) => {
-            verify_regular_not_hardlinked(&meta, rel_path)?;
-            let bytes =
-                read_verified_regular_bytes(&target, &meta, MAX_CLIENT_HOOK_BYTES, rel_path)
-                    .map_err(|err| err.to_string())?;
-            let raw = std::str::from_utf8(&bytes)
-                .map_err(|err| format!("{rel_path} is not valid UTF-8 (fail-closed): {err}"))?;
-            let parsed = parse_json_value_no_duplicates(raw)
-                .map_err(|err| format!("invalid {rel_path} (fail-closed): {err}"))?;
-            let Value::Object(map) = parsed else {
-                return Err(format!(
-                    "invalid {rel_path}: top-level value must be a JSON object (fail-closed)"
-                ));
-            };
-            Ok(Some(map))
-        }
-    }
-}
-
-fn claude_settings_has_quality_gate_hook(root: &Map<String, Value>) -> bool {
-    let Some(hooks_obj) = root.get("hooks").and_then(Value::as_object) else {
-        return false;
-    };
-    hooks_obj.values().any(|event_val| {
-        event_val.as_array().is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry
-                    .get("hooks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|hooks| hooks.iter().any(is_quality_gate_claude_hook))
-            })
-        })
-    })
-}
-
-fn preflight_opencode_plugin_exists(repo_root: &Path) -> Result<bool, String> {
-    let target = repo_root.join(OPENCODE_PLUGIN_REL);
-    verify_no_symlink_ancestors(repo_root, &target)?;
-
-    match fs::symlink_metadata(&target) {
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(format!(
-            "failed to stat '{OPENCODE_PLUGIN_REL}' (fail-closed): {err}"
-        )),
-        Ok(meta) => {
-            verify_regular_not_hardlinked(&meta, OPENCODE_PLUGIN_REL)?;
-            Ok(true)
-        }
-    }
 }
 
 fn verify_regular_not_hardlinked(meta: &fs::Metadata, rel_path: &str) -> Result<(), String> {

@@ -1716,45 +1716,31 @@ fn verify_perimeter_canary_passes_for_off_repo_hardened_and_full() -> TestResult
     Ok(())
 }
 
-fn install_permissive_git_wrapper(dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt as _;
-    let real_git = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .map(|entry| Path::new(entry).join("git"))
-        .find(|candidate| candidate.is_file())
-        .ok_or("git executable not found in PATH")?;
-    fs::create_dir_all(dir)?;
-    let script = format!(
-        concat!(
-            "#!/bin/sh\n",
-            "if [ \"${{GIT_CONFIG_PARAMETERS+x}}\" = x ]; then echo \"wrapper rejects inherited GIT_CONFIG_PARAMETERS\" >&2; exit 98; fi\n",
-            "count=\"${{GIT_CONFIG_COUNT:-}}\"\n",
-            "case \"$count\" in ''|*[!0-9]*) echo \"wrapper requires numeric GIT_CONFIG_COUNT\" >&2; exit 98 ;; esac\n",
-            "if [ \"$count\" -lt 4 ]; then echo \"wrapper requires GIT_CONFIG_COUNT >= 4\" >&2; exit 98; fi\n",
-            "for a in \"$@\"; do\n",
-            "  case \"$a\" in\n",
-            "    -c|-C|--no-pager) echo \"wrapper rejects $a\" >&2; exit 99 ;;\n",
-            "  esac\n",
-            "done\n",
-            "exec \"{}\" \"$@\"\n"
-        ),
-        real_git.display()
-    );
-    let path = dir.join("git");
-    fs::write(&path, script)?;
-    #[cfg(unix)]
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
-    Ok(format!(
-        "{}:{}",
-        dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    ))
-}
+#[cfg(unix)]
+#[path = "common/git_wrapper.rs"]
+mod git_wrapper;
 
+#[cfg(unix)]
 #[test]
 fn verify_cli_uses_git_config_count_without_cli_c_flags() -> TestResult {
+    const CHILD_ENV: &str = "QG_TEST_VERIFY_GIT_WRAPPER_REPO";
+    if let Ok(repo_str) = std::env::var(CHILD_ENV) {
+        let repo = PathBuf::from(repo_str);
+        let tmp_base = PathBuf::from(
+            std::env::var("QG_TEST_VERIFY_GIT_WRAPPER_TMP").unwrap_or_else(|_| "/tmp".to_owned()),
+        );
+        let opts = VerifyOptions {
+            skip_check: true,
+            current_exe: Some(PathBuf::from(BIN_PATH)),
+            usr_local_bin: Some(tmp_base.join("nonexistent-usr-local-quality-guard")),
+            check_usr_local_shadow: true,
+            temp_base_dir: Some(tmp_base),
+        };
+        let report = verify_with_options(&repo, &opts)?;
+        assert_verify_steps(&report, false);
+        return Ok(());
+    }
+
     let tmp = TempDir::new("verify-git-config-count")?;
     let repo = tmp.path().join("repo");
     init_git_repo(&repo)?;
@@ -1772,26 +1758,51 @@ fn verify_cli_uses_git_config_count_without_cli_c_flags() -> TestResult {
             ..InitOptions::default()
         },
     )?;
-    let path_env = install_permissive_git_wrapper(&tmp.path().join("git-wrapper"))?;
-    let mut cmd = Command::new(BIN_PATH);
-    cmd.args(["verify", "--skip-check"])
-        .current_dir(&repo)
+    let path_env =
+        git_wrapper::install_git_wrapper_with_count(&tmp.path().join("git-wrapper"), true, false)?;
+    let self_exe = std::env::current_exe()?;
+    let mut hermetic = Command::new(self_exe);
+    hermetic
+        .args([
+            "--exact",
+            "verify_cli_uses_git_config_count_without_cli_c_flags",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, &repo)
+        .env("QG_TEST_VERIFY_GIT_WRAPPER_TMP", tmp.path())
         .env("PATH", &path_env)
         .stdin(Stdio::null());
-    sanitize_test_cmd(&mut cmd, None);
-    let out = cmd.output()?;
+    sanitize_test_cmd(&mut hermetic, None);
+    let hermetic_out = hermetic.output()?;
     assert_eq!(
-        out.status.code(),
+        hermetic_out.status.code(),
         Some(0),
-        "verify with git wrapper failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        "hermetic verify with git wrapper failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&hermetic_out.stdout),
+        String::from_utf8_lossy(&hermetic_out.stderr)
     );
-    assert!(out.stderr.is_empty(), "expected empty stderr");
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("quality-guard verify: ok"),
-        "unexpected stdout: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
+
+    if !Path::new("/usr/local/bin/quality-guard").exists() {
+        let mut cmd = Command::new(BIN_PATH);
+        cmd.args(["verify", "--skip-check"])
+            .current_dir(&repo)
+            .env("PATH", &path_env)
+            .stdin(Stdio::null());
+        sanitize_test_cmd(&mut cmd, None);
+        let out = cmd.output()?;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "verify with git wrapper failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "expected empty stderr");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("quality-guard verify: ok"),
+            "unexpected stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
     Ok(())
 }

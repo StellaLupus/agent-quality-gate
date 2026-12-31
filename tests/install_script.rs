@@ -2182,6 +2182,7 @@ fn global_backup_swap_rolls_back_on_second_and_third_swap_failure() -> TestResul
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn global_install_without_config_or_off_removes_v02_hooks() -> TestResult {
     let triple = host_target_triple()?;
@@ -2229,6 +2230,7 @@ fn global_install_without_config_or_off_removes_v02_hooks() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn global_install_valid_config_syncs_hooks_through_staging() -> TestResult {
     let triple = host_target_triple()?;
@@ -2461,5 +2463,59 @@ fn global_usr_local_matching_broken_config_fails_closed_and_rolls_back() -> Test
     );
     assert_no_stage_or_bak_entries(&fx.home_dir.join(".gemini/config/plugins"))?;
     fx.assert_work_tmp_clean()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_install_rejects_symlink_install_dir_and_local_bin() -> TestResult {
+    use std::os::unix::fs::symlink;
+    let triple = host_target_triple()?;
+    let version = env!("CARGO_PKG_VERSION");
+
+    // 1. Symlink --install-dir target must fail closed with zero writes inside target.
+    let fx = OfflineInstallFixture::new("audit-sym-install-dir")?;
+    let (script, _) = fx.isolated_script()?;
+    fx.install_mock_id("1000")?;
+    publish_release_with_real_binary_and_assets(&fx, version, triple, &valid_assets_entries())?;
+    let real_dir = fx.tmp.path().join("real-target");
+    fs::create_dir_all(&real_dir)?;
+    let link_dir = fx.tmp.path().join("link-target");
+    symlink(&real_dir, &link_dir)?;
+    let home = fx.home_dir.to_string_lossy().into_owned();
+    let link_arg = link_dir.to_string_lossy().into_owned();
+    let out = fx.run_script(
+        &script,
+        &["--install-dir", &link_arg, "--version", version],
+        Some(&home),
+        Some("https://mirror.example.test/releases"),
+        None,
+        false,
+    )?;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!real_dir.join("quality-guard").exists());
+    fx.assert_work_tmp_clean()?;
+
+    // 2. Symlink ~/.local/bin in --global mode must fail closed before staging/copying.
+    let fx2 = OfflineInstallFixture::new("audit-sym-local-bin")?;
+    let (script2, _) = fx2.isolated_script()?;
+    fx2.install_mock_id("1000")?;
+    publish_release_with_real_binary_and_assets(&fx2, version, triple, &valid_assets_entries())?;
+    let ext = fx2.tmp.path().join("ext-bin");
+    fs::create_dir_all(&ext)?;
+    fs::create_dir_all(fx2.home_dir.join(".local"))?;
+    symlink(&ext, fx2.home_dir.join(".local/bin"))?;
+    let home2 = fx2.home_dir.to_string_lossy().into_owned();
+    let out2 = fx2.run_script(
+        &script2,
+        &["--global", "--version", version],
+        Some(&home2),
+        Some("https://mirror.example.test/releases"),
+        None,
+        false,
+    )?;
+    assert_eq!(out2.status.code(), Some(2));
+    assert!(!ext.join("quality-guard").exists());
+    fx2.assert_work_tmp_clean()?;
     Ok(())
 }

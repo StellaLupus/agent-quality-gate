@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::policy::read_file_utf8_bounded;
+use crate::policy::read_verified_regular_bytes;
 
 use super::Finding;
 use super::batch::{CachedBlob, CatFileBatch};
@@ -99,8 +99,8 @@ pub(super) fn evaluate_config_disk_entry(
         ));
         return;
     }
-    match read_file_utf8_bounded(&full, MAX_CONFIG_BYTES, CONFIG_REL_PATH) {
-        Ok(raw) => validate_and_record_config(raw.as_bytes(), loaded, buckets),
+    match read_verified_regular_bytes(&full, &meta, MAX_CONFIG_BYTES, CONFIG_REL_PATH) {
+        Ok(bytes) => validate_and_record_config(&bytes, loaded, buckets),
         Err(err) => buckets.hard.push(Finding::new(
             Some(CONFIG_REL_PATH.to_owned()),
             None,

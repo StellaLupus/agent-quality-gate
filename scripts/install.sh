@@ -189,6 +189,14 @@ verify_global_home_paths() {
 			die "ancestor is not a directory: ${config_dir}"
 		fi
 	done
+	for local_anc in "${home_dir}/.local" "${home_dir}/.local/bin"; do
+		if [ -L "$local_anc" ]; then
+			die "symlink ancestor not allowed: ${local_anc}"
+		fi
+		if [ -e "$local_anc" ] && [ ! -d "$local_anc" ]; then
+			die "ancestor is not a directory: ${local_anc}"
+		fi
+	done
 	config_file="${home_dir}/.config/agent-quality-gate/config.json"
 	if [ -L "$config_file" ]; then
 		die "symlink config not allowed: ${config_file}"
@@ -204,6 +212,15 @@ verify_global_home_paths() {
 			die "target exists and is not a directory: ${tgt}"
 		fi
 	done
+}
+
+verify_install_dir_safe() {
+	if [ -L "$install_dir" ]; then
+		die "symlink install directory not allowed: ${install_dir}"
+	fi
+	if [ -e "$install_dir" ] && [ ! -d "$install_dir" ]; then
+		die "install directory path is not a directory: ${install_dir}"
+	fi
 }
 
 validate_assets_archive() {
@@ -377,6 +394,23 @@ else
 		die "HOME must be a non-empty absolute path for non-root installation"
 		;;
 	esac
+	while [ "$home_dir" != "/" ] && [ "${home_dir%/}" != "$home_dir" ]; do
+		home_dir="${home_dir%/}"
+	done
+	if [ "$home_dir" = "/" ]; then
+		die "HOME must not be / for non-root installation"
+	fi
+	if [ -L "$home_dir" ] || [ ! -d "$home_dir" ]; then
+		die "HOME must be a non-symlink directory: ${home_dir}"
+	fi
+	for local_anc in "${home_dir}/.local" "${home_dir}/.local/bin"; do
+		if [ -L "$local_anc" ]; then
+			die "symlink ancestor not allowed: ${local_anc}"
+		fi
+		if [ -e "$local_anc" ] && [ ! -d "$local_anc" ]; then
+			die "ancestor is not a directory: ${local_anc}"
+		fi
+	done
 	if [ -e "/usr/local/bin/quality-guard" ] || [ -L "/usr/local/bin/quality-guard" ]; then
 		die "refusing to install shadowed copy into ${home_dir}/.local/bin while /usr/local/bin/quality-guard exists; re-run with sudo"
 	fi
@@ -463,9 +497,7 @@ fi
 
 target="${install_dir}/quality-guard"
 if [ "$skip_binary" -eq 0 ]; then
-	if [ -e "$install_dir" ] && [ ! -d "$install_dir" ]; then
-		die "install directory path is not a directory: ${install_dir}"
-	fi
+	verify_install_dir_safe
 	if [ -d "$target" ] || [ -L "$target" ]; then
 		die "refusing to overwrite directory or symlink at ${target}"
 	fi
@@ -538,12 +570,14 @@ if [ "$global_mode" -ne 0 ]; then
 fi
 
 if [ "$skip_binary" -eq 0 ]; then
+	verify_install_dir_safe
 	if [ ! -d "$install_dir" ]; then
 		mkdir -p "$install_dir" || die "failed to create install directory: ${install_dir}"
 		if [ "$chmod_dir_0755" -eq 1 ]; then
 			chmod 0755 "$install_dir" || die "failed to set 0755 permissions on ${install_dir}"
 		fi
 	fi
+	verify_install_dir_safe
 	if [ -d "$target" ] || [ -L "$target" ]; then
 		die "refusing to overwrite directory or symlink at ${target}"
 	fi

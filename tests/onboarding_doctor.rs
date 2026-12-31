@@ -1316,3 +1316,50 @@ fn doctor_client_hooks_fails_on_missing_pretooluse_and_low_stop_timeout() -> Tes
     assert!(ch.message.contains("120"), "{}", ch.message);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn audit_doctor_rejects_hardlink_and_corrupt_stop_or_permissions_shape() -> TestResult {
+    let tmp = TempDir::new("audit-doctor-parity")?;
+    let (repo, opts) = setup_healthy_repo(&tmp)?;
+
+    // Corrupt non-array quality-gate.Stop when proof_of_done.mode == "off" must Fail.
+    let agy_path = repo.join(".agents/hooks.json");
+    let mut agy: Value = serde_json::from_str(&fs::read_to_string(&agy_path)?)?;
+    agy["quality-gate"]["Stop"] = serde_json::json!("corrupt");
+    fs::write(&agy_path, serde_json::to_string_pretty(&agy)? + "\n")?;
+    let stop_report = doctor_with_options(&repo, &opts)?;
+    assert_eq!(
+        find_check(&stop_report, "client_hooks")?.status,
+        DoctorStatus::Fail
+    );
+
+    // Restore valid AGY hooks, corrupt Claude permissions.deny with non-string entry -> Fail.
+    agy["quality-gate"]
+        .as_object_mut()
+        .ok_or("qg")?
+        .remove("Stop");
+    fs::write(&agy_path, serde_json::to_string_pretty(&agy)? + "\n")?;
+    let claude_path = repo.join(".claude/settings.json");
+    let mut claude: Value = serde_json::from_str(&fs::read_to_string(&claude_path)?)?;
+    claude["permissions"]["deny"]
+        .as_array_mut()
+        .ok_or("deny")?
+        .push(serde_json::json!(123));
+    fs::write(&claude_path, serde_json::to_string_pretty(&claude)? + "\n")?;
+    let claude_report = doctor_with_options(&repo, &opts)?;
+    assert_eq!(
+        find_check(&claude_report, "client_hooks")?.status,
+        DoctorStatus::Fail
+    );
+
+    // Hardlinked .quality-gate.json must Fail config check.
+    let alias = tmp.path().join("cfg-alias.json");
+    fs::hard_link(repo.join(".quality-gate.json"), &alias)?;
+    let hardlink_report = doctor_with_options(&repo, &opts)?;
+    assert_eq!(
+        find_check(&hardlink_report, "config")?.status,
+        DoctorStatus::Fail
+    );
+    Ok(())
+}

@@ -124,17 +124,17 @@ fn resolve_global_options(opts: &ConfigureOptions) -> Result<ResolvedOptions, St
     if opts.proof_of_done.is_some() {
         return Err("--global cannot be combined with --proof-of-done (fail-closed)".to_owned());
     }
-    let perimeter = match opts.perimeter.as_deref() {
-        None => None,
-        Some("off") => Some(GlobalPerimeter::Off),
-        Some("agent-configs") => Some(GlobalPerimeter::AgentConfigs),
-        Some("strict-home") => Some(GlobalPerimeter::StrictHome),
-        Some(other) => {
-            return Err(format!(
-                "invalid global --perimeter '{other}' (expected off, agent-configs, or strict-home)"
-            ));
-        }
-    };
+    let perimeter = opts
+        .perimeter
+        .as_deref()
+        .map(|raw| {
+            GlobalPerimeter::parse(raw).ok_or_else(|| {
+                format!(
+                    "invalid global --perimeter '{raw}' (expected off, agent-configs, or strict-home)"
+                )
+            })
+        })
+        .transpose()?;
     Ok(ResolvedOptions::Global {
         perimeter,
         sync: opts.sync,
@@ -142,28 +142,24 @@ fn resolve_global_options(opts: &ConfigureOptions) -> Result<ResolvedOptions, St
 }
 
 fn resolve_repo_options(opts: &ConfigureOptions) -> Result<ResolvedOptions, String> {
-    let perimeter = match opts.perimeter.as_deref() {
-        None => None,
-        Some("off") => Some(PerimeterPreset::Off),
-        Some("repo-hardened") => Some(PerimeterPreset::RepoHardened),
-        Some("full") => Some(PerimeterPreset::Full),
-        Some(other) => {
-            return Err(format!(
-                "invalid repo --perimeter '{other}' (expected off, repo-hardened, or full)"
-            ));
-        }
-    };
-    let proof = match opts.proof_of_done.as_deref() {
-        None => None,
-        Some("off") => Some(ProofOfDoneMode::Off),
-        Some("diff-only") => Some(ProofOfDoneMode::DiffOnly),
-        Some("receipt") => Some(ProofOfDoneMode::Receipt),
-        Some(other) => {
-            return Err(format!(
-                "invalid --proof-of-done '{other}' (expected off, diff-only, or receipt)"
-            ));
-        }
-    };
+    let perimeter = opts
+        .perimeter
+        .as_deref()
+        .map(|raw| {
+            PerimeterPreset::parse(raw).ok_or_else(|| {
+                format!("invalid repo --perimeter '{raw}' (expected off, repo-hardened, or full)")
+            })
+        })
+        .transpose()?;
+    let proof = opts
+        .proof_of_done
+        .as_deref()
+        .map(|raw| {
+            ProofOfDoneMode::parse(raw).ok_or_else(|| {
+                format!("invalid --proof-of-done '{raw}' (expected off, diff-only, or receipt)")
+            })
+        })
+        .transpose()?;
     Ok(ResolvedOptions::Repo { perimeter, proof })
 }
 
@@ -227,20 +223,61 @@ fn run_global_configure(
     let mut updated = Vec::new();
     let mut removed = Vec::new();
     let mut warnings = Vec::new();
-    if !sync {
-        write_global_config(&home, effective, &mut updated)?;
+    let (config_dir, config_path) = global_config_paths(&home);
+    let prior_config = if sync {
+        None
+    } else {
+        Some(snapshot_regular_file(&config_path))
+    };
+    let config_written = if sync {
+        false
+    } else {
+        write_global_config(&home, effective, &mut updated)?
+    };
+    if let Err(err) = sync_global_hooks(&home, effective, &mut updated, &mut removed, &mut warnings)
+    {
+        if config_written {
+            restore_global_config(&config_dir, prior_config.flatten());
+        }
+        return Err(err);
     }
-    sync_global_hooks(&home, effective, &mut updated, &mut removed, &mut warnings)?;
     Ok(ConfigureReport {
         status: "ok",
         exit_code: 0,
         scope: "global",
-        perimeter: global_perimeter_label(effective).to_owned(),
+        perimeter: effective.as_str().to_owned(),
         proof_of_done: None,
         updated,
         removed,
         warnings,
     })
+}
+
+fn snapshot_regular_file(path: &Path) -> Option<(Vec<u8>, u32)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o777
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    Some((bytes, mode))
+}
+
+fn restore_global_config(config_dir: &Path, prior: Option<(Vec<u8>, u32)>) {
+    match prior {
+        Some((bytes, mode)) => {
+            let _ = write_file_atomic_with_mode(config_dir, "config.json", &bytes, mode, true);
+        }
+        None => {
+            let _ = remove_file_safe(config_dir, "config.json");
+        }
+    }
 }
 
 fn verify_home_is_dir(home: &Path) -> Result<(), String> {
@@ -373,7 +410,7 @@ fn write_global_config(
     home: &Path,
     perimeter: GlobalPerimeter,
     updated: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let dir = ensure_real_dir_chain(home, &GLOBAL_CONFIG_REL)?;
     let config_path = dir.join("config.json");
     verify_no_symlink_ancestors(home, &config_path)?;
@@ -384,9 +421,31 @@ fn write_global_config(
     let mut rendered = serde_json::to_string(&payload)
         .map_err(|err| format!("failed to serialize machine config: {err}"))?;
     rendered.push('\n');
+    if file_matches_exact(&config_path, rendered.as_bytes(), 0o600) {
+        return Ok(false);
+    }
     write_file_atomic_with_mode(&dir, "config.json", rendered.as_bytes(), 0o600, true)?;
     updated.push(config_path.to_string_lossy().into_owned());
-    Ok(())
+    Ok(true)
+}
+
+fn file_matches_exact(path: &Path, expected_bytes: &[u8], expected_mode: u32) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (meta.permissions().mode() & 0o777) != expected_mode {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_mode;
+    fs::read(path).is_ok_and(|cur| cur == expected_bytes)
 }
 
 fn read_global_perimeter_for_sync(home: &Path) -> Result<GlobalPerimeter, String> {
@@ -437,6 +496,9 @@ fn sync_global_hooks(
         return Ok(());
     }
     verify_no_symlink_ancestors(home, &hooks_path)?;
+    if file_matches_exact(&hooks_path, GLOBAL_AGY_HOOKS_JSON.as_bytes(), 0o644) {
+        return Ok(());
+    }
     write_file_atomic_with_mode(
         &plugin_dir,
         "hooks.json",
@@ -451,39 +513,25 @@ fn sync_global_hooks(
 fn plugin_installed(plugin_dir: &Path) -> Result<bool, String> {
     let manifest = plugin_dir.join("plugin.json");
     match fs::symlink_metadata(&manifest) {
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(format!("failed to stat plugin.json: {err}")),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("failed to stat plugin.json: {err}")),
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 return Err("plugin.json must be a regular file (fail-closed)".to_owned());
             }
-            Ok(true)
         }
     }
-}
-
-fn global_perimeter_label(perimeter: GlobalPerimeter) -> &'static str {
-    match perimeter {
-        GlobalPerimeter::Off => "off",
-        GlobalPerimeter::AgentConfigs => "agent-configs",
-        GlobalPerimeter::StrictHome => "strict-home",
+    let shim = plugin_dir.join("run-hook.sh");
+    match fs::symlink_metadata(&shim) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("failed to stat run-hook.sh: {err}")),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err("plugin run-hook.sh must be a regular file (fail-closed)".to_owned());
+            }
+        }
     }
-}
-
-fn repo_perimeter_label(perimeter: PerimeterPreset) -> &'static str {
-    match perimeter {
-        PerimeterPreset::Off => "off",
-        PerimeterPreset::RepoHardened => "repo-hardened",
-        PerimeterPreset::Full => "full",
-    }
-}
-
-fn proof_mode_label(mode: ProofOfDoneMode) -> &'static str {
-    match mode {
-        ProofOfDoneMode::Off => "off",
-        ProofOfDoneMode::DiffOnly => "diff-only",
-        ProofOfDoneMode::Receipt => "receipt",
-    }
+    Ok(true)
 }
 
 fn run_repo_configure(
@@ -543,8 +591,8 @@ fn run_repo_configure(
         status: "ok",
         exit_code: 0,
         scope: "repo",
-        perimeter: repo_perimeter_label(config.perimeter).to_owned(),
-        proof_of_done: Some(proof_mode_label(effective_proof).to_owned()),
+        perimeter: config.perimeter.as_str().to_owned(),
+        proof_of_done: Some(effective_proof.as_str().to_owned()),
         updated,
         removed: Vec::new(),
         warnings: Vec::new(),
@@ -594,9 +642,9 @@ fn read_project_config(repo_root: &Path) -> Result<ExistingProjectConfig, String
     let (mode, mode_ok) = resolve_existing_json_mode(&meta);
     let bytes = read_verified_regular_bytes(&target, &meta, MAX_CONFIG_BYTES, CONFIG_REL)
         .map_err(|err| err.to_string())?;
-    let raw = String::from_utf8(bytes.clone())
+    let raw = std::str::from_utf8(&bytes)
         .map_err(|err| format!("{CONFIG_REL} is not valid UTF-8 (fail-closed): {err}"))?;
-    let config = parse_json_no_duplicates::<ProjectConfig>(&raw)
+    let config = parse_json_no_duplicates::<ProjectConfig>(raw)
         .map_err(|err| format!("invalid {CONFIG_REL} (fail-closed): {err}"))?;
     Ok(ExistingProjectConfig {
         config,
