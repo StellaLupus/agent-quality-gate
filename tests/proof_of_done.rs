@@ -2908,3 +2908,34 @@ fn assert_filtered_probe_path(probe_path: &str, forbidden: &[&Path]) {
         "filtered PATH should retain safe system dirs: {probe_path}"
     );
 }
+
+#[test]
+fn matches_check_cmd_git_precommands_allow_readonly_and_reject_unsafe() -> Result<(), String> {
+    let tmp = TempDir::new("check-cmd-git-pre")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
+    let env = make_env(Some(&home));
+    let engine = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+    let patterns: Vec<String> = Vec::new();
+
+    assert!(matches_check_cmd(
+        "git status && ./scripts/check.sh",
+        &patterns,
+        ctx,
+        &engine
+    ));
+    for cmd in [
+        "git checkout -- . && ./scripts/check.sh",
+        "git diff --output=x && ./scripts/check.sh",
+        "git -c core.pager=cat status && ./scripts/check.sh",
+    ] {
+        assert!(
+            !matches_check_cmd(cmd, &patterns, ctx, &engine),
+            "expected matches_check_cmd to reject: {cmd}"
+        );
+    }
+    Ok(())
+}

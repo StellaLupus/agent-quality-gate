@@ -459,6 +459,9 @@ fn should_skip_repo_hardlink_dir(
     name: &str,
     env: &RepoWalkEnv<'_>,
 ) -> bool {
+    if !REPO_HARDLINK_SKIP_DIRS.contains(&name) && name != "target" {
+        return false;
+    }
     let inside_git = rel_dir
         .split('/')
         .any(|segment| segment.eq_ignore_ascii_case(".git"));
@@ -473,9 +476,6 @@ fn should_skip_repo_hardlink_dir(
     }
     if REPO_HARDLINK_SKIP_DIRS.contains(&name) {
         return true;
-    }
-    if name != "target" {
-        return false;
     }
     if is_regular_file_no_follow(&path.join("CACHEDIR.TAG")) {
         return true;

@@ -108,13 +108,18 @@ fn check_declare_like(
     let mut has_integer = false;
     let mut has_blocking_flag = false;
     let mut end_of_flags = false;
+    let mut before_assignment = true;
     let mut verdict = Decision::allow();
 
     for arg in args {
         let s = arg.literal.as_str();
         if !end_of_flags && s == "--" {
             end_of_flags = true;
+            before_assignment = false;
             continue;
+        }
+        if !end_of_flags && before_assignment && arg.has_dynamic {
+            has_blocking_flag = true;
         }
         if !end_of_flags && (s.starts_with('-') || s.starts_with('+')) && s.len() > 1 {
             if s.starts_with('+')
@@ -124,60 +129,71 @@ fn check_declare_like(
                 has_blocking_flag = true;
             }
             if supports_nameref_and_int && s.starts_with('-') {
-                if s[1..].contains('n') {
-                    has_nameref = true;
-                }
-                if s[1..].contains('i') {
-                    has_integer = true;
-                }
+                has_nameref |= s[1..].contains('n');
+                has_integer |= s[1..].contains('i');
             }
             continue;
         }
+        if s.contains('=') {
+            before_assignment = false;
+        }
+        let d = check_declare_assignment(
+            arg,
+            has_nameref,
+            has_integer,
+            has_blocking_flag,
+            engine,
+            path_mutated,
+        );
+        verdict = strictest(verdict, d);
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+    verdict
+}
 
-        let (raw_lhs, rhs) = split_assignment_outside_brackets(s);
-        let is_append = raw_lhs.ends_with('+');
-        let lhs_raw = raw_lhs.strip_suffix('+').unwrap_or(raw_lhs);
-        mark_path_target(lhs_raw, path_mutated);
-        let target_decision = if is_monotonic_env_var(lhs_raw)
-            && !has_nameref
-            && !has_integer
-            && !has_blocking_flag
-        {
+fn check_declare_assignment(
+    arg: &EvaluatedWord,
+    has_nameref: bool,
+    has_integer: bool,
+    has_blocking_flag: bool,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+) -> Decision {
+    let s = arg.literal.as_str();
+    let (raw_lhs, rhs) = split_assignment_outside_brackets(s);
+    let is_append = raw_lhs.ends_with('+');
+    let lhs_raw = raw_lhs.strip_suffix('+').unwrap_or(raw_lhs);
+    mark_path_target(lhs_raw, path_mutated);
+    let target_decision =
+        if is_monotonic_env_var(lhs_raw) && !has_nameref && !has_integer && !has_blocking_flag {
             check_env_assignment(lhs_raw, rhs, is_append, arg.has_dynamic, engine)
         } else {
             check_var_target(lhs_raw, engine, path_mutated)
         };
-        verdict = strictest(verdict, target_decision);
+    let mut verdict = target_decision;
 
-        if has_nameref {
-            let nr_decision = match rhs {
-                Some(target) if !arg.has_dynamic && !target.is_empty() => {
-                    mark_path_target(target, path_mutated);
-                    check_var_target(target, engine, path_mutated)
-                }
-                _ => {
-                    Decision::deny("dynamic or unbound nameref declaration is denied (fail-closed)")
-                }
-            };
-            verdict = strictest(verdict, nr_decision);
-        }
-
-        if has_integer && let Some(expr) = rhs {
-            verdict = strictest(verdict, check_arithmetic_expr(expr, engine, path_mutated));
-        }
-
-        if let Some(val) = rhs
-            && val.starts_with('(')
-        {
-            verdict = strictest(
-                verdict,
-                check_compound_array_subscripts(val, engine, path_mutated),
-            );
-        }
-
-        if verdict.kind() == DecisionKind::Deny {
-            return verdict;
-        }
+    if has_nameref {
+        let nr_decision = match rhs {
+            Some(target) if !arg.has_dynamic && !target.is_empty() => {
+                mark_path_target(target, path_mutated);
+                check_var_target(target, engine, path_mutated)
+            }
+            _ => Decision::deny("dynamic or unbound nameref declaration is denied (fail-closed)"),
+        };
+        verdict = strictest(verdict, nr_decision);
+    }
+    if has_integer && let Some(expr) = rhs {
+        verdict = strictest(verdict, check_arithmetic_expr(expr, engine, path_mutated));
+    }
+    if let Some(val) = rhs
+        && val.starts_with('(')
+    {
+        verdict = strictest(
+            verdict,
+            check_compound_array_subscripts(val, engine, path_mutated),
+        );
     }
     verdict
 }

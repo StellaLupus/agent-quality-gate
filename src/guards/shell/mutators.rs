@@ -11,8 +11,8 @@ use super::git::check_git_command;
 use super::globs::check_shell_path_target;
 use super::indirect::{check_find, check_patch, check_xargs};
 use super::interpreters::{
-    check_eval, check_js_interpreter, check_nested_shell, check_perl_or_ruby, check_python,
-    scan_code_for_paths,
+    ScanMode, check_eval, check_js_interpreter, check_nested_shell, check_perl_or_ruby,
+    check_python, scan_code_for_paths,
 };
 use super::self_exec::{check_direct_invocation, check_source_builtin};
 use super::words::EvaluatedWord;
@@ -203,8 +203,17 @@ pub(super) fn check_command_invocation(
             check_eval(args, &mut local_state, engine)
         }
     } else {
-        dispatch_command(cmd_word, cmd, args, heredocs, pipe, &local_state, engine)
+        dispatch_command(
+            cmd_word,
+            cmd,
+            args,
+            heredocs,
+            pipe,
+            &mut local_state,
+            engine,
+        )
     };
+    state.path_mutated |= local_state.path_mutated;
     strictest(wrapper_decision, inner_decision)
 }
 
@@ -214,7 +223,7 @@ fn dispatch_command(
     args: &[EvaluatedWord],
     heredocs: &[HeredocInput],
     pipe: &PipeInput,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     let self_exec_decision = check_direct_invocation(cmd_word, args, state, engine);
@@ -1300,7 +1309,7 @@ struct AwkScanAmbiguity {
 }
 
 fn check_awk_script(script: &str, state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
-    let mut verdict = scan_code_for_paths(script, state, engine);
+    let mut verdict = scan_code_for_paths(script, state, engine, ScanMode::Full);
     if verdict.kind() == DecisionKind::Deny {
         return verdict;
     }

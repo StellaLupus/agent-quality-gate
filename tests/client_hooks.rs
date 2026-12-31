@@ -4165,3 +4165,35 @@ fn mcp_fileuri_fails_closed_on_authority_query_fragment_and_bad_percent() -> Tes
     }
     Ok(())
 }
+
+#[test]
+fn mcp_http_path_traversal_is_denied() -> TestResult {
+    let env = HookEnv::new("mcp-http-traversal", "interactive")?;
+
+    for value in [
+        json!("http://../.quality-gate.json"),
+        json!("https://a/../../.quality-gate.json"),
+        json!(" https://example.com/../.quality-gate.json"),
+    ] {
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "mcp__fs__mutate",
+                "tool_input": {"filename": value}
+            }),
+        )?;
+        assert_claude_deny(&out)?;
+    }
+
+    let out = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__fs__mutate",
+            "tool_input": {"filename": "HTTPS://example.com/.quality-gate.json"}
+        }),
+    )?;
+    assert_claude_allow(&out);
+    Ok(())
+}

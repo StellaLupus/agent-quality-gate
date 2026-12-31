@@ -332,6 +332,9 @@ fn inspect_parameter(
     match parameter {
         Parameter::Named(name) => {
             if check_assign {
+                if name == "PATH" {
+                    out.path_mutated = true;
+                }
                 let d = check_env_var_name(name, engine);
                 if d.kind() == DecisionKind::Deny {
                     return Err(d);
@@ -340,6 +343,9 @@ fn inspect_parameter(
         }
         Parameter::NamedWithIndex { name, index } => {
             if check_assign {
+                if name == "PATH" {
+                    out.path_mutated = true;
+                }
                 let d = check_env_var_name(name, engine);
                 if d.kind() == DecisionKind::Deny {
                     return Err(d);

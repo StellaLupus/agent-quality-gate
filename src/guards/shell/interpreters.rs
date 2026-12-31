@@ -13,6 +13,13 @@ use super::words::EvaluatedWord;
 use super::wrappers::apply_local_chdir;
 use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell, eval_nested_shell_mut};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScanMode {
+    ReadOnlyL2,
+    Js,
+    Full,
+}
+
 /// Extracted stdin payload from an upstream pipeline command.
 #[derive(Debug, Clone)]
 pub(super) enum PipedPayload {
@@ -488,7 +495,10 @@ pub(super) fn check_python(
                 &mut has_code_or_module,
                 &mut saw_interactive,
             ) {
-                verdict = strictest(verdict, scan_code_for_paths(code, state, engine));
+                verdict = strictest(
+                    verdict,
+                    scan_code_for_paths(code, state, engine, ScanMode::ReadOnlyL2),
+                );
                 break;
             }
             idx += 1;
@@ -515,6 +525,7 @@ pub(super) fn check_python(
         reads_code_from_stdin,
         state,
         engine,
+        ScanMode::ReadOnlyL2,
     )
 }
 
@@ -599,16 +610,15 @@ pub(super) fn check_js_interpreter(
             idx += 1;
             continue;
         }
-        if matches!(s, "-p" | "--print")
-            && args
-                .get(idx + 1)
-                .is_some_and(|w| is_js_eval_flag(&w.literal))
-        {
+        if is_print_eval_pair(args, idx) {
             idx += 1;
             continue;
         }
         if let Some(code) = extract_js_inline_code(args, &mut idx, &mut has_inline) {
-            verdict = strictest(verdict, scan_code_for_paths(code, &local_state, engine));
+            verdict = strictest(
+                verdict,
+                scan_code_for_paths(code, &local_state, engine, ScanMode::Js),
+            );
             if verdict.kind() == DecisionKind::Deny {
                 return verdict;
             }
@@ -626,9 +636,7 @@ pub(super) fn check_js_interpreter(
             idx += 1;
             continue;
         }
-        if positional.is_none() {
-            positional = Some(s);
-        }
+        positional = positional.or(Some(s));
         if saw_unknown_long_flag {
             idx += 1;
             continue;
@@ -646,6 +654,7 @@ pub(super) fn check_js_interpreter(
         reads_code_from_stdin,
         &local_state,
         engine,
+        ScanMode::Js,
     )
 }
 
@@ -686,7 +695,7 @@ fn check_deno_eval(
             idx += 1;
             continue;
         }
-        verdict = strictest(verdict, scan_code_for_paths(s, state, engine));
+        verdict = strictest(verdict, scan_code_for_paths(s, state, engine, ScanMode::Js));
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
         }
@@ -751,6 +760,13 @@ fn handle_bun_cwd_flag(args: &[EvaluatedWord], idx: &mut usize, state: &mut Eval
         return true;
     }
     false
+}
+
+fn is_print_eval_pair(args: &[EvaluatedWord], idx: usize) -> bool {
+    matches!(args[idx].literal.as_str(), "-p" | "--print")
+        && args
+            .get(idx + 1)
+            .is_some_and(|w| is_js_eval_flag(&w.literal))
 }
 
 fn is_js_eval_flag(s: &str) -> bool {
@@ -893,7 +909,10 @@ pub(super) fn check_perl_or_ruby(
                 &mut has_inline,
                 &mut local_state,
             ) {
-                verdict = strictest(verdict, scan_code_for_paths(code, &local_state, engine));
+                verdict = strictest(
+                    verdict,
+                    scan_code_for_paths(code, &local_state, engine, ScanMode::Full),
+                );
             }
             idx += 1;
             continue;
@@ -920,6 +939,7 @@ pub(super) fn check_perl_or_ruby(
         reads_code_from_stdin,
         &local_state,
         engine,
+        ScanMode::Full,
     )
 }
 
@@ -982,12 +1002,16 @@ fn check_interpreter_stdin(
     reads_code_from_stdin: bool,
     state: &EvalState<'_>,
     engine: &PolicyEngine,
+    mode: ScanMode,
 ) -> Decision {
     if verdict.kind() == DecisionKind::Deny {
         return verdict;
     }
     for doc in heredocs {
-        verdict = strictest(verdict, scan_code_for_paths(&doc.literal, state, engine));
+        verdict = strictest(
+            verdict,
+            scan_code_for_paths(&doc.literal, state, engine, mode),
+        );
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
         }
@@ -996,7 +1020,7 @@ fn check_interpreter_stdin(
         match extract_piped_payload(pipe) {
             PipedPayload::None => {}
             PipedPayload::Static(code) => {
-                verdict = strictest(verdict, scan_code_for_paths(&code, state, engine));
+                verdict = strictest(verdict, scan_code_for_paths(&code, state, engine, mode));
             }
             PipedPayload::Opaque => {
                 return Decision::deny(
@@ -1050,12 +1074,15 @@ pub(super) fn scan_code_for_paths(
     code: &str,
     state: &EvalState<'_>,
     engine: &PolicyEngine,
+    mode: ScanMode,
 ) -> Decision {
-    let scan_engine: Cow<'_, PolicyEngine> = if has_write_or_exec_indicator(code) {
-        Cow::Borrowed(engine)
-    } else {
-        Cow::Owned(engine.tier1_only())
-    };
+    let relax = matches!(mode, ScanMode::ReadOnlyL2 | ScanMode::Js);
+    let scan_engine: Cow<'_, PolicyEngine> =
+        if relax && !has_write_or_exec_indicator(code, mode == ScanMode::Js) {
+            Cow::Owned(engine.tier1_only())
+        } else {
+            Cow::Borrowed(engine)
+        };
     let mut verdict = Decision::allow();
     for raw_token in code.split(|c: char| {
         c.is_whitespace()
@@ -1178,6 +1205,31 @@ const WRITE_OR_EXEC_INDICATORS: &[&str] = &[
     "replace",
     "chmod",
     "chown",
+    "delete",
+    "touch",
+    "mknod",
+    "utime",
+    "move",
+    "fileutils",
+    "wronly",
+    "rdwr",
+    "trunc",
+    "creat",
+    "\\x",
+    "\\u",
+    "bytes(",
+    "bytearray",
+    "fromhex",
+    ".open",
+    "['open']",
+    "[\"open\"]",
+    "fs.open",
+    "fs').open",
+    "fs\").open",
+    "fs/promises",
+    "from os import",
+    "fileio",
+    "mv(",
     "symlink",
     "link(",
     "linksync",
@@ -1201,15 +1253,39 @@ const WRITE_OR_EXEC_INDICATORS: &[&str] = &[
     "ctypes",
 ];
 
-fn has_write_or_exec_indicator(code: &str) -> bool {
+fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
     if code.contains('>') {
         return true;
     }
     let lower = code.to_ascii_lowercase();
+    if js_mode && lower.contains("open(") {
+        return true;
+    }
     has_mode_literal(&lower)
         || WRITE_OR_EXEC_INDICATORS
             .iter()
             .any(|needle| lower.contains(needle))
+        || has_octal_escape(code)
+        || has_ws_before_paren_call(&lower)
+}
+
+fn has_octal_escape(code: &str) -> bool {
+    code.as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'\\' && matches!(pair[1], b'0'..=b'7'))
+}
+
+fn has_ws_before_paren_call(lower: &str) -> bool {
+    ["rm", "cp", "mv", "link"].iter().any(|name| {
+        lower.match_indices(name).any(|(idx, _)| {
+            let before_ok = lower[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
+            let rest = &lower[idx + name.len()..];
+            before_ok && rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with('(')
+        })
+    })
 }
 
 fn has_mode_literal(lower: &str) -> bool {

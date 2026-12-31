@@ -5462,3 +5462,156 @@ open('Makefile', 'wt')""##,
     }
     Ok(())
 }
+
+#[test]
+fn gate2_gate3_interpreter_and_env_guards() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("gate3-interp-env")?;
+    let repo = tmp.path().join("repo");
+    fs::write(repo.join("Makefile"), "all:\n").map_err(|err| err.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        r#"ruby -e 'File.delete("Makefile")'"#,
+        r#"ruby -e 'require "fileutils"; FileUtils.rm "Makefile"'"#,
+        r#"ruby -e 'require "fileutils"; FileUtils.mv("a", ".ruff.toml")'"#,
+        r#"perl -e 'use File::Copy; move("a", "Makefile")'"#,
+        r#"python3 -c "import pathlib; pathlib.Path('Makefile').touch()""#,
+        r#"python3 -c "open('Makefile', '\x77')""#,
+        r#"python3 -c "open('.ruff.toml', '\167')""#,
+        r#"node -e "require('fs').rm ('Makefile', () => {})""#,
+        r#"node -e "require('fs').cp ('a', 'Makefile', () => {})""#,
+        r#"node -e "require('fs').open('Makefile', 577, console.log)""#,
+        r#"node -e "const f = require('fs'); f.open('Makefile', 577, console.log)""#,
+        r#"node -e "const {open} = require('fs'); open('Makefile', 577, console.log)""#,
+        r#"node -e "require('fs') .open('Makefile', 577, console.log)""#,
+        r#"node -e "require('fs')['open']('Makefile', 577, console.log)""#,
+        r#"python3 -c "import os as o; o.open('Makefile', 577)""#,
+        r#"F=-n; export "$F" CI=true"#,
+        r#"F=+x; declare "$F" CI=true"#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate3 should deny: {cmd}"
+        );
+    }
+
+    let allow_cases = [
+        r#"python3 -c "print(open('Makefile').read())""#,
+        r#"python3 -c "print(open('.ruff.toml').read())""#,
+        r#"node -e "console.log(require('fs').readFileSync('Makefile','utf8'))""#,
+    ];
+    for cmd in allow_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "read-only interpreter should allow: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate3_function_and_parameter_path_mutation_denies_run_check() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("gate3-func-path")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "f() { PATH=/tmp/evil:$PATH; }; f; quality-guard run-check",
+        "f() { quality-guard run-check; }; PATH=/tmp/evil:$PATH; f",
+        r#": "${PATH:=/tmp/evil}" && quality-guard run-check"#,
+        r#"echo "${PATH[0]:=/tmp/evil}" && quality-guard run-check"#,
+        "coproc PATH { :; }; quality-guard run-check",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate3 should deny run-check after PATH mutation: {cmd}"
+        );
+    }
+
+    for cmd in [
+        "f() { :; }; f; quality-guard run-check",
+        "coproc SAFE { :; }; quality-guard run-check",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "gate3 safe function/coproc should allow run-check: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gate3_git_add_pathspec_from_file_is_tier_1b_gated() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("gate3-git-add-pathspec")?;
+    let repo = tmp.path().join("repo");
+    let env = make_env(&tmp.path().join("home"));
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
+    let full = interactive_perimeter_engine(&env, "full")?;
+    let ctx = PathContext::new(&repo, None);
+
+    let cmds = [
+        "git add --pathspec-from-file=paths.txt",
+        "git add --pathspec-from-file paths.txt",
+    ];
+    for cmd in cmds {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "{label} should allow Tier 1B git add pathspec at off: {cmd}"
+            );
+        }
+        for (label, engine) in [("hardened", &hardened), ("full", &full)] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} should deny Tier 1B git add pathspec: {cmd}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gate3_function_run_check_propagates_across_ast_branches() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("gate3-func-ast")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "f() { true && quality-guard run-check; }; PATH=/tmp/evil:$PATH; f",
+        "true && f() { quality-guard run-check; }; PATH=/tmp/evil:$PATH; f",
+        "f() { if true; then quality-guard run-check; fi; }; PATH=/tmp/evil:$PATH; f",
+        "if true; then f() { quality-guard run-check; }; fi; PATH=/tmp/evil:$PATH; f",
+        "while false; do f() { quality-guard run-check; }; done; PATH=/tmp/evil:$PATH; f",
+        "for x in a; do f() { quality-guard run-check; }; done; PATH=/tmp/evil:$PATH; f",
+        "for ((i=0; i<1; i++)); do f() { quality-guard run-check; }; done; PATH=/tmp/evil:$PATH; f",
+        "case x in x) f() { quality-guard run-check; } ;; esac; PATH=/tmp/evil:$PATH; f",
+        "f() { echo ok | quality-guard run-check; }; PATH=/tmp/evil:$PATH; f",
+        "f() ( quality-guard run-check ); PATH=/tmp/evil:$PATH; f",
+        "f() { (quality-guard run-check); }; PATH=/tmp/evil:$PATH; f",
+        "f() { quality-guard run-check & }; PATH=/tmp/evil:$PATH; f",
+        "f() { x=$(quality-guard run-check); }; PATH=/tmp/evil:$PATH; f",
+        "f() { x=`quality-guard run-check`; }; PATH=/tmp/evil:$PATH; f",
+        "f() { cat <(quality-guard run-check); }; PATH=/tmp/evil:$PATH; f",
+        "f() { coproc quality-guard run-check; }; PATH=/tmp/evil:$PATH; f",
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "gate3 should deny function run-check across AST branch: {cmd}"
+        );
+    }
+    Ok(())
+}

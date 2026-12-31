@@ -12,8 +12,10 @@ mod shim_audit;
 mod words;
 mod wrappers;
 
+use std::cell::Cell;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use brush_parser::ast::{
     self, AndOr, AssignmentName, AssignmentValue, Command, CommandPrefixOrSuffixItem,
@@ -53,6 +55,12 @@ pub(super) struct HeredocInput {
     pub has_dynamic: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FunctionScope {
+    TopLevel,
+    InsideFunction,
+}
+
 /// Mutable traversal state carried across a shell AST evaluation.
 #[derive(Clone)]
 pub(super) struct EvalState<'a> {
@@ -65,6 +73,8 @@ pub(super) struct EvalState<'a> {
     pub ast_depth: usize,
     pub shell_nesting: usize,
     pub path_mutated: bool,
+    function_scope: FunctionScope,
+    func_calls_run_check: Rc<Cell<bool>>,
     pub options: ParserOptions,
 }
 
@@ -80,6 +90,8 @@ impl<'a> EvalState<'a> {
             ast_depth: 0,
             shell_nesting: 0,
             path_mutated: false,
+            function_scope: FunctionScope::TopLevel,
+            func_calls_run_check: Rc::new(Cell::new(false)),
             options: ParserOptions::default(),
         }
     }
@@ -97,6 +109,16 @@ impl<'a> EvalState<'a> {
 
     fn exit_ast(&mut self) {
         self.ast_depth = self.ast_depth.saturating_sub(1);
+    }
+
+    pub(super) fn mark_run_check_in_function(&self) {
+        if self.function_scope == FunctionScope::InsideFunction {
+            self.func_calls_run_check.set(true);
+        }
+    }
+
+    fn calls_run_check(&self) -> bool {
+        self.func_calls_run_check.get()
     }
 }
 
@@ -178,6 +200,11 @@ fn eval_shell_program(command: &str, state: &mut EvalState<'_>, engine: &PolicyE
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
         }
+    }
+    if state.calls_run_check() && state.path_mutated {
+        return Decision::deny(
+            "quality-guard run-check in shell function after PATH mutation is denied (Level 1)",
+        );
     }
     verdict
 }
@@ -323,9 +350,12 @@ fn visit_compound_with_redirects(
 
     let body_verdict = if isolate_state {
         let mut isolated = state.clone();
+        isolated.function_scope = FunctionScope::InsideFunction;
         isolated.inherited_heredocs.extend(collected_heredocs);
         isolated.inherited_pipe = pipe.clone();
-        visit_compound_command(compound, &mut isolated, engine)
+        let d = visit_compound_command(compound, &mut isolated, engine);
+        state.path_mutated |= isolated.path_mutated;
+        d
     } else {
         let prev_len = state.inherited_heredocs.len();
         let prev_pipe = std::mem::replace(&mut state.inherited_pipe, pipe.clone());
@@ -420,6 +450,7 @@ fn visit_coprocess(
         match evaluate_and_run_embedded(name_word, state, engine) {
             Ok((eval_w, d)) => {
                 verdict = strictest(verdict, d);
+                mark_path_env_var(&eval_w.literal, state);
                 verdict = strictest(verdict, check_env_var_name(&eval_w.literal, engine));
             }
             Err(d) => return d,

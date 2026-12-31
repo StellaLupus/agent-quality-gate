@@ -243,6 +243,7 @@ fn has_subsection_key(lower: &str, prefix: &str, suffix: &str) -> bool {
 
 fn check_git_add(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
     let mut idx = 0;
+    let mut verdict = Decision::allow();
     while idx < args.len() {
         let arg = &args[idx];
         let s = arg.literal.as_str();
@@ -252,7 +253,21 @@ fn check_git_add(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
         if arg.has_dynamic && s.starts_with('-') {
             return Decision::deny(format!("dynamic git add flag '{s}' is denied (Level 1)"));
         }
+        if split_git_long_flag_eq(s, "--pathspec-from-file", 13).is_some() {
+            let d = engine.perimeter_1b_decision(format!("git add flag '{s}' requires approval"));
+            if d.kind() == DecisionKind::Deny {
+                return d;
+            }
+            verdict = strictest(verdict, d);
+            idx += 1;
+            continue;
+        }
         if is_git_long_flag(s, "--pathspec-from-file", 13) {
+            let d = engine.perimeter_1b_decision(format!("git add flag '{s}' requires approval"));
+            if d.kind() == DecisionKind::Deny {
+                return d;
+            }
+            verdict = strictest(verdict, d);
             idx += 2;
             continue;
         }
@@ -261,11 +276,15 @@ fn check_git_add(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
             || split_git_long_flag_eq(s, "--chmod", 3).is_some()
             || (s.starts_with('-') && !s.starts_with("--") && s.len() > 1 && s[1..].contains('f'))
         {
-            return engine.perimeter_1b_decision(format!("git add flag '{s}' requires approval"));
+            let d = engine.perimeter_1b_decision(format!("git add flag '{s}' requires approval"));
+            if d.kind() == DecisionKind::Deny {
+                return d;
+            }
+            verdict = strictest(verdict, d);
         }
         idx += 1;
     }
-    Decision::allow()
+    verdict
 }
 
 fn check_git_config_kv(kv: &str, has_dynamic: bool) -> Decision {

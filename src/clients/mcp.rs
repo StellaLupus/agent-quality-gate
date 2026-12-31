@@ -349,7 +349,11 @@ fn normalize_mcp_path_input(raw: &str) -> Result<Option<String>, Decision> {
     }
     let candidate = raw.trim_start();
     let lower = candidate.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !raw.starts_with(char::is_whitespace)
+        && !candidate.contains('\\')
+        && !candidate.split('/').any(|seg| seg == "..")
+    {
         return Ok(None);
     }
     if lower.starts_with("file:") {

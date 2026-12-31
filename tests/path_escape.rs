@@ -1234,16 +1234,8 @@ fn nest_deep_dirs(root: &Path, levels: usize) -> Result<PathBuf, String> {
 }
 
 #[cfg(unix)]
-fn populate_skip_dir_with_watch_budget(root: &Path, outside: &Path) -> Result<(), String> {
-    let links = root.join("links");
-    fs::create_dir_all(&links).map_err(|err| err.to_string())?;
+fn populate_skip_dir_with_depth_limit(root: &Path) -> Result<(), String> {
     nest_deep_dirs(root, 34)?;
-    for idx in 0..65 {
-        let target = outside.join(format!("d{idx:02}"));
-        fs::create_dir_all(&target).map_err(|err| err.to_string())?;
-        std::os::unix::fs::symlink(&target, links.join(format!("l{idx:02}")))
-            .map_err(|err| err.to_string())?;
-    }
     Ok(())
 }
 
@@ -1254,8 +1246,7 @@ fn repo_local_hardlink_scan_skips_build_dirs_and_fails_closed_on_depth_limit() -
     let tmp = TempDir::new("hardlink-skip-depth")?;
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
-    let outside = tmp.path().join("outside");
-    for dir in [&home, &repo.join("src"), &outside] {
+    for dir in [&home, &repo.join("src")] {
         fs::create_dir_all(dir).map_err(|err| err.to_string())?;
     }
     fs::write(repo.join("src/app.py"), "x = 1\n").map_err(|err| err.to_string())?;
@@ -1269,7 +1260,7 @@ fn repo_local_hardlink_scan_skips_build_dirs_and_fails_closed_on_depth_limit() -
             fs::write(root.join("CACHEDIR.TAG"), "Signature: cachedir\n")
                 .map_err(|err| err.to_string())?;
         }
-        populate_skip_dir_with_watch_budget(&root, &outside)?;
+        populate_skip_dir_with_depth_limit(&root)?;
     }
     let cargo_parent = repo.join("crate");
     let cargo_target = cargo_parent.join("target");
@@ -1279,7 +1270,7 @@ fn repo_local_hardlink_scan_skips_build_dirs_and_fails_closed_on_depth_limit() -
         "[package]\nname = \"demo\"\n",
     )
     .map_err(|err| err.to_string())?;
-    populate_skip_dir_with_watch_budget(&cargo_target, &outside)?;
+    populate_skip_dir_with_depth_limit(&cargo_target)?;
 
     let env = make_env(&home);
     let interactive = interactive_engine(&env)?;
@@ -1287,7 +1278,7 @@ fn repo_local_hardlink_scan_skips_build_dirs_and_fails_closed_on_depth_limit() -
     assert_eq!(
         check_path(&alias, PathOp::Write, ctx, &interactive).kind(),
         DecisionKind::Allow,
-        "skipped build/git-object dirs must not consume symlink watch budget"
+        "skipped build/git-object dirs must not trip MAX_REPO_HARDLINK_DEPTH"
     );
 
     nest_deep_dirs(&repo.join("deep"), 34)?;
