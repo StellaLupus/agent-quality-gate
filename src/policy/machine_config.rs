@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::env::GuardEnv;
-use super::{PolicyError, parse_json_no_duplicates, read_verified_regular_utf8};
+use super::{PolicyError, parse_json_no_duplicates, read_verified_regular_utf8_no_hardlink};
 
 const MAX_MACHINE_CONFIG_BYTES: u64 = 1024 * 1024;
 const SUPPORTED_MACHINE_SCHEMA_VERSION: u32 = 1;
@@ -90,7 +90,7 @@ pub fn load_machine_config(env: &GuardEnv) -> Result<MachineConfig, PolicyError>
         }
     }
 
-    let raw = read_verified_regular_utf8(
+    let raw = read_verified_regular_utf8_no_hardlink(
         &config_path,
         &link_meta,
         MAX_MACHINE_CONFIG_BYTES,

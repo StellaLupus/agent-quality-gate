@@ -979,3 +979,136 @@ fn run_check_cli_rejects_extra_args_and_suppresses_agy_hint() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn configure_cli_help_and_json_help_contract() -> TestResult {
+    for args in [&["configure", "--help"][..], &["configure", "-h"][..]] {
+        let output = run_bin(args, b"")?;
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+        let stdout = std::str::from_utf8(&output.stdout)?;
+        assert!(stdout.contains("Usage:"), "{args:?}: {stdout}");
+        assert!(stdout.contains("configure"), "{args:?}: {stdout}");
+    }
+    let output = run_bin(&["configure", "--json", "--help"], b"")?;
+    assert_onboarding_json_error(&output, "configure --json --help")?;
+    Ok(())
+}
+
+#[test]
+fn configure_cli_suppresses_client_hint_and_validates_flag_combinations() -> TestResult {
+    for args in [
+        &["configure", "--client", "agy"][..],
+        &["configure", "--client=agy"][..],
+        &["configure", "--client", "agy", "--json"][..],
+    ] {
+        let output = run_bin(args, b"")?;
+        if args.contains(&"--json") {
+            assert_onboarding_json_error(&output, &format!("{args:?}"))?;
+        } else {
+            assert_stderr_deny(&output, 2, &format!("{args:?}"))?;
+        }
+    }
+    let invalid_json_cases: [&[&str]; 12] = [
+        &["configure", "--json"],
+        &["configure", "--sync", "--json"],
+        &[
+            "configure",
+            "--global",
+            "--sync",
+            "--perimeter",
+            "off",
+            "--json",
+        ],
+        &[
+            "configure",
+            "--global",
+            "--sync",
+            "--proof-of-done",
+            "off",
+            "--json",
+        ],
+        &["configure", "--global", "--proof-of-done", "off", "--json"],
+        &[
+            "configure",
+            "--global",
+            "--perimeter",
+            "repo-hardened",
+            "--json",
+        ],
+        &["configure", "--global", "--perimeter", "full", "--json"],
+        &["configure", "--perimeter", "agent-configs", "--json"],
+        &["configure", "--perimeter", "strict-home", "--json"],
+        &["configure", "--global", "--perimeter", "bogus", "--json"],
+        &[
+            "configure",
+            "--perimeter",
+            "off",
+            "--proof-of-done",
+            "bogus",
+            "--json",
+        ],
+        &[
+            "configure",
+            "--perimeter",
+            "off",
+            "--perimeter",
+            "full",
+            "--json",
+        ],
+    ];
+    for args in invalid_json_cases {
+        let output = run_bin(args, b"")?;
+        assert_onboarding_json_error(&output, &format!("{args:?}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn configure_repo_mode_fails_closed_outside_git_missing_config_and_symlink() -> TestResult {
+    use std::os::unix::fs::symlink;
+    let tmp = std::env::temp_dir().join(format!("qg-configure-invalid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let home = tmp.join("home");
+    let repo = tmp.join("repo");
+    let non_git = tmp.join("non-git");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&non_git)?;
+    std::fs::create_dir_all(&repo)?;
+    for args in [
+        &["git", "init", "-q", "-b", "main"][..],
+        &["git", "config", "user.name", "Test"][..],
+        &["git", "config", "user.email", "test@example.com"][..],
+    ] {
+        let status = Command::new(args[0])
+            .args(&args[1..])
+            .current_dir(&repo)
+            .status()?;
+        assert!(status.success());
+    }
+    for (cwd, label) in [(&non_git, "outside git"), (&repo, "missing config")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_quality-guard"))
+            .args(["configure", "--perimeter", "off", "--json"])
+            .current_dir(cwd)
+            .env("HOME", &home)
+            .stdin(Stdio::null())
+            .output()?;
+        assert_onboarding_json_error(&output, label)?;
+    }
+    let real = tmp.join("real.json");
+    std::fs::write(
+        &real,
+        r#"{"schema_version":1,"min_engine_version":"0.1.0"}"#,
+    )?;
+    symlink(&real, repo.join(".quality-gate.json"))?;
+    let output = Command::new(env!("CARGO_BIN_EXE_quality-guard"))
+        .args(["configure", "--perimeter", "off", "--json"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .stdin(Stdio::null())
+        .output()?;
+    assert_onboarding_json_error(&output, "symlink .quality-gate.json")?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

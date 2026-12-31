@@ -1583,3 +1583,394 @@ fn machine_config_rejects_symlinks_ancestors_fifo_and_oversized() -> Result<(), 
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn machine_config_rejects_hardlink_on_open_fd_fail_closed() -> Result<(), String> {
+    let home = TempDir::new("machine-hardlink")?;
+    write_machine_config(
+        home.path(),
+        r#"{"schema_version":1,"global_perimeter":"off"}"#,
+    )?;
+    let cfg = home.path().join(".config/agent-quality-gate/config.json");
+    let alias = home.path().join("alias.json");
+    fs::hard_link(&cfg, &alias).map_err(|err| format!("hard_link failed: {err}"))?;
+    let env = machine_env(home.path());
+    assert_denied(
+        quality_guard::policy::MachineConfig::load(&env),
+        "MachineConfig::load hardlink",
+    );
+    assert_denied(
+        PolicyEngine::load(Scope::Global, home.path(), &env),
+        "PolicyEngine::load Global hardlink",
+    );
+    Ok(())
+}
+
+fn run_global_configure(
+    home: &std::path::Path,
+    args: &[&str],
+) -> Result<std::process::Output, String> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_quality-guard"))
+        .args(args)
+        .current_dir(home)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("xdg-should-be-ignored"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("spawn failed: {err}"))?;
+    Ok(output)
+}
+
+fn parse_ok_json(output: &std::process::Output, label: &str) -> Result<serde_json::Value, String> {
+    if output.status.code() != Some(0) {
+        return Err(format!(
+            "{label}: expected exit 0, got {:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    if !output.stderr.is_empty() {
+        return Err(format!(
+            "{label}: stderr must be empty, got {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|err| format!("{label}: invalid JSON stdout: {err}"))
+}
+
+fn assert_global_json_error(
+    home: &std::path::Path,
+    args: &[&str],
+    label: &str,
+) -> Result<(), String> {
+    let out = run_global_configure(home, args)?;
+    if out.status.code() != Some(2) || !out.stderr.is_empty() {
+        return Err(format!(
+            "{label}: expected exit 2 empty stderr, got {:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let val: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("{label}: {e}"))?;
+    if val["status"] != "error" || val["exit_code"] != 2 {
+        return Err(format!("{label}: bad error envelope: {val}"));
+    }
+    Ok(())
+}
+
+fn setup_global_plugin(home: &std::path::Path, with_manifest: bool) -> Result<(), String> {
+    let dir = home.join(".gemini/config/plugins/quality-gate");
+    fs::create_dir_all(&dir).map_err(|err| format!("create_dir_all failed: {err}"))?;
+    if with_manifest {
+        fs::write(dir.join("plugin.json"), r#"{"name":"quality-gate"}"#)
+            .map_err(|err| format!("write failed: {err}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn configure_global_writes_config_and_syncs_agy_hooks() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = TempDir::new("configure-global")?;
+    setup_global_plugin(home.path(), true)?;
+    let out = run_global_configure(
+        home.path(),
+        &[
+            "configure",
+            "--global",
+            "--perimeter",
+            "agent-configs",
+            "--json",
+        ],
+    )?;
+    let val = parse_ok_json(&out, "agent-configs")?;
+    assert_eq!(val["status"], "ok");
+    assert_eq!(val["exit_code"], 0);
+    assert_eq!(val["scope"], "global");
+    assert_eq!(val["perimeter"], "agent-configs");
+    assert_eq!(val["proof_of_done"], serde_json::Value::Null);
+    let cfg_path = home.path().join(".config/agent-quality-gate/config.json");
+    let hooks_path = home
+        .path()
+        .join(".gemini/config/plugins/quality-gate/hooks.json");
+    let updated = val["updated"].as_array().ok_or("missing updated array")?;
+    assert!(
+        updated
+            .iter()
+            .any(|v| v == cfg_path.to_string_lossy().as_ref())
+    );
+    assert!(
+        updated
+            .iter()
+            .any(|v| v == hooks_path.to_string_lossy().as_ref())
+    );
+    let raw_cfg = fs::read_to_string(&cfg_path).map_err(|e| e.to_string())?;
+    let cfg: serde_json::Value = serde_json::from_str(&raw_cfg).map_err(|e| e.to_string())?;
+    assert_eq!(
+        cfg,
+        serde_json::json!({"schema_version":1,"global_perimeter":"agent-configs"})
+    );
+    let mode = fs::metadata(&cfg_path)
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(!home.path().join("xdg-should-be-ignored").exists());
+    let hooks: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&hooks_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(
+        hooks["quality-gate-global"]["PreToolUse"][0]["hooks"][0]["command"],
+        "./run-hook.sh --client agy --scope global"
+    );
+    assert_eq!(
+        hooks["quality-gate-global"]["PreToolUse"][0]["hooks"][0]["timeout"],
+        15
+    );
+    assert_global_switch_sequence(home.path(), &hooks_path)
+}
+
+fn assert_global_switch_sequence(
+    home: &std::path::Path,
+    hooks_path: &std::path::Path,
+) -> Result<(), String> {
+    let sync = run_global_configure(home, &["configure", "--global", "--sync", "--json"])?;
+    assert_eq!(
+        parse_ok_json(&sync, "sync agent-configs")?["perimeter"],
+        "agent-configs"
+    );
+    let strict = run_global_configure(
+        home,
+        &[
+            "configure",
+            "--global",
+            "--perimeter",
+            "strict-home",
+            "--json",
+        ],
+    )?;
+    assert_eq!(
+        parse_ok_json(&strict, "strict-home")?["perimeter"],
+        "strict-home"
+    );
+    assert!(hooks_path.exists());
+    let off = run_global_configure(
+        home,
+        &["configure", "--global", "--perimeter", "off", "--json"],
+    )?;
+    let off_val = parse_ok_json(&off, "off")?;
+    assert_eq!(off_val["perimeter"], "off");
+    assert!(!hooks_path.exists());
+    assert!(
+        off_val["removed"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == hooks_path.to_string_lossy().as_ref()))
+    );
+    let sync_off = run_global_configure(home, &["configure", "--global", "--sync", "--json"])?;
+    assert_eq!(parse_ok_json(&sync_off, "sync off")?["perimeter"], "off");
+    Ok(())
+}
+
+#[test]
+fn configure_global_without_plugin_warns_and_does_not_create_plugin_dir() -> Result<(), String> {
+    let home = TempDir::new("configure-no-plugin")?;
+    let out = run_global_configure(
+        home.path(),
+        &[
+            "configure",
+            "--global",
+            "--perimeter",
+            "strict-home",
+            "--json",
+        ],
+    )?;
+    let val = parse_ok_json(&out, "no plugin")?;
+    assert_eq!(val["perimeter"], "strict-home");
+    assert!(
+        val["warnings"].as_array().is_some_and(|a| !a.is_empty()),
+        "expected warning without AGY plugin: {val}"
+    );
+    assert!(
+        !home
+            .path()
+            .join(".gemini/config/plugins/quality-gate")
+            .exists(),
+        "must not create half-empty AGY plugin directory"
+    );
+    let out2 = run_global_configure(
+        home.path(),
+        &[
+            "configure",
+            "--global",
+            "--perimeter",
+            "agent-configs",
+            "--json",
+        ],
+    )?;
+    parse_ok_json(&out2, "no plugin again")?;
+    assert!(
+        !home
+            .path()
+            .join(".gemini/config/plugins/quality-gate")
+            .exists()
+    );
+    Ok(())
+}
+
+#[test]
+fn configure_global_sync_missing_config_means_off_and_removes_hooks() -> Result<(), String> {
+    let home = TempDir::new("configure-sync-missing")?;
+    setup_global_plugin(home.path(), true)?;
+    let hooks_path = home
+        .path()
+        .join(".gemini/config/plugins/quality-gate/hooks.json");
+    fs::write(&hooks_path, "{}\n").map_err(|e| e.to_string())?;
+    let out = run_global_configure(home.path(), &["configure", "--global", "--sync", "--json"])?;
+    let val = parse_ok_json(&out, "sync missing config")?;
+    assert_eq!(val["perimeter"], "off");
+    assert!(!hooks_path.exists());
+    assert!(
+        val["removed"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == hooks_path.to_string_lossy().as_ref()))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn configure_global_rejects_symlinks_fifo_hardlink_and_broken_json() -> Result<(), String> {
+    use std::os::unix::fs::symlink;
+    let home = TempDir::new("configure-global-bad")?;
+    setup_global_plugin(home.path(), true)?;
+    let cfg_dir = home.path().join(".config/agent-quality-gate");
+    fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
+    let config_path = cfg_dir.join("config.json");
+    let hooks_path = home
+        .path()
+        .join(".gemini/config/plugins/quality-gate/hooks.json");
+    let external = home.path().join("external");
+    fs::write(
+        &external,
+        r#"{"schema_version":1,"global_perimeter":"agent-configs"}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let run_bad = |label: &str| -> Result<(), String> {
+        let out =
+            run_global_configure(home.path(), &["configure", "--global", "--sync", "--json"])?;
+        if out.status.code() != Some(2) || !out.stderr.is_empty() {
+            return Err(format!(
+                "{label}: expected exit 2 empty stderr, got {:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        let val: serde_json::Value =
+            serde_json::from_slice(&out.stdout).map_err(|e| format!("{label}: {e}"))?;
+        if val["status"] != "error" || val["exit_code"] != 2 {
+            return Err(format!("{label}: bad error envelope: {val}"));
+        }
+        Ok(())
+    };
+    // Symlink config.json
+    symlink(&external, &config_path).map_err(|e| e.to_string())?;
+    fs::write(&hooks_path, "{}\n").map_err(|e| e.to_string())?;
+    run_bad("symlink config.json")?;
+    assert!(hooks_path.exists(), "hooks must not change on failure");
+    fs::remove_file(&config_path).map_err(|e| e.to_string())?;
+    // Broken JSON
+    fs::write(&config_path, "{broken").map_err(|e| e.to_string())?;
+    run_bad("broken JSON")?;
+    assert!(hooks_path.exists());
+    fs::remove_file(&config_path).map_err(|e| e.to_string())?;
+    // Hardlink config.json
+    fs::hard_link(&external, &config_path).map_err(|e| e.to_string())?;
+    run_bad("hardlink config.json")?;
+    assert!(hooks_path.exists());
+    fs::remove_file(&config_path).map_err(|e| e.to_string())?;
+    // FIFO config.json
+    let status = std::process::Command::new("mkfifo")
+        .arg(&config_path)
+        .status()
+        .map_err(|e| e.to_string())?;
+    assert!(status.success());
+    run_bad("FIFO config.json")?;
+    fs::remove_file(&config_path).map_err(|e| e.to_string())?;
+    // Symlink hooks.json
+    fs::write(
+        &config_path,
+        r#"{"schema_version":1,"global_perimeter":"agent-configs"}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    fs::remove_file(&hooks_path).map_err(|e| e.to_string())?;
+    symlink(&external, &hooks_path).map_err(|e| e.to_string())?;
+    run_bad("symlink hooks.json")?;
+    // Symlink plugin dir
+    fs::remove_file(&hooks_path).map_err(|e| e.to_string())?;
+    let plugin_dir = home.path().join(".gemini/config/plugins/quality-gate");
+    fs::remove_dir_all(&plugin_dir).map_err(|e| e.to_string())?;
+    symlink(home.path(), &plugin_dir).map_err(|e| e.to_string())?;
+    run_bad("symlink plugin dir")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn configure_global_rejects_symlinked_config_ancestors() -> Result<(), String> {
+    use std::os::unix::fs::symlink;
+    let target = TempDir::new("configure-global-link-target")?;
+    let real_cfg_dir = target.path().join("real-config/agent-quality-gate");
+    fs::create_dir_all(&real_cfg_dir).map_err(|e| e.to_string())?;
+    fs::write(
+        real_cfg_dir.join("config.json"),
+        r#"{"schema_version":1,"global_perimeter":"agent-configs"}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let home1 = TempDir::new("configure-global-link-dotconfig")?;
+    setup_global_plugin(home1.path(), true)?;
+    let hooks1 = home1
+        .path()
+        .join(".gemini/config/plugins/quality-gate/hooks.json");
+    fs::write(&hooks1, "{}\n").map_err(|e| e.to_string())?;
+    symlink(
+        target.path().join("real-config"),
+        home1.path().join(".config"),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_global_json_error(
+        home1.path(),
+        &["configure", "--global", "--sync", "--json"],
+        "symlink .config",
+    )?;
+    assert_eq!(
+        fs::read_to_string(&hooks1).map_err(|e| e.to_string())?,
+        "{}\n"
+    );
+    let home2 = TempDir::new("configure-global-link-app")?;
+    setup_global_plugin(home2.path(), true)?;
+    let hooks2 = home2
+        .path()
+        .join(".gemini/config/plugins/quality-gate/hooks.json");
+    fs::write(&hooks2, "{}\n").map_err(|e| e.to_string())?;
+    fs::create_dir_all(home2.path().join(".config")).map_err(|e| e.to_string())?;
+    symlink(
+        target.path().join("real-config/agent-quality-gate"),
+        home2.path().join(".config/agent-quality-gate"),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_global_json_error(
+        home2.path(),
+        &["configure", "--global", "--sync", "--json"],
+        "symlink .config/agent-quality-gate",
+    )?;
+    assert_eq!(
+        fs::read_to_string(&hooks2).map_err(|e| e.to_string())?,
+        "{}\n"
+    );
+    Ok(())
+}

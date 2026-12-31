@@ -410,6 +410,16 @@ pub(crate) fn read_verified_regular_bytes(
     max_bytes: u64,
     label: &str,
 ) -> Result<Vec<u8>, PolicyError> {
+    read_verified_regular_bytes_inner(path, link_meta, max_bytes, label, false)
+}
+
+fn read_verified_regular_bytes_inner(
+    path: &Path,
+    link_meta: &fs::Metadata,
+    max_bytes: u64,
+    label: &str,
+    reject_hardlink: bool,
+) -> Result<Vec<u8>, PolicyError> {
     if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
         return Err(PolicyError::new(format!(
             "{label} '{}' must be a regular file, not a symlink or special file (fail-closed)",
@@ -443,6 +453,13 @@ pub(crate) fn read_verified_regular_bytes(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
+        if reject_hardlink && fd_meta.nlink() > 1 {
+            return Err(PolicyError::new(format!(
+                "open {label} '{}' must not be a hardlink alias (nlink={}) (fail-closed)",
+                path.display(),
+                fd_meta.nlink()
+            )));
+        }
         if fd_meta.dev() != link_meta.dev() || fd_meta.ino() != link_meta.ino() {
             return Err(PolicyError::new(format!(
                 "{label} '{}' changed identity between stat and open (fail-closed)",
@@ -451,7 +468,7 @@ pub(crate) fn read_verified_regular_bytes(
         }
     }
     #[cfg(not(unix))]
-    let _ = link_meta;
+    let _ = (link_meta, reject_hardlink);
     if fd_meta.len() > max_bytes {
         return Err(PolicyError::new(format!(
             "{label} at '{}' exceeds maximum size of {max_bytes} bytes (fail-closed)",
@@ -468,6 +485,21 @@ fn read_verified_regular_utf8(
     label: &str,
 ) -> Result<String, PolicyError> {
     let bytes = read_verified_regular_bytes(path, link_meta, max_bytes, label)?;
+    String::from_utf8(bytes).map_err(|err| {
+        PolicyError::new(format!(
+            "{label} at '{}' is not valid UTF-8 (fail-closed): {err}",
+            path.display()
+        ))
+    })
+}
+
+pub(crate) fn read_verified_regular_utf8_no_hardlink(
+    path: &Path,
+    link_meta: &fs::Metadata,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, PolicyError> {
+    let bytes = read_verified_regular_bytes_inner(path, link_meta, max_bytes, label, true)?;
     String::from_utf8(bytes).map_err(|err| {
         PolicyError::new(format!(
             "{label} at '{}' is not valid UTF-8 (fail-closed): {err}",

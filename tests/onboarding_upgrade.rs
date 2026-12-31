@@ -799,3 +799,402 @@ fn upgrade_full_repo_is_idempotent_and_passes_doctor_ok() -> TestResult {
     assert_eq!(doctor_rep.exit_code, 0);
     Ok(())
 }
+
+fn run_configure_cli(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+) -> Result<Output, Box<dyn std::error::Error>> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_quality-guard"))
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?)
+}
+
+fn parse_configure_ok(output: &Output, label: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{label}: {:?}",
+        output.status
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{label}: stderr must be empty, got {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn claude_has_qg_event(parsed: &Value, event: &str) -> bool {
+    parsed["hooks"][event].as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry["hooks"].as_array().is_some_and(|hooks| {
+                hooks.iter().any(|h| {
+                    h["command"]
+                        .as_str()
+                        .is_some_and(|c| c.contains(".quality-gate/run-hook.sh --client claude"))
+                })
+            })
+        })
+    })
+}
+
+#[test]
+fn configure_repo_updates_config_and_syncs_connected_clients() -> TestResult {
+    let tmp = TempDir::new("configure-repo-sync")?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home)?;
+    let repo = setup_initialized_repo(
+        &tmp,
+        "repo",
+        &InitOptions {
+            codeowners: Some("@org/team".to_owned()),
+            ..InitOptions::default()
+        },
+    )?;
+    fs::write(repo.join(".opencode/plugins/quality-gate.ts"), "// stale\n")?;
+    let out = run_configure_cli(
+        &repo,
+        &home,
+        &[
+            "configure",
+            "--perimeter",
+            "repo-hardened",
+            "--proof-of-done",
+            "receipt",
+            "--json",
+        ],
+    )?;
+    let val = parse_configure_ok(&out, "configure repo")?;
+    assert_eq!(val["status"], "ok");
+    assert_eq!(val["exit_code"], 0);
+    assert_eq!(val["scope"], "repo");
+    assert_eq!(val["perimeter"], "repo-hardened");
+    assert_eq!(val["proof_of_done"], "receipt");
+    for path in [
+        ".quality-gate.json",
+        ".claude/settings.json",
+        ".opencode/plugins/quality-gate.ts",
+    ] {
+        assert!(
+            val["updated"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == path)),
+            "expected {path} in updated: {val}"
+        );
+    }
+    assert_repo_configured_state(&repo)
+}
+
+fn assert_repo_configured_state(repo: &Path) -> TestResult {
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(repo.join(".quality-gate.json"))?)?;
+    assert_eq!(cfg["perimeter"], "repo-hardened");
+    assert_eq!(cfg["proof_of_done"]["mode"], "receipt");
+    assert_eq!(cfg["min_engine_version"], CURRENT_VER);
+    assert!(cfg["proof_of_done"].get("require_fresh_check").is_none());
+    assert!(cfg["proof_of_done"].get("run_check_in_stop_hook").is_none());
+    let agy: Value = serde_json::from_str(&fs::read_to_string(repo.join(".agents/hooks.json"))?)?;
+    assert!(agy["quality-gate"]["PreToolUse"].is_array());
+    assert!(agy["quality-gate"]["Stop"].is_array());
+    let claude: Value =
+        serde_json::from_str(&fs::read_to_string(repo.join(".claude/settings.json"))?)?;
+    for event in ["PreToolUse", "ConfigChange", "Stop", "TaskCompleted"] {
+        assert!(claude_has_qg_event(&claude, event), "missing qg {event}");
+    }
+    assert!(!claude_has_qg_event(&claude, "PostToolUse"));
+    let deny: Vec<&str> = claude["permissions"]["deny"]
+        .as_array()
+        .ok_or("missing deny")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        deny.contains(&"Edit(/.gitattributes)"),
+        "missing Tier 1B deny: {deny:?}"
+    );
+    assert!(
+        deny.contains(&"Edit(/.mcp.json)"),
+        "missing Tier 1B deny: {deny:?}"
+    );
+    assert!(
+        deny.contains(&"Edit(/.quality-gate.json)"),
+        "missing Tier 1A deny: {deny:?}"
+    );
+    assert!(
+        !deny.contains(&"Edit(/.claude/settings*)"),
+        "deprecated rule kept: {deny:?}"
+    );
+    assert!(
+        !deny.contains(&"Edit(/.git/info/**)"),
+        "deprecated rule kept: {deny:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".opencode/plugins/quality-gate.ts"))?,
+        OPENCODE_PLUGIN_TEMPLATE
+    );
+    Ok(())
+}
+
+fn seed_user_claude_entries(repo: &Path) -> TestResult {
+    let mut claude: Value =
+        serde_json::from_str(&fs::read_to_string(repo.join(".claude/settings.json"))?)?;
+    let deny = claude["permissions"]["deny"].as_array_mut().ok_or("deny")?;
+    deny.push(Value::String("Bash(custom-safe:*)".to_owned()));
+    deny.push(Value::String("Edit(/.claude/settings*)".to_owned()));
+    claude["hooks"]["Stop"].as_array_mut().ok_or("stop")?.push(
+        serde_json::json!({"hooks":[{"type":"command","command":"echo user-stop","timeout":5}]}),
+    );
+    claude["hooks"]["PostToolUse"]
+        .as_array_mut()
+        .ok_or("post")?
+        .push(serde_json::json!({"hooks":[{"type":"command","command":"echo user-post","timeout":5}]}));
+    fs::write(
+        repo.join(".claude/settings.json"),
+        serde_json::to_string_pretty(&claude)? + "\n",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn configure_repo_switching_off_cleans_hooks_and_preserves_user_entries() -> TestResult {
+    let tmp = TempDir::new("configure-repo-off")?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home)?;
+    let repo = setup_initialized_repo(&tmp, "repo", &InitOptions::default())?;
+    seed_user_claude_entries(&repo)?;
+    let first = run_configure_cli(
+        &repo,
+        &home,
+        &[
+            "configure",
+            "--perimeter",
+            "repo-hardened",
+            "--proof-of-done",
+            "receipt",
+            "--json",
+        ],
+    )?;
+    parse_configure_ok(&first, "first configure")?;
+    let claude_first: Value =
+        serde_json::from_str(&fs::read_to_string(repo.join(".claude/settings.json"))?)?;
+    assert!(!claude_has_qg_event(&claude_first, "PostToolUse"));
+    assert!(fs::read_to_string(repo.join(".claude/settings.json"))?.contains("echo user-post"));
+    let mut agy: Value =
+        serde_json::from_str(&fs::read_to_string(repo.join(".agents/hooks.json"))?)?;
+    agy["custom-group"] = serde_json::json!({"Stop":[]});
+    fs::write(
+        repo.join(".agents/hooks.json"),
+        serde_json::to_string_pretty(&agy)? + "\n",
+    )?;
+    let out = run_configure_cli(
+        &repo,
+        &home,
+        &[
+            "configure",
+            "--perimeter",
+            "off",
+            "--proof-of-done",
+            "off",
+            "--json",
+        ],
+    )?;
+    let val = parse_configure_ok(&out, "switch off")?;
+    assert_eq!(val["perimeter"], "off");
+    assert_eq!(val["proof_of_done"], "off");
+    let claude_after: Value =
+        serde_json::from_str(&fs::read_to_string(repo.join(".claude/settings.json"))?)?;
+    for event in ["PreToolUse", "ConfigChange"] {
+        assert!(claude_has_qg_event(&claude_after, event));
+    }
+    for event in ["Stop", "TaskCompleted", "PostToolUse"] {
+        assert!(
+            !claude_has_qg_event(&claude_after, event),
+            "qg {event} must be removed"
+        );
+    }
+    let hooks_text = fs::read_to_string(repo.join(".claude/settings.json"))?;
+    assert!(hooks_text.contains("echo user-stop"));
+    assert!(hooks_text.contains("echo user-post"));
+    let deny: Vec<&str> = claude_after["permissions"]["deny"]
+        .as_array()
+        .ok_or("deny")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(deny.contains(&"Bash(custom-safe:*)"));
+    assert!(deny.contains(&"Edit(/.quality-gate.json)"));
+    assert!(!deny.contains(&"Edit(/.claude/settings*)"));
+    assert!(!deny.contains(&"Edit(/.gitattributes)"));
+    assert!(!deny.contains(&"Edit(/.git/info/attributes)"));
+    let agy_after: Value =
+        serde_json::from_str(&fs::read_to_string(repo.join(".agents/hooks.json"))?)?;
+    assert!(agy_after.get("custom-group").is_some());
+    assert!(agy_after["quality-gate"]["PreToolUse"].is_array());
+    assert!(agy_after["quality-gate"].get("Stop").is_none());
+    Ok(())
+}
+
+#[test]
+fn configure_repo_preserves_legacy_effective_mode_and_min_version() -> TestResult {
+    let tmp = TempDir::new("configure-repo-legacy")?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home)?;
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    let legacy = r#"{
+  "schema_version": 1,
+  "min_engine_version": "0.1.0",
+  "proof_of_done": {
+    "require_fresh_check": true,
+    "run_check_in_stop_hook": false,
+    "check_cmd_patterns": ["./scripts/check.sh"]
+  }
+}"#;
+    fs::write(repo.join(".quality-gate.json"), legacy)?;
+    fs::create_dir_all(repo.join(".agents"))?;
+    fs::write(
+        repo.join(".agents/hooks.json"),
+        r#"{"quality-gate":{"PreToolUse":[],"Stop":[]}}"#,
+    )?;
+    let out = run_configure_cli(
+        &repo,
+        &home,
+        &["configure", "--perimeter", "repo-hardened", "--json"],
+    )?;
+    let val = parse_configure_ok(&out, "legacy repo")?;
+    assert_eq!(val["perimeter"], "repo-hardened");
+    assert_eq!(val["proof_of_done"], "receipt");
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(repo.join(".quality-gate.json"))?)?;
+    assert_eq!(cfg["perimeter"], "repo-hardened");
+    assert_eq!(cfg["proof_of_done"]["mode"], "receipt");
+    assert!(cfg["proof_of_done"].get("require_fresh_check").is_none());
+    assert!(cfg["proof_of_done"].get("run_check_in_stop_hook").is_none());
+    assert_eq!(
+        cfg["proof_of_done"]["check_cmd_patterns"][0],
+        "./scripts/check.sh"
+    );
+    assert_eq!(cfg["min_engine_version"], CURRENT_VER);
+    let legacy_off = r#"{"schema_version":1,"min_engine_version":"0.1.0","proof_of_done":{"require_fresh_check":false,"check_cmd_patterns":["./scripts/check.sh"]}}"#;
+    fs::write(repo.join(".quality-gate.json"), legacy_off)?;
+    let out_off = run_configure_cli(
+        &repo,
+        &home,
+        &["configure", "--proof-of-done", "diff-only", "--json"],
+    )?;
+    let val_off = parse_configure_ok(&out_off, "legacy false explicit mode")?;
+    assert_eq!(val_off["proof_of_done"], "diff-only");
+    fs::write(repo.join(".quality-gate.json"), legacy_off)?;
+    let out_legacy_preserved =
+        run_configure_cli(&repo, &home, &["configure", "--perimeter", "off", "--json"])?;
+    assert_eq!(
+        parse_configure_ok(&out_legacy_preserved, "legacy false")?["proof_of_done"],
+        "off"
+    );
+    let cfg_eff: Value =
+        serde_json::from_str(&fs::read_to_string(repo.join(".quality-gate.json"))?)?;
+    assert_eq!(cfg_eff["proof_of_done"]["mode"], "off");
+    Ok(())
+}
+
+#[test]
+fn configure_repo_syncs_only_connected_and_preserves_project_files() -> TestResult {
+    let tmp = TempDir::new("configure-repo-connected")?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home)?;
+    let repo = setup_initialized_repo(
+        &tmp,
+        "repo",
+        &InitOptions {
+            clients: Some("agy".to_owned()),
+            codeowners: Some("@org/team".to_owned()),
+            ..InitOptions::default()
+        },
+    )?;
+    fs::write(
+        repo.join(".agents/hooks.json"),
+        r#"{"quality-gate":{"PreToolUse":[]},"custom-group":{"Stop":[]}}"#,
+    )?;
+    let check_sh = fs::read(repo.join("scripts/check.sh"))?;
+    let codeowners = fs::read(repo.join(".github/CODEOWNERS"))?;
+    let review = fs::read(repo.join("REVIEW.md"))?;
+    let agents = fs::read(repo.join("AGENTS.md"))?;
+    let pre_commit = fs::read(repo.join(".githooks/pre-commit"))?;
+    let out = run_configure_cli(
+        &repo,
+        &home,
+        &[
+            "configure",
+            "--perimeter",
+            "repo-hardened",
+            "--proof-of-done",
+            "receipt",
+            "--json",
+        ],
+    )?;
+    let val = parse_configure_ok(&out, "connected only")?;
+    let updated = val["updated"].as_array().ok_or("updated")?;
+    assert!(updated.iter().any(|v| v == ".agents/hooks.json"));
+    assert!(updated.iter().any(|v| v == ".quality-gate.json"));
+    assert!(!updated.iter().any(|v| v == ".claude/settings.json"));
+    assert!(!repo.join(".claude/settings.json").exists());
+    assert!(!repo.join(".opencode/plugins/quality-gate.ts").exists());
+    assert_eq!(fs::read(repo.join("scripts/check.sh"))?, check_sh);
+    assert_eq!(fs::read(repo.join(".github/CODEOWNERS"))?, codeowners);
+    assert_eq!(fs::read(repo.join("REVIEW.md"))?, review);
+    assert_eq!(fs::read(repo.join("AGENTS.md"))?, agents);
+    assert_eq!(fs::read(repo.join(".githooks/pre-commit"))?, pre_commit);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn configure_repo_rejects_hardlinked_client_configs_before_writes() -> TestResult {
+    for (label, rel) in [
+        ("claude", ".claude/settings.json"),
+        ("agy", ".agents/hooks.json"),
+    ] {
+        let tmp = TempDir::new(&format!("configure-hardlink-{label}"))?;
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home)?;
+        let repo = setup_initialized_repo(
+            &tmp,
+            "repo",
+            &InitOptions {
+                codeowners: Some("@org/team".to_owned()),
+                ..InitOptions::default()
+            },
+        )?;
+        let original = fs::read(repo.join(rel))?;
+        let external = tmp.path().join("external.json");
+        fs::write(&external, &original)?;
+        fs::remove_file(repo.join(rel))?;
+        fs::hard_link(&external, repo.join(rel))?;
+        let before_cfg = fs::read_to_string(repo.join(".quality-gate.json"))?;
+        let out = run_configure_cli(
+            &repo,
+            &home,
+            &[
+                "configure",
+                "--perimeter",
+                "repo-hardened",
+                "--proof-of-done",
+                "receipt",
+                "--json",
+            ],
+        )?;
+        assert_json_error_exit_2(&out, label)?;
+        assert_eq!(
+            fs::read_to_string(repo.join(".quality-gate.json"))?,
+            before_cfg
+        );
+        assert_eq!(fs::read(repo.join(rel))?, original);
+    }
+    Ok(())
+}
