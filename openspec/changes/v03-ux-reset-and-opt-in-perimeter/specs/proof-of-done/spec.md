@@ -14,7 +14,7 @@
 ## ADDED Requirements
 
 ### Requirement: Верифицированный прогон проверок (`quality-guard run-check`) и Hybrid Baseline для opt-in Stop
-Команда `quality-guard run-check` MUST запускать `check_cmd_patterns[0]` через `/bin/sh` на Unix (без подмены аргументами) со стримингом, очисткой runner-hijack env, фильтрацией `PATH` и сверкой SHA-256 *до* и *после*, завершаясь `exit 2` при ошибке, мутации или сбое записи квитанции. При `stop_mode != "off"` первый не-read-only `PreToolUse` MUST сохранять SHA-256 Hybrid Baseline (fail-closed при ошибке); сброс baseline MUST происходить только при выходе из хода.
+Команда `quality-guard run-check` MUST запускать `check_cmd_patterns[0]` через `/bin/sh` на Unix (без подмены аргументами) со стримингом, очисткой runner-hijack env, фильтрацией `PATH` и сверкой SHA-256 *до* и *после*, завершаясь `exit 2` при ошибке, мутации или сбое записи квитанции. При `stop_mode != "off"` первый не-`deny` мутирующий `PreToolUse` MUST писать SHA-256 Hybrid Baseline (без `$HOME`/ключа сессии — no-op, на `Err` — `deny`); сброс baseline — только при выходе из хода.
 
 #### Scenario: Кросс-клиентский `quality-guard run-check` (включая фоновый запуск `> 10` с) и прохождение `Stop: receipt`
 - **WHEN** при `proof_of_done.mode: "receipt"` агент правит исходный файл (фиксируется Hybrid Baseline `{"fingerprint":"<sha256>"}`), запускает `quality-guard run-check` (синхронно или в фоне `> 10` с в `agy`/`claude`/`opencode`), команда завершается с кодом `0` без мутации дерева, и срабатывает `Stop` или `TaskCompleted`

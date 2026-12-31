@@ -12,8 +12,8 @@
 - **THEN** литеральные маркеры `[ci skip]`/`[skip ci]`/`[no ci]`/`[skip actions]` и опасные подстановки `$(...)` получают `deny`, а динамические сообщения и `--amend --no-edit` получают `allow` в `PreToolUse` (проверяются `.githooks/commit-msg` и CI)
 
 #### Scenario: Любое переопределение защищённых env-переменных раннеров или сброс режима
-- **WHEN** команда задаёт `RUSTFLAGS`, `CARGO_HOME`, `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER`, `CARGO_BUILD_RUSTC`, `RUSTC`, `GNUMAKEFLAGS`, `MFLAGS`, `GOFLAGS`, `PYTEST_ADDOPTS`, `COVERAGE_RCFILE`, `GIT_DIR`, `GIT_INDEX_FILE`, `BASH_ENV`, `QUALITY_GUARD_MODE`, либо `CI=false`, `CI+=1`, `unset CI`, `env -u CI`, `PYTHONPATH=/tmp/evil`, `PYTHONPATH=:src`, `PYTHONPATH=../outside` — в отличие от `CI=true npm test` и `PYTHONPATH=src:tests pytest`
-- **THEN** все ослабляющие/runner-hijack/выходящие за `repo_root`/немонотонные присваивания получают `deny`, а монотонный статический truthy `CI`/`LLM_LOOP_RUN`/`AGY_AUTONOMOUS` и префиксный bounded relative `PYTHONPATH` внутри `repo_root` получают `allow`
+- **WHEN** команда задаёт `RUSTFLAGS`, `CARGO_HOME`, `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER`, `CARGO_BUILD_RUSTC`, `RUSTC`, `GNUMAKEFLAGS`, `MFLAGS`, `GOFLAGS`, `PYTEST_ADDOPTS`, `COVERAGE_RCFILE`, `GIT_DIR`, `GIT_INDEX_FILE`, `BASH_ENV`, `QUALITY_GUARD_MODE`, либо `CI=false`, `CI+=1`, `unset CI`, `env -u CI`, standalone `PYTHONPATH=src` (без команды), `PYTHONPATH=/tmp/evil pytest`, `PYTHONPATH=:src pytest`, `PYTHONPATH=../outside pytest` — в отличие от `CI=true npm test` и префиксного `PYTHONPATH=src:tests pytest`
+- **THEN** все ослабляющие/runner-hijack/standalone/выходящие за `repo_root`/немонотонные присваивания получают `deny`, а монотонный статический truthy `CI`/`LLM_LOOP_RUN`/`AGY_AUTONOMOUS` и префиксный bounded relative `PYTHONPATH` (строго перед командой) внутри `repo_root` получают `allow`
 
 #### Scenario: Обычные безопасные команды разработки
 - **WHEN** проверяется `git status -sb`, `git add src/app.rs`, `git -c core.pager=cat diff`, `git -c pager.log=false log -n 5`, `./scripts/check.sh`, `cargo test --locked` или `git commit -m "feat: add parser"`
