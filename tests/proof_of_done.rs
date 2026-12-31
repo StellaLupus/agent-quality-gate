@@ -12,8 +12,8 @@ use quality_guard::guards::paths::PathContext;
 use quality_guard::policy::{GuardEnv, PolicyEngine};
 use quality_guard::proof::{
     Receipt, StopRetryState, compute_worktree_sha256, load_stop_retries, matches_check_cmd,
-    read_receipt, reset_stop_retries, save_stop_retries, worktree_requires_fresh_check,
-    write_receipt,
+    read_receipt, reset_stop_retries, save_stop_retries, verify_claude_receipt,
+    worktree_requires_fresh_check, write_receipt,
 };
 
 fn make_env(state_home: Option<&Path>) -> GuardEnv {
@@ -2436,4 +2436,475 @@ fn worktree_requires_fresh_check_unit_edge_cases_and_git_error_fail_closed() -> 
         "expected corrupt MERGE_HEAD to fail closed with Err"
     );
     Ok(())
+}
+
+// ============================================================================
+// Packet 3.1: quality-guard run-check
+// ============================================================================
+
+fn run_guard_cli(
+    args: &[&str],
+    cwd: &Path,
+    home: Option<&Path>,
+    extra_envs: &[(&str, &str)],
+) -> Result<HookOutput, String> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quality-guard"));
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_remove("CI")
+        .env_remove("LLM_LOOP_RUN")
+        .env_remove("AGY_AUTONOMOUS")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    match home {
+        Some(dir) => {
+            cmd.env("HOME", dir);
+        }
+        None => {
+            cmd.env_remove("HOME");
+        }
+    }
+    for &(key, value) in extra_envs {
+        cmd.env(key, value);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run quality-guard: {e}"))?;
+    Ok(HookOutput {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+fn run_check_config(patterns: &[&str]) -> String {
+    serde_json::json!({
+        "schema_version": 1,
+        "min_engine_version": "0.1.0",
+        "mode": "interactive",
+        "proof_of_done": {
+            "mode": "receipt",
+            "check_cmd_patterns": patterns
+        }
+    })
+    .to_string()
+}
+
+const HIJACK_ENV_NAMES: &[&str] = &[
+    "ENV",
+    "BASH_ENV",
+    "SHELLOPTS",
+    "IFS",
+    "CDPATH",
+    "PS4",
+    "MAKEFLAGS",
+    "GNUMAKEFLAGS",
+    "MFLAGS",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "RUSTFLAGS",
+    "CARGO_HOME",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CLIPPY_CONF_DIR",
+    "GOFLAGS",
+    "PYTEST_ADDOPTS",
+    "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    "COVERAGE_RCFILE",
+    "SKIP",
+    "PREK_SKIP",
+    "PRE_COMMIT_ALLOW_NO_CONFIG",
+    "GIT_INDEX_FILE",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "HUSKY",
+    "HUSKY_SKIP_HOOKS",
+    "LEFTHOOK",
+    "LEFTHOOK_EXCLUDE",
+    "HK_SKIP",
+    "HK_SKIP_STEPS",
+    "CARGO_FOO_RUSTFLAGS",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "RUSTC_EXTRA_WRAPPER",
+    "BASH_FUNC_probe%%",
+];
+
+fn assert_run_check_fail(
+    label: &str,
+    repo: &Path,
+    home: Option<&Path>,
+    extra_envs: &[(&str, &str)],
+) -> Result<(), String> {
+    let out = run_guard_cli(&["run-check"], repo, home, extra_envs)?;
+    assert_eq!(
+        out.code, 2,
+        "{label}: expected exit 2, stdout={:?} stderr={:?}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        !out.stderr.trim().is_empty(),
+        "{label}: expected diagnostic on stderr"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_check_fails_closed_outside_repo_missing_config_and_empty_patterns() -> Result<(), String> {
+    let tmp = TempDir::new("run-check-preflight")?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).map_err(|e| e.to_string())?;
+    assert_run_check_fail("outside git repo", &outside, Some(&home), &[])?;
+
+    let no_cfg = tmp.path().join("no-cfg");
+    fs::create_dir_all(&no_cfg).map_err(|e| e.to_string())?;
+    run_git(&no_cfg, &["init", "-q"])?;
+    assert_run_check_fail("missing config", &no_cfg, Some(&home), &[])?;
+
+    let (empty_tmp, empty_home) =
+        init_proof_repo("run-check-empty-patterns", &run_check_config(&[]))?;
+    assert_run_check_fail(
+        "empty patterns",
+        &empty_tmp.path().join("repo"),
+        Some(&empty_home),
+        &[],
+    )?;
+
+    let (blank_tmp, blank_home) =
+        init_proof_repo("run-check-blank-pattern", &run_check_config(&["   "]))?;
+    assert_run_check_fail(
+        "blank pattern",
+        &blank_tmp.path().join("repo"),
+        Some(&blank_home),
+        &[],
+    )?;
+
+    let (first_empty_tmp, first_empty_home) = init_proof_repo(
+        "run-check-first-empty",
+        &run_check_config(&["", "./scripts/check.sh"]),
+    )?;
+    assert_run_check_fail(
+        "empty first pattern must not fall back to index 1",
+        &first_empty_tmp.path().join("repo"),
+        Some(&first_empty_home),
+        &[],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn run_check_streams_writes_receipt_and_invalidates_on_one_byte_edit() -> Result<(), String> {
+    let (tmp, home) = init_proof_repo(
+        "run-check-receipt",
+        &run_check_config(&["./scripts/check.sh"]),
+    )?;
+    let repo = tmp.path().join("repo");
+    fs::write(repo.join("src/app.py"), "def ok():\n    return 2\n").map_err(|e| e.to_string())?;
+
+    let out = run_guard_cli(&["run-check"], &repo, Some(&home), &[])?;
+    assert_eq!(
+        out.code, 0,
+        "run-check must succeed, stdout={:?} stderr={:?}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        out.stdout.contains("check-ok"),
+        "run-check must stream command stdout, got {:?}",
+        out.stdout
+    );
+    let env = make_env(Some(&home));
+    let receipt = read_receipt(&env, &repo)?.ok_or("expected receipt to be written")?;
+    assert_eq!(receipt.command, "./scripts/check.sh");
+    assert!(
+        verify_claude_receipt(&repo, &env).is_ok(),
+        "written receipt must verify against current worktree"
+    );
+
+    fs::write(repo.join("src/app.py"), "def ok():\n    return 3\n").map_err(|e| e.to_string())?;
+    assert!(
+        verify_claude_receipt(&repo, &env).is_err(),
+        "one-byte edit must invalidate receipt"
+    );
+    Ok(())
+}
+
+fn make_script_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+#[test]
+fn run_check_nonzero_and_mutation_do_not_write_receipt() -> Result<(), String> {
+    let (fail_tmp, fail_home) = init_proof_repo(
+        "run-check-nonzero",
+        &run_check_config(&["./scripts/fail.sh"]),
+    )?;
+    let fail_repo = fail_tmp.path().join("repo");
+    fs::write(
+        fail_repo.join("scripts/fail.sh"),
+        "#!/bin/sh\necho fail-out\nexit 3\n",
+    )
+    .map_err(|e| e.to_string())?;
+    make_script_executable(&fail_repo.join("scripts/fail.sh"))?;
+    assert_run_check_fail("nonzero command", &fail_repo, Some(&fail_home), &[])?;
+    assert_eq!(
+        read_receipt(&make_env(Some(&fail_home)), &fail_repo)?,
+        None,
+        "failed command must not write receipt"
+    );
+
+    let (mut_tmp, mut_home) = init_proof_repo(
+        "run-check-mutation",
+        &run_check_config(&["./scripts/mutate.sh"]),
+    )?;
+    let mut_repo = mut_tmp.path().join("repo");
+    fs::write(
+        mut_repo.join("scripts/mutate.sh"),
+        "#!/bin/sh\nprintf x >> src/app.py\nexit 0\n",
+    )
+    .map_err(|e| e.to_string())?;
+    make_script_executable(&mut_repo.join("scripts/mutate.sh"))?;
+    assert_run_check_fail("mutating command", &mut_repo, Some(&mut_home), &[])?;
+    assert_eq!(
+        read_receipt(&make_env(Some(&mut_home)), &mut_repo)?,
+        None,
+        "mutating command must not write receipt"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_check_fails_closed_when_home_missing() -> Result<(), String> {
+    let (tmp, _home) = init_proof_repo(
+        "run-check-no-home",
+        &run_check_config(&["./scripts/check.sh"]),
+    )?;
+    let repo = tmp.path().join("repo");
+    assert_run_check_fail("missing HOME", &repo, None, &[])?;
+    Ok(())
+}
+
+#[cfg(unix)]
+struct WorkspaceTempDir(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for WorkspaceTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn path_is_under_unsafe_root(path: &Path) -> bool {
+    ["/tmp", "/var/tmp", "/dev/shm"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+#[cfg(unix)]
+fn make_workspace_temp_dir(label: &str) -> Result<(WorkspaceTempDir, std::path::PathBuf), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let base = cwd
+        .join("target")
+        .join("qg-run-check-tests")
+        .join(format!("{label}-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let guard = WorkspaceTempDir(base.clone());
+    if path_is_under_unsafe_root(&base) {
+        return Err(format!(
+            "test base '{}' must be outside /tmp, /var/tmp, and /dev/shm",
+            base.display()
+        ));
+    }
+    Ok((guard, base))
+}
+
+#[cfg(unix)]
+fn init_run_check_repo_outside_tmp(
+    base: &Path,
+    patterns: &[&str],
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let home = base.join("home");
+    let repo = base.join("repo");
+    fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    fs::create_dir_all(repo.join("src")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(repo.join("scripts")).map_err(|e| e.to_string())?;
+    run_git(&repo, &["init", "-q"])?;
+    run_git(&repo, &["config", "user.name", "Test"])?;
+    run_git(&repo, &["config", "user.email", "test@example.com"])?;
+    fs::write(repo.join(".quality-gate.json"), run_check_config(patterns))
+        .map_err(|e| e.to_string())?;
+    fs::write(repo.join("src/app.py"), "def ok():\n    return 1\n").map_err(|e| e.to_string())?;
+    run_git(&repo, &["add", "."])?;
+    run_git(&repo, &["commit", "-q", "-m", "initial commit"])?;
+    Ok((home, repo))
+}
+
+#[cfg(unix)]
+fn write_probe_script(repo: &Path) -> Result<(), String> {
+    fs::write(
+        repo.join("scripts/probe.sh"),
+        "#!/bin/sh\nenv\nprintf 'PROBE_PATH=%s\\n' \"$PATH\"\nexit 0\n",
+    )
+    .map_err(|e| e.to_string())?;
+    make_script_executable(&repo.join("scripts/probe.sh"))
+}
+
+#[cfg(unix)]
+fn make_world_writable_dir(base: &Path) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = base.join("world-writable");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+#[test]
+fn run_check_cleans_runtime_env_and_filters_unsafe_path() -> Result<(), String> {
+    let (base_guard, base) = make_workspace_temp_dir("run-check-env-path")?;
+    let (home, repo) = init_run_check_repo_outside_tmp(&base, &["./scripts/probe.sh"])?;
+    write_probe_script(&repo)?;
+    let repo_bin = repo.join("bin");
+    fs::create_dir_all(&repo_bin).map_err(|e| e.to_string())?;
+    let fake_ran = base.join("fake-git-ran");
+    let fake_git = repo_bin.join("git");
+    fs::write(
+        &fake_git,
+        format!("#!/bin/sh\nprintf x > '{}'\nexit 0\n", fake_ran.display()),
+    )
+    .map_err(|e| e.to_string())?;
+    make_script_executable(&fake_git)?;
+    let world_dir = make_world_writable_dir(&base)?;
+    let link_to_tmp = base.join("link-to-tmp");
+    std::os::unix::fs::symlink("/tmp", &link_to_tmp).map_err(|e| e.to_string())?;
+    let path_value = format!(
+        ".:relbin:/tmp:/var/tmp:/dev/shm:{}:{}:{}:/usr/bin:/bin",
+        repo_bin.display(),
+        world_dir.display(),
+        link_to_tmp.display()
+    );
+    let marker = "HIJACK_SENTINEL";
+    let mut extra_envs: Vec<(&str, &str)> = HIJACK_ENV_NAMES
+        .iter()
+        .map(|name| (*name, marker))
+        .collect();
+    extra_envs.push(("PATH", path_value.as_str()));
+
+    let out = run_guard_cli(&["run-check"], &repo, Some(&home), &extra_envs)?;
+    assert_eq!(
+        out.code, 0,
+        "run-check must succeed, stdout={:?} stderr={:?}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        !out.stdout.contains(marker),
+        "runtime-injected env must be removed, stdout={:?}",
+        out.stdout
+    );
+    assert!(
+        !fake_ran.exists(),
+        "fingerprinting git must not come from unsafe PATH"
+    );
+    let probe_path = out
+        .stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("PROBE_PATH="))
+        .ok_or("probe script must print filtered PATH")?;
+    let forbidden = [
+        repo_bin.as_path(),
+        world_dir.as_path(),
+        link_to_tmp.as_path(),
+    ];
+    assert_filtered_probe_path(probe_path, &forbidden);
+    let env = make_env(Some(&home));
+    assert!(
+        verify_claude_receipt(&repo, &env).is_ok(),
+        "receipt must match sanitized verify despite injected GIT_INDEX_FILE"
+    );
+    drop(base_guard);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_check_falls_back_to_minimal_safe_path_when_all_entries_filtered() -> Result<(), String> {
+    let (base_guard, base) = make_workspace_temp_dir("run-check-path-fallback")?;
+    let (home, repo) = init_run_check_repo_outside_tmp(&base, &["./scripts/probe.sh"])?;
+    write_probe_script(&repo)?;
+    let repo_bin = repo.join("bin");
+    fs::create_dir_all(&repo_bin).map_err(|e| e.to_string())?;
+    let path_value = format!(".:relbin:/tmp:/var/tmp:/dev/shm:{}", repo_bin.display());
+    let out = run_guard_cli(
+        &["run-check"],
+        &repo,
+        Some(&home),
+        &[("PATH", path_value.as_str())],
+    )?;
+    assert_eq!(
+        out.code, 0,
+        "run-check must succeed, stdout={:?} stderr={:?}",
+        out.stdout, out.stderr
+    );
+    let probe_path = out
+        .stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("PROBE_PATH="))
+        .ok_or("probe script must print filtered PATH")?;
+    assert_eq!(probe_path, "/usr/bin:/bin");
+    drop(base_guard);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_filtered_probe_path(probe_path: &str, forbidden: &[&Path]) {
+    assert!(!probe_path.is_empty(), "filtered PATH must not be empty");
+    for entry in probe_path.split(':') {
+        let path = Path::new(entry);
+        assert!(
+            !entry.is_empty(),
+            "filtered PATH must not keep empty entries: {probe_path}"
+        );
+        assert!(
+            path.is_absolute(),
+            "filtered PATH must not keep relative entries: {probe_path}"
+        );
+        assert!(
+            !path_is_under_unsafe_root(path),
+            "filtered PATH must not keep unsafe-root entries: {probe_path}"
+        );
+        for forbidden_path in forbidden {
+            assert_ne!(
+                path, *forbidden_path,
+                "filtered PATH must not keep forbidden entry: {probe_path}"
+            );
+        }
+    }
+    assert!(
+        probe_path
+            .split(':')
+            .any(|e| e == "/usr/bin" || e == "/bin"),
+        "filtered PATH should retain safe system dirs: {probe_path}"
+    );
 }

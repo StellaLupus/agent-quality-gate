@@ -8,11 +8,12 @@ use quality_guard::Client;
 use quality_guard::git_diff::DiffMode;
 use quality_guard::policy::Scope;
 
-const NON_HOOK_SUBCOMMANDS: [&str; 8] = [
+const NON_HOOK_SUBCOMMANDS: [&str; 9] = [
     "check-diff",
     "check-commit-msg",
     "inspect",
     "init",
+    "run-check",
     "doctor",
     "verify",
     "upgrade",
@@ -45,6 +46,7 @@ pub(crate) enum CliCommand {
         json: bool,
     },
     Init(InitArgs),
+    RunCheck,
     Doctor {
         json: bool,
     },
@@ -90,6 +92,7 @@ pub(crate) fn parse_cli(args: &[&str]) -> CliParseOutcome {
             json: sub.get_flag("json"),
         }),
         Some(("init", sub)) => parse_init_subcommand(sub),
+        Some(("run-check", _)) => CliParseOutcome::Command(CliCommand::RunCheck),
         Some(("doctor", sub)) => CliParseOutcome::Command(CliCommand::Doctor {
             json: sub.get_flag("json"),
         }),
@@ -226,6 +229,7 @@ fn build_cli() -> ClapCommand {
         .subcommand(build_check_commit_msg_subcommand())
         .subcommand(build_inspect_subcommand())
         .subcommand(build_init_subcommand())
+        .subcommand(build_run_check_subcommand())
         .subcommand(build_doctor_subcommand())
         .subcommand(build_verify_subcommand())
         .subcommand(build_upgrade_subcommand())
@@ -321,6 +325,11 @@ fn build_init_subcommand() -> ClapCommand {
                 .long("merge-governance")
                 .action(ArgAction::SetTrue),
         )
+}
+
+fn build_run_check_subcommand() -> ClapCommand {
+    ClapCommand::new("run-check")
+        .about("Run the configured repository check command and write a proof-of-done receipt.")
 }
 
 fn build_doctor_subcommand() -> ClapCommand {

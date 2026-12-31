@@ -19,7 +19,8 @@ use crate::guards::paths::{
 };
 use crate::policy::{GuardEnv, GuardMode, PolicyEngine};
 
-use super::worktree::encode_hex;
+use super::git_sanitized::SanitizedGit;
+use super::worktree::{compute_worktree_sha256_sanitized_with_git, encode_hex};
 use super::{Receipt, compute_worktree_sha256, matches_check_cmd, read_receipt, write_receipt};
 
 const MAX_REASON_FINDINGS: usize = 5;
@@ -392,9 +393,33 @@ fn cwd_matches_repo_root(repo_root: &Path, effective_cwd: &Path) -> bool {
     cwd_res.canonical == repo_res.canonical
 }
 
-fn compute_receipt_fingerprint(repo_root: &Path) -> Result<String, String> {
+/// Computes the SHA-256 receipt fingerprint for `repo_root` (worktree state + `MERGE_HEAD`).
+///
+/// # Errors
+///
+/// Returns an error if worktree hashing or `MERGE_HEAD` loading fails.
+pub fn compute_receipt_fingerprint(repo_root: &Path) -> Result<String, String> {
     let wt_sha = compute_worktree_sha256(repo_root)?;
     let merge_heads = load_merge_heads(repo_root)?;
+    Ok(combine_receipt_fingerprint(&wt_sha, merge_heads))
+}
+
+/// Computes the receipt fingerprint with inherited `GIT_*` env stripped and an explicit
+/// sanitized absolute `git` binary.
+///
+/// # Errors
+///
+/// Returns an error if worktree hashing or `MERGE_HEAD` loading fails.
+pub(crate) fn compute_receipt_fingerprint_sanitized(
+    repo_root: &Path,
+    git: &SanitizedGit<'_>,
+) -> Result<String, String> {
+    let wt_sha = compute_worktree_sha256_sanitized_with_git(repo_root, git)?;
+    let merge_heads = git.load_merge_heads()?;
+    Ok(combine_receipt_fingerprint(&wt_sha, merge_heads))
+}
+
+fn combine_receipt_fingerprint(wt_sha: &str, merge_heads: Option<Vec<String>>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"WT:");
     hasher.update(wt_sha.as_bytes());
@@ -408,7 +433,7 @@ fn compute_receipt_fingerprint(repo_root: &Path) -> Result<String, String> {
             }
         }
     }
-    Ok(encode_hex(&hasher.finalize()))
+    encode_hex(&hasher.finalize())
 }
 
 fn is_valid_claude_tool_response(response: Option<&Value>) -> bool {

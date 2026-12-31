@@ -934,3 +934,48 @@ fn check_commit_msg_binary_e2e_enforces_ci_skip_and_scissors() -> TestResult {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn run_check_cli_help_exact_forms_succeed() -> TestResult {
+    for args in [&["run-check", "--help"][..], &["run-check", "-h"][..]] {
+        let output = run_bin(args, b"")?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?} must exit 0, got {:?}",
+            output.status
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{args:?} must keep stderr empty, got {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = std::str::from_utf8(&output.stdout)?;
+        assert!(
+            stdout.contains("run-check"),
+            "{args:?} must print run-check usage to stdout, got: {stdout}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn run_check_cli_rejects_extra_args_and_suppresses_agy_hint() -> TestResult {
+    let cases: [&[&str]; 5] = [
+        &["run-check", "./custom.sh"],
+        &["run-check", "--extra"],
+        &["run-check", "--extra", "--help"],
+        &["run-check", "--client", "agy"],
+        &["run-check", "--client=agy"],
+    ];
+    for args in cases {
+        let output = run_bin(args, b"")?;
+        assert_stderr_deny(&output, 2, &format!("{args:?}"))?;
+        let stderr = std::str::from_utf8(&output.stderr)?;
+        assert!(
+            !stderr.contains("\"decision\""),
+            "{args:?} must not emit agy protocol, got stderr: {stderr}"
+        );
+    }
+    Ok(())
+}

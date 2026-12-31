@@ -29,6 +29,7 @@ use quality_guard::onboarding::self_update::run_self_update_cli;
 use quality_guard::onboarding::upgrade::run_upgrade_cli;
 use quality_guard::onboarding::verify::{format_verify_text, verify_repo};
 use quality_guard::policy::{Forge, GuardEnv, Profile, Scope};
+use quality_guard::proof::run_checked_command;
 use quality_guard::{Client, Decision, format_agy_json};
 
 const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
@@ -82,6 +83,7 @@ fn dispatch_command(cmd: CliCommand) -> ExitCode {
         CliCommand::CheckCommitMsg { file } => run_check_commit_msg_command(&file),
         CliCommand::Inspect { json } => run_inspect_command(json),
         CliCommand::Init(args) => run_init_command(&args),
+        CliCommand::RunCheck => run_check_command(),
         CliCommand::Doctor { json } => run_doctor_command(json),
         CliCommand::Verify { skip_check } => run_verify_command(skip_check),
         CliCommand::Upgrade { dry_run, json } => run_upgrade_command(dry_run, json),
@@ -90,6 +92,22 @@ fn dispatch_command(cmd: CliCommand) -> ExitCode {
             version,
             json,
         } => run_self_update_command(check, version.as_deref(), json),
+    }
+}
+
+fn run_check_command() -> ExitCode {
+    let result = match std::env::current_dir() {
+        Ok(cwd) => {
+            let env = GuardEnv::from_process_env();
+            run_checked_command(&cwd, &env)
+        }
+        Err(err) => Err(format!(
+            "failed to determine current directory (fail-closed): {err}"
+        )),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
     }
 }
 
