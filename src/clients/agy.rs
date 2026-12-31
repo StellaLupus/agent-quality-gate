@@ -19,7 +19,10 @@ use super::envelope::{
     validate_path_str,
 };
 use super::eval::{eval_agy_edit_file, eval_file_write, eval_manage_task};
-use super::mcp::{eval_agy_call_mcp_tool, eval_unknown_or_mcp_args, is_builtin_read_only};
+use super::mcp::{
+    agy_call_mcp_is_read_only, eval_agy_call_mcp_tool, eval_unknown_or_mcp_args,
+    is_builtin_read_only, is_delegating_tool,
+};
 use super::{AuditMetadata, HookResponse, fail_closed_response};
 
 /// Handles an Antigravity (`agy`) hook invocation.
@@ -75,12 +78,25 @@ fn handle_pre_tool_use(
         Ok(pair) => pair,
         Err(msg) => return fail_closed_response(Client::Agy, "PreToolUse", &msg),
     };
+    if is_builtin_read_only(tool_name) {
+        return agy_pre_tool_response(tool_name, None, &Decision::allow());
+    }
+    if tool_name == "call_mcp_tool" {
+        match agy_call_mcp_is_read_only(args) {
+            Ok(true) => return agy_pre_tool_response(tool_name, None, &Decision::allow()),
+            Ok(false) => {}
+            Err(msg) => return fail_closed_response(Client::Agy, "PreToolUse", &msg),
+        }
+    }
 
     let (repo_root, engine) = match load_context(scope, effective_cwd, env) {
         Ok(ctx) => ctx,
         Err(msg) => return fail_closed_response(Client::Agy, "PreToolUse", &msg),
     };
     if scope == Scope::Global && engine.is_global_noop() {
+        return agy_pre_tool_response(tool_name, None, &Decision::allow());
+    }
+    if is_delegating_tool(tool_name) {
         return agy_pre_tool_response(tool_name, None, &Decision::allow());
     }
     let ctx = PathContext::new(&repo_root, Some(effective_cwd));
@@ -145,9 +161,6 @@ fn eval_agy_tool(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> (Option<String>, Decision) {
-    if is_builtin_read_only(tool_name) {
-        return (None, Decision::allow());
-    }
     match tool_name {
         "write_file" => eval_agy_write_file(args, ctx, engine),
         "edit_file" => eval_agy_edit_file(args, ctx, engine),

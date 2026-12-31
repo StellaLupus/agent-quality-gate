@@ -3,6 +3,8 @@
 //! `apply_patch`, `ConfigChange`, read-only/MCP dispatch, and isolated `audit.jsonl`.
 
 mod common;
+#[path = "common/git_wrapper.rs"]
+mod git_wrapper;
 
 use std::fs;
 use std::io::Write as _;
@@ -344,8 +346,8 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
         serde_json::to_vec(&json!({
             "hook_event_name": "PreToolUse",
             "cwd": outside.to_string_lossy(),
-            "tool_name": "Read",
-            "tool_input": {"file_path": "notes.txt"}
+            "tool_name": "Write",
+            "tool_input": {"file_path": "notes.txt", "content": "ok\n"}
         }))?
         .as_slice(),
         &outside,
@@ -353,13 +355,13 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
     )?;
     assert_claude_deny(&out)?;
 
-    // Missing .quality-gate.json in git repo -> fail-closed
+    // Missing .quality-gate.json in git repo -> fail-closed for mutating tool
     fs::remove_file(env.repo.join(".quality-gate.json"))?;
     let out = env.run_json(
         &["hook", "--client", "agy", "--scope", "repo"],
         &json!({
             "hookEventName": "PreToolUse",
-            "toolCall": {"name": "read_file", "args": {"Path": "src/a.rs"}}
+            "toolCall": {"name": "write_file", "args": {"Path": "src/a.rs", "Content": "ok\n"}}
         }),
     )?;
     assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
@@ -377,12 +379,18 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
             &["hook", "--client", "agy", "--scope", "repo"],
             &json!({
                 "hookEventName": "PreToolUse",
-                "toolCall": {"name": "read_file", "args": {"Path": "src/a.rs"}}
+                "toolCall": {"name": "write_file", "args": {"Path": "src/a.rs", "Content": "ok\n"}}
             }),
         )?;
         assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
         fs::remove_file(env.repo.join(".quality-gate.json"))?;
     }
+    Ok(())
+}
+
+#[test]
+fn rejects_corrupted_or_future_version_config_for_mutating_tools() -> TestResult {
+    let env = HookEnv::new("repo-root-config-errors", "interactive")?;
 
     // Corrupted .quality-gate.json -> fail-closed
     fs::write(env.repo.join(".quality-gate.json"), "{broken json")?;
@@ -390,8 +398,8 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
         &["hook", "--client", "claude"],
         &json!({
             "hook_event_name": "PreToolUse",
-            "tool_name": "Read",
-            "tool_input": {"file_path": "src/a.rs"}
+            "tool_name": "Write",
+            "tool_input": {"file_path": "src/a.rs", "content": "ok\n"}
         }),
     )?;
     assert_claude_deny(&out)?;
@@ -403,10 +411,9 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
     )?;
     let out = env.run_json(
         &["hook", "--client", "opencode"],
-        &json!({"tool": "read", "args": {"filePath": "src/a.rs"}}),
+        &json!({"tool": "write", "args": {"filePath": "src/a.rs", "content": "ok\n"}}),
     )?;
     assert_opencode_deny(&out)?;
-
     Ok(())
 }
 
@@ -518,9 +525,12 @@ fn assert_global_result(
         ("claude", false) => {
             assert_claude_deny(&out)?;
         }
-        (_, true) => assert_opencode_allow(&out),
-        (_, false) => {
+        ("opencode", true) => assert_opencode_allow(&out),
+        ("opencode", false) => {
             assert_opencode_deny(&out)?;
+        }
+        (other, _) => {
+            return Err(format!("unknown client '{other}' in assert_global_result").into());
         }
     }
     Ok(())
@@ -2613,6 +2623,346 @@ fn gate1c_patch_legitimate_git_index_and_apply_patch_allowed() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
+// Packet 2 (2.1): Pre-load_context read-only fast-path & git-ro compatibility
+// ---------------------------------------------------------------------------
+
+fn run_hook_with_env(
+    args: &[&str],
+    stdin_bytes: &[u8],
+    cwd: &Path,
+    home: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quality-guard"));
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_remove("QUALITY_GUARD_MODE")
+        .env_remove("CI")
+        .env_remove("LLM_LOOP_RUN")
+        .env_remove("AGY_AUTONOMOUS")
+        .env_remove("AGY_STOP_CHECK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, val) in extra_env {
+        cmd.env(key, val);
+    }
+    match home {
+        Some(h) => {
+            cmd.env("HOME", h);
+        }
+        None => {
+            cmd.env_remove("HOME");
+        }
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_bytes);
+    }
+    Ok(child.wait_with_output()?)
+}
+
+fn assert_client_allow(client: &str, out: &Output) -> TestResult {
+    match client {
+        "agy" => {
+            if parse_agy_stdout(out)?["decision"] != "allow" {
+                return Err(format!("agy must allow, got {:?}", out.stdout).into());
+            }
+        }
+        "claude" => assert_claude_allow(out),
+        "opencode" => assert_opencode_allow(out),
+        other => return Err(format!("unknown client '{other}'").into()),
+    }
+    Ok(())
+}
+
+fn assert_client_deny(client: &str, out: &Output) -> TestResult {
+    match client {
+        "agy" => {
+            assert_eq!(parse_agy_stdout(out)?["decision"], "deny");
+        }
+        "claude" => {
+            assert_claude_deny(out)?;
+        }
+        "opencode" => {
+            assert_opencode_deny(out)?;
+        }
+        other => return Err(format!("unknown client '{other}'").into()),
+    }
+    Ok(())
+}
+
+fn generic_tool_payload(client: &str, tool: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let payload = match client {
+        "agy" => json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": tool, "args": {"Path": "src/a.rs", "Content": "ok\n"}}
+        }),
+        "claude" => json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": {"file_path": "src/a.rs", "content": "ok\n"}
+        }),
+        "opencode" => json!({
+            "tool": tool,
+            "args": {"filePath": "src/a.rs", "content": "ok\n"}
+        }),
+        other => return Err(format!("unknown client '{other}'").into()),
+    };
+    Ok(serde_json::to_vec(&payload)?)
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_fast_path_skips_context_and_git_for_all_clients() -> TestResult {
+    let env = HookEnv::new("ro-fast-path", "interactive")?;
+    fs::remove_file(env.repo.join(".quality-gate.json"))?;
+    let path_env = git_wrapper::install_git_wrapper(&env.tmp.path().join("fake_git"), false)?;
+    let envs = [("PATH", path_env.as_str())];
+    let cases = [
+        (
+            "agy",
+            &[
+                "read_file",
+                "grep_search",
+                "webfetch",
+                "websearch",
+                "todoread",
+            ][..],
+        ),
+        (
+            "claude",
+            &["Read", "Glob", "webfetch", "websearch", "todoread"][..],
+        ),
+        (
+            "opencode",
+            &[
+                "read",
+                "glob",
+                "grep",
+                "list",
+                "webfetch",
+                "websearch",
+                "todoread",
+            ][..],
+        ),
+    ];
+    for (client, tools) in cases {
+        for tool in tools {
+            let bytes = generic_tool_payload(client, tool)?;
+            let out = run_hook_with_env(
+                &["hook", "--client", client, "--scope", "repo"],
+                &bytes,
+                &env.repo,
+                Some(&env.home),
+                &envs,
+            )?;
+            assert_client_allow(client, &out)?;
+        }
+    }
+
+    // Read-only MCP also skips context loading and git.
+    let mcp_payloads: Vec<(&str, Value)> = vec![
+        (
+            "agy",
+            json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+                "ToolName": "ts_search", "Arguments": {"path": ".quality-gate.json"}
+            }}}),
+        ),
+        (
+            "claude",
+            json!({"hook_event_name": "PreToolUse", "tool_name": "mcp__token-savior__ts_search",
+                "tool_input": {"path": ".quality-gate.json"}}),
+        ),
+        (
+            "claude",
+            json!({"hook_event_name": "PreToolUse", "tool_name": "mcp__mnemosyne__mnemosyne_recall",
+                "tool_input": {"path": ".quality-gate.json"}}),
+        ),
+        (
+            "opencode",
+            json!({"tool": "mcp__mnemosyne__mnemosyne_recall",
+                "args": {"path": ".quality-gate.json"}}),
+        ),
+    ];
+    run_assert_payloads(&env, &envs, &mcp_payloads, true)
+}
+
+#[cfg(unix)]
+#[test]
+fn mutating_tool_loads_context_and_fails_closed_without_config() -> TestResult {
+    let env = HookEnv::new("mutating-fast-path-negative", "interactive")?;
+    fs::remove_file(env.repo.join(".quality-gate.json"))?;
+    let path_env = git_wrapper::install_git_wrapper(&env.tmp.path().join("fake_git"), false)?;
+    let envs = [("PATH", path_env.as_str())];
+    let bytes = generic_tool_payload("claude", "Write")?;
+    let out = run_hook_with_env(
+        &["hook", "--client", "claude", "--scope", "repo"],
+        &bytes,
+        &env.repo,
+        Some(&env.home),
+        &envs,
+    )?;
+    assert_claude_deny(&out)?;
+    Ok(())
+}
+
+fn run_assert_payloads(
+    env: &HookEnv,
+    envs: &[(&str, &str)],
+    payloads: &[(&str, Value)],
+    allow: bool,
+) -> TestResult {
+    for (client, payload) in payloads {
+        let client = *client;
+        let bytes = serde_json::to_vec(payload)?;
+        let out = run_hook_with_env(
+            &["hook", "--client", client, "--scope", "repo"],
+            &bytes,
+            &env.repo,
+            Some(&env.home),
+            envs,
+        )?;
+        if allow {
+            assert_client_allow(client, &out)?;
+        } else {
+            assert_client_deny(client, &out)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn read_only_mcp_agy_validates_envelope_before_fast_path() -> TestResult {
+    let env = HookEnv::new("ro-mcp-validation", "interactive")?;
+    fs::remove_file(env.repo.join(".quality-gate.json"))?;
+    let bad_payloads = [
+        json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+            "Arguments": {"path": "src/a.rs"}
+        }}}),
+        json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+            "ToolName": "", "Arguments": {"path": "src/a.rs"}
+        }}}),
+        json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+            "ToolName": "get_status", "Arguments": "not-an-object"
+        }}}),
+        json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+            "ToolName": "get_status", "Arguments": {}, "ServerName": 7
+        }}}),
+    ];
+    for payload in bad_payloads {
+        let out = env.run_json(&["hook", "--client", "agy", "--scope", "repo"], &payload)?;
+        assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
+    }
+    let good = json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+        "ToolName": "get_status", "Arguments": {"path": ".quality-gate.json"}
+    }}});
+    let out = env.run_json(&["hook", "--client", "agy", "--scope", "repo"], &good)?;
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "allow");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn delegating_tools_load_context_and_allow() -> TestResult {
+    let env = HookEnv::new("delegating-tools", "interactive")?;
+    let path_env = git_wrapper::install_git_wrapper(&env.tmp.path().join("git_ro"), true)?;
+    let envs = [("PATH", path_env.as_str())];
+    let tools = [
+        "invoke_subagent",
+        "send_message",
+        "define_subagent",
+        "manage_subagents",
+        "schedule",
+        "swarm",
+    ];
+    for client in ["agy", "claude", "opencode"] {
+        for tool in tools {
+            let bytes = generic_tool_payload(client, tool)?;
+            let out = run_hook_with_env(
+                &["hook", "--client", client, "--scope", "repo"],
+                &bytes,
+                &env.repo,
+                Some(&env.home),
+                &envs,
+            )?;
+            assert_client_allow(client, &out)?;
+        }
+    }
+
+    fs::remove_file(env.repo.join(".quality-gate.json"))?;
+    for (client, tool) in [
+        ("agy", "invoke_subagent"),
+        ("claude", "swarm"),
+        ("opencode", "schedule"),
+    ] {
+        let bytes = generic_tool_payload(client, tool)?;
+        let out = run_hook_with_env(
+            &["hook", "--client", client, "--scope", "repo"],
+            &bytes,
+            &env.repo,
+            Some(&env.home),
+            &envs,
+        )?;
+        assert_client_deny(client, &out)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_works_with_git_ro_wrapper_and_inherited_git_config_parameters() -> TestResult {
+    let env = HookEnv::new("hook-git-ro", "interactive")?;
+    let path_env = git_wrapper::install_git_wrapper(&env.tmp.path().join("git_ro"), true)?;
+    let envs = [
+        ("PATH", path_env.as_str()),
+        (
+            "GIT_CONFIG_PARAMETERS",
+            "'diff.relative=true' 'core.quotePath=true'",
+        ),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "diff.relative"),
+        ("GIT_CONFIG_VALUE_0", "true"),
+    ];
+    let payloads: Vec<(&str, Value)> = vec![
+        (
+            "agy",
+            serde_json::from_slice(&generic_tool_payload("agy", "read_file")?)?,
+        ),
+        (
+            "claude",
+            serde_json::from_slice(&generic_tool_payload("claude", "Write")?)?,
+        ),
+        (
+            "opencode",
+            serde_json::from_slice(&generic_tool_payload("opencode", "write")?)?,
+        ),
+    ];
+    run_assert_payloads(&env, &envs, &payloads, true)?;
+    Ok(())
+}
+
+#[test]
+fn scope_global_noop_config_change_allows_claude_before_source_validation() -> TestResult {
+    let env = HookEnv::new("global-config-change", "interactive")?;
+    let fixture = global_scope_fixture(&env)?;
+    write_machine_config(
+        &env.home,
+        r#"{"schema_version":1,"global_perimeter":"off"}"#,
+    )?;
+    let payload = json!({
+        "hook_event_name": "ConfigChange",
+        "cwd": fixture.outside.to_string_lossy()
+    });
+    let out = env.run_json(
+        &["hook", "--client", "claude", "--scope", "global"],
+        &payload,
+    )?;
+    assert_claude_allow(&out);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Packet 4 (4.1): Offline templates audit & E2E tests
 // ---------------------------------------------------------------------------
 
@@ -3332,7 +3682,7 @@ const bypassMsg = await expectReject("cwd-bypass", () =>
 // 3. F1 regression: repo without shim inside parent dir that HAS a permissive shim must fail closed
 const parentEscapeHooks = await factory({ directory: process.env.NESTED_NO_SHIM_REPO });
 const escapeMsg = await expectReject("parent-escape", () =>
-  parentEscapeHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+  parentEscapeHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
 );
 
 // 4. Payload recording via ctx.worktree + input.args fallback
@@ -3342,38 +3692,63 @@ await recHooks["tool.execute.before"](
   {}
 );
 
-// 5. Missing .quality-gate/run-hook.sh -> throws Error
+// 5. Missing .quality-gate/run-hook.sh -> throws Error for non-fast-path tools
 const missingHooks = await factory({ directory: process.env.MISSING_DIR });
 const missingMsg = await expectReject("missing", () =>
-  missingHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+  missingHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
+);
+
+// 5b. JS in-process read-only fast-path never locates/calls the shim
+for (const tool of ["read", "glob", "grep", "list", "webfetch", "websearch", "todoread"]) {
+  await missingHooks["tool.execute.before"]({ tool }, { args: { filePath: "a.rs" } });
+}
+const fastpathWriteMsg = await expectReject("fastpath-write", () =>
+  missingHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
+);
+const fastpathBashMsg = await expectReject("fastpath-bash", () =>
+  missingHooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "echo hi" } })
+);
+const fastpathUnknownMsg = await expectReject("fastpath-unknown", () =>
+  missingHooks["tool.execute.before"]({ tool: "unknown" }, { args: {} })
+);
+const fastpathUppercaseMsg = await expectReject("fastpath-uppercase", () =>
+  missingHooks["tool.execute.before"]({ tool: "Read" }, { args: {} })
+);
+const fastpathNonStringMsg = await expectReject("fastpath-nonstring", () =>
+  missingHooks["tool.execute.before"]({ tool: 123 }, { args: {} })
+);
+const fastpathMissingToolMsg = await expectReject("fastpath-missing", () =>
+  missingHooks["tool.execute.before"]({}, { args: {} })
 );
 
 // 6. Crashing shim (exit 137, empty stderr) -> throws Error mentioning status 137
 const crashHooks = await factory({ directory: process.env.CRASH_DIR });
 const crashMsg = await expectReject("crash", () =>
-  crashHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+  crashHooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "echo hi" } })
 );
 
 // 7. F6 regression: explicit args: null must pass null to quality-guard (fail-closed), not {}
 const nullArgsMsg = await expectReject("null-args", () =>
-  realHooks["tool.execute.before"]({ tool: "read" }, { args: null })
+  realHooks["tool.execute.before"]({ tool: "write" }, { args: null })
 );
 
 // 8. F17 regression: symlink .quality-gate/run-hook.sh must fail closed
 const symlinkShimHooks = await factory({ directory: process.env.SYMLINK_SHIM_DIR });
 const symlinkShimMsg = await expectReject("symlink-shim", () =>
-  symlinkShimHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+  symlinkShimHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
 );
 
 // 9. pkt-4 F2 regression: dangling .git symlink stops upward search for parent shim
 const danglingGitHooks = await factory({ directory: process.env.DANGLING_GIT_REPO });
 const danglingGitMsg = await expectReject("dangling-git", () =>
-  danglingGitHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+  danglingGitHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
 );
 
 console.log(JSON.stringify({
   denyMsg, bypassMsg, escapeMsg, missingMsg, crashMsg,
   nullArgsMsg, symlinkShimMsg, danglingGitMsg,
+  fastpathWriteMsg, fastpathBashMsg, fastpathUnknownMsg,
+  fastpathUppercaseMsg, fastpathNonStringMsg, fastpathMissingToolMsg,
 }));
 "#;
 
@@ -3590,6 +3965,22 @@ console.log(JSON.stringify({
                 .as_str()
                 .is_some_and(|s| s.contains("137"))
         );
+        for key in [
+            "fastpathWriteMsg",
+            "fastpathBashMsg",
+            "fastpathUnknownMsg",
+            "fastpathUppercaseMsg",
+            "fastpathNonStringMsg",
+            "fastpathMissingToolMsg",
+        ] {
+            assert!(
+                summary[key]
+                    .as_str()
+                    .is_some_and(|s| s.contains("not found")),
+                "unexpected {key}: {}",
+                summary[key]
+            );
+        }
 
         let recorded: Value = serde_json::from_str(&fs::read_to_string(rec_log)?)?;
         assert_eq!(recorded["hook_event_name"], "tool.execute.before");

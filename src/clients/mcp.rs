@@ -27,6 +27,9 @@ const BUILTIN_READ_ONLY_TOOLS: &[&str] = &[
     "glob",
     "grep",
     "list",
+    "webfetch",
+    "websearch",
+    "todoread",
     "search_web",
     "WebSearch",
     "WebFetch",
@@ -44,8 +47,11 @@ const BUILTIN_READ_ONLY_TOOLS: &[&str] = &[
     "read_resource",
     "list_plugin_accounts",
     "search_marketplace",
-    "send_message",
+];
+
+const DELEGATING_TOOLS: &[&str] = &[
     "invoke_subagent",
+    "send_message",
     "define_subagent",
     "manage_subagents",
     "schedule",
@@ -82,10 +88,70 @@ const NORMALIZED_PATH_KEYS: &[&str] = &[
     "notebookpath",
 ];
 
-/// Returns `true` when `tool_name` is a known built-in read-only or coordination tool.
+/// Returns `true` when `tool_name` is a known strictly read-only built-in tool.
 #[must_use]
 pub(crate) fn is_builtin_read_only(tool_name: &str) -> bool {
     BUILTIN_READ_ONLY_TOOLS.contains(&tool_name)
+}
+
+/// Returns `true` when `tool_name` delegates work to another agent or scheduler.
+#[must_use]
+pub(crate) fn is_delegating_tool(tool_name: &str) -> bool {
+    DELEGATING_TOOLS.contains(&tool_name)
+}
+
+struct AgyMcpCall<'a> {
+    tool_name: &'a str,
+    server_name: Option<&'a str>,
+    mcp_args: &'a Map<String, Value>,
+}
+
+fn parse_agy_call_mcp(
+    args: &Map<String, Value>,
+) -> Result<AgyMcpCall<'_>, (Option<String>, String)> {
+    let Some(tool_name) = args.get("ToolName").and_then(Value::as_str) else {
+        return Err((
+            None,
+            "call_mcp_tool requires string 'ToolName' (fail-closed)".to_owned(),
+        ));
+    };
+    if tool_name.trim().is_empty() {
+        return Err((
+            None,
+            "call_mcp_tool 'ToolName' must not be empty (fail-closed)".to_owned(),
+        ));
+    }
+    let Some(mcp_args) = args.get("Arguments").and_then(Value::as_object) else {
+        return Err((
+            Some(tool_name.to_owned()),
+            "call_mcp_tool 'Arguments' must be a JSON object (fail-closed)".to_owned(),
+        ));
+    };
+    let server_name = match args.get("ServerName") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err((
+                Some(tool_name.to_owned()),
+                "call_mcp_tool 'ServerName' must be a string (fail-closed)".to_owned(),
+            ));
+        }
+    };
+    Ok(AgyMcpCall {
+        tool_name,
+        server_name,
+        mcp_args,
+    })
+}
+
+/// Validates `call_mcp_tool` arguments enough for the pre-context read-only fast-path.
+///
+/// # Errors
+///
+/// Returns an error when `ToolName`, `Arguments`, or `ServerName` has an invalid shape.
+pub(crate) fn agy_call_mcp_is_read_only(args: &Map<String, Value>) -> Result<bool, String> {
+    let call = parse_agy_call_mcp(args).map_err(|(_, msg)| msg)?;
+    Ok(is_read_only_mcp_tool(call.tool_name, call.server_name))
 }
 
 /// Returns `true` when an MCP tool name classifies as read-only after stripping
@@ -140,39 +206,15 @@ pub(crate) fn eval_agy_call_mcp_tool(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> (Option<String>, Decision) {
-    let Some(tool_name) = args.get("ToolName").and_then(Value::as_str) else {
-        return (
-            None,
-            Decision::deny("call_mcp_tool requires string 'ToolName' (fail-closed)"),
-        );
+    let call = match parse_agy_call_mcp(args) {
+        Ok(call) => call,
+        Err((target, msg)) => return (target, Decision::deny(msg)),
     };
-    if tool_name.trim().is_empty() {
-        return (
-            None,
-            Decision::deny("call_mcp_tool 'ToolName' must not be empty (fail-closed)"),
-        );
+    if is_read_only_mcp_tool(call.tool_name, call.server_name) {
+        return (Some(call.tool_name.to_owned()), Decision::allow());
     }
-    let Some(mcp_args) = args.get("Arguments").and_then(Value::as_object) else {
-        return (
-            Some(tool_name.to_owned()),
-            Decision::deny("call_mcp_tool 'Arguments' must be a JSON object (fail-closed)"),
-        );
-    };
-    let server_name = match args.get("ServerName") {
-        None => None,
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(_) => {
-            return (
-                Some(tool_name.to_owned()),
-                Decision::deny("call_mcp_tool 'ServerName' must be a string (fail-closed)"),
-            );
-        }
-    };
-    if is_read_only_mcp_tool(tool_name, server_name) {
-        return (Some(tool_name.to_owned()), Decision::allow());
-    }
-    let (target, decision) = eval_unknown_or_mcp_args(mcp_args, ctx, engine);
-    (target.or_else(|| Some(tool_name.to_owned())), decision)
+    let (target, decision) = eval_unknown_or_mcp_args(call.mcp_args, ctx, engine);
+    (target.or_else(|| Some(call.tool_name.to_owned())), decision)
 }
 
 /// Recursively scans JSON objects and arrays for normalized path keys, ignoring free-text fields.

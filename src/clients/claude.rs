@@ -26,7 +26,9 @@ use super::envelope::{
 use super::eval::{
     EditKeySpec, eval_edit_tool, eval_file_write, eval_multiedit_tool, eval_notebook_edit,
 };
-use super::mcp::{eval_unknown_or_mcp_args, is_builtin_read_only, is_read_only_mcp_tool};
+use super::mcp::{
+    eval_unknown_or_mcp_args, is_builtin_read_only, is_delegating_tool, is_read_only_mcp_tool,
+};
 use super::{AuditMetadata, EXIT_CLAUDE_DENY, HookResponse, fail_closed_response};
 
 /// Handles a Claude Code (`claude`) hook invocation.
@@ -97,11 +99,21 @@ fn handle_pre_tool_use(
         );
     };
 
+    if is_builtin_read_only(tool_name) {
+        return format_claude_pre_tool_response(tool_name, None, &Decision::allow());
+    }
+    if tool_name.starts_with("mcp__") && is_read_only_mcp_tool(tool_name, None) {
+        return format_claude_pre_tool_response(tool_name, None, &Decision::allow());
+    }
+
     let (repo_root, engine) = match load_context(scope, effective_cwd, env) {
         Ok(ctx) => ctx,
         Err(msg) => return fail_closed_response(Client::Claude, "PreToolUse", &msg),
     };
     if scope == Scope::Global && engine.is_global_noop() {
+        return format_claude_pre_tool_response(tool_name, None, &Decision::allow());
+    }
+    if is_delegating_tool(tool_name) {
         return format_claude_pre_tool_response(tool_name, None, &Decision::allow());
     }
     let ctx = PathContext::new(&repo_root, Some(effective_cwd));
@@ -123,12 +135,6 @@ fn eval_claude_tool(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> (Option<String>, Decision) {
-    if is_builtin_read_only(tool_name) {
-        return (None, Decision::allow());
-    }
-    if tool_name.starts_with("mcp__") && is_read_only_mcp_tool(tool_name, None) {
-        return (None, Decision::allow());
-    }
     match tool_name {
         "Write" => eval_claude_write(input, ctx, engine),
         "Edit" => eval_edit_tool(input, CLAUDE_EDIT_KEYS, ctx, engine),
@@ -229,6 +235,9 @@ fn handle_config_change(
         Ok(ctx) => ctx,
         Err(msg) => return fail_closed_response(Client::Claude, "ConfigChange", &msg),
     };
+    if scope == Scope::Global && engine.is_global_noop() {
+        return claude_allow_response("ConfigChange", None);
+    }
     let ctx = PathContext::new(&repo_root, Some(effective_cwd));
 
     let source = match require_str(obj, "source") {

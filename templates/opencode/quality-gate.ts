@@ -11,6 +11,15 @@ import { lstatSync } from "node:fs";
 import path from "node:path";
 
 const SHIM_TIMEOUT_MS = 15_000;
+const READ_ONLY_TOOLS = new Set([
+  "read",
+  "glob",
+  "grep",
+  "list",
+  "webfetch",
+  "websearch",
+  "todoread",
+]);
 
 /**
  * Check whether `filePath` exists and is a regular file (never following symlinks).
@@ -94,6 +103,12 @@ export const QualityGatePlugin = async (ctx) => {
      * @param {Record<string, unknown>} output
      */
     "tool.execute.before": async (input, output) => {
+      const tool =
+        input && typeof input.tool === "string" ? input.tool : "";
+      if (READ_ONLY_TOOLS.has(tool)) {
+        return;
+      }
+
       const shimPath = findLocalShim(cwd);
       if (!shimPath) {
         throw new Error(
@@ -101,8 +116,6 @@ export const QualityGatePlugin = async (ctx) => {
         );
       }
 
-      const tool =
-        input && typeof input.tool === "string" ? input.tool : "";
       let args;
       if (output && output.args !== undefined) {
         args = output.args;

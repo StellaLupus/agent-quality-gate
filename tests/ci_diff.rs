@@ -2,6 +2,8 @@
 //! `--base <ref>`, `working-tree`, `--staged`, `MERGE_HEAD`, and `check_commit_msg_file`).
 
 mod common;
+#[path = "common/git_wrapper.rs"]
+mod git_wrapper;
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -14,7 +16,7 @@ use std::process::Command;
 
 use common::TempDir;
 use quality_guard::git_diff::batch::{BINARY_SNIFF_BYTES, CatFileBatch, MAX_SOURCE_BLOB_BYTES};
-use quality_guard::git_diff::plumbing::git_cmd;
+use quality_guard::git_diff::plumbing::{find_repo_root, git_cmd};
 use quality_guard::git_diff::{DiffMode, ExitStatus, check_commit_msg_file, check_diff};
 use quality_guard::policy::GuardEnv;
 
@@ -115,26 +117,41 @@ fn git_cmd_sets_isolation_flags_and_preserves_git_index_file() -> Result<(), Str
     let cmd = git_cmd(tmp.path());
 
     let args: Vec<&OsStr> = cmd.get_args().collect();
-    assert!(args.windows(2).any(|w| w[0] == "-C" && w[1] == tmp.path()));
-    assert!(args.contains(&OsStr::new("--no-pager")));
     assert!(
-        args.windows(2)
-            .any(|w| w[0] == "-c" && w[1] == "core.fsmonitor=false")
+        !args
+            .iter()
+            .any(|a| matches!(a.to_str(), Some("-c" | "-C" | "--no-pager"))),
+        "git_cmd must not pass CLI -c/-C/--no-pager for git-ro compatibility: {args:?}"
     );
-    assert!(
-        args.windows(2)
-            .any(|w| w[0] == "-c" && w[1] == "core.quotePath=false")
-    );
-    assert!(
-        args.windows(2)
-            .any(|w| w[0] == "-c" && w[1] == "diff.relative=false")
-    );
-    assert!(
-        args.windows(2)
-            .any(|w| w[0] == "-c" && w[1] == "log.showSignature=false")
+    assert_eq!(
+        cmd.get_current_dir(),
+        Some(tmp.path()),
+        "git_cmd must pin repo_root via current_dir"
     );
 
     let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+    assert!(envs.contains(&(OsStr::new("GIT_PAGER"), Some(OsStr::new("cat")))));
+    assert!(envs.contains(&(OsStr::new("GIT_CONFIG_COUNT"), Some(OsStr::new("4")))));
+    assert!(envs.contains(&(
+        OsStr::new("GIT_CONFIG_KEY_0"),
+        Some(OsStr::new("core.fsmonitor"))
+    )));
+    assert!(envs.contains(&(OsStr::new("GIT_CONFIG_VALUE_0"), Some(OsStr::new("false")))));
+    assert!(envs.contains(&(
+        OsStr::new("GIT_CONFIG_KEY_1"),
+        Some(OsStr::new("core.quotePath"))
+    )));
+    assert!(envs.contains(&(OsStr::new("GIT_CONFIG_VALUE_1"), Some(OsStr::new("false")))));
+    assert!(envs.contains(&(
+        OsStr::new("GIT_CONFIG_KEY_2"),
+        Some(OsStr::new("diff.relative"))
+    )));
+    assert!(envs.contains(&(OsStr::new("GIT_CONFIG_VALUE_2"), Some(OsStr::new("false")))));
+    assert!(envs.contains(&(
+        OsStr::new("GIT_CONFIG_KEY_3"),
+        Some(OsStr::new("log.showSignature"))
+    )));
+    assert!(envs.contains(&(OsStr::new("GIT_CONFIG_VALUE_3"), Some(OsStr::new("false")))));
     assert!(envs.contains(&(OsStr::new("GIT_NO_LAZY_FETCH"), Some(OsStr::new("1")))));
     assert!(envs.contains(&(OsStr::new("GIT_LITERAL_PATHSPECS"), Some(OsStr::new("1")))));
     assert!(envs.contains(&(OsStr::new("GIT_GLOB_PATHSPECS"), None)));
@@ -145,6 +162,395 @@ fn git_cmd_sets_isolation_flags_and_preserves_git_index_file() -> Result<(), Str
     assert!(
         !envs.iter().any(|(k, _)| *k == OsStr::new("GIT_INDEX_FILE")),
         "GIT_INDEX_FILE must be preserved for git commit -a"
+    );
+    Ok(())
+}
+
+#[test]
+fn git_cmd_clears_inherited_git_config_env() -> Result<(), String> {
+    if let Ok(repo) = std::env::var("QG_TEST_GIT_CONFIG_CHILD_REPO") {
+        let cmd = git_cmd(Path::new(&repo));
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("GIT_CONFIG_COUNT"), Some(OsStr::new("4")))));
+        assert!(envs.contains(&(
+            OsStr::new("GIT_CONFIG_KEY_0"),
+            Some(OsStr::new("core.fsmonitor"))
+        )));
+        assert!(envs.contains(&(OsStr::new("GIT_CONFIG_VALUE_0"), Some(OsStr::new("false")))));
+        for bad in [
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_KEY_9",
+            "GIT_CONFIG_VALUE_9",
+        ] {
+            let key = OsStr::new(bad);
+            assert!(
+                envs.contains(&(key, None)),
+                "inherited {bad} must be explicitly removed"
+            );
+        }
+        assert!(
+            !envs.iter().any(|(k, _)| *k == OsStr::new("GIT_INDEX_FILE")),
+            "GIT_INDEX_FILE must be preserved"
+        );
+        return Ok(());
+    }
+
+    let tmp = TempDir::new("git-cmd-config-env")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    let exe = std::env::current_exe().map_err(|err| format!("current_exe failed: {err}"))?;
+    let child = Command::new(exe)
+        .args(["--exact", "git_cmd_clears_inherited_git_config_env"])
+        .env("QG_TEST_GIT_CONFIG_CHILD_REPO", repo)
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            "'diff.relative=true' 'core.quotePath=true'",
+        )
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "diff.relative")
+        .env("GIT_CONFIG_VALUE_0", "true")
+        .env("GIT_CONFIG_KEY_9", "core.fsmonitor")
+        .env("GIT_CONFIG_VALUE_9", "true")
+        .env("GIT_INDEX_FILE", repo.join(".git/index.alt"))
+        .output()
+        .map_err(|err| format!("re-exec test failed: {err}"))?;
+    assert!(
+        child.status.success(),
+        "child test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn find_repo_root_normal_subdir_and_symlinked_cwd() -> Result<(), String> {
+    let tmp = TempDir::new("pure-root-normal")?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    init_repo(&repo)?;
+    let nested = repo.join("a/b");
+    fs::create_dir_all(&nested).map_err(|err| err.to_string())?;
+    assert_eq!(
+        find_repo_root(&nested)?,
+        fs::canonicalize(&repo).map_err(|e| e.to_string())?
+    );
+    // A normal worktree subdir with HEAD/objects/refs but non-bare HEAD must not block ascent.
+    let fake_bare_like = repo.join("fake_bare_like");
+    fs::create_dir_all(fake_bare_like.join("objects")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(fake_bare_like.join("refs")).map_err(|e| e.to_string())?;
+    fs::write(fake_bare_like.join("HEAD"), "not a git head\n").map_err(|e| e.to_string())?;
+    assert_eq!(
+        find_repo_root(&fake_bare_like)?,
+        fs::canonicalize(&repo).map_err(|e| e.to_string())?
+    );
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("link_to_nested");
+        symlink(&nested, &link).map_err(|err| err.to_string())?;
+        assert_eq!(
+            find_repo_root(&link)?,
+            fs::canonicalize(&repo).map_err(|e| e.to_string())?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn find_repo_root_rejects_broken_symlink_or_nonordinary_dotgit_immediately() -> Result<(), String> {
+    let tmp = TempDir::new("pure-root-bad-dotgit")?;
+    let parent = tmp.path().join("parent");
+    fs::create_dir_all(&parent).map_err(|err| err.to_string())?;
+    init_repo(&parent)?;
+
+    let broken = parent.join("broken");
+    fs::create_dir_all(&broken).map_err(|err| err.to_string())?;
+    fs::write(broken.join(".git"), "gitdir: /nonexistent/worktree\n").map_err(|e| e.to_string())?;
+    assert!(
+        find_repo_root(&broken).is_err(),
+        "broken .git must fail without climbing"
+    );
+
+    let empty = parent.join("empty");
+    fs::create_dir_all(&empty).map_err(|err| err.to_string())?;
+    fs::write(empty.join(".git"), "").map_err(|e| e.to_string())?;
+    assert!(
+        find_repo_root(&empty).is_err(),
+        "empty .git must fail without climbing"
+    );
+
+    let empty_dir = parent.join("empty_dir");
+    fs::create_dir_all(empty_dir.join(".git")).map_err(|err| err.to_string())?;
+    assert!(
+        find_repo_root(&empty_dir).is_err(),
+        "invalid .git dir must fail"
+    );
+
+    #[cfg(unix)]
+    {
+        let linked = parent.join("symlink_dotgit");
+        fs::create_dir_all(&linked).map_err(|err| err.to_string())?;
+        symlink(parent.join(".git"), linked.join(".git")).map_err(|err| err.to_string())?;
+        assert!(
+            find_repo_root(&linked).is_err(),
+            "symlink .git must fail without climbing"
+        );
+
+        let fifo = parent.join("fifo_dotgit");
+        fs::create_dir_all(&fifo).map_err(|err| err.to_string())?;
+        let status = Command::new("mkfifo")
+            .arg(fifo.join(".git"))
+            .status()
+            .map_err(|e| e.to_string())?;
+        assert!(status.success());
+        assert!(
+            find_repo_root(&fifo).is_err(),
+            "FIFO .git must fail without climbing"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn find_repo_root_rejects_bare_inside_git_missing_cwd_and_separate_git_dir() -> Result<(), String> {
+    let tmp = TempDir::new("pure-root-reject")?;
+    let bare2 = tmp.path().join("bare2");
+    let out_bare = Command::new("git")
+        .args(["init", "--bare", "-q"])
+        .arg(&bare2)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        out_bare.status.success(),
+        "bare init failed: {}",
+        String::from_utf8_lossy(&out_bare.stderr)
+    );
+    assert!(find_repo_root(&bare2).is_err(), "bare repo must fail");
+    assert!(
+        find_repo_root(&bare2.join("objects")).is_err(),
+        "cwd inside bare repo must fail"
+    );
+
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
+    init_repo(&repo)?;
+    assert!(
+        find_repo_root(&repo.join(".git")).is_err(),
+        "inside .git must fail"
+    );
+    assert!(
+        find_repo_root(&repo.join(".git/hooks")).is_err(),
+        "inside .git/hooks must fail"
+    );
+
+    let sep_wt = tmp.path().join("sep_wt");
+    let sep_git = tmp.path().join("sep_git");
+    let out = Command::new("git")
+        .args(["init", "-q", "--separate-git-dir"])
+        .arg(&sep_git)
+        .arg(&sep_wt)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        out.status.success(),
+        "separate-git-dir init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        find_repo_root(&sep_wt).is_err(),
+        "arbitrary --separate-git-dir must fail"
+    );
+
+    assert!(
+        find_repo_root(&tmp.path().join("missing-cwd")).is_err(),
+        "nonexistent cwd must fail"
+    );
+    Ok(())
+}
+
+#[test]
+fn find_repo_root_accepts_linked_worktree_and_submodule_layout() -> Result<(), String> {
+    let tmp = TempDir::new("pure-root-wt-sub")?;
+    let main = tmp.path().join("main");
+    fs::create_dir_all(&main).map_err(|e| e.to_string())?;
+    init_repo(&main)?;
+    write_repo_file(&main, "README.md", b"hello\n")?;
+    run_git(&main, &["add", "."])?;
+    run_git(&main, &["commit", "-q", "-m", "init"])?;
+
+    let wt = tmp.path().join("linked");
+    let wt_str = wt.to_string_lossy().into_owned();
+    run_git(
+        &main,
+        &["worktree", "add", "-q", "-b", "wt-branch", &wt_str],
+    )?;
+    assert_eq!(
+        find_repo_root(&wt)?,
+        fs::canonicalize(&wt).map_err(|e| e.to_string())?
+    );
+
+    let modules_sub = main.join(".git/modules/sub");
+    fs::create_dir_all(modules_sub.join("objects")).map_err(|e| e.to_string())?;
+    fs::write(modules_sub.join("HEAD"), "ref: refs/heads/main\n").map_err(|e| e.to_string())?;
+    let sub = main.join("sub");
+    fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+    fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").map_err(|e| e.to_string())?;
+    assert_eq!(
+        find_repo_root(&sub)?,
+        fs::canonicalize(&sub).map_err(|e| e.to_string())?
+    );
+
+    // Linked worktree target without reverse `gitdir` pointer must be rejected.
+    let fake_wt = tmp.path().join("fake_wt");
+    fs::create_dir_all(&fake_wt).map_err(|e| e.to_string())?;
+    let fake_gitdir = main.join(".git/worktrees/fake");
+    fs::create_dir_all(&fake_gitdir).map_err(|e| e.to_string())?;
+    fs::write(fake_gitdir.join("commondir"), "../..\n").map_err(|e| e.to_string())?;
+    fs::write(fake_gitdir.join("HEAD"), "ref: refs/heads/main\n").map_err(|e| e.to_string())?;
+    fs::write(
+        fake_wt.join(".git"),
+        "gitdir: ../main/.git/worktrees/fake\n",
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(
+        find_repo_root(&fake_wt).is_err(),
+        "worktree without reverse gitdir must fail"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn find_repo_root_does_not_invoke_git() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Ok(repo) = std::env::var("QG_TEST_PURE_ROOT_REPO") {
+        let root = find_repo_root(Path::new(&repo))?;
+        assert_eq!(root, fs::canonicalize(&repo).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    let tmp = TempDir::new("pure-root-no-git")?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
+    init_repo(&repo)?;
+    let fake_bin = tmp.path().join("fake_bin");
+    fs::create_dir_all(&fake_bin).map_err(|e| e.to_string())?;
+    let fake_git = fake_bin.join("git");
+    fs::write(&fake_git, "#!/bin/sh\nexit 99\n").map_err(|e| e.to_string())?;
+    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let exe = std::env::current_exe().map_err(|err| format!("current_exe failed: {err}"))?;
+    let child = Command::new(exe)
+        .args(["--exact", "find_repo_root_does_not_invoke_git"])
+        .env("QG_TEST_PURE_ROOT_REPO", &repo)
+        .env("PATH", path)
+        .output()
+        .map_err(|err| format!("re-exec test failed: {err}"))?;
+    assert!(
+        child.status.success(),
+        "find_repo_root must not invoke git:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_check_diff_and_base_work_with_git_ro_and_git_config_parameters() -> Result<(), String> {
+    let tmp = TempDir::new("e2e-git-ro-cfg")?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
+    init_repo_with_config(&repo)?;
+    let wrapper_dir = tmp.path().join("wrapper_bin");
+    let path_env = git_wrapper::install_git_wrapper(&wrapper_dir, true)?;
+    let evil_env = [
+        ("PATH", path_env.as_str()),
+        (
+            "GIT_CONFIG_PARAMETERS",
+            "'diff.relative=true' 'core.quotePath=true'",
+        ),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "diff.relative"),
+        ("GIT_CONFIG_VALUE_0", "true"),
+        ("GIT_CONFIG_KEY_9", "core.fsmonitor"),
+        ("GIT_CONFIG_VALUE_9", "true"),
+    ];
+
+    run_git(&repo, &["checkout", "-b", "feature"])?;
+    write_repo_file(&repo, "src/feature.py", b"def feature():\n    return 1\n")?;
+    run_git(&repo, &["add", "."])?;
+    run_git(&repo, &["commit", "-q", "-m", "feature clean"])?;
+    let clean = run_qg_bin(
+        &repo,
+        &["check-diff", "--base", "main", "--format", "json"],
+        &evil_env,
+        &[],
+    )?;
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+
+    write_repo_file(&repo, "src/app.py", b"x = 1  # noqa\n")?;
+    run_git(&repo, &["add", "."])?;
+    run_git(&repo, &["commit", "-q", "-m", "feature violation"])?;
+    let base_out = run_qg_bin(
+        &repo,
+        &["check-diff", "--base", "main", "--format", "json"],
+        &evil_env,
+        &[],
+    )?;
+    assert_eq!(
+        base_out.status.code(),
+        Some(2),
+        "base diff must catch violation: {}",
+        String::from_utf8_lossy(&base_out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&base_out.stderr).contains("git-ro rejects"));
+
+    write_repo_file(&repo, "src/feature.py", b"x = 2  # noqa\n")?;
+    let wt_out = run_qg_bin(&repo, &["check-diff", "--format", "json"], &evil_env, &[])?;
+    assert_eq!(
+        wt_out.status.code(),
+        Some(2),
+        "working-tree diff must catch violation: {}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&wt_out.stderr).contains("git-ro rejects"));
+    assert!(!String::from_utf8_lossy(&base_out.stdout).contains("git-ro rejects"));
+    Ok(())
+}
+
+#[test]
+fn find_repo_root_rejects_linked_worktree_with_broken_commondir_even_with_objects()
+-> Result<(), String> {
+    let tmp = TempDir::new("pure-root-bad-commondir")?;
+    let main = tmp.path().join("main");
+    fs::create_dir_all(&main).map_err(|e| e.to_string())?;
+    init_repo(&main)?;
+    let fake_wt = tmp.path().join("fake_wt");
+    fs::create_dir_all(&fake_wt).map_err(|e| e.to_string())?;
+    let fake_gitdir = main.join(".git/worktrees/fake");
+    fs::create_dir_all(fake_gitdir.join("objects")).map_err(|e| e.to_string())?;
+    fs::write(fake_gitdir.join("HEAD"), "ref: refs/heads/main\n").map_err(|e| e.to_string())?;
+    fs::write(fake_gitdir.join("commondir"), "../missing\n").map_err(|e| e.to_string())?;
+    let dotgit = fake_wt.join(".git");
+    fs::write(&dotgit, format!("gitdir: {}\n", fake_gitdir.display()))
+        .map_err(|e| e.to_string())?;
+    fs::write(
+        fake_gitdir.join("gitdir"),
+        format!("{}\n", dotgit.display()),
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(
+        find_repo_root(&fake_wt).is_err(),
+        "linked worktree with broken commondir must fail even when objects/ exists"
     );
     Ok(())
 }
