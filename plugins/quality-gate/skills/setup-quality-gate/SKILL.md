@@ -136,3 +136,6 @@ quality-guard configure --global --perimeter strict-home
 ```sh
 quality-guard run-check
 ```
+
+   - `quality-guard run-check` writes worktree SHA-256 receipts to `~/.local/state/agent-quality-gate/receipts/` and runs a fail-fast pre-flight writability check before invoking the project check command.
+   - Whenever quality-guard run-check is invoked in Antigravity's default terminal sandbox (`~/.local/` is read-only), it fails fast with exit `2`: ask the user to allow write access to `~/.local/state/agent-quality-gate` or run `quality-guard run-check` outside the sandbox (never move receipts into `/tmp` or the repository).

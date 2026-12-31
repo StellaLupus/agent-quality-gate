@@ -16,7 +16,7 @@ use crate::{Client, Decision, DecisionKind, escape_json_string, format_agy_json}
 
 use super::envelope::{
     extract_effective_cwd, load_context, optional_bool, parse_envelope, require_str,
-    validate_path_str,
+    resolve_optional_cwd,
 };
 use super::eval::{eval_agy_edit_file, eval_file_write, eval_manage_task};
 use super::mcp::{
@@ -226,25 +226,9 @@ fn eval_agy_run_command(
         Ok(c) => c,
         Err(msg) => return (None, Decision::deny(msg)),
     };
-    let cmd_cwd: Option<PathBuf> = match args.get("Cwd") {
-        None => None,
-        Some(Value::String(raw)) => match validate_path_str(raw, "Cwd") {
-            Ok(valid) => {
-                let p = Path::new(valid);
-                if p.is_absolute() {
-                    Some(p.to_path_buf())
-                } else {
-                    Some(ctx.effective_cwd().join(p))
-                }
-            }
-            Err(msg) => return (Some(cmd.to_owned()), Decision::deny(msg)),
-        },
-        Some(_) => {
-            return (
-                Some(cmd.to_owned()),
-                Decision::deny("run_command 'Cwd' must be a string (fail-closed)"),
-            );
-        }
+    let cmd_cwd = match resolve_optional_cwd(args, "Cwd", ctx) {
+        Ok(dir) => dir,
+        Err(msg) => return (Some(cmd.to_owned()), Decision::deny(msg)),
     };
     let effective_ctx = match cmd_cwd.as_deref() {
         Some(dir) => PathContext::new(ctx.repo_root, Some(dir)),

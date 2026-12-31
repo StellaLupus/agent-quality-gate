@@ -4353,27 +4353,67 @@ fn escalates_quality_guard_init_upgrade_and_allows_safe_self_exec_controls() -> 
         .map_err(|err| err.to_string())?;
     let ctx = PathContext::new(&repo, None);
 
-    let level2_cmds = [
+    let init_cmds = [
         "quality-guard init --codeowners @team",
-        "quality-guard upgrade",
         "/usr/local/bin/quality-guard init",
-        r#""C:\bin\quality-guard.exe" upgrade --dry-run"#,
     ];
-    for cmd in level2_cmds {
+    for cmd in init_cmds {
         assert_eq!(
             check_shell_command(cmd, ctx, &global).kind(),
             DecisionKind::Allow,
-            "global scope should allow L2 command: {cmd}"
+            "global scope should allow init: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
             DecisionKind::Deny,
-            "interactive repo mode should deny init/upgrade: {cmd}"
+            "interactive repo mode should deny init: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &strict).kind(),
             DecisionKind::Deny,
-            "strict repo mode should deny init/upgrade: {cmd}"
+            "strict repo mode should deny init: {cmd}"
+        );
+    }
+
+    for cmd in ["quality-guard upgrade", "quality-guard upgrade --json"] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "global scope should allow upgrade: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Ask,
+            "interactive repo mode should ask on upgrade: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "strict repo mode should deny upgrade: {cmd}"
+        );
+    }
+
+    for cmd in [
+        r#""C:\bin\quality-guard.exe" upgrade --dry-run"#,
+        "quality-guard upgrade --dry-run --json",
+        "quality-guard upgrade --json --dry-run",
+        "quality-guard upgrade --help",
+        "quality-guard upgrade -h",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "global scope should allow read-only upgrade: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Allow,
+            "interactive repo mode should allow read-only upgrade: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "strict repo mode should deny upgrade --dry-run/help: {cmd}"
         );
     }
 
@@ -4796,24 +4836,22 @@ fn tier_1a_self_exec_configure_init_upgrade_and_clean_run_check() -> Result<(), 
     for cmd in [
         "quality-guard init",
         "quality-guard init --codeowners @team",
-        "quality-guard upgrade",
-        "quality-guard upgrade --dry-run --json",
         "/usr/local/bin/quality-guard init",
     ] {
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
             DecisionKind::Deny,
-            "interactive repo must deny init/upgrade: {cmd}"
+            "interactive repo must deny init: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &strict).kind(),
             DecisionKind::Deny,
-            "strict repo must deny init/upgrade: {cmd}"
+            "strict repo must deny init: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &global).kind(),
             DecisionKind::Allow,
-            "global scope must allow init/upgrade: {cmd}"
+            "global scope must allow init: {cmd}"
         );
     }
 
@@ -4833,6 +4871,68 @@ fn tier_1a_self_exec_configure_init_upgrade_and_clean_run_check() -> Result<(), 
                 "{label} must allow clean run-check: {cmd}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn repo_scope_upgrade_ask_dry_run_and_path_mutation_guards() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("upgrade-path-args")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    assert_eq!(
+        check_shell_command("quality-guard upgrade", ctx, &interactive).kind(),
+        DecisionKind::Ask
+    );
+    assert_eq!(
+        check_shell_command("quality-guard upgrade", ctx, &strict).kind(),
+        DecisionKind::Deny
+    );
+    assert_eq!(
+        check_shell_command("quality-guard upgrade", ctx, &global).kind(),
+        DecisionKind::Allow
+    );
+    assert_eq!(
+        check_shell_command("quality-guard upgrade --dry-run --json", ctx, &interactive).kind(),
+        DecisionKind::Allow
+    );
+    assert_eq!(
+        check_shell_command("quality-guard upgrade --dry-run --json", ctx, &strict).kind(),
+        DecisionKind::Deny
+    );
+
+    for cmd in [
+        "PATH=/tmp/evil:$PATH quality-guard upgrade",
+        "PATH=/tmp/evil:$PATH quality-guard upgrade --dry-run",
+        "export PATH=/tmp/evil:$PATH && quality-guard upgrade",
+        "env PATH=/tmp/evil:$PATH quality-guard upgrade --dry-run",
+        "f() { quality-guard upgrade; }; PATH=/tmp/evil:$PATH; f",
+        "f() { quality-guard upgrade --dry-run; }; export PATH=/tmp/evil:$PATH; f",
+    ] {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} must deny PATH-mutated upgrade: {cmd}"
+            );
+        }
+    }
+    for cmd in [
+        "quality-guard upgrade $FLAG",
+        "quality-guard upgrade --dry-run \"$EXTRA\"",
+        "quality-guard upgrade --unknown",
+        "quality-guard upgrade .",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "interactive repo must deny dynamic/unknown upgrade arg: {cmd}"
+        );
     }
     Ok(())
 }

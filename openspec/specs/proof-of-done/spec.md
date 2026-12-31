@@ -42,3 +42,18 @@
 #### Scenario: Пропуск требования квитанции на незащищённой прозе и `.openspec.yaml`, read-only `/btw`, сохранение baseline между ретраями и fail-closed
 - **WHEN** при `proof_of_done.mode` в `diff-only` или `receipt`: (а) в read-only `/btw` (вкл. `rg`/`cat`) на чужом грязном дереве при валидном `$HOME` и ключе сессии baseline отсутствует или совпадает по `compute_receipt_fingerprint`, (б) при `receipt` без `MERGE_HEAD` изменены только чистая незащищённая проза и `openspec/changes/{,archive/}<a>/.openspec.yaml` (без `T`/`120000`/`160000`), (в) после блокировки `Stop #1` (пришедшего с `continuationActive: false`/`stop_hook_active: false`) агент отвечает текстом и приходит `Stop #2`, либо (г) файл baseline повреждён/симлинк или `$HOME` отсутствует
 - **THEN** в случаях (а) и (б) `Stop`/`TaskCompleted` разрешают остановку и удаляют baseline; в случае (в) baseline НЕ сброшен на `Stop #1` и `Stop #2` продолжает блокировать до прохождения проверки или лимита `< 3` повторов (при исчерпании или `USER_CANCELED` baseline удаляется); в случае (г) срабатывает fail-closed без пропуска гейта
+
+### Requirement: Fail-fast pre-flight проверка записываемости каталога квитанций в `quality-guard run-check`
+Команда `quality-guard run-check` MUST после проверки `$HOME` и до вычисления SHA-256 / запуска `check_cmd_patterns[0]` проверять записываемость каталога квитанций и заменяемость целевого файла квитанции (отказ на симлинках, не-каталогах, hardlink, FIFO, read-only ФС и ошибках прав). При сбое команда MUST завершаться fail-closed `exit 2` без запуска проверки, а при read-only ФС или ошибке прав — выводить в stderr подсказку для пользователя.
+
+#### Scenario: Fail-fast отказ до запуска команды проверки при read-only ФС или ошибке прав записи
+- **WHEN** `quality-guard run-check` запускается при read-only каталоге или отсутствии прав записи на `$HOME/.local` либо `$HOME/.local/state/agent-quality-gate/receipts`, при этом `check_cmd_patterns[0]` создаёт маркерный файл
+- **THEN** `run-check` завершается fail-closed с кодом `2` **до** вычисления SHA-256 и запуска `check_cmd_patterns[0]` (маркерный файл не создаётся), а stderr содержит путь проблемного каталога и подсказку попросить пользователя разрешить запись в `~/.local/state/agent-quality-gate` или запустить `quality-guard run-check` вне песочницы
+
+#### Scenario: Fail-fast отказ до запуска команды проверки при симлинке, не-каталоге, FIFO или подменённом файле квитанции
+- **WHEN** `quality-guard run-check` запускается при симлинке, обычном файле или FIFO на сегменте пути квитанций, либо при предсуществующем целевом файле квитанции `receipts/<sha256(repo_root)>.json`, являющемся симлинком, hardlink (`nlink > 1`) или FIFO, при этом `check_cmd_patterns[0]` создаёт маркерный файл
+- **THEN** `run-check` завершается fail-closed с кодом `2` **до** вычисления SHA-256 и запуска `check_cmd_patterns[0]` (маркерный файл не создаётся), stderr содержит проблемный путь и **не** выводит подсказку про песочницу
+
+#### Scenario: Успешный pre-flight не оставляет временных файлов в каталоге квитанций
+- **WHEN** `quality-guard run-check` запускается при валидном записываемом `$HOME/.local/state/agent-quality-gate/receipts` и зелёном `check_cmd_patterns[0]`
+- **THEN** команда завершается с кодом `0`, а в каталоге квитанций сохраняется только валидный файл квитанции `<sha256(repo_root)>.json` без остаточных временных файлов

@@ -9,7 +9,7 @@ use globset::{GlobBuilder, GlobMatcher};
 #[cfg(unix)]
 use crate::guards::paths::resolve_path_literal;
 use crate::guards::paths::{PathContext, ResolvedPath, resolve_path};
-use crate::policy::{PolicyEngine, Scope};
+use crate::policy::{GuardMode, PolicyEngine, Scope};
 use crate::{Decision, DecisionKind};
 
 use super::globs::{contains_extglob, expand_braces};
@@ -233,13 +233,14 @@ fn check_quality_guard_subcommand(
         ));
     }
     let sub_str = sub.literal.as_str();
-    if matches!(sub_str, "init" | "upgrade") {
+    if sub_str == "init" {
         if engine.scope() == Scope::Global {
             return Decision::allow();
         }
-        return Decision::deny(format!(
-            "quality-guard subcommand '{sub_str}' is denied in repo scope (Level 1)"
-        ));
+        return Decision::deny("quality-guard subcommand 'init' is denied in repo scope (Level 1)");
+    }
+    if sub_str == "upgrade" {
+        return check_quality_guard_upgrade(&args[1..], state, engine);
     }
     if sub_str == "run-check" {
         if state.path_mutated {
@@ -247,7 +248,7 @@ fn check_quality_guard_subcommand(
                 "quality-guard run-check after PATH mutation is denied (Level 1)",
             );
         }
-        state.mark_run_check_in_function();
+        state.mark_path_sensitive_qg_in_function();
         return Decision::allow();
     }
     if QUALITY_GUARD_READONLY_SUBCOMMANDS.contains(&sub_str) {
@@ -256,6 +257,52 @@ fn check_quality_guard_subcommand(
     Decision::deny(format!(
         "quality-guard subcommand '{sub_str}' is denied (Level 1)"
     ))
+}
+
+fn check_quality_guard_upgrade(
+    rest_args: &[EvaluatedWord],
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    if state.path_mutated {
+        return Decision::deny("quality-guard upgrade after PATH mutation is denied (Level 1)");
+    }
+    state.mark_path_sensitive_qg_in_function();
+    if engine.scope() == Scope::Global {
+        return Decision::allow();
+    }
+    if engine.effective_mode() == GuardMode::Strict {
+        return Decision::deny(
+            "quality-guard subcommand 'upgrade' is denied in strict repo mode (Level 1)",
+        );
+    }
+    if rest_args.iter().any(|w| !is_literal_word(w)) {
+        return Decision::deny(
+            "dynamic or globbed argument to 'quality-guard upgrade' is denied in repo scope (Level 1)",
+        );
+    }
+    if matches!(rest_args, [only] if matches!(only.literal.as_str(), "--help" | "-h")) {
+        return Decision::allow();
+    }
+    let mut is_dry_run = false;
+    for arg in rest_args {
+        match arg.literal.as_str() {
+            "--dry-run" => is_dry_run = true,
+            "--json" => {}
+            other => {
+                return Decision::deny(format!(
+                    "unsupported argument '{other}' for 'quality-guard upgrade' is denied in repo scope (Level 1)"
+                ));
+            }
+        }
+    }
+    if is_dry_run {
+        Decision::allow()
+    } else {
+        Decision::ask(
+            "quality-guard upgrade modifies managed repository guardrails; confirm to proceed",
+        )
+    }
 }
 
 fn word_overlaps_basenames(word: &EvaluatedWord, targets: &[&str]) -> bool {

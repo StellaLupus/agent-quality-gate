@@ -1,7 +1,7 @@
 /**
- * Thin offline OpenCode plugin for agent-quality-gate.
+ * Thin offline OpenCode v2 plugin for agent-quality-gate.
  * Invokes the repository-local `.quality-gate/run-hook.sh --client opencode --scope repo`
- * synchronously on `tool.execute.before` and fails closed by throwing an `Error`.
+ * synchronously on `execute.before` and fails closed by throwing an `Error`.
  *
  * Valid ESM with JSDoc types so it runs without transpilation in OpenCode, Bun, and Node.js.
  */
@@ -101,46 +101,56 @@ function findLocalShim(startDir) {
 }
 
 /**
- * OpenCode plugin factory.
+ * Resolve the trusted working directory from the OpenCode v2 plugin context.
+ * Order: ctx.location.directory -> ctx.location.project.directory -> process.cwd().
+ * `ctx.worktree` is an object in OpenCode v2 and is intentionally ignored.
  *
- * @param {{ directory?: string, worktree?: string } | undefined} ctx
- * @returns {Promise<{ "tool.execute.before": (input: Record<string, unknown>, output: Record<string, unknown>) => Promise<void> }>}
+ * @param {{ location?: { directory?: unknown, project?: { directory?: unknown } } } | null | undefined} ctx
+ * @returns {string}
  */
-export const QualityGatePlugin = async (ctx) => {
-  const rawCwd =
-    (ctx && typeof ctx.directory === "string" && ctx.directory) ||
-    (ctx && typeof ctx.worktree === "string" && ctx.worktree) ||
-    process.cwd();
-  const cwd = path.resolve(rawCwd);
+function resolveCwd(ctx) {
+  const candidates = [
+    ctx?.location?.directory,
+    ctx?.location?.project?.directory,
+  ];
+  for (const value of candidates) {
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  return process.cwd();
+}
 
-  return {
-    /**
-     * @param {Record<string, unknown>} input
-     * @param {Record<string, unknown>} output
-     */
-    "tool.execute.before": async (input, output) => {
+export default {
+  id: "quality-gate",
+  /**
+   * @param {{ location?: { directory?: unknown, project?: { directory?: unknown } }, tool?: { hook?: (name: string, cb: (event: { tool?: unknown, input?: unknown } | null | undefined) => Promise<void>) => unknown } } | null | undefined} ctx
+   * @returns {Promise<void>}
+   */
+  async setup(ctx) {
+    if (!ctx || !ctx.tool || typeof ctx.tool.hook !== "function") {
+      throw new Error(
+        "quality-guard fail-closed: OpenCode v2 plugin context missing ctx.tool.hook",
+      );
+    }
+    const cwd = path.resolve(resolveCwd(ctx));
+    await ctx.tool.hook("execute.before", async (event) => {
       const tool =
-        input && typeof input.tool === "string" ? input.tool : "";
+        event && typeof event.tool === "string" ? event.tool : "";
       if (READ_ONLY_TOOLS.has(tool)) {
         return;
       }
+
+      const args =
+        event !== null && typeof event === "object" && "input" in event
+          ? event.input
+          : {};
 
       const shimPath = findLocalShim(cwd);
       if (!shimPath) {
         throw new Error(
           `quality-guard fail-closed: .quality-gate/run-hook.sh not found from ${cwd}`,
         );
-      }
-
-      let args;
-      if (output && output.args !== undefined) {
-        args = output.args;
-      } else if (input && input.args !== undefined) {
-        args = input.args;
-      } else if (input && input.input !== undefined) {
-        args = input.input;
-      } else {
-        args = {};
       }
 
       const payload = JSON.stringify({
@@ -179,8 +189,6 @@ export const QualityGatePlugin = async (ctx) => {
           `quality-guard fail-closed: ${shimPath} exited with status ${String(res.status)}`;
         throw new Error(reason);
       }
-    },
-  };
+    });
+  },
 };
-
-export default QualityGatePlugin;

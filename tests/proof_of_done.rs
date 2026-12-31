@@ -11,7 +11,7 @@ use quality_guard::audit::{AuditEvent, append_audit_event, try_append_audit_even
 use quality_guard::guards::paths::PathContext;
 use quality_guard::policy::{GuardEnv, PolicyEngine};
 use quality_guard::proof::{
-    Receipt, StopRetryState, compute_receipt_fingerprint, compute_worktree_sha256,
+    Receipt, StopRetryState, compute_receipt_fingerprint, compute_worktree_sha256, hash_key_hex,
     load_stop_retries, matches_check_cmd, read_receipt, reset_stop_retries, save_stop_retries,
     verify_claude_receipt, worktree_requires_fresh_check, write_receipt,
 };
@@ -3071,6 +3071,393 @@ fn run_check_fails_closed_when_home_missing() -> Result<(), String> {
     )?;
     let repo = tmp.path().join("repo");
     assert_run_check_fail("missing HOME", &repo, None, &[])?;
+    Ok(())
+}
+
+const RUN_CHECK_PREFLIGHT_HINT: &str = "ask the user to allow write access to `~/.local/state/agent-quality-gate` or run `quality-guard run-check` outside the sandbox";
+
+fn expected_receipt_filename(repo: &Path) -> Result<String, String> {
+    let canonical = fs::canonicalize(repo).map_err(|e| e.to_string())?;
+    let key = hash_key_hex(canonical.as_os_str().as_encoded_bytes());
+    Ok(format!("{key}.json"))
+}
+
+fn init_preflight_case(
+    label: &str,
+) -> Result<
+    (
+        TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ),
+    String,
+> {
+    let (tmp, home) = init_proof_repo(label, &run_check_config(&["touch check-marker-ran"]))?;
+    let repo = tmp.path().join("repo");
+    let marker = repo.join("check-marker-ran");
+    Ok((tmp, home, repo, marker))
+}
+
+fn assert_preflight_rejected(
+    label: &str,
+    out: &HookOutput,
+    marker: &Path,
+    expected_path: Option<&Path>,
+    expect_hint: bool,
+) {
+    assert_eq!(
+        out.code, 2,
+        "{label}: expected exit 2, stdout={:?} stderr={:?}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        !marker.exists(),
+        "{label}: check command must not run before failed pre-flight (marker={})",
+        marker.display()
+    );
+    if let Some(path) = expected_path {
+        let expected = path.display().to_string();
+        assert!(
+            out.stderr.contains(&expected),
+            "{label}: stderr must contain problem path {expected:?}, got {:?}",
+            out.stderr
+        );
+    }
+    if expect_hint {
+        assert!(
+            out.stderr.contains(RUN_CHECK_PREFLIGHT_HINT),
+            "{label}: stderr must contain sandbox hint, got {:?}",
+            out.stderr
+        );
+    } else {
+        assert!(
+            !out.stderr.contains("ask the user to allow write access"),
+            "{label}: sandbox hint must be absent, got {:?}",
+            out.stderr
+        );
+        assert!(
+            !out.stderr.contains("outside the sandbox"),
+            "{label}: sandbox hint must be absent, got {:?}",
+            out.stderr
+        );
+    }
+}
+
+#[cfg(unix)]
+fn directory_is_writable_for_test(dir: &Path) -> bool {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let probe = dir.join(format!(".test-probe-{}-{nanos}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(unix)]
+struct RestoreDirMode700(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for RestoreDirMode700 {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_check_preflight_missing_home_fails_before_check_command() -> Result<(), String> {
+    let (tmp, _home) = init_proof_repo(
+        "run-check-preflight-no-home",
+        &run_check_config(&["touch check-marker-ran"]),
+    )?;
+    let repo = tmp.path().join("repo");
+    let marker = repo.join("check-marker-ran");
+    let out = run_guard_cli(&["run-check"], &repo, None, &[("PATH", "/nonexistent")])?;
+    assert_preflight_rejected("missing HOME", &out, &marker, None, false);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_check_preflight_rejects_bad_receipt_path_segments_before_check_command() -> Result<(), String>
+{
+    let (_tmp, home, repo, marker) = init_preflight_case("run-check-preflight-seg-symlink")?;
+    let local = home.join(".local");
+    fs::create_dir_all(&local).map_err(|e| e.to_string())?;
+    let decoy = home.join("decoy-dir");
+    fs::create_dir_all(&decoy).map_err(|e| e.to_string())?;
+    let state = local.join("state");
+    std::os::unix::fs::symlink(&decoy, &state).map_err(|e| e.to_string())?;
+    make_fifo(&repo.join("order.fifo"))?;
+    let out = run_guard_cli(
+        &["run-check"],
+        &repo,
+        Some(&home),
+        &[("PATH", "/nonexistent")],
+    )?;
+    assert_preflight_rejected("symlink segment", &out, &marker, Some(&state), false);
+    for needle in ["order.fifo", "refusing to hash special file"] {
+        assert!(
+            !out.stderr.contains(needle),
+            "pre-flight must fail before worktree fingerprinting; stderr must not contain {needle:?}, got {:?}",
+            out.stderr
+        );
+    }
+
+    let (_tmp, home, repo, marker) = init_preflight_case("run-check-preflight-seg-file")?;
+    let local = home.join(".local");
+    fs::create_dir_all(&local).map_err(|e| e.to_string())?;
+    let state = local.join("state");
+    fs::write(&state, "not a dir\n").map_err(|e| e.to_string())?;
+    let out = run_guard_cli(&["run-check"], &repo, Some(&home), &[])?;
+    assert_preflight_rejected("regular file segment", &out, &marker, Some(&state), false);
+
+    let (_tmp, home, repo, marker) = init_preflight_case("run-check-preflight-seg-fifo")?;
+    let base = home.join(".local").join("state").join("agent-quality-gate");
+    fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    let receipts = base.join("receipts");
+    make_fifo(&receipts)?;
+    let out = run_guard_cli(&["run-check"], &repo, Some(&home), &[])?;
+    assert_preflight_rejected(
+        "fifo receipts segment",
+        &out,
+        &marker,
+        Some(&receipts),
+        false,
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_check_preflight_rejects_unsafe_existing_receipt_before_check_command() -> Result<(), String>
+{
+    let (_tmp, home, repo, marker) = init_preflight_case("run-check-preflight-target-symlink")?;
+    let receipts = home
+        .join(".local")
+        .join("state")
+        .join("agent-quality-gate")
+        .join("receipts");
+    fs::create_dir_all(&receipts).map_err(|e| e.to_string())?;
+    let target = receipts.join(expected_receipt_filename(&repo)?);
+    let decoy = home.join("decoy-receipt.json");
+    fs::write(&decoy, "{}\n").map_err(|e| e.to_string())?;
+    std::os::unix::fs::symlink(&decoy, &target).map_err(|e| e.to_string())?;
+    let out = run_guard_cli(
+        &["run-check"],
+        &repo,
+        Some(&home),
+        &[("PATH", "/nonexistent")],
+    )?;
+    assert_preflight_rejected(
+        "symlink target receipt",
+        &out,
+        &marker,
+        Some(&target),
+        false,
+    );
+
+    let (tmp, home, repo, marker) = init_preflight_case("run-check-preflight-target-hardlink")?;
+    let receipts = home
+        .join(".local")
+        .join("state")
+        .join("agent-quality-gate")
+        .join("receipts");
+    fs::create_dir_all(&receipts).map_err(|e| e.to_string())?;
+    let target = receipts.join(expected_receipt_filename(&repo)?);
+    let source = tmp.path().join("hardlink-source.json");
+    fs::write(&source, "{}\n").map_err(|e| e.to_string())?;
+    fs::hard_link(&source, &target).map_err(|e| e.to_string())?;
+    let out = run_guard_cli(&["run-check"], &repo, Some(&home), &[])?;
+    assert_preflight_rejected(
+        "hardlink target receipt",
+        &out,
+        &marker,
+        Some(&target),
+        false,
+    );
+
+    let (_tmp, home, repo, marker) = init_preflight_case("run-check-preflight-target-fifo")?;
+    let receipts = home
+        .join(".local")
+        .join("state")
+        .join("agent-quality-gate")
+        .join("receipts");
+    fs::create_dir_all(&receipts).map_err(|e| e.to_string())?;
+    let target = receipts.join(expected_receipt_filename(&repo)?);
+    make_fifo(&target)?;
+    let out = run_guard_cli(&["run-check"], &repo, Some(&home), &[])?;
+    assert_preflight_rejected("fifo target receipt", &out, &marker, Some(&target), false);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_check_preflight_rejects_readonly_dirs_with_hint_before_check_command() -> Result<(), String>
+{
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (_tmp, home, repo, marker) = init_preflight_case("run-check-preflight-ro-local")?;
+    let local = home.join(".local");
+    fs::create_dir_all(&local).map_err(|e| e.to_string())?;
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o500)).map_err(|e| e.to_string())?;
+    if directory_is_writable_for_test(&local) {
+        eprintln!(
+            "SKIP: 0o500 directory {} remained writable (likely running as root)",
+            local.display()
+        );
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    } else {
+        let _restore = RestoreDirMode700(local.clone());
+        let out = run_guard_cli(
+            &["run-check"],
+            &repo,
+            Some(&home),
+            &[("PATH", "/nonexistent")],
+        )?;
+        let state = local.join("state");
+        assert_preflight_rejected(
+            "readonly .local without state",
+            &out,
+            &marker,
+            Some(&state),
+            true,
+        );
+    }
+
+    let (_tmp, home, repo, marker) = init_preflight_case("run-check-preflight-ro-app-dir")?;
+    let app_dir = home.join(".local").join("state").join("agent-quality-gate");
+    fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
+    fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o500)).map_err(|e| e.to_string())?;
+    if directory_is_writable_for_test(&app_dir) {
+        eprintln!(
+            "SKIP: 0o500 directory {} remained writable (likely running as root)",
+            app_dir.display()
+        );
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    } else {
+        let _restore = RestoreDirMode700(app_dir.clone());
+        let out = run_guard_cli(&["run-check"], &repo, Some(&home), &[])?;
+        let receipts = app_dir.join("receipts");
+        assert_preflight_rejected(
+            "readonly agent-quality-gate without receipts",
+            &out,
+            &marker,
+            Some(&receipts),
+            true,
+        );
+    }
+
+    let (_tmp, home, repo, marker) = init_preflight_case("run-check-preflight-ro-receipts")?;
+    let receipts = home
+        .join(".local")
+        .join("state")
+        .join("agent-quality-gate")
+        .join("receipts");
+    fs::create_dir_all(&receipts).map_err(|e| e.to_string())?;
+    fs::set_permissions(&receipts, fs::Permissions::from_mode(0o500)).map_err(|e| e.to_string())?;
+    if directory_is_writable_for_test(&receipts) {
+        eprintln!(
+            "SKIP: 0o500 directory {} remained writable (likely running as root)",
+            receipts.display()
+        );
+        fs::set_permissions(&receipts, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    } else {
+        let _restore = RestoreDirMode700(receipts.clone());
+        let out = run_guard_cli(&["run-check"], &repo, Some(&home), &[])?;
+        assert_preflight_rejected(
+            "readonly receipts dir",
+            &out,
+            &marker,
+            Some(&receipts),
+            true,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_check_preflight_success_leaves_only_valid_receipt() -> Result<(), String> {
+    let (tmp, home) = init_proof_repo(
+        "run-check-preflight-success",
+        &run_check_config(&["./scripts/check.sh"]),
+    )?;
+    let repo = tmp.path().join("repo");
+    let out = run_guard_cli(&["run-check"], &repo, Some(&home), &[])?;
+    assert_eq!(
+        out.code, 0,
+        "run-check must succeed, stdout={:?} stderr={:?}",
+        out.stdout, out.stderr
+    );
+    let receipts = home
+        .join(".local")
+        .join("state")
+        .join("agent-quality-gate")
+        .join("receipts");
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&receipts).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        assert!(
+            meta.file_type().is_file() && !meta.file_type().is_symlink(),
+            "receipt dir entry must be a regular file: {}",
+            entry.path().display()
+        );
+        names.push(
+            entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "non-UTF-8 receipt filename".to_owned())?,
+        );
+    }
+    let expected = expected_receipt_filename(&repo)?;
+    assert_eq!(
+        names,
+        vec![expected],
+        "receipts dir must contain exactly the valid receipt without probe/tmp leftovers"
+    );
+    let env = make_env(Some(&home));
+    let receipt = read_receipt(&env, &repo)?.ok_or("expected valid receipt to be written")?;
+    assert_eq!(receipt.command, "./scripts/check.sh");
+
+    // Second run cleanly replaces the existing regular receipt without probe/tmp leftovers.
+    let second = run_guard_cli(&["run-check"], &repo, Some(&home), &[])?;
+    assert_eq!(
+        second.code, 0,
+        "second run-check replacing existing receipt must succeed, stdout={:?} stderr={:?}",
+        second.stdout, second.stderr
+    );
+    let mut second_names = Vec::new();
+    for entry in fs::read_dir(&receipts).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        second_names.push(
+            entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "non-UTF-8 receipt filename".to_owned())?,
+        );
+    }
+    assert_eq!(
+        second_names,
+        vec![expected_receipt_filename(&repo)?],
+        "replacing existing receipt must leave only the valid receipt file"
+    );
     Ok(())
 }
 

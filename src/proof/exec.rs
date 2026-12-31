@@ -10,7 +10,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::audit::current_timestamp_ms;
-use crate::audit::state_dir::verify_no_symlink_ancestors;
+use crate::audit::state_dir::{
+    StateDirError, check_target_replaceable, probe_dir_writable, resolve_state_dir,
+    verify_no_symlink_ancestors,
+};
 use crate::git_diff::plumbing::GitExec;
 use crate::onboarding::workspace::find_repo_root;
 use crate::policy::config::validate_project_config;
@@ -148,6 +151,8 @@ pub(crate) fn run_check_command_with_timeout_env(
 
 const CONFIG_REL: &str = ".quality-gate.json";
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const MISSING_STATE_HOME_ERR: &str =
+    "failed to persist check receipt: no valid HOME/state_home (fail-closed)";
 #[cfg(unix)]
 const UNSAFE_PATH_ROOTS: &[&str] = &["/tmp", "/var/tmp", "/dev/shm"];
 #[cfg(not(unix))]
@@ -166,10 +171,9 @@ pub fn run_checked_command(cwd: &Path, env: &GuardEnv) -> Result<(), String> {
     let cfg = load_run_check_config(&repo_root)?;
     let cmd = select_explicit_check_command(&cfg.proof_of_done.check_cmd_patterns)?;
     if env.state_home.is_none() {
-        return Err(
-            "failed to persist check receipt: no valid HOME/state_home (fail-closed)".to_owned(),
-        );
+        return Err(MISSING_STATE_HOME_ERR.to_owned());
     }
+    verify_receipt_storage_writable(env, &repo_root)?;
     let safe_path = build_safe_path(std::env::var_os("PATH").as_deref(), &repo_root)?;
     let git_bin = resolve_safe_git(&safe_path, &repo_root)?;
     let git_exec = GitExec::Explicit {
@@ -191,12 +195,36 @@ pub fn run_checked_command(cwd: &Path, env: &GuardEnv) -> Result<(), String> {
     };
     match write_receipt(env, &repo_root, &receipt) {
         Ok(true) => Ok(()),
-        Ok(false) => Err(
-            "failed to persist check receipt: no valid HOME/state_home (fail-closed)".to_owned(),
-        ),
+        Ok(false) => Err(MISSING_STATE_HOME_ERR.to_owned()),
         Err(err) => Err(format!(
             "failed to persist check receipt (fail-closed): {err}"
         )),
+    }
+}
+
+fn verify_receipt_storage_writable(env: &GuardEnv, repo_root: &Path) -> Result<(), String> {
+    let Some(dir) = resolve_state_dir(env, Some(super::RECEIPTS_SUBDIR), true)
+        .map_err(|err| format_preflight_error(&err))?
+    else {
+        return Err(MISSING_STATE_HOME_ERR.to_owned());
+    };
+    let target = dir.join(super::receipt_filename(repo_root));
+    check_target_replaceable(&target).map_err(|err| format_preflight_error(&err))?;
+    probe_dir_writable(&dir).map_err(|err| format_preflight_error(&err))?;
+    Ok(())
+}
+
+fn format_preflight_error(err: &StateDirError) -> String {
+    if err.is_readonly_or_permission() {
+        format!(
+            "failed to persist check receipt (fail-closed): {} — ask the user to allow write access to `~/.local/state/agent-quality-gate` or run `quality-guard run-check` outside the sandbox",
+            err.message()
+        )
+    } else {
+        format!(
+            "failed to persist check receipt (fail-closed): {}",
+            err.message()
+        )
     }
 }
 

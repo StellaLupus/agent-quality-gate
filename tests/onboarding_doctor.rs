@@ -1363,3 +1363,175 @@ fn audit_doctor_rejects_hardlink_and_corrupt_stop_or_permissions_shape() -> Test
     );
     Ok(())
 }
+
+#[test]
+fn doctor_opencode_plugin_fails_on_v1_noop_or_any_template_difference() -> TestResult {
+    let template = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/opencode/quality-gate.ts"),
+    )?;
+    let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+    bom_bytes.extend_from_slice(template.as_bytes());
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "v1-legacy",
+            b"export const QualityGatePlugin = async () => ({});\nexport default QualityGatePlugin;\n"
+                .to_vec(),
+        ),
+        (
+            "noop-stub",
+            b"export default { id: \"quality-gate\", async setup() {} };\n".to_vec(),
+        ),
+        (
+            "template-plus-comment",
+            format!("{template}// trailing comment\n").into_bytes(),
+        ),
+        (
+            "crlf-line-endings",
+            template.replace('\n', "\r\n").into_bytes(),
+        ),
+        ("utf8-bom", bom_bytes),
+        (
+            "missing-trailing-newline",
+            template.trim_end_matches('\n').as_bytes().to_vec(),
+        ),
+        ("empty", Vec::new()),
+        ("whitespace-only", b"   \n\t\n".to_vec()),
+        ("invalid-utf8", vec![0xFF, 0xFE, 0x00, 0x01]),
+    ];
+    for (name, body) in cases {
+        let tmp = TempDir::new(&format!("doctor-opencode-fail-{name}"))?;
+        let (repo, opts) = setup_healthy_repo(&tmp)?;
+        let plugin_rel = ".opencode/plugins/quality-gate.ts";
+        let plugin_path = repo.join(plugin_rel);
+        fs::write(&plugin_path, &body)?;
+
+        let report = doctor_with_options(&repo, &opts)?;
+        assert_eq!(
+            report.status,
+            DoctorStatus::Fail,
+            "case {name}: {:#?}",
+            report.checks
+        );
+        assert_eq!(report.exit_code, 2, "case {name}");
+        let ch = find_check(&report, "client_hooks")?;
+        assert_eq!(ch.status, DoctorStatus::Fail, "case {name}: {}", ch.message);
+        assert!(
+            ch.message.contains("`quality-guard upgrade`"),
+            "case {name}: {}",
+            ch.message
+        );
+
+        let json_str = format_doctor_json(&report)?;
+        let val: Value = serde_json::from_str(&json_str)?;
+        assert_eq!(val["status"], "fail", "case {name}");
+        assert_eq!(val["exit_code"], 2, "case {name}");
+        let cli = run_doctor_cli(&repo, &["doctor", "--json"])?;
+        assert_eq!(cli.status.code(), Some(2), "case {name}");
+        assert_eq!(cli.stderr, b"", "case {name}");
+        let parsed: Value = serde_json::from_slice(&cli.stdout)?;
+        assert_eq!(parsed["status"], "fail", "case {name}");
+        assert_eq!(parsed["exit_code"], 2, "case {name}");
+        let cli_client_hooks = parsed["checks"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|c| c["id"] == "client_hooks"))
+            .ok_or("missing client_hooks check in CLI JSON")?;
+        assert_eq!(cli_client_hooks["status"], "fail", "case {name}");
+        assert!(
+            cli_client_hooks["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("`quality-guard upgrade`")),
+            "case {name}: {}",
+            cli_client_hooks["message"]
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn doctor_opencode_plugin_symlink_fails_and_upgrade_roundtrips() -> TestResult {
+    let template = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/opencode/quality-gate.ts"),
+    )?;
+
+    #[cfg(unix)]
+    {
+        let tmp = TempDir::new("doctor-opencode-symlink")?;
+        let (repo, opts) = setup_healthy_repo(&tmp)?;
+        let plugin_path = repo.join(".opencode/plugins/quality-gate.ts");
+        let target = tmp.path().join("external-plugin.ts");
+        fs::write(&target, &template)?;
+        fs::remove_file(&plugin_path)?;
+        symlink(&target, &plugin_path)?;
+        let report = doctor_with_options(&repo, &opts)?;
+        assert_eq!(report.status, DoctorStatus::Fail);
+        assert_eq!(report.exit_code, 2);
+        let ch = find_check(&report, "client_hooks")?;
+        assert_eq!(ch.status, DoctorStatus::Fail, "{}", ch.message);
+        assert!(
+            !ch.message.contains("`quality-guard upgrade`"),
+            "symlink failure must not suggest upgrade: {}",
+            ch.message
+        );
+    }
+
+    // Round-trip: stale v1 plugin fails doctor -> `quality-guard upgrade` refreshes -> doctor passes.
+    let tmp = TempDir::new("doctor-opencode-upgrade-roundtrip")?;
+    let (repo, opts) = setup_healthy_repo(&tmp)?;
+    let plugin_path = repo.join(".opencode/plugins/quality-gate.ts");
+    fs::write(
+        &plugin_path,
+        "export const QualityGatePlugin = async () => ({});\nexport default QualityGatePlugin;\n",
+    )?;
+    let before = doctor_with_options(&repo, &opts)?;
+    assert_eq!(before.status, DoctorStatus::Fail);
+    assert_eq!(before.exit_code, 2);
+
+    let upg = run_doctor_cli(&repo, &["upgrade"])?;
+    assert!(
+        upg.status.success(),
+        "quality-guard upgrade failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&upg.stdout),
+        String::from_utf8_lossy(&upg.stderr)
+    );
+    let after = doctor_with_options(&repo, &opts)?;
+    assert_eq!(
+        after.status,
+        DoctorStatus::Ok,
+        "expected doctor Ok after upgrade, got checks: {:#?}",
+        after.checks
+    );
+    assert_eq!(after.exit_code, 0);
+    assert_eq!(fs::read_to_string(&plugin_path)?, template);
+    Ok(())
+}
+
+#[test]
+fn doctor_opencode_plugin_ok_on_canonical_v2_template_and_read_only() -> TestResult {
+    let tmp = TempDir::new("doctor-opencode-canonical")?;
+    let (repo, opts) = setup_healthy_repo(&tmp)?;
+    let template_bytes =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/opencode/quality-gate.ts"))?;
+    let plugin_path = repo.join(".opencode/plugins/quality-gate.ts");
+    assert_eq!(fs::read(&plugin_path)?, template_bytes);
+
+    let report = doctor_with_options(&repo, &opts)?;
+    assert_eq!(
+        report.status,
+        DoctorStatus::Ok,
+        "expected clean ok, got checks: {:#?}",
+        report.checks
+    );
+    assert_eq!(report.exit_code, 0);
+    let ch = find_check(&report, "client_hooks")?;
+    assert_eq!(ch.status, DoctorStatus::Ok, "{}", ch.message);
+
+    let json_str = format_doctor_json(&report)?;
+    let val: Value = serde_json::from_str(&json_str)?;
+    assert_eq!(val["status"], "ok");
+    assert_eq!(val["exit_code"], 0);
+
+    let after = fs::read(&plugin_path)?;
+    assert_eq!(after, template_bytes, "doctor must not modify plugin file");
+    Ok(())
+}
