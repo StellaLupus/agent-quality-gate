@@ -5919,6 +5919,41 @@ fn gate2_fix3_review_glob_declare_flags() -> Result<(), String> {
 }
 
 #[test]
+fn gate2_fix5_interpreter_symmetry_and_dotted_open() -> Result<(), String> {
+    let (tmp, interactive, _strict, _global) = setup_workspace("fix5-interp")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        r#"python3 -c "import os as o; s = '.#'; o.open('Makefile', 577)""#,
+        r#"python3 -c "import os; s = '.#'; os. open('Makefile', 577)""#,
+        r#"python3 -c "from  os  import  open; open('Makefile', 577)""#,
+        r#"python3 -c "from  os  import  link as l; l('evil', 'Makefile')""#,
+        r#"python3 -c $'from os \\\nimport open; open("Makefile", 577)'"#,
+        r#"python3 -c "import os; l = os.link; l('evil', 'Makefile')""#,
+    ];
+    for cmd in deny_cases {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "fix5 interpreter evasion should deny: {cmd}"
+        );
+    }
+
+    assert_eq!(
+        check_shell_command(
+            r#"python3 -c "s = '.#'; print(open('Makefile').read())""#,
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Allow,
+        "fix5 dotted-comment read should allow"
+    );
+    Ok(())
+}
+
+#[test]
 fn gate2_fix3_review_function_definition_redirects() -> Result<(), String> {
     let (tmp, interactive, _strict, _global) = setup_workspace("fix3-review-redirects")?;
     let repo = tmp.path().join("repo");

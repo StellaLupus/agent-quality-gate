@@ -1191,7 +1191,6 @@ const WRITE_OR_EXEC_INDICATORS: &[&str] = &[
     "append",
     "copy",
     "cpsync",
-    "cp(",
     "write",
     "truncate",
     "unlink",
@@ -1200,7 +1199,6 @@ const WRITE_OR_EXEC_INDICATORS: &[&str] = &[
     "rmtree",
     "rmsync",
     "rm_",
-    "rm(",
     "rename",
     "replace",
     "chmod",
@@ -1229,11 +1227,8 @@ const WRITE_OR_EXEC_INDICATORS: &[&str] = &[
     "fs').open",
     "fs\").open",
     "fs/promises",
-    "from os import",
     "fileio",
-    "mv(",
     "symlink",
-    "link(",
     "linksync",
     "mkdir",
     "system",
@@ -1261,9 +1256,7 @@ fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
     }
     let lower = code.to_ascii_lowercase();
     let js_indicator = js_mode
-        && (["open", "rm", "cp", "mv", "link"]
-            .iter()
-            .any(|name| has_word_token(&lower, name))
+        && (has_word_token(&lower, "open")
             || has_word_token(&lower, "object")
             || has_word_token(&lower, "constructor")
             || lower.contains("reflect")
@@ -1273,6 +1266,9 @@ fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
             || lower.contains("setprototypeof")
             || has_dynamic_bracket_access(&lower));
     js_indicator
+        || ["rm", "cp", "mv", "link"]
+            .iter()
+            .any(|name| has_word_token(&lower, name))
         || has_python_reflection_token(&lower)
         || (!js_mode && has_python_module_indicator(&lower))
         || has_mode_literal(&lower)
@@ -1281,7 +1277,6 @@ fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
             .any(|needle| lower.contains(needle))
         || has_octal_escape(code)
         || has_ws_dotted_open(&lower)
-        || (!js_mode && has_ws_before_paren_call(&lower))
 }
 
 fn has_python_reflection_token(lower: &str) -> bool {
@@ -1309,54 +1304,29 @@ fn has_python_module_indicator(lower: &str) -> bool {
     ["posix", "nt"]
         .iter()
         .any(|needle| has_word_token(lower, needle))
-}
-
-fn skip_dot_trivia(bytes: &[u8], idx: usize) -> Option<usize> {
-    let b = bytes[idx];
-    if b.is_ascii_whitespace() {
-        return Some(idx + 1);
-    }
-    if b == b'\\' {
-        if bytes.get(idx + 1) == Some(&b'\r') && bytes.get(idx + 2) == Some(&b'\n') {
-            return Some(idx + 3);
-        }
-        if matches!(bytes.get(idx + 1), Some(b'\n' | b'\r')) {
-            return Some(idx + 2);
-        }
-        return None;
-    }
-    if b == b'#' {
-        let mut next = idx + 1;
-        while next < bytes.len() && !matches!(bytes[next], b'\n' | b'\r') {
-            next += 1;
-        }
-        if next < bytes.len() {
-            next += 1;
-        }
-        return Some(next);
-    }
-    None
+        || (has_word_token(lower, "from") && has_word_token(lower, "os"))
 }
 
 fn has_ws_dotted_open(lower: &str) -> bool {
     let bytes = lower.as_bytes();
-    let mut idx = 0;
-    let mut after_dot = false;
-    while idx < bytes.len() {
+    let mut next_reaches_open = false;
+    let mut line_end_reaches_open = false;
+    for idx in (0..bytes.len()).rev() {
         let b = bytes[idx];
-        if after_dot {
-            if let Some(next) = skip_dot_trivia(bytes, idx) {
-                idx = next;
-                continue;
-            }
-            if bytes[idx..].starts_with(b"open") {
-                return true;
-            }
-            after_dot = b == b'.';
-        } else if b == b'.' {
-            after_dot = true;
+        if b == b'.' && next_reaches_open {
+            return true;
         }
-        idx += 1;
+        if matches!(b, b'\n' | b'\r') {
+            line_end_reaches_open = next_reaches_open;
+        } else if b == b'#' {
+            next_reaches_open = line_end_reaches_open;
+        } else if b == b'\\' {
+            if !matches!(bytes.get(idx + 1), Some(b'\n' | b'\r')) {
+                next_reaches_open = false;
+            }
+        } else if !b.is_ascii_whitespace() {
+            next_reaches_open = bytes[idx..].starts_with(b"open");
+        }
     }
     false
 }
@@ -1381,19 +1351,6 @@ fn has_octal_escape(code: &str) -> bool {
     code.as_bytes()
         .windows(2)
         .any(|pair| pair[0] == b'\\' && matches!(pair[1], b'0'..=b'7'))
-}
-
-fn has_ws_before_paren_call(lower: &str) -> bool {
-    ["rm", "cp", "mv", "link"].iter().any(|name| {
-        lower.match_indices(name).any(|(idx, _)| {
-            let before_ok = lower[..idx]
-                .chars()
-                .next_back()
-                .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
-            let rest = &lower[idx + name.len()..];
-            before_ok && rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with('(')
-        })
-    })
 }
 
 fn has_mode_literal(lower: &str) -> bool {
