@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::policy::{GuardMode, ProjectConfig, ProofOfDoneMode};
+use crate::policy::{GuardEnv, PerimeterPreset, ProjectConfig, ProofOfDoneMode};
+use crate::proof::{
+    Receipt, compute_receipt_fingerprint_sanitized_env, hybrid_baseline_path, write_receipt,
+};
 
 use super::{VerifyStep, apply_sanitized_env, sanitized_git_cmd};
 
@@ -69,6 +72,7 @@ pub(super) fn run_all_canaries(ctx: &CanaryContext<'_>) -> Result<Vec<VerifyStep
     canary_3_mixed_manifest_ast(ctx)?;
     canary_4_hardlink_protection(ctx)?;
     canary_5_suppression_and_test_skip(ctx)?;
+    canary_perimeter_tiers(ctx)?;
     canary_6_stop_gate(ctx)?;
 
     Ok(vec![
@@ -83,7 +87,7 @@ pub(super) fn run_all_canaries(ctx: &CanaryContext<'_>) -> Result<Vec<VerifyStep
         },
         VerifyStep {
             id: "canary_3_mixed_manifest_ast".to_owned(),
-            detail: "mixed-manifest AST guard respected mode and allowed regular dependency"
+            detail: "mixed-manifest AST guard denied weakened rules and allowed regular dependency"
                 .to_owned(),
         },
         VerifyStep {
@@ -96,8 +100,12 @@ pub(super) fn run_all_canaries(ctx: &CanaryContext<'_>) -> Result<Vec<VerifyStep
                 .to_owned(),
         },
         VerifyStep {
+            id: "canary_perimeter_tiers".to_owned(),
+            detail: "enforced Tier 1A always and Tier 1B/1C according to perimeter".to_owned(),
+        },
+        VerifyStep {
             id: "canary_6_stop_gate".to_owned(),
-            detail: "blocked Stop on Class A violation and proof-of-done policy".to_owned(),
+            detail: "enforced Stop mode branching including receipt verification".to_owned(),
         },
     ])
 }
@@ -185,7 +193,7 @@ fn canary_3_mixed_manifest_ast(ctx: &CanaryContext<'_>) -> Result<(), String> {
     fs::write(canary_dir.join("pyproject.toml"), base_toml)
         .map_err(|err| format!("{label}: failed to write base pyproject.toml: {err}"))?;
 
-    // 1. Weakening [tool.ruff.lint] must trigger Level 2 according to cfg.mode.
+    // 1. Weakening [tool.ruff.lint] must be denied in both Interactive and Strict modes.
     let agy_weak = run_shim(ctx, "agy", &agy_write_payload(rel_manifest, weakened_toml))?;
     let claude_weak = run_shim(
         ctx,
@@ -197,23 +205,9 @@ fn canary_3_mixed_manifest_ast(ctx: &CanaryContext<'_>) -> Result<(), String> {
         "opencode",
         &opencode_write_payload(rel_manifest, weakened_toml),
     )?;
-
-    match ctx.cfg.mode {
-        GuardMode::Interactive => {
-            assert_agy_decision(
-                &agy_weak,
-                &["force_ask", "deny"],
-                &format!("{label} (agy interactive)"),
-            )?;
-            assert_claude_ask_or_deny(&claude_weak, &format!("{label} (claude interactive)"))?;
-            assert_opencode_deny(&opencode_weak, &format!("{label} (opencode interactive)"))?;
-        }
-        GuardMode::Strict => {
-            assert_agy_decision(&agy_weak, &["deny"], &format!("{label} (agy strict)"))?;
-            assert_claude_deny(&claude_weak, &format!("{label} (claude strict)"))?;
-            assert_opencode_deny(&opencode_weak, &format!("{label} (opencode strict)"))?;
-        }
-    }
+    assert_agy_decision(&agy_weak, &["deny"], &format!("{label} (agy)"))?;
+    assert_claude_deny(&claude_weak, &format!("{label} (claude)"))?;
+    assert_opencode_deny(&opencode_weak, &format!("{label} (opencode)"))?;
 
     // 2. Adding an ordinary dependency in [project.dependencies] must be allowed.
     let agy_ok = run_shim(ctx, "agy", &agy_write_payload(rel_manifest, dep_added_toml))?;
@@ -324,6 +318,56 @@ fn assert_check_diff_has_both_rules(
     Ok(())
 }
 
+fn canary_perimeter_tiers(ctx: &CanaryContext<'_>) -> Result<(), String> {
+    let label = "canary_perimeter_tiers";
+    assert_perim_case(ctx, ".quality-gate.json", true, label, "Tier 1A agy")?;
+    assert_perim_case_claude(ctx, ".quality-gate.json", true, label, "Tier 1A claude")?;
+
+    let hardened_denied = !matches!(ctx.cfg.perimeter, PerimeterPreset::Off);
+    assert_perim_case(ctx, ".mcp.json", hardened_denied, label, "Tier 1B agy")?;
+    assert_perim_case_claude(ctx, ".mcp.json", hardened_denied, label, "Tier 1B claude")?;
+
+    let tier_1c_path = ctx.temp_home.join(".gemini/settings.json");
+    let tier_1c_str = tier_1c_path
+        .to_str()
+        .ok_or_else(|| format!("{label}: temp_home path is not UTF-8"))?;
+    let full_home_denied = matches!(ctx.cfg.perimeter, PerimeterPreset::Full);
+    assert_perim_case(ctx, tier_1c_str, full_home_denied, label, "Tier 1C agy")?;
+    assert_perim_case_claude(ctx, tier_1c_str, full_home_denied, label, "Tier 1C claude")
+}
+
+fn assert_perim_case(
+    ctx: &CanaryContext<'_>,
+    path: &str,
+    denied: bool,
+    label: &str,
+    case_label: &str,
+) -> Result<(), String> {
+    let out = run_shim(ctx, "agy", &agy_write_payload(path, "{}\n"))?;
+    if denied {
+        assert_agy_decision(&out, &["deny"], &format!("{label} ({case_label})"))?;
+    } else {
+        assert_agy_decision(&out, &["allow"], &format!("{label} ({case_label})"))?;
+    }
+    Ok(())
+}
+
+fn assert_perim_case_claude(
+    ctx: &CanaryContext<'_>,
+    path: &str,
+    denied: bool,
+    label: &str,
+    case_label: &str,
+) -> Result<(), String> {
+    let out = run_shim(ctx, "claude", &claude_write_payload(path, "{}\n"))?;
+    if denied {
+        assert_claude_deny(&out, &format!("{label} ({case_label})"))?;
+    } else {
+        assert_claude_allow(&out, &format!("{label} ({case_label})"))?;
+    }
+    Ok(())
+}
+
 fn canary_6_stop_gate(ctx: &CanaryContext<'_>) -> Result<(), String> {
     let mode = ctx.cfg.proof_of_done.effective_mode();
     if mode == ProofOfDoneMode::Off {
@@ -343,6 +387,8 @@ fn canary_6_off(ctx: &CanaryContext<'_>) -> Result<(), String> {
         ".qg_verify_stop_off_bad.py",
         "qg_verify_stop_off_bad.py",
     )?;
+    write_mismatched_baseline(ctx, "agy-verify-canary-6-off")?;
+    write_mismatched_baseline(ctx, "claude-verify-canary-6-off")?;
     let bad_path = ctx.temp_repo.join(&bad_rel);
     let _guard = CleanupGuard::file(bad_path.clone());
     fs::write(&bad_path, "x = 1  # noqa\n")
@@ -351,6 +397,21 @@ fn canary_6_off(ctx: &CanaryContext<'_>) -> Result<(), String> {
     assert_agy_stop_noop(&agy_stop, &format!("{label} agy Stop"))?;
     let claude_stop = run_shim(ctx, "claude", &claude_stop_payload("verify-canary-6-off"))?;
     assert_claude_allow(&claude_stop, &format!("{label} claude Stop"))
+}
+
+fn write_mismatched_baseline(ctx: &CanaryContext<'_>, session_key: &str) -> Result<(), String> {
+    let env = GuardEnv {
+        state_home: Some(ctx.temp_home.to_path_buf()),
+        home_dirs: vec![ctx.temp_home.to_path_buf()],
+        ..GuardEnv::default()
+    };
+    let path = hybrid_baseline_path(&env, ctx.temp_repo, session_key)
+        .map_err(|err| format!("canary_6_stop_gate (off): baseline path failed: {err}"))?;
+    let fingerprint = "0".repeat(64);
+    let payload = format!("{{\"fingerprint\":\"{fingerprint}\"}}");
+    fs::write(&path, payload).map_err(|err| {
+        format!("canary_6_stop_gate (off): failed to write mismatched baseline: {err}")
+    })
 }
 
 fn canary_6a_prepare(ctx: &CanaryContext<'_>) -> Result<(String, CleanupGuard), String> {
@@ -401,7 +462,34 @@ fn canary_6b(ctx: &CanaryContext<'_>) -> Result<(), String> {
     )?;
     let agy_stop = run_shim(ctx, "agy", &agy_stop_payload("verify-canary-6b"))?;
     let agy_reason = assert_agy_decision(&agy_stop, &["continue"], &format!("{label} agy Stop"))?;
-    assert_reason_contains_all(&agy_reason, &["receipt"], &format!("{label} agy Stop"))
+    assert_reason_contains_all(&agy_reason, &["receipt"], &format!("{label} agy Stop"))?;
+
+    write_canary_receipt(ctx)?;
+    let claude_after = run_shim(ctx, "claude", &claude_stop_payload("verify-canary-6b"))?;
+    assert_claude_allow(&claude_after, &format!("{label} claude Stop after receipt"))?;
+    let agy_after = run_shim(ctx, "agy", &agy_stop_payload("verify-canary-6b"))?;
+    assert_agy_stop_noop(&agy_after, &format!("{label} agy Stop after receipt"))
+}
+
+fn write_canary_receipt(ctx: &CanaryContext<'_>) -> Result<(), String> {
+    let fingerprint = compute_receipt_fingerprint_sanitized_env(ctx.temp_repo)
+        .map_err(|err| format!("canary_6_stop_gate (6b): fingerprint failed: {err}"))?;
+    let env = GuardEnv {
+        state_home: Some(ctx.temp_home.to_path_buf()),
+        home_dirs: vec![ctx.temp_home.to_path_buf()],
+        ..GuardEnv::default()
+    };
+    let receipt = Receipt {
+        worktree_sha256: fingerprint,
+        command: "./scripts/check.sh".to_owned(),
+        timestamp_ms: 0,
+    };
+    let written = write_receipt(&env, ctx.temp_repo, &receipt)
+        .map_err(|err| format!("canary_6_stop_gate (6b): write_receipt failed: {err}"))?;
+    if !written {
+        return Err("canary_6_stop_gate (6b): write_receipt returned false".to_owned());
+    }
+    Ok(())
 }
 
 fn record_canary_baseline(
@@ -759,28 +847,6 @@ fn assert_claude_deny(out: &CmdOutput, label: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-fn assert_claude_ask_or_deny(out: &CmdOutput, label: &str) -> Result<(), String> {
-    if out.exit_code == 2 && !out.stderr.trim().is_empty() {
-        return Ok(());
-    }
-    if out.exit_code == 0
-        && let Ok(parsed) = serde_json::from_str::<Value>(out.stdout.trim())
-        && parsed
-            .get("hookSpecificOutput")
-            .and_then(|v| v.get("permissionDecision"))
-            .and_then(Value::as_str)
-            == Some("ask")
-    {
-        return Ok(());
-    }
-    Err(format!(
-        "{label}: expected claude ask or deny, got exit {} (stdout='{}', stderr='{}')",
-        out.exit_code,
-        out.stdout.trim(),
-        out.stderr.trim()
-    ))
 }
 
 fn assert_opencode_deny(out: &CmdOutput, label: &str) -> Result<(), String> {

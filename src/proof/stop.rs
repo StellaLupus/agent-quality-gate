@@ -8,14 +8,17 @@ use sha2::{Digest as _, Sha256};
 
 use crate::audit::state_dir::verify_no_symlink_ancestors;
 use crate::git_diff::plumbing::{
-    git_cmd, head_or_empty_tree, load_merge_heads, ls_files_stage_entry, ls_tree_entries,
+    git_cmd, head_or_empty_tree, load_merge_heads, load_merge_heads_sanitized,
+    ls_files_stage_entry, ls_tree_entries,
 };
 use crate::git_diff::{DiffMode, DiffReport, Finding, check_diff};
 use crate::guards::paths::{RepoPathTier, classify_mixed_manifest, classify_repo_rel_path};
 use crate::policy::{GuardEnv, GuardMode, PolicyEngine, ProofOfDoneMode};
 
 use super::git_sanitized::SanitizedGit;
-use super::worktree::{compute_worktree_sha256_sanitized_with_git, encode_hex};
+use super::worktree::{
+    compute_worktree_sha256_sanitized, compute_worktree_sha256_sanitized_with_git, encode_hex,
+};
 use super::{baseline_allows_stop, compute_worktree_sha256, read_receipt, remove_hybrid_baseline};
 
 const MAX_REASON_FINDINGS: usize = 5;
@@ -387,6 +390,20 @@ fn format_blocking_findings(report: &DiffReport, blocking: &[&Finding]) -> Strin
 pub fn compute_receipt_fingerprint(repo_root: &Path) -> Result<String, String> {
     let wt_sha = compute_worktree_sha256(repo_root)?;
     let merge_heads = load_merge_heads(repo_root)?;
+    Ok(combine_receipt_fingerprint(&wt_sha, merge_heads))
+}
+
+/// Sanitized variant of [`compute_receipt_fingerprint`] that strips inherited `GIT_*`
+/// environment variables and disables global/system Git config.
+///
+/// # Errors
+///
+/// Returns an error if worktree hashing or `MERGE_HEAD` loading fails.
+pub(crate) fn compute_receipt_fingerprint_sanitized_env(
+    repo_root: &Path,
+) -> Result<String, String> {
+    let wt_sha = compute_worktree_sha256_sanitized(repo_root)?;
+    let merge_heads = load_merge_heads_sanitized(repo_root)?;
     Ok(combine_receipt_fingerprint(&wt_sha, merge_heads))
 }
 

@@ -11,7 +11,7 @@ use crate::audit::state_dir::{
     remove_file_safe, verify_no_symlink_ancestors, write_file_atomic_with_mode,
 };
 use crate::onboarding::init::client_hooks::{
-    detect_connected_clients, prepare_client_hook_plans_for_config,
+    detect_connected_clients, prepare_client_hook_plans, resolve_existing_json_mode,
 };
 use crate::onboarding::init::{
     PlannedWrite, apply_planned_writes, verify_planned_overwrites_not_hardlinked,
@@ -506,7 +506,7 @@ fn run_repo_configure(
     validate_project_config(&config, &embedded, env!("CARGO_PKG_VERSION"))
         .map_err(|err| err.to_string())?;
     let connected = detect_connected_clients(&repo_root)?;
-    let plans = prepare_client_hook_plans_for_config(
+    let plans = prepare_client_hook_plans(
         &repo_root,
         &connected,
         &embedded,
@@ -566,24 +566,6 @@ struct ExistingProjectConfig {
     mode_ok: bool,
 }
 
-fn resolve_config_mode(meta: &fs::Metadata) -> (u32, bool) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o600) == 0o600 && (mode & !0o644) == 0 {
-            (mode, true)
-        } else {
-            (0o644, false)
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        (0o644, true)
-    }
-}
-
 fn read_project_config(repo_root: &Path) -> Result<ExistingProjectConfig, String> {
     let target = repo_root.join(CONFIG_REL);
     verify_no_symlink_ancestors(repo_root, &target)?;
@@ -609,7 +591,7 @@ fn read_project_config(repo_root: &Path) -> Result<ExistingProjectConfig, String
             ));
         }
     }
-    let (mode, mode_ok) = resolve_config_mode(&meta);
+    let (mode, mode_ok) = resolve_existing_json_mode(&meta);
     let bytes = read_verified_regular_bytes(&target, &meta, MAX_CONFIG_BYTES, CONFIG_REL)
         .map_err(|err| err.to_string())?;
     let raw = String::from_utf8(bytes.clone())

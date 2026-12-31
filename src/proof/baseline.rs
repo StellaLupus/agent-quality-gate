@@ -49,6 +49,23 @@ fn baseline_filename(session_key: &str, repo_root: &Path) -> String {
     format!("{}.json", hash_key_hex(&raw))
 }
 
+/// Resolves the persisted Hybrid Baseline path for a session/repository, creating the
+/// baselines directory when absent.
+///
+/// # Errors
+///
+/// Returns an error if `state_home` is missing, relative, or any state directory segment
+/// is not a real directory, or if directory creation fails.
+pub(crate) fn hybrid_baseline_path(
+    env: &GuardEnv,
+    repo_root: &Path,
+    session_key: &str,
+) -> Result<std::path::PathBuf, String> {
+    let dir = resolve_state_dir(env, Some(BASELINES_SUBDIR), true)?
+        .ok_or_else(|| "missing state_home for Hybrid Baseline (fail-closed)".to_owned())?;
+    Ok(dir.join(baseline_filename(session_key, repo_root)))
+}
+
 fn parse_fingerprint(bytes: &[u8]) -> Result<String, String> {
     let raw = std::str::from_utf8(bytes)
         .map_err(|err| format!("invalid baseline UTF-8 (fail-closed): {err}"))?;

@@ -17,7 +17,7 @@ use crate::onboarding::{inspect, workspace};
 use crate::policy::config::validate_project_config;
 use crate::policy::{
     EmbeddedPolicies, Forge, GuardMode, PerimeterPreset, Profile, ProjectConfig, ProofOfDoneConfig,
-    ProtectConfig, StackEntry, TestTamperGuard, parse_json_no_duplicates,
+    ProofOfDoneMode, ProtectConfig, StackEntry, TestTamperGuard, parse_json_no_duplicates,
     read_verified_regular_bytes,
 };
 
@@ -38,6 +38,8 @@ pub struct InitOptions {
     pub clients: Option<String>,
     pub codeowners: Option<String>,
     pub merge_governance: bool,
+    pub perimeter: Option<PerimeterPreset>,
+    pub proof_of_done: Option<ProofOfDoneMode>,
 }
 
 /// Summary of actions taken by [`init_repo`].
@@ -65,6 +67,73 @@ pub(crate) struct PlannedWrite {
 enum GitHooksPlan {
     Install { use_worktree_config: bool },
     SkipWithInstruction(String),
+}
+
+fn detect_clients_for_init(repo_root: &Path) -> Result<Vec<Client>, String> {
+    let mut clients = Vec::new();
+    if marker_dir_exists(repo_root, ".agents")? {
+        clients.push(Client::Agy);
+    }
+    if marker_dir_exists(repo_root, ".claude")? {
+        clients.push(Client::Claude);
+    }
+    if marker_dir_exists(repo_root, ".opencode")? || root_opencode_json_exists(repo_root)? {
+        clients.push(Client::OpenCode);
+    }
+    Ok(clients)
+}
+
+fn marker_dir_exists(repo_root: &Path, rel: &str) -> Result<bool, String> {
+    let target = repo_root.join(rel);
+    match fs::symlink_metadata(&target) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("failed to stat '{rel}' (fail-closed): {err}")),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "client marker '{rel}' must not be a symlink (fail-closed)"
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "client marker '{rel}' must be a directory (fail-closed)"
+                ));
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn root_opencode_json_exists(repo_root: &Path) -> Result<bool, String> {
+    let entries = fs::read_dir(repo_root)
+        .map_err(|err| format!("failed to read repository root (fail-closed): {err}"))?;
+    let mut found = false;
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|err| format!("failed to read repository root entry (fail-closed): {err}"))?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !name.starts_with("opencode.json") {
+            continue;
+        }
+        let target = repo_root.join(name);
+        let meta = fs::symlink_metadata(&target)
+            .map_err(|err| format!("failed to stat '{name}' (fail-closed): {err}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "client marker '{name}' must not be a symlink (fail-closed)"
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "client marker '{name}' must be a regular file (fail-closed)"
+            ));
+        }
+        found = true;
+    }
+    Ok(found)
 }
 
 /// Parses a comma-separated list of `--clients` (`agy`, `claude`, `opencode`).
@@ -104,7 +173,7 @@ pub fn init_repo(cwd: &Path, opts: &InitOptions) -> Result<InitReport, String> {
     let repo_root = workspace::find_repo_root(cwd)?;
     let clients = match opts.clients.as_deref() {
         Some(raw) => parse_clients_csv(raw)?,
-        None => vec![Client::Agy, Client::Claude, Client::OpenCode],
+        None => detect_clients_for_init(&repo_root)?,
     };
     let owners = match opts.codeowners.as_deref() {
         Some(raw) => Some(parse_codeowners_csv(raw)?),
@@ -115,7 +184,7 @@ pub fn init_repo(cwd: &Path, opts: &InitOptions) -> Result<InitReport, String> {
     let walk = workspace::walk_repo_tree(&repo_root)?;
     let inspect_report = inspect::inspect_repo_with_walk(&repo_root, &walk);
     let forge = opts.forge.unwrap_or(inspect_report.forge);
-    let profile = opts.profile.unwrap_or(Profile::BrownfieldRatchet);
+    let profile = opts.profile.unwrap_or(inspect_report.recommended_profile);
 
     let ctx = InitPlanContext {
         repo_root: &repo_root,
@@ -127,8 +196,18 @@ pub fn init_repo(cwd: &Path, opts: &InitOptions) -> Result<InitReport, String> {
         profile,
         owners: owners.as_deref(),
         merge_governance: opts.merge_governance,
+        perimeter: opts.perimeter,
+        proof_of_done: opts.proof_of_done,
     };
-    let plan = build_init_plan(&ctx)?;
+    let mut plan = build_init_plan(&ctx)?;
+    if opts.clients.is_none() && clients.is_empty() {
+        plan.warnings.push(
+            "No AI client markers detected (.agents/, .claude/, .opencode/, or opencode.json*); \
+             client hooks were not created. Rerun with `quality-guard init --clients agy,claude,opencode` \
+             to configure them."
+                .to_owned(),
+        );
+    }
 
     // All preflight checks have passed — perform atomic writes now.
     let (mut created, mut updated) = apply_planned_writes(&repo_root, plan.core_writes)?;
@@ -209,6 +288,8 @@ struct InitPlanContext<'a> {
     profile: Profile,
     owners: Option<&'a [String]>,
     merge_governance: bool,
+    perimeter: Option<PerimeterPreset>,
+    proof_of_done: Option<ProofOfDoneMode>,
 }
 
 struct InitPlan {
@@ -225,15 +306,8 @@ fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
     let mut preserved: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    plan_project_config(
-        ctx.repo_root,
-        ctx.forge,
-        ctx.profile,
-        &ctx.inspect_report.stacks,
-        ctx.embedded,
-        &mut core_writes,
-        &mut preserved,
-    )?;
+    let effective_clients =
+        plan_project_config(ctx, &mut core_writes, &mut preserved, &mut warnings)?;
     plan_exact_file(
         ctx.repo_root,
         ".quality-gate/run-hook.sh",
@@ -287,7 +361,12 @@ fn build_init_plan(ctx: &InitPlanContext<'_>) -> Result<InitPlan, String> {
     }
 
     plan_ci_workflow_into(ctx, &mut core_writes, &mut preserved, &mut warnings)?;
-    plan_client_hooks(ctx, &mut client_hook_writes, &mut preserved)?;
+    plan_client_hooks(
+        ctx,
+        effective_clients,
+        &mut client_hook_writes,
+        &mut preserved,
+    )?;
 
     verify_planned_overwrites_not_hardlinked(ctx.repo_root, &core_writes)?;
     verify_planned_overwrites_not_hardlinked(ctx.repo_root, &client_hook_writes)?;
@@ -322,13 +401,25 @@ fn plan_ci_workflow_into(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct EffectiveClientConfig {
+    perimeter: PerimeterPreset,
+    stop_mode: ProofOfDoneMode,
+}
+
 fn plan_client_hooks(
     ctx: &InitPlanContext<'_>,
+    effective: EffectiveClientConfig,
     client_hook_writes: &mut Vec<PlannedWrite>,
     preserved: &mut Vec<String>,
 ) -> Result<(), String> {
-    let client_plans =
-        client_hooks::prepare_client_hook_plans(ctx.repo_root, ctx.clients, ctx.embedded)?;
+    let client_plans = client_hooks::prepare_client_hook_plans(
+        ctx.repo_root,
+        ctx.clients,
+        ctx.embedded,
+        effective.perimeter,
+        effective.stop_mode,
+    )?;
     for plan in client_plans {
         if let Some(bytes) = plan.content {
             client_hook_writes.push(PlannedWrite {
@@ -422,14 +513,15 @@ pub(crate) fn apply_planned_writes(
 }
 
 fn plan_project_config(
-    repo_root: &Path,
-    forge: Forge,
-    profile: Profile,
-    stacks: &[StackEntry],
-    embedded: &EmbeddedPolicies,
+    ctx: &InitPlanContext<'_>,
     writes: &mut Vec<PlannedWrite>,
     preserved: &mut Vec<String>,
-) -> Result<(), String> {
+    warnings: &mut Vec<String>,
+) -> Result<EffectiveClientConfig, String> {
+    let repo_root = ctx.repo_root;
+    let embedded = ctx.embedded;
+    let perimeter = ctx.perimeter;
+    let proof_of_done = ctx.proof_of_done;
     let rel = ".quality-gate.json";
     let target = repo_root.join(rel);
     verify_no_symlink_ancestors(repo_root, &target)?;
@@ -444,11 +536,44 @@ fn plan_project_config(
                 .map_err(|err| format!("invalid {rel} (fail-closed): {err}"))?;
             validate_project_config(&cfg, embedded, env!("CARGO_PKG_VERSION"))
                 .map_err(|err| err.to_string())?;
+            let saved_stop = cfg.proof_of_done.effective_mode();
+            if let Some(requested) = perimeter
+                && requested != cfg.perimeter
+            {
+                warnings.push(format!(
+                    "Ignoring --perimeter '{}': preserved .quality-gate.json keeps perimeter '{}'; \
+                     run `quality-guard configure --perimeter ...` to change it.",
+                    perimeter_label(requested),
+                    perimeter_label(cfg.perimeter)
+                ));
+            }
+            if let Some(requested) = proof_of_done
+                && requested != saved_stop
+            {
+                warnings.push(format!(
+                    "Ignoring --proof-of-done '{}': preserved .quality-gate.json keeps proof_of_done.mode '{}'; \
+                     run `quality-guard configure --proof-of-done ...` to change it.",
+                    proof_mode_label(requested),
+                    proof_mode_label(saved_stop)
+                ));
+            }
             preserved.push(rel.to_owned());
-            Ok(())
+            Ok(EffectiveClientConfig {
+                perimeter: cfg.perimeter,
+                stop_mode: saved_stop,
+            })
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            let cfg = build_default_project_config(repo_root, forge, profile, stacks);
+            let chosen_perimeter = perimeter.unwrap_or(PerimeterPreset::Off);
+            let chosen_proof = proof_of_done.unwrap_or(ProofOfDoneMode::Off);
+            let cfg = build_default_project_config(
+                repo_root,
+                ctx.forge,
+                ctx.profile,
+                &ctx.inspect_report.stacks,
+                chosen_perimeter,
+                chosen_proof,
+            );
             validate_project_config(&cfg, embedded, env!("CARGO_PKG_VERSION"))
                 .map_err(|e| e.to_string())?;
             let mut json = serde_json::to_string_pretty(&cfg)
@@ -460,9 +585,28 @@ fn plan_project_config(
                 mode: 0o644,
                 existed: false,
             });
-            Ok(())
+            Ok(EffectiveClientConfig {
+                perimeter: chosen_perimeter,
+                stop_mode: chosen_proof,
+            })
         }
         Err(err) => Err(format!("failed to stat '{rel}' (fail-closed): {err}")),
+    }
+}
+
+const fn perimeter_label(perimeter: PerimeterPreset) -> &'static str {
+    match perimeter {
+        PerimeterPreset::Off => "off",
+        PerimeterPreset::RepoHardened => "repo-hardened",
+        PerimeterPreset::Full => "full",
+    }
+}
+
+const fn proof_mode_label(mode: ProofOfDoneMode) -> &'static str {
+    match mode {
+        ProofOfDoneMode::Off => "off",
+        ProofOfDoneMode::DiffOnly => "diff-only",
+        ProofOfDoneMode::Receipt => "receipt",
     }
 }
 
@@ -471,6 +615,8 @@ fn build_default_project_config(
     forge: Forge,
     profile: Profile,
     stacks: &[StackEntry],
+    perimeter: PerimeterPreset,
+    proof_mode: ProofOfDoneMode,
 ) -> ProjectConfig {
     let mut extra_globs = Vec::new();
     if let Ok(meta) = fs::symlink_metadata(repo_root.join("openspec"))
@@ -489,7 +635,7 @@ fn build_default_project_config(
         profile: Some(profile),
         stacks: stacks.to_vec(),
         mode: GuardMode::Interactive,
-        perimeter: PerimeterPreset::Off,
+        perimeter,
         protect: ProtectConfig {
             extra_globs,
             extra_mixed_manifests: Vec::new(),
@@ -499,15 +645,15 @@ fn build_default_project_config(
             allowed_suppressions: Vec::new(),
         },
         proof_of_done: ProofOfDoneConfig {
-            mode: None,
-            require_fresh_check: Some(true),
+            mode: Some(proof_mode),
+            require_fresh_check: None,
             check_cmd_patterns: vec![
                 "./scripts/check.sh".to_owned(),
                 "bash scripts/check.sh".to_owned(),
             ],
-            run_check_in_stop_hook: Some(false),
-            require_fresh_check_present: true,
-            run_check_in_stop_hook_present: true,
+            run_check_in_stop_hook: None,
+            require_fresh_check_present: false,
+            run_check_in_stop_hook_present: false,
         },
     }
 }

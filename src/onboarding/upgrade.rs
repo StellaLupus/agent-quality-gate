@@ -194,7 +194,14 @@ fn build_upgrade_plan(
         &mut preserved,
         &mut warnings,
     )?;
-    plan_client_hooks_upgrade(repo_root, embedded, &mut client_hook_writes, &mut preserved)?;
+    plan_client_hooks_upgrade(
+        repo_root,
+        embedded,
+        cfg.perimeter,
+        cfg.proof_of_done.effective_mode(),
+        &mut client_hook_writes,
+        &mut preserved,
+    )?;
 
     verify_planned_overwrites_not_hardlinked(repo_root, &core_writes)?;
     verify_planned_overwrites_not_hardlinked(repo_root, &client_hook_writes)?;
@@ -413,6 +420,8 @@ fn plan_single_githook(
 fn plan_client_hooks_upgrade(
     repo_root: &Path,
     embedded: &EmbeddedPolicies,
+    perimeter: crate::policy::PerimeterPreset,
+    stop_mode: crate::policy::ProofOfDoneMode,
     client_writes: &mut Vec<PlannedWrite>,
     preserved: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -420,7 +429,7 @@ fn plan_client_hooks_upgrade(
     if connected.is_empty() {
         return Ok(());
     }
-    let plans = prepare_client_hook_plans(repo_root, &connected, embedded)?;
+    let plans = prepare_client_hook_plans(repo_root, &connected, embedded, perimeter, stop_mode)?;
     for plan in plans {
         if let Some(bytes) = plan.content {
             client_writes.push(PlannedWrite {

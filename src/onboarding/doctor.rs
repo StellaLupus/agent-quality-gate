@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::audit::state_dir::verify_no_symlink_ancestors;
 use crate::guards::shell::audit_posix_shim_script;
 use crate::onboarding::init::client_hooks::{
-    AGY_HOOKS_REL, CLAUDE_SETTINGS_REL, OPENCODE_PLUGIN_REL, strip_quotes,
+    AGY_HOOKS_REL, CLAUDE_SETTINGS_REL, OPENCODE_PLUGIN_REL, claude_edit_rule_sets, strip_quotes,
 };
 use crate::onboarding::init::governance::{
     PLACEHOLDER_OWNER, path_exists_no_follow, resolve_codeowners_path,
@@ -28,8 +28,8 @@ use crate::onboarding::init::{
 use crate::onboarding::{init, inspect, is_executable_meta, same_file_identity, workspace};
 use crate::policy::config::validate_project_config;
 use crate::policy::{
-    EmbeddedPolicies, ProjectConfig, parse_json_no_duplicates, parse_json_value_no_duplicates,
-    read_verified_regular_bytes,
+    EmbeddedPolicies, PerimeterPreset, ProjectConfig, ProofOfDoneMode, parse_json_no_duplicates,
+    parse_json_value_no_duplicates, read_verified_regular_bytes,
 };
 use crate::proof::select_check_command;
 
@@ -144,7 +144,7 @@ pub fn doctor_with_options(cwd: &Path, opts: &DoctorOptions) -> Result<DoctorRep
         .unwrap_or_else(|| inspect::detect_forge(&repo_root, &walk.files));
     let codeowners_check = check_codeowners(&repo_root, forge);
     let claude_flags_check = check_claude_managed_flags(&repo_root, opts);
-    let client_hooks_check = check_client_hooks(&repo_root);
+    let client_hooks_check = check_client_hooks(&repo_root, parsed_cfg.as_ref(), &embedded);
     let git_hooks_check = check_git_hooks(&repo_root, &walk.files);
     let workspace_trust_check = DoctorCheck::new(
         "workspace_trust",
@@ -1001,7 +1001,11 @@ fn find_blocking_claude_flag(val: &Value) -> Option<&'static str> {
     None
 }
 
-fn check_client_hooks(repo_root: &Path) -> DoctorCheck {
+fn check_client_hooks(
+    repo_root: &Path,
+    cfg: Option<&ProjectConfig>,
+    embedded: &EmbeddedPolicies,
+) -> DoctorCheck {
     let has_agy = path_exists_no_follow(&repo_root.join(AGY_HOOKS_REL));
     let has_claude = path_exists_no_follow(&repo_root.join(CLAUDE_SETTINGS_REL));
     let has_opencode = path_exists_no_follow(&repo_root.join(OPENCODE_PLUGIN_REL));
@@ -1009,18 +1013,22 @@ fn check_client_hooks(repo_root: &Path) -> DoctorCheck {
     if !has_agy && !has_claude && !has_opencode {
         return DoctorCheck::new(
             "client_hooks",
-            DoctorStatus::Fail,
+            DoctorStatus::Warn,
             None,
-            "no AI client hook configurations found (.agents/hooks.json, .claude/settings.json, or .opencode/plugins/quality-gate.ts)",
+            "no AI client hook configurations found (.agents/hooks.json, .claude/settings.json, or .opencode/plugins/quality-gate.ts); run `quality-guard init --clients agy,claude,opencode` to configure them",
         );
     }
 
+    let perimeter = cfg.map_or(PerimeterPreset::Off, |item| item.perimeter);
+    let stop_required = cfg.map_or(ProofOfDoneMode::Off, |item| {
+        item.proof_of_done.effective_mode()
+    }) != ProofOfDoneMode::Off;
     let mut status = DoctorStatus::Ok;
     let mut first_issue_path: Option<String> = None;
     let mut messages = Vec::new();
 
     if has_agy {
-        let (st, msg) = verify_agy_hooks(repo_root);
+        let (st, msg) = verify_agy_hooks(repo_root, stop_required);
         record_client_result(
             AGY_HOOKS_REL,
             st,
@@ -1031,7 +1039,7 @@ fn check_client_hooks(repo_root: &Path) -> DoctorCheck {
         );
     }
     if has_claude {
-        let (st, msg) = verify_claude_hooks(repo_root);
+        let (st, msg) = verify_claude_hooks(repo_root, embedded, perimeter, stop_required);
         record_client_result(
             CLAUDE_SETTINGS_REL,
             st,
@@ -1185,7 +1193,7 @@ fn is_valid_claude_hook_entry(hook: &Value) -> bool {
     ) && validate_hook_args(&args, "claude")
 }
 
-fn verify_agy_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
+fn verify_agy_hooks(repo_root: &Path, stop_required: bool) -> (DoctorStatus, Option<String>) {
     let map = match read_strict_json_object(repo_root, AGY_HOOKS_REL) {
         Ok(m) => m,
         Err(err) => return (DoctorStatus::Fail, Some(err)),
@@ -1219,7 +1227,7 @@ fn verify_agy_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
     if let Err(msg) = validate_agy_pre_tool_use(qg_obj) {
         return (DoctorStatus::Fail, Some(msg));
     }
-    if let Err(msg) = validate_agy_stop(qg_obj) {
+    if let Err(msg) = validate_agy_stop(qg_obj, stop_required) {
         return (DoctorStatus::Fail, Some(msg));
     }
     (DoctorStatus::Ok, None)
@@ -1262,9 +1270,15 @@ fn validate_agy_pre_tool_use(qg_obj: &serde_json::Map<String, Value>) -> Result<
     Ok(())
 }
 
-fn validate_agy_stop(qg_obj: &serde_json::Map<String, Value>) -> Result<(), String> {
+fn validate_agy_stop(
+    qg_obj: &serde_json::Map<String, Value>,
+    required: bool,
+) -> Result<(), String> {
     let Some(arr) = qg_obj.get("Stop").and_then(Value::as_array) else {
-        return Err("missing flat 'Stop' array in 'quality-gate' group".to_owned());
+        if required {
+            return Err("missing flat 'Stop' array in 'quality-gate' group".to_owned());
+        }
+        return Ok(());
     };
     let mut found_cmd = false;
     for entry in arr {
@@ -1277,16 +1291,18 @@ fn validate_agy_stop(qg_obj: &serde_json::Map<String, Value>) -> Result<(), Stri
                     .to_owned(),
             );
         }
-        let timeout_ok = entry
-            .get("timeout")
-            .and_then(Value::as_f64)
-            .is_some_and(|t| t > 120.0);
-        if !timeout_ok {
-            return Err("Stop hook timeout must be strictly > 120 seconds".to_owned());
+        if required {
+            let timeout_ok = entry
+                .get("timeout")
+                .and_then(Value::as_f64)
+                .is_some_and(|t| t > 120.0);
+            if !timeout_ok {
+                return Err("Stop hook timeout must be strictly > 120 seconds".to_owned());
+            }
         }
         found_cmd = true;
     }
-    if !found_cmd {
+    if required && !found_cmd {
         return Err(
             "missing flat Stop hook with type 'command', '../.quality-gate/run-hook.sh', '--client agy', and timeout > 120"
                 .to_owned(),
@@ -1371,7 +1387,12 @@ fn validate_claude_event_entries(
     Ok(found_valid)
 }
 
-fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
+fn verify_claude_hooks(
+    repo_root: &Path,
+    embedded: &EmbeddedPolicies,
+    perimeter: PerimeterPreset,
+    stop_required: bool,
+) -> (DoctorStatus, Option<String>) {
     let map = match read_strict_json_object(repo_root, CLAUDE_SETTINGS_REL) {
         Ok(m) => m,
         Err(err) => return (DoctorStatus::Fail, Some(err)),
@@ -1385,11 +1406,11 @@ fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
     let mut has_pre_tool_use = false;
     let mut has_stop = false;
     let mut has_config_change = false;
-    let mut has_post_tool_use = false;
     let mut has_task_completed = false;
     for (event, val) in hooks_obj {
         let require_wildcard = matches!(event.as_str(), "PreToolUse" | "PostToolUse");
-        let check_long_timeout = matches!(event.as_str(), "Stop" | "TaskCompleted");
+        let check_long_timeout =
+            stop_required && matches!(event.as_str(), "Stop" | "TaskCompleted");
         let Some(entries) = val.as_array() else {
             if json_contains_substring(val, "run-hook.sh") {
                 return (
@@ -1404,7 +1425,6 @@ fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
                 "PreToolUse" => has_pre_tool_use = found,
                 "Stop" => has_stop = found,
                 "ConfigChange" => has_config_change = found,
-                "PostToolUse" => has_post_tool_use = found,
                 "TaskCompleted" => has_task_completed = found,
                 _ => {}
             },
@@ -1420,7 +1440,7 @@ fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
             ),
         );
     }
-    if !has_stop {
+    if stop_required && !has_stop {
         return (
             DoctorStatus::Fail,
             Some(
@@ -1431,8 +1451,10 @@ fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
     }
     let warnings = collect_claude_hook_warnings(
         &map,
+        embedded,
+        perimeter,
+        stop_required,
         has_config_change,
-        has_post_tool_use,
         has_task_completed,
     );
     if !warnings.is_empty() {
@@ -1443,33 +1465,58 @@ fn verify_claude_hooks(repo_root: &Path) -> (DoctorStatus, Option<String>) {
 
 fn collect_claude_hook_warnings(
     map: &serde_json::Map<String, Value>,
+    embedded: &EmbeddedPolicies,
+    perimeter: PerimeterPreset,
+    stop_required: bool,
     has_config_change: bool,
-    has_post_tool_use: bool,
     has_task_completed: bool,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-    for (present, event) in [
-        (has_config_change, "ConfigChange"),
-        (has_post_tool_use, "PostToolUse"),
-        (has_task_completed, "TaskCompleted"),
-    ] {
-        if !present {
-            warnings.push(format!("missing recommended hooks.{event} entry"));
-        }
+    if !has_config_change {
+        warnings.push("missing recommended hooks.ConfigChange entry".to_owned());
     }
-    let has_deprecated_write = map
+    if stop_required && !has_task_completed {
+        warnings.push("missing recommended hooks.TaskCompleted entry".to_owned());
+    }
+    let deny = map
         .get("permissions")
         .and_then(|p| p.get("deny"))
-        .and_then(Value::as_array)
-        .is_some_and(|deny| {
-            deny.iter()
-                .filter_map(Value::as_str)
-                .any(|rule| rule.starts_with("Write("))
-        });
-    if has_deprecated_write {
+        .and_then(Value::as_array);
+    if deny.is_some_and(|rules| {
+        rules
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|rule| rule.starts_with("Write("))
+    }) {
         warnings.push(
             "permissions.deny contains deprecated Write(...) rule; use Edit(/...)".to_owned(),
         );
+    }
+    let rules = claude_edit_rule_sets(embedded, perimeter);
+    let edit_rules: Vec<&str> = deny
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|rule| rule.starts_with("Edit(/"))
+        .collect();
+    let missing: Vec<&str> = rules
+        .desired
+        .iter()
+        .map(String::as_str)
+        .filter(|rule| !edit_rules.contains(rule))
+        .collect();
+    let stale: Vec<&str> = rules
+        .retired
+        .iter()
+        .map(String::as_str)
+        .filter(|rule| edit_rules.contains(rule))
+        .collect();
+    if !missing.is_empty() || !stale.is_empty() {
+        warnings.push(format!(
+            "permissions.deny Edit(/...) rules are incomplete or stale (missing={}, stale={}); run `quality-guard upgrade`",
+            missing.len(),
+            stale.len()
+        ));
     }
     warnings
 }

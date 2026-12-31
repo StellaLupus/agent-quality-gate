@@ -98,6 +98,23 @@ pub(crate) fn git_cmd_sanitized(repo_root: &Path) -> Command {
     git_cmd_inner(repo_root, true)
 }
 
+/// Variant of [`git_cmd_sanitized`] adding `extra_pairs` via `GIT_CONFIG_COUNT` (no `-c` flags).
+#[must_use]
+pub(crate) fn git_cmd_sanitized_with_config(
+    repo_root: &Path,
+    extra_pairs: &[(&str, &str)],
+) -> Command {
+    let mut cmd = git_cmd_inner(repo_root, true);
+    let total = 4usize.saturating_add(extra_pairs.len());
+    cmd.env("GIT_CONFIG_COUNT", total.to_string());
+    for (idx, (key, value)) in extra_pairs.iter().enumerate() {
+        let slot = 4usize.saturating_add(idx);
+        cmd.env(format!("GIT_CONFIG_KEY_{slot}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{slot}"), value);
+    }
+    cmd
+}
+
 fn git_cmd_inner(repo_root: &Path, strip_git_env: bool) -> Command {
     let mut cmd = Command::new("git");
     for (key, _) in std::env::vars_os() {
@@ -279,7 +296,13 @@ fn validate_commondir(commondir: &Path, common_base: &Path) -> Result<(), String
             common.display()
         )
     })?;
-    if fs::canonicalize(common_base).is_ok_and(|base| base == common) {
+    let base = fs::canonicalize(common_base).map_err(|err| {
+        format!(
+            "failed to canonicalize commondir base '{}' (fail-closed): {err}",
+            common_base.display()
+        )
+    })?;
+    if base == common {
         return Err("commondir points to itself (fail-closed)".to_owned());
     }
     if is_regular_non_symlink(&common.join("HEAD")) && is_dir_non_symlink(&common.join("objects")) {
@@ -931,7 +954,25 @@ pub fn scan_base_commits_for_ci_skip(
 /// Returns an error if `MERGE_HEAD` is a symlink, directory, empty, non-UTF-8,
 /// or contains invalid/unresolvable commit SHAs.
 pub fn load_merge_heads(repo_root: &Path) -> Result<Option<Vec<String>>, String> {
-    let full_path = resolve_git_path(repo_root, "MERGE_HEAD", false)?;
+    load_merge_heads_inner(repo_root, false)
+}
+
+/// Variant of [`load_merge_heads`] that strips inherited `GIT_*` environment variables and
+/// disables global/system Git config.
+///
+/// # Errors
+///
+/// Returns an error if `MERGE_HEAD` is a symlink, directory, empty, non-UTF-8,
+/// or contains invalid/unresolvable commit SHAs.
+pub(crate) fn load_merge_heads_sanitized(repo_root: &Path) -> Result<Option<Vec<String>>, String> {
+    load_merge_heads_inner(repo_root, true)
+}
+
+fn load_merge_heads_inner(
+    repo_root: &Path,
+    strip_git_env: bool,
+) -> Result<Option<Vec<String>>, String> {
+    let full_path = resolve_git_path(repo_root, "MERGE_HEAD", strip_git_env)?;
 
     let meta = match fs::symlink_metadata(&full_path) {
         Ok(m) => m,
@@ -973,7 +1014,7 @@ pub fn load_merge_heads(repo_root: &Path) -> Result<Option<Vec<String>>, String>
                 "invalid commit SHA '{trimmed_line}' in MERGE_HEAD (fail-closed)"
             ));
         }
-        let resolved = resolve_commit(repo_root, trimmed_line)?;
+        let resolved = resolve_commit_inner(repo_root, trimmed_line, strip_git_env)?;
         parents.push(resolved);
     }
     if parents.is_empty() {

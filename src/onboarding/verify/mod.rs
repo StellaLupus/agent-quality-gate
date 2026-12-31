@@ -11,10 +11,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::audit::state_dir::verify_no_symlink_ancestors;
-use crate::git_diff::plumbing::git_cmd_sanitized;
+use crate::git_diff::plumbing::git_cmd_sanitized_with_config;
 use crate::git_diff::{is_code_or_infra_path, should_skip_body_read};
 use crate::guards::paths::classify_mixed_manifest;
-use crate::onboarding::workspace::MAX_READ_BYTES;
+use crate::onboarding::workspace::{self, MAX_READ_BYTES};
 use crate::onboarding::{is_executable_meta, same_file_identity};
 use crate::policy::config::validate_project_config;
 use crate::policy::{
@@ -181,14 +181,14 @@ pub fn verify_repo(cwd: &Path, skip_check: bool) -> Result<VerifyReport, String>
 /// Returns a fail-closed error describing the failed contour or canary.
 #[doc(hidden)]
 pub fn verify_with_options(cwd: &Path, opts: &VerifyOptions) -> Result<VerifyReport, String> {
-    let repo_root = find_repo_root_sanitized(cwd)?;
+    let repo_root = workspace::find_repo_root(cwd)?;
     let cfg = validate_preflight(&repo_root)?;
     let current_exe = resolve_current_exe(opts)?;
     if opts.check_usr_local_shadow {
         check_usr_local_shadow(&current_exe, opts.usr_local_bin.as_deref())?;
     }
 
-    let mut checks = Vec::with_capacity(7);
+    let mut checks = Vec::with_capacity(8);
     if opts.skip_check {
         checks.push(VerifyStep {
             id: "contour_a_check".to_owned(),
@@ -240,27 +240,6 @@ pub fn format_verify_text(report: &VerifyReport) -> String {
         out.push('\n');
     }
     out
-}
-
-fn find_repo_root_sanitized(cwd: &Path) -> Result<PathBuf, String> {
-    let out = sanitized_git_cmd(cwd, None)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .map_err(|err| format!("failed to execute git rev-parse: {err}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "verify must be run inside a Git repository (fail-closed): {}",
-            stderr.trim()
-        ));
-    }
-    let text = String::from_utf8(out.stdout)
-        .map_err(|err| format!("git show-toplevel returned invalid UTF-8: {err}"))?;
-    let trimmed = text.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
-        return Err("git show-toplevel returned empty path (fail-closed)".to_owned());
-    }
-    Ok(PathBuf::from(trimmed))
 }
 
 fn validate_preflight(repo_root: &Path) -> Result<ProjectConfig, String> {
@@ -480,24 +459,16 @@ fn prepare_contour_b_snapshot(
     }
 
     run_sanitized_git(temp_repo, Some(temp_home), &["add", "-A"])?;
-    run_sanitized_git(
+    run_sanitized_git_with_pairs(
         temp_repo,
         Some(temp_home),
         &[
-            "-c",
-            "user.name=quality-guard",
-            "-c",
-            "user.email=verify@local",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "--allow-empty",
-            "-q",
-            "-m",
-            "verify baseline",
+            ("user.name", "quality-guard"),
+            ("user.email", "verify@local"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
         ],
+        &["commit", "--allow-empty", "-q", "-m", "verify baseline"],
     )?;
     Ok(())
 }
@@ -758,8 +729,17 @@ fn ensure_lexical_inside_repo(combined: &Path, label: &str) -> Result<(), String
 }
 
 pub(super) fn sanitized_git_cmd(cwd: &Path, temp_home: Option<&Path>) -> Command {
-    let mut cmd = git_cmd_sanitized(cwd);
-    cmd.args(["-c", "core.autocrlf=false"]);
+    sanitized_git_cmd_with_pairs(cwd, temp_home, &[])
+}
+
+fn sanitized_git_cmd_with_pairs(
+    cwd: &Path,
+    temp_home: Option<&Path>,
+    extra_pairs: &[(&str, &str)],
+) -> Command {
+    let mut pairs: Vec<(&str, &str)> = vec![("core.autocrlf", "false")];
+    pairs.extend_from_slice(extra_pairs);
+    let mut cmd = git_cmd_sanitized_with_config(cwd, &pairs);
     for key in SANITIZED_ENV_REMOVALS {
         cmd.env_remove(key);
     }
@@ -774,7 +754,16 @@ fn run_sanitized_git(
     temp_home: Option<&Path>,
     args: &[&str],
 ) -> Result<Vec<u8>, String> {
-    let out = sanitized_git_cmd(cwd, temp_home)
+    run_sanitized_git_with_pairs(cwd, temp_home, &[], args)
+}
+
+fn run_sanitized_git_with_pairs(
+    cwd: &Path,
+    temp_home: Option<&Path>,
+    extra_pairs: &[(&str, &str)],
+    args: &[&str],
+) -> Result<Vec<u8>, String> {
+    let out = sanitized_git_cmd_with_pairs(cwd, temp_home, extra_pairs)
         .args(args)
         .output()
         .map_err(|err| format!("failed to execute git {args:?}: {err}"))?;

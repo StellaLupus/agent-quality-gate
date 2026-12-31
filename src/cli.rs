@@ -28,6 +28,8 @@ pub(crate) struct InitArgs {
     pub(crate) clients: Option<String>,
     pub(crate) codeowners: Option<String>,
     pub(crate) merge_governance: bool,
+    pub(crate) perimeter: Option<String>,
+    pub(crate) proof_of_done: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -338,6 +340,18 @@ fn build_init_subcommand() -> ClapCommand {
                 .long("merge-governance")
                 .action(ArgAction::SetTrue),
         )
+        .arg(
+            Arg::new("perimeter")
+                .long("perimeter")
+                .value_parser(["off", "repo-hardened", "full"])
+                .action(ArgAction::Set),
+        )
+        .arg(
+            Arg::new("proof-of-done")
+                .long("proof-of-done")
+                .value_parser(["off", "diff-only", "receipt"])
+                .action(ArgAction::Set),
+        )
 }
 
 fn build_configure_subcommand() -> ClapCommand {
@@ -481,6 +495,8 @@ fn parse_init_subcommand(sub: &clap::ArgMatches) -> CliParseOutcome {
         clients: sub.get_one::<String>("clients").cloned(),
         codeowners: sub.get_one::<String>("codeowners").cloned(),
         merge_governance: sub.get_flag("merge-governance"),
+        perimeter: sub.get_one::<String>("perimeter").cloned(),
+        proof_of_done: sub.get_one::<String>("proof-of-done").cloned(),
     }))
 }
 

@@ -83,7 +83,11 @@ fn setup_initialized_repo(
         b"#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n",
         0o755,
     )?;
-    init_repo(&repo, opts)?;
+    let mut effective_opts = opts.clone();
+    if effective_opts.clients.is_none() {
+        effective_opts.clients = Some("agy,claude,opencode".to_owned());
+    }
+    init_repo(&repo, &effective_opts)?;
     Ok(repo)
 }
 
@@ -948,6 +952,12 @@ fn seed_user_claude_entries(repo: &Path) -> TestResult {
     let deny = claude["permissions"]["deny"].as_array_mut().ok_or("deny")?;
     deny.push(Value::String("Bash(custom-safe:*)".to_owned()));
     deny.push(Value::String("Edit(/.claude/settings*)".to_owned()));
+    let hooks = claude["hooks"].as_object_mut().ok_or("hooks")?;
+    for event in ["Stop", "PostToolUse"] {
+        if !hooks.get(event).is_some_and(Value::is_array) {
+            hooks.insert(event.to_owned(), serde_json::json!([]));
+        }
+    }
     claude["hooks"]["Stop"].as_array_mut().ok_or("stop")?.push(
         serde_json::json!({"hooks":[{"type":"command","command":"echo user-stop","timeout":5}]}),
     );
@@ -1252,5 +1262,173 @@ fn configure_repo_preserves_private_config_mode_and_is_idempotent() -> TestResul
     assert_eq!(val["updated"].as_array().map(Vec::len), Some(0));
     assert_eq!(fs::metadata(&cfg_path)?.permissions().mode() & 0o777, 0o600);
     assert_eq!(fs::read(&cfg_path)?, content_after_first);
+    Ok(())
+}
+
+#[test]
+fn upgrade_preserves_legacy_effective_mode_and_cleans_hooks_and_rules() -> TestResult {
+    let tmp = TempDir::new("upgrade-v03-mode")?;
+    let repo = setup_initialized_repo(
+        &tmp,
+        "repo",
+        &InitOptions {
+            clients: Some("agy,claude,opencode".to_owned()),
+            codeowners: Some("@org/team".to_owned()),
+            ..InitOptions::default()
+        },
+    )?;
+
+    // Seed a legacy v0.2 config whose effective proof-of-done mode is `receipt`.
+    let cfg_path = repo.join(".quality-gate.json");
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
+    let proof = cfg["proof_of_done"].as_object_mut().ok_or("proof")?;
+    proof.remove("mode");
+    proof.remove("run_check_in_stop_hook");
+    proof.insert("require_fresh_check".to_owned(), Value::Bool(true));
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)? + "\n")?;
+
+    let claude_path = repo.join(".claude/settings.json");
+    let mut claude: Value = serde_json::from_str(&fs::read_to_string(&claude_path)?)?;
+    let hooks = claude["hooks"].as_object_mut().ok_or("hooks")?;
+    let qg_entry = |event: &str| -> Value {
+        serde_json::json!([{
+            "hooks": [{
+                "type": "command",
+                "command": "./.quality-gate/run-hook.sh --client claude --scope repo",
+                "timeout": if event == "PreToolUse" { 15 } else { 135 }
+            }]
+        }])
+    };
+    hooks.insert("Stop".to_owned(), qg_entry("Stop"));
+    hooks.insert("TaskCompleted".to_owned(), qg_entry("TaskCompleted"));
+    hooks.insert("PostToolUse".to_owned(), qg_entry("PostToolUse"));
+    let deny = claude["permissions"]["deny"].as_array_mut().ok_or("deny")?;
+    for stale in [
+        "Edit(/.claude/settings*)",
+        "Edit(/.git/info/**)",
+        "Edit(/.mcp.json)",
+    ] {
+        deny.push(Value::String(stale.to_owned()));
+    }
+    fs::write(&claude_path, serde_json::to_string_pretty(&claude)? + "\n")?;
+
+    upgrade_repo(&repo, false)?;
+
+    let cfg_after: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
+    assert_eq!(cfg_after["proof_of_done"]["mode"].as_str(), None);
+    assert_eq!(
+        cfg_after["proof_of_done"]["require_fresh_check"].as_bool(),
+        Some(true)
+    );
+    let claude_after: Value = serde_json::from_str(&fs::read_to_string(&claude_path)?)?;
+    assert!(
+        !claude_has_qg_event(&claude_after, "PostToolUse"),
+        "PostToolUse must always be removed"
+    );
+    assert!(
+        claude_has_qg_event(&claude_after, "Stop"),
+        "legacy receipt mode must keep Stop"
+    );
+    assert!(
+        claude_has_qg_event(&claude_after, "TaskCompleted"),
+        "legacy receipt mode must keep TaskCompleted"
+    );
+    let deny_after: Vec<&str> = claude_after["permissions"]["deny"]
+        .as_array()
+        .ok_or("deny after")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for stale in [
+        "Edit(/.claude/settings*)",
+        "Edit(/.git/info/**)",
+        "Edit(/.mcp.json)",
+    ] {
+        assert!(
+            !deny_after.contains(&stale),
+            "stale rule {stale} must be removed, deny={deny_after:?}"
+        );
+    }
+
+    // Switching the effective mode to `off` removes Stop/TaskCompleted/PostToolUse entirely.
+    let mut cfg_off: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
+    let proof_off = cfg_off["proof_of_done"]
+        .as_object_mut()
+        .ok_or("proof off")?;
+    proof_off.remove("require_fresh_check");
+    proof_off.remove("run_check_in_stop_hook");
+    proof_off.insert("mode".to_owned(), Value::String("off".to_owned()));
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_off)? + "\n")?;
+
+    let agy_path = repo.join(".agents/hooks.json");
+    let mut agy: Value = serde_json::from_str(&fs::read_to_string(&agy_path)?)?;
+    agy["quality-gate"]["Stop"] = serde_json::json!([{
+        "type": "command",
+        "command": "../.quality-gate/run-hook.sh --client agy --scope repo",
+        "timeout": 135
+    }]);
+    fs::write(&agy_path, serde_json::to_string_pretty(&agy)? + "\n")?;
+
+    upgrade_repo(&repo, false)?;
+    let claude_off: Value = serde_json::from_str(&fs::read_to_string(&claude_path)?)?;
+    assert!(!claude_has_qg_event(&claude_off, "Stop"));
+    assert!(!claude_has_qg_event(&claude_off, "TaskCompleted"));
+    assert!(!claude_has_qg_event(&claude_off, "PostToolUse"));
+    let agy_off: Value = serde_json::from_str(&fs::read_to_string(&agy_path)?)?;
+    assert!(agy_off["quality-gate"].get("Stop").is_none());
+
+    let second = upgrade_repo(&repo, false)?;
+    assert!(
+        second.updated.is_empty(),
+        "repeat upgrade must update nothing, got {:?}",
+        second.updated
+    );
+    let doc_rep = doctor_with_options(&repo, &make_hermetic_doctor_opts(&tmp)?)?;
+    assert_eq!(
+        doc_rep.status,
+        DoctorStatus::Ok,
+        "doctor after upgrade must be Ok, got checks: {:#?}",
+        doc_rep.checks
+    );
+    assert_eq!(doc_rep.exit_code, 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn configure_rejects_hardlinked_claude_settings_with_duplicate_keys_before_json_parse() -> TestResult
+{
+    let tmp = TempDir::new("configure-hardlink-duplicate")?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home)?;
+    let repo = setup_initialized_repo(
+        &tmp,
+        "repo",
+        &InitOptions {
+            clients: Some("claude".to_owned()),
+            ..InitOptions::default()
+        },
+    )?;
+    let external = tmp.path().join("external.json");
+    fs::write(&external, r#"{"hooks":{},"hooks":{}}"#)?;
+    let target = repo.join(".claude/settings.json");
+    fs::remove_file(&target)?;
+    fs::hard_link(&external, &target)?;
+    let out = run_configure_cli(
+        &repo,
+        &home,
+        &["configure", "--perimeter", "repo-hardened", "--json"],
+    )?;
+    assert_json_error_exit_2(&out, "hardlink duplicate")?;
+    let parsed: Value = serde_json::from_slice(&out.stdout)?;
+    let error = parsed["error"].as_str().ok_or("missing error string")?;
+    assert!(
+        error.contains("hardlink"),
+        "expected hardlink error, got: {error}"
+    );
+    assert!(
+        !error.to_ascii_lowercase().contains("duplicate"),
+        "hardlink must be rejected before JSON parsing, got: {error}"
+    );
     Ok(())
 }

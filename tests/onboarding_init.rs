@@ -15,7 +15,9 @@ use quality_guard::Client;
 use quality_guard::onboarding::init::{
     InitOptions, PLACEHOLDER_CHECK_MARKER, RUN_HOOK_SH_TEMPLATE, init_repo, parse_origin_owner,
 };
-use quality_guard::policy::{Forge, GuardMode, Profile, ProjectConfig, TestTamperGuard};
+use quality_guard::policy::{
+    Forge, GuardMode, PerimeterPreset, Profile, ProjectConfig, ProofOfDoneMode, TestTamperGuard,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -110,6 +112,8 @@ fn init_generates_strict_config_openspec_globs_shim_and_is_idempotent()
         clients: Some("agy,claude".to_owned()),
         codeowners: None,
         merge_governance: false,
+        perimeter: None,
+        proof_of_done: None,
     };
 
     let first = init_repo(&repo.path, &opts)?;
@@ -147,7 +151,9 @@ fn init_generates_strict_config_openspec_globs_shim_and_is_idempotent()
             .any(|g| g.contains("openspec/specs")),
         "openspec/specs/** must never be added to protect.extra_globs"
     );
-    assert_eq!(cfg.proof_of_done.require_fresh_check, Some(true));
+    assert_eq!(cfg.perimeter, PerimeterPreset::Off);
+    assert_eq!(cfg.proof_of_done.mode, Some(ProofOfDoneMode::Off));
+    assert_eq!(cfg.proof_of_done.require_fresh_check, None);
     assert_eq!(
         cfg.proof_of_done.check_cmd_patterns,
         vec![
@@ -155,7 +161,9 @@ fn init_generates_strict_config_openspec_globs_shim_and_is_idempotent()
             "bash scripts/check.sh".to_owned(),
         ]
     );
-    assert_eq!(cfg.proof_of_done.run_check_in_stop_hook, Some(false));
+    assert_eq!(cfg.proof_of_done.run_check_in_stop_hook, None);
+    assert!(!cfg_raw.contains("require_fresh_check"));
+    assert!(!cfg_raw.contains("run_check_in_stop_hook"));
 
     assert_eq!(
         repo.read(".quality-gate/run-hook.sh")?,
@@ -1192,8 +1200,11 @@ fn assert_init_cli_fail_closed(output: &std::process::Output, label: &str) {
 #[test]
 fn client_hooks_are_written_strictly_last_and_filtered_by_clients()
 -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Default clients: client hooks appear strictly AFTER core, governance, and .githooks
+    // 1. Default autodetected clients: client hooks appear strictly AFTER core, governance, and .githooks
     let repo = TempRepo::new("client-order")?;
+    for marker in [".agents", ".claude", ".opencode"] {
+        fs::create_dir_all(repo.path.join(marker))?;
+    }
     let report = init_repo(&repo.path, &InitOptions::default())?;
     let client_paths = [
         ".agents/hooks.json",
@@ -1317,6 +1328,7 @@ fn agy_hooks_merges_named_group_upgrades_stale_path_and_executes_from_agents_dir
         &repo.path,
         &InitOptions {
             clients: Some("agy".to_owned()),
+            proof_of_done: Some(ProofOfDoneMode::Receipt),
             ..InitOptions::default()
         },
     )?;
@@ -1440,7 +1452,7 @@ fn run_agy_hook_from_agents_dir(
 }
 
 #[test]
-fn claude_settings_merges_five_events_and_root_edit_deny_without_write_rules()
+fn claude_settings_merges_events_and_root_edit_deny_without_write_rules_at_off()
 -> Result<(), Box<dyn std::error::Error>> {
     let repo = TempRepo::new("claude-settings")?;
     repo.write(
@@ -1506,7 +1518,7 @@ fn claude_settings_merges_five_events_and_root_edit_deny_without_write_rules()
         "existing user PreToolUse hook must be preserved"
     );
 
-    assert_claude_managed_hooks_and_deny(&parsed)?;
+    assert_claude_managed_hooks_and_deny(&parsed, false, PerimeterPreset::Off)?;
 
     // Re-running init must not duplicate hooks or deny entries
     let r2 = init_repo(&repo.path, &opts)?;
@@ -1519,15 +1531,14 @@ fn claude_settings_merges_five_events_and_root_edit_deny_without_write_rules()
 
 fn assert_claude_managed_hooks_and_deny(
     parsed: &serde_json::Value,
+    expect_stop: bool,
+    perimeter: PerimeterPreset,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // All 5 managed events present
-    for event in [
-        "PreToolUse",
-        "ConfigChange",
-        "PostToolUse",
-        "Stop",
-        "TaskCompleted",
-    ] {
+    let mut required = vec!["PreToolUse", "ConfigChange"];
+    if expect_stop {
+        required.extend(["Stop", "TaskCompleted"]);
+    }
+    for event in required {
         let entries = parsed["hooks"][event]
             .as_array()
             .ok_or_else(|| format!("missing hooks.{event} array"))?;
@@ -1545,29 +1556,36 @@ fn assert_claude_managed_hooks_and_deny(
             "hooks.{event} must contain quality-gate hook: {entries:?}"
         );
     }
-
-    // Stop timeout must be > 120
-    let stop_timeout = parsed["hooks"]["Stop"]
-        .as_array()
-        .and_then(|arr| {
-            arr.iter().find_map(|entry| {
-                entry["hooks"].as_array().and_then(|hooks| {
-                    hooks.iter().find_map(|h| {
-                        h["command"]
-                            .as_str()
-                            .filter(|c| c.contains(".quality-gate/run-hook.sh"))
-                            .and_then(|_| h["timeout"].as_u64())
+    assert!(
+        parsed["hooks"].get("PostToolUse").is_none(),
+        "PostToolUse must never be installed: {}",
+        parsed["hooks"]
+    );
+    if expect_stop {
+        let stop_timeout = parsed["hooks"]["Stop"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find_map(|entry| {
+                    entry["hooks"].as_array().and_then(|hooks| {
+                        hooks.iter().find_map(|h| {
+                            h["command"]
+                                .as_str()
+                                .filter(|c| c.contains(".quality-gate/run-hook.sh"))
+                                .and_then(|_| h["timeout"].as_u64())
+                        })
                     })
                 })
             })
-        })
-        .ok_or("missing Stop timeout")?;
-    assert!(
-        stop_timeout > 120,
-        "Stop timeout must be > 120, got {stop_timeout}"
-    );
+            .ok_or("missing Stop timeout")?;
+        assert!(
+            stop_timeout > 120,
+            "Stop timeout must be > 120, got {stop_timeout}"
+        );
+    } else {
+        assert!(parsed["hooks"].get("Stop").is_none());
+        assert!(parsed["hooks"].get("TaskCompleted").is_none());
+    }
 
-    // permissions.deny has root-anchored Edit(/...) for every Level 1 project_glob and ZERO Write(...)
     let deny_arr = parsed["permissions"]["deny"]
         .as_array()
         .ok_or("missing permissions.deny array")?;
@@ -1581,17 +1599,34 @@ fn assert_claude_managed_hooks_and_deny(
     );
     let embedded = quality_guard::policy::EmbeddedPolicies::load()?;
     for glob in &embedded.hard_invariants.project_globs {
-        let stripped = glob
-            .strip_prefix("**/")
-            .unwrap_or(glob)
-            .trim_start_matches('/');
-        let expected_rule = format!("Edit(/{stripped})");
+        let expected_rule = claude_edit_rule(glob);
         assert!(
             deny_strs.contains(&expected_rule.as_str()),
             "permissions.deny missing root Edit rule '{expected_rule}' for project_glob '{glob}'"
         );
     }
+    let tier_1b_active = !matches!(perimeter, PerimeterPreset::Off);
+    for glob in &embedded.hard_invariants.tier_1b_project_globs {
+        let rule = claude_edit_rule(glob);
+        assert_eq!(
+            deny_strs.contains(&rule.as_str()),
+            tier_1b_active,
+            "Tier 1B rule '{rule}' presence must match perimeter {perimeter:?}"
+        );
+    }
+    for retired in ["Edit(/.claude/settings*)", "Edit(/.git/info/**)"] {
+        assert!(
+            !deny_strs.contains(&retired),
+            "retired v0.2 rule '{retired}' must be removed"
+        );
+    }
     Ok(())
+}
+
+fn claude_edit_rule(glob: &str) -> String {
+    let stripped = glob.strip_prefix("**/").unwrap_or(glob);
+    let trimmed = stripped.trim_start_matches('/');
+    format!("Edit(/{trimmed})")
 }
 
 #[test]
@@ -2146,6 +2181,9 @@ fn init_generates_managed_ci_workflow_for_all_three_forges_before_client_hooks_a
 
     for forge in [Forge::Github, Forge::Forgejo, Forge::Gitverse] {
         let repo = TempRepo::new("init-ci-forge")?;
+        for marker in [".agents", ".claude", ".opencode"] {
+            fs::create_dir_all(repo.path.join(marker))?;
+        }
         let opts = InitOptions {
             forge: Some(forge),
             ..InitOptions::default()
@@ -2719,4 +2757,97 @@ fn e2e_git_commit_pre_commit_b_refined_contract() -> Result<(), Box<dyn std::err
     }
 
     assert_pre_commit_stub_mode_trimming(&repo.path)
+}
+
+#[test]
+fn init_v03_autodetects_clients_profile_and_preserves_config_on_reinit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let empty = TempRepo::new("v03-empty")?;
+    let report = init_repo(&empty.path, &InitOptions::default())?;
+    let cfg: ProjectConfig = serde_json::from_str(&empty.read(".quality-gate.json")?)?;
+    assert_eq!(cfg.profile, Some(Profile::GreenfieldStrict));
+    assert_eq!(cfg.perimeter, PerimeterPreset::Off);
+    assert_eq!(cfg.proof_of_done.mode, Some(ProofOfDoneMode::Off));
+    assert_eq!(report.clients, Vec::<Client>::new());
+    assert!(
+        report.warnings.iter().any(|w| w.contains("--clients")),
+        "expected zero-client hint, warnings={:?}",
+        report.warnings
+    );
+    for rel in [
+        ".agents/hooks.json",
+        ".claude/settings.json",
+        ".opencode/plugins/quality-gate.ts",
+    ] {
+        assert!(!empty.path.join(rel).exists(), "{rel} must not be created");
+    }
+
+    let auto = TempRepo::new("v03-auto")?;
+    fs::create_dir_all(auto.path.join(".claude"))?;
+    auto.write("opencode.json", "{}\n")?;
+    let first = init_repo(
+        &auto.path,
+        &InitOptions {
+            perimeter: Some(PerimeterPreset::Full),
+            proof_of_done: Some(ProofOfDoneMode::Receipt),
+            ..InitOptions::default()
+        },
+    )?;
+    assert!(first.clients.contains(&Client::Claude));
+    assert!(first.clients.contains(&Client::OpenCode));
+    assert!(!first.clients.contains(&Client::Agy));
+    assert!(!auto.path.join(".agents/hooks.json").exists());
+    assert!(auto.path.join(".claude/settings.json").is_file());
+    assert!(
+        auto.path
+            .join(".opencode/plugins/quality-gate.ts")
+            .is_file()
+    );
+    let cfg_full: ProjectConfig = serde_json::from_str(&auto.read(".quality-gate.json")?)?;
+    assert_eq!(cfg_full.perimeter, PerimeterPreset::Full);
+    assert_eq!(cfg_full.proof_of_done.mode, Some(ProofOfDoneMode::Receipt));
+    let claude: serde_json::Value = serde_json::from_str(&auto.read(".claude/settings.json")?)?;
+    assert!(claude["hooks"].get("Stop").is_some());
+    assert!(claude["hooks"].get("TaskCompleted").is_some());
+    assert!(claude["hooks"].get("PostToolUse").is_none());
+    let deny_strs: Vec<&str> = claude["permissions"]["deny"]
+        .as_array()
+        .ok_or("missing permissions.deny")?
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let tier_1b_rule = claude_edit_rule("**/.mcp.json");
+    assert!(
+        deny_strs.contains(&tier_1b_rule.as_str()),
+        "full perimeter must install Tier 1B rule {tier_1b_rule}"
+    );
+    assert!(!deny_strs.contains(&"Edit(/.claude/settings*)"));
+    assert!(!deny_strs.contains(&"Edit(/.git/info/**)"));
+
+    let second = init_repo(
+        &auto.path,
+        &InitOptions {
+            perimeter: Some(PerimeterPreset::Off),
+            proof_of_done: Some(ProofOfDoneMode::Off),
+            ..InitOptions::default()
+        },
+    )?;
+    let cfg_after: ProjectConfig = serde_json::from_str(&auto.read(".quality-gate.json")?)?;
+    assert_eq!(cfg_after.perimeter, PerimeterPreset::Full);
+    assert_eq!(cfg_after.proof_of_done.mode, Some(ProofOfDoneMode::Receipt));
+    assert!(second.preserved.contains(&".quality-gate.json".to_owned()));
+    assert!(
+        second
+            .warnings
+            .iter()
+            .filter(|w| w.contains("quality-guard configure"))
+            .count()
+            >= 2,
+        "expected configure hints, warnings={:?}",
+        second.warnings
+    );
+    let claude_after: serde_json::Value =
+        serde_json::from_str(&auto.read(".claude/settings.json")?)?;
+    assert!(claude_after["hooks"].get("Stop").is_some());
+    Ok(())
 }

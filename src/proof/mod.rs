@@ -16,6 +16,7 @@ use sha2::{Digest as _, Sha256};
 use crate::audit::state_dir;
 use crate::policy::GuardEnv;
 
+pub(crate) use baseline::hybrid_baseline_path;
 pub use baseline::{
     agy_session_key, baseline_allows_stop, claude_session_key, record_hybrid_baseline,
     remove_hybrid_baseline,
@@ -28,7 +29,7 @@ pub use stop::{
     check_diff_stop_gate, compute_receipt_fingerprint, is_worktree_dirty, verify_claude_receipt,
     worktree_requires_fresh_check,
 };
-pub(crate) use stop::{evaluate_stop_gate, proof_mode};
+pub(crate) use stop::{compute_receipt_fingerprint_sanitized_env, evaluate_stop_gate, proof_mode};
 pub use worktree::compute_worktree_sha256;
 pub(crate) use worktree::{compute_worktree_sha256_sanitized, reject_non_ignored_special_files};
 

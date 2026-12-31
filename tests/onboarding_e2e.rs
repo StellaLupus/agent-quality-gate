@@ -81,6 +81,7 @@ fn setup_initialized_repo(repo: &Path, check_script: Option<&str>) -> TestResult
         write_executable(&repo.join("scripts/check.sh"), script)?;
     }
     let init_opts = InitOptions {
+        clients: Some("agy,claude,opencode".to_owned()),
         codeowners: Some("@org/team".to_owned()),
         ..InitOptions::default()
     };
@@ -90,21 +91,38 @@ fn setup_initialized_repo(repo: &Path, check_script: Option<&str>) -> TestResult
 
 fn patch_config_json(
     repo: &Path,
-    mode: Option<&str>,
+    guard_mode: Option<&str>,
+    proof_mode: Option<&str>,
     require_fresh_check: Option<bool>,
     run_check_in_stop_hook: Option<bool>,
 ) -> TestResult {
     let cfg_path = repo.join(".quality-gate.json");
     let raw = fs::read_to_string(&cfg_path)?;
     let mut val: serde_json::Value = serde_json::from_str(&raw)?;
-    if let Some(m) = mode {
+    if let Some(m) = guard_mode {
         val["mode"] = serde_json::Value::String(m.to_owned());
     }
+    let proof = val
+        .get_mut("proof_of_done")
+        .and_then(Value::as_object_mut)
+        .ok_or("missing proof_of_done")?;
+    proof.remove("mode");
+    proof.remove("require_fresh_check");
+    proof.remove("run_check_in_stop_hook");
+    if let Some(m) = proof_mode {
+        proof.insert("mode".to_owned(), serde_json::Value::String(m.to_owned()));
+    }
     if let Some(req) = require_fresh_check {
-        val["proof_of_done"]["require_fresh_check"] = serde_json::Value::Bool(req);
+        proof.insert(
+            "require_fresh_check".to_owned(),
+            serde_json::Value::Bool(req),
+        );
     }
     if let Some(run_in_stop) = run_check_in_stop_hook {
-        val["proof_of_done"]["run_check_in_stop_hook"] = serde_json::Value::Bool(run_in_stop);
+        proof.insert(
+            "run_check_in_stop_hook".to_owned(),
+            serde_json::Value::Bool(run_in_stop),
+        );
     }
     fs::write(&cfg_path, serde_json::to_string_pretty(&val)?)?;
     Ok(())
@@ -508,37 +526,45 @@ fn all_six_canaries_pass_across_modes_and_proof_of_done_settings() -> TestResult
     setup_initialized_repo(&empty_repo, None)?;
     verify_with_options(&empty_repo, &opts)?;
 
-    // 2. Matrix of mode x require_fresh_check x run_check_in_stop_hook.
-    let cases = [
-        ("interactive", true, false),
-        ("strict", true, false),
-        ("interactive", false, false),
-        ("strict", false, false),
-        ("interactive", true, true),
-        ("strict", true, true),
+    // 2. Matrix of guard mode x proof-of-done mode (modern mode plus legacy receipt).
+    let cases: [(&str, Option<&str>, Option<bool>); 7] = [
+        ("interactive", Some("off"), None),
+        ("strict", Some("off"), None),
+        ("interactive", Some("diff-only"), None),
+        ("strict", Some("diff-only"), None),
+        ("interactive", Some("receipt"), None),
+        ("strict", Some("receipt"), None),
+        ("strict", None, Some(true)),
     ];
-    for (idx, (mode, require_fresh, run_in_stop)) in cases.iter().enumerate() {
+    for (idx, (mode, proof_mode, legacy_fresh)) in cases.iter().enumerate() {
         let repo = tmp.path().join(format!("case-{idx}"));
         let marker = tmp.path().join(format!("check-marker-{idx}"));
         // Script creates a marker outside repo ONLY if executed; we check it ran once (Contour A)
-        // and did NOT run a second time inside /tmp during Canary #6 when run_check_in_stop_hook=true.
+        // and did NOT run a second time inside /tmp during Canary #6.
         let script = format!(
             "#!/bin/sh\nset -eu\nprintf '1\\n' >> '{}'\n",
             marker.display()
         );
         setup_initialized_repo(&repo, Some(&script))?;
-        patch_config_json(&repo, Some(mode), Some(*require_fresh), Some(*run_in_stop))?;
+        patch_config_json(
+            &repo,
+            Some(*mode),
+            *proof_mode,
+            *legacy_fresh,
+            legacy_fresh.map(|_| false),
+        )?;
 
-        verify_with_options(&repo, &opts).map_err(|err| {
+        let report = verify_with_options(&repo, &opts).map_err(|err| {
             format!(
-                "case ({mode}, require_fresh={require_fresh}, run_in_stop={run_in_stop}) failed: {err}"
+                "case ({mode}, proof_of_done={proof_mode:?}, legacy_fresh={legacy_fresh:?}) failed: {err}"
             )
         })?;
+        assert_verify_steps(&report, true);
 
         let runs = fs::read_to_string(&marker)?.lines().count();
         assert_eq!(
             runs, 1,
-            "check.sh must run exactly once (Contour A only, never in /tmp Canary #6) for ({mode}, {require_fresh}, {run_in_stop})"
+            "check.sh must run exactly once (Contour A only, never in /tmp Canary #6) for ({mode}, {proof_mode:?}, {legacy_fresh:?})"
         );
     }
     Ok(())
@@ -556,6 +582,7 @@ fn contour_a_and_b_hermetic_verify_sanitizes_poisoned_git_env_without_skip_check
             "#!/bin/sh\nset -eu\ntest -z \"${GIT_DIR:-}\" && test -z \"${GIT_INDEX_FILE:-}\" && test -z \"${GIT_WORK_TREE:-}\"\n",
         ),
     )?;
+    patch_config_json(&repo, None, Some("receipt"), None, None)?;
 
     let exe = std::env::current_exe()?;
     let output = Command::new(&exe)
@@ -666,8 +693,8 @@ fn run_qg_cli_with_home(
 fn assert_verify_steps(report: &VerifyReport, expect_contour_a: bool) {
     assert_eq!(
         report.checks.len(),
-        7,
-        "expected Contour A + 6 canaries, got: {:?}",
+        8,
+        "expected Contour A + 7 canaries, got: {:?}",
         report.checks
     );
     assert_eq!(report.checks[0].id, "contour_a_check");
@@ -690,6 +717,7 @@ fn assert_verify_steps(report: &VerifyReport, expect_contour_a: bool) {
         "canary_3_mixed_manifest_ast",
         "canary_4_hardlink_protection",
         "canary_5_suppression_and_test_skip",
+        "canary_perimeter_tiers",
         "canary_6_stop_gate",
     ];
     for (idx, expected_id) in expected_canaries.iter().enumerate() {
@@ -906,10 +934,10 @@ fn assert_polyglot_artifacts(repo: &Path) -> TestResult {
         Some(env!("CARGO_PKG_VERSION"))
     );
     assert_eq!(cfg["profile"].as_str(), Some("brownfield-ratchet"));
-    assert_eq!(
-        cfg["proof_of_done"]["require_fresh_check"].as_bool(),
-        Some(true)
-    );
+    assert_eq!(cfg["perimeter"].as_str(), Some("off"));
+    assert_eq!(cfg["proof_of_done"]["mode"].as_str(), Some("receipt"));
+    assert!(cfg["proof_of_done"].get("require_fresh_check").is_none());
+    assert!(cfg["proof_of_done"].get("run_check_in_stop_hook").is_none());
     assert_eq!(cfg["protect"]["max_new_suppressions"].as_u64(), Some(0));
 
     let codeowners = fs::read_to_string(repo.join(".forgejo/CODEOWNERS"))?;
@@ -943,6 +971,10 @@ fn assert_polyglot_artifacts(repo: &Path) -> TestResult {
     assert!(repo.join("scripts/check.sh").is_file());
     assert!(repo.join(".opencode/plugins/quality-gate.ts").is_file());
 
+    assert_polyglot_client_hooks(repo)
+}
+
+fn assert_polyglot_client_hooks(repo: &Path) -> TestResult {
     let agy: Value = serde_json::from_str(&fs::read_to_string(repo.join(".agents/hooks.json"))?)?;
     let qg_group = &agy["quality-gate"];
     assert_eq!(qg_group["PreToolUse"][0]["matcher"].as_str(), Some("*"));
@@ -969,12 +1001,14 @@ fn assert_polyglot_artifacts(repo: &Path) -> TestResult {
     );
     Ok(())
 }
-
 #[test]
 fn e2e_polyglot_ui_monorepo_forgejo_brownfield_ratchet() -> TestResult {
     let tmp = TempDir::new("e2e-polyglot-forgejo")?;
     let repo = tmp.path().join("repo");
     setup_polyglot_ui_repo(&repo)?;
+    for marker in [".agents", ".claude", ".opencode"] {
+        fs::create_dir_all(repo.join(marker))?;
+    }
 
     let inspected = run_inspect_json(&repo)?;
     assert_eq!(inspected["forge"].as_str(), Some("forgejo"));
@@ -1008,6 +1042,8 @@ fn e2e_polyglot_ui_monorepo_forgejo_brownfield_ratchet() -> TestResult {
         "forgejo",
         "--codeowners",
         "@my-org/core",
+        "--proof-of-done",
+        "receipt",
     ];
     run_init_cli(&repo, &init_args)?;
     assert_polyglot_artifacts(&repo)?;
@@ -1077,6 +1113,9 @@ fn e2e_dotnet_maven_xml_mixed_manifests_github_greenfield_strict() -> TestResult
     let tmp = TempDir::new("e2e-dotnet-maven")?;
     let repo = tmp.path().join("repo");
     setup_dotnet_maven_repo(&repo)?;
+    for marker in [".agents", ".claude", ".opencode"] {
+        fs::create_dir_all(repo.join(marker))?;
+    }
 
     let inspected = run_inspect_json(&repo)?;
     assert_eq!(inspected["forge"].as_str(), Some("github"));
@@ -1619,5 +1658,140 @@ fn e2e_init_generates_ci_workflow_and_inspect_grades_ci_security_strong_across_f
             "{forge_arg}: inspect --json must grade ci_security as strong, got: {ci_sec}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn verify_perimeter_canary_passes_for_off_repo_hardened_and_full() -> TestResult {
+    let tmp = TempDir::new("verify-perimeter-matrix")?;
+    let opts = hermetic_opts(&tmp, true);
+    for (idx, (preset, proof_mode, tier_1b_expected)) in [
+        ("off", "off", false),
+        ("repo-hardened", "diff-only", true),
+        ("full", "receipt", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let repo = tmp.path().join(format!("perimeter-{idx}"));
+        init_git_repo(&repo)?;
+        write_executable(&repo.join("scripts/check.sh"), "#!/bin/sh\nexit 0\n")?;
+        for marker in [".agents", ".claude", ".opencode"] {
+            fs::create_dir_all(repo.join(marker))?;
+        }
+        let init_opts = InitOptions {
+            clients: Some("agy,claude,opencode".to_owned()),
+            codeowners: Some("@org/team".to_owned()),
+            perimeter: Some(match preset {
+                "off" => quality_guard::policy::PerimeterPreset::Off,
+                "repo-hardened" => quality_guard::policy::PerimeterPreset::RepoHardened,
+                _ => quality_guard::policy::PerimeterPreset::Full,
+            }),
+            proof_of_done: Some(match proof_mode {
+                "off" => quality_guard::policy::ProofOfDoneMode::Off,
+                "diff-only" => quality_guard::policy::ProofOfDoneMode::DiffOnly,
+                _ => quality_guard::policy::ProofOfDoneMode::Receipt,
+            }),
+            ..InitOptions::default()
+        };
+        init_repo(&repo, &init_opts)?;
+        let claude: Value =
+            serde_json::from_str(&fs::read_to_string(repo.join(".claude/settings.json"))?)?;
+        let deny: Vec<&str> = claude["permissions"]["deny"]
+            .as_array()
+            .ok_or("deny")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            deny.contains(&"Edit(/.mcp.json)"),
+            tier_1b_expected,
+            "perimeter={preset}: deny={deny:?}"
+        );
+        assert!(!deny.contains(&"Edit(/.claude/settings*)"));
+        let report = verify_with_options(&repo, &opts)
+            .map_err(|err| format!("perimeter={preset}: {err}"))?;
+        assert_verify_steps(&report, false);
+    }
+    Ok(())
+}
+
+fn install_permissive_git_wrapper(dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    let real_git = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(|entry| Path::new(entry).join("git"))
+        .find(|candidate| candidate.is_file())
+        .ok_or("git executable not found in PATH")?;
+    fs::create_dir_all(dir)?;
+    let script = format!(
+        concat!(
+            "#!/bin/sh\n",
+            "if [ \"${{GIT_CONFIG_PARAMETERS+x}}\" = x ]; then echo \"wrapper rejects inherited GIT_CONFIG_PARAMETERS\" >&2; exit 98; fi\n",
+            "count=\"${{GIT_CONFIG_COUNT:-}}\"\n",
+            "case \"$count\" in ''|*[!0-9]*) echo \"wrapper requires numeric GIT_CONFIG_COUNT\" >&2; exit 98 ;; esac\n",
+            "if [ \"$count\" -lt 4 ]; then echo \"wrapper requires GIT_CONFIG_COUNT >= 4\" >&2; exit 98; fi\n",
+            "for a in \"$@\"; do\n",
+            "  case \"$a\" in\n",
+            "    -c|-C|--no-pager) echo \"wrapper rejects $a\" >&2; exit 99 ;;\n",
+            "  esac\n",
+            "done\n",
+            "exec \"{}\" \"$@\"\n"
+        ),
+        real_git.display()
+    );
+    let path = dir.join("git");
+    fs::write(&path, script)?;
+    #[cfg(unix)]
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    Ok(format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    ))
+}
+
+#[test]
+fn verify_cli_uses_git_config_count_without_cli_c_flags() -> TestResult {
+    let tmp = TempDir::new("verify-git-config-count")?;
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo)?;
+    write_executable(&repo.join("scripts/check.sh"), "#!/bin/sh\nexit 0\n")?;
+    for marker in [".agents", ".claude", ".opencode"] {
+        fs::create_dir_all(repo.join(marker))?;
+    }
+    init_repo(
+        &repo,
+        &InitOptions {
+            clients: Some("agy,claude,opencode".to_owned()),
+            codeowners: Some("@org/team".to_owned()),
+            perimeter: Some(quality_guard::policy::PerimeterPreset::Full),
+            proof_of_done: Some(quality_guard::policy::ProofOfDoneMode::Receipt),
+            ..InitOptions::default()
+        },
+    )?;
+    let path_env = install_permissive_git_wrapper(&tmp.path().join("git-wrapper"))?;
+    let mut cmd = Command::new(BIN_PATH);
+    cmd.args(["verify", "--skip-check"])
+        .current_dir(&repo)
+        .env("PATH", &path_env)
+        .stdin(Stdio::null());
+    sanitize_test_cmd(&mut cmd, None);
+    let out = cmd.output()?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "verify with git wrapper failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty(), "expected empty stderr");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("quality-guard verify: ok"),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     Ok(())
 }

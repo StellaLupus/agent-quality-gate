@@ -29,7 +29,7 @@ use quality_guard::onboarding::inspect::{format_inspect_json, format_inspect_tex
 use quality_guard::onboarding::self_update::run_self_update_cli;
 use quality_guard::onboarding::upgrade::run_upgrade_cli;
 use quality_guard::onboarding::verify::{format_verify_text, verify_repo};
-use quality_guard::policy::{Forge, GuardEnv, Profile, Scope};
+use quality_guard::policy::{Forge, GuardEnv, PerimeterPreset, Profile, ProofOfDoneMode, Scope};
 use quality_guard::proof::run_checked_command;
 use quality_guard::{Client, Decision, format_agy_json};
 
@@ -168,12 +168,36 @@ fn parse_init_options(args: &InitArgs) -> Result<InitOptions, String> {
             ));
         }
     };
+    let perimeter = match args.perimeter.as_deref() {
+        None => None,
+        Some("off") => Some(PerimeterPreset::Off),
+        Some("repo-hardened") => Some(PerimeterPreset::RepoHardened),
+        Some("full") => Some(PerimeterPreset::Full),
+        Some(other) => {
+            return Err(format!(
+                "unsupported --perimeter '{other}' (expected off, repo-hardened, or full)"
+            ));
+        }
+    };
+    let proof_of_done = match args.proof_of_done.as_deref() {
+        None => None,
+        Some("off") => Some(ProofOfDoneMode::Off),
+        Some("diff-only") => Some(ProofOfDoneMode::DiffOnly),
+        Some("receipt") => Some(ProofOfDoneMode::Receipt),
+        Some(other) => {
+            return Err(format!(
+                "unsupported --proof-of-done '{other}' (expected off, diff-only, or receipt)"
+            ));
+        }
+    };
     Ok(InitOptions {
         profile,
         forge,
         clients: args.clients.clone(),
         codeowners: args.codeowners.clone(),
         merge_governance: args.merge_governance,
+        perimeter,
+        proof_of_done,
     })
 }
 
