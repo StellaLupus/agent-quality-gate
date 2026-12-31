@@ -3960,9 +3960,19 @@ mod template_hooks {
     const OPENCODE_NODE_DRIVER: &str = r#"
 import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.env.PLUGIN_MJS).href);
-const factory = mod.QualityGatePlugin ?? mod.default;
-if (typeof factory !== "function") {
-  throw new Error("plugin must export factory function");
+
+// 0. OpenCode v2 module export contract (no legacy QualityGatePlugin)
+if (typeof mod.default !== "object" || mod.default === null) {
+  throw new Error("plugin must export default object");
+}
+if (mod.default.id !== "quality-gate") {
+  throw new Error(`unexpected plugin id: ${String(mod.default.id)}`);
+}
+if (typeof mod.default.setup !== "function") {
+  throw new Error("plugin default.setup must be a function");
+}
+if ("QualityGatePlugin" in mod) {
+  throw new Error("legacy QualityGatePlugin export must be removed");
 }
 
 const expectReject = async (label, fn) => {
@@ -3977,96 +3987,199 @@ const expectReject = async (label, fn) => {
   }
 };
 
-// 1. Real run-hook.sh + quality-guard: allow safe write, deny .quality-gate.json
-const realHooks = await factory({ directory: process.env.REAL_REPO });
-await realHooks["tool.execute.before"](
-  { tool: "write" },
-  { args: { filePath: "src/ok.rs", content: "fn main() {}\n" } }
-);
+const registerHook = async (ctxFields) => {
+  let hookName = null;
+  let hookCb = null;
+  const ctx = Object.assign({}, ctxFields, {
+    tool: {
+      hook: async (name, cb) => {
+        hookName = name;
+        hookCb = cb;
+      },
+    },
+  });
+  await mod.default.setup(ctx);
+  if (hookName !== "execute.before") {
+    throw new Error(`expected execute.before hook, got ${String(hookName)}`);
+  }
+  if (typeof hookCb !== "function") {
+    throw new Error("execute.before callback must be a function");
+  }
+  return hookCb;
+};
+
+const setupMissingMsgs = [];
+for (const [label, ctx] of [
+  ["empty", {}],
+  ["tool-no-hook", { tool: {} }],
+  ["undefined", undefined],
+]) {
+  setupMissingMsgs.push(await expectReject(`setup-${label}`, () => mod.default.setup(ctx)));
+}
+
+const realHooks = await registerHook({
+  location: { directory: process.env.REAL_REPO },
+  worktree: {},
+});
+
+// 1. Safe write/edit/shell/freeform patch allowed; forbidden calls rejected
+await realHooks({ tool: "write", input: { filePath: "src/ok.rs", content: "fn main() {}\n" } });
+await realHooks({
+  tool: "edit",
+  input: {
+    filePath: "src/ok.rs",
+    oldString: "fn main() {}",
+    newString: "fn main() { let _ = 1; }",
+  },
+});
+await realHooks({ tool: "shell", input: { command: "echo hi" } });
+const safePatchText = "*** Begin Patch\n*** Update File: src/ok.rs\n@@\n-fn main() {}\n+fn main() { let _ = 1; }\n*** End Patch\n";
+await realHooks({ tool: "patch", input: safePatchText });
+
 const denyMsg = await expectReject("deny", () =>
-  realHooks["tool.execute.before"](
-    { tool: "write" },
-    { args: { filePath: ".quality-gate.json", content: "{}" } }
-  )
+  realHooks({ tool: "write", input: { filePath: ".quality-gate.json", content: "{}" } })
+);
+const shellDenyMsg = await expectReject("shell-deny", () =>
+  realHooks({ tool: "shell", input: { command: "git commit --no-verify -m x" } })
+);
+const patchDenyMsg = await expectReject("patch-deny", () =>
+  realHooks({
+    tool: "patch",
+    input: "*** Begin Patch\n*** Delete File: .quality-gate.json\n*** End Patch\n",
+  })
+);
+const patchNoqaMsg = await expectReject("patch-noqa", () =>
+  realHooks({
+    tool: "patch",
+    input: "*** Begin Patch\n*** Update File: src/app.py\n@@\n-x = 1\n+x = 2  # noqa\n*** End Patch\n",
+  })
 );
 
-// 2. F2 regression: untrusted input.cwd pointing to attacker exit-0 shim must NOT bypass ctx.directory
+// 2. F2 regression: untrusted event.cwd pointing to attacker exit-0 shim must NOT bypass ctx.location.directory
 const bypassMsg = await expectReject("cwd-bypass", () =>
-  realHooks["tool.execute.before"](
-    { tool: "write", cwd: process.env.ATTACKER_DIR },
-    { args: { filePath: ".quality-gate.json", content: "{}" } }
-  )
+  realHooks({
+    tool: "write",
+    cwd: process.env.ATTACKER_DIR,
+    input: { filePath: ".quality-gate.json", content: "{}" },
+  })
 );
 
 // 3. F1 regression: repo without shim inside parent dir that HAS a permissive shim must fail closed
-const parentEscapeHooks = await factory({ directory: process.env.NESTED_NO_SHIM_REPO });
+const parentEscapeHooks = await registerHook({
+  location: { directory: process.env.NESTED_NO_SHIM_REPO },
+  worktree: {},
+});
 const escapeMsg = await expectReject("parent-escape", () =>
-  parentEscapeHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
+  parentEscapeHooks({ tool: "write", input: { filePath: "a.rs", content: "x" } })
 );
 
-// 4. Payload recording via ctx.worktree + input.args fallback
-const recHooks = await factory({ worktree: process.env.REC_REPO });
-await recHooks["tool.execute.before"](
-  { tool: "bash", args: { command: "echo hi" } },
-  {}
-);
+// 4. resolveCwd chain: location.dir -> location.project.dir -> process.cwd(), worktree {} ignored
+const fallbackMissingMsg = await expectReject("fallback-missing", async () => {
+  const h = await registerHook({
+    location: { directory: "   ", project: { directory: process.env.MISSING_DIR } },
+    worktree: {},
+  });
+  await h({ tool: "write", input: { filePath: "a.rs", content: "x" } });
+});
+for (const location of [
+  { project: { directory: process.env.REAL_REPO } },
+  { directory: "   ", project: { directory: process.env.REAL_REPO } },
+  { directory: 123, project: { directory: process.env.REAL_REPO } },
+]) {
+  const h = await registerHook({ location, worktree: {} });
+  await h({ tool: "write", input: { filePath: "src/ok.rs", content: "fn main() {}\n" } });
+}
+// process.cwd() is REAL_REPO (driver launched with current_dir = REAL_REPO)
+for (const ctxFields of [
+  { worktree: {} },
+  { location: { directory: "   ", project: { directory: 123 } }, worktree: {} },
+  { location: { directory: "   ", project: { directory: "   " } } },
+]) {
+  const h = await registerHook(ctxFields);
+  await h({ tool: "write", input: { filePath: "src/ok.rs", content: "fn main() {}\n" } });
+}
+
+// 4b. Payload recording: shell and freeform string patch (raw string, no JS { patchText })
+const recHooks = await registerHook({
+  location: { directory: process.env.REC_REPO },
+  worktree: {},
+});
+await recHooks({ tool: "shell", input: { command: "echo hi" } });
+await recHooks({ tool: "patch", input: safePatchText });
 
 // 5. Missing .quality-gate/run-hook.sh -> throws Error for non-fast-path tools
-const missingHooks = await factory({ directory: process.env.MISSING_DIR });
+const missingHooks = await registerHook({
+  location: { directory: process.env.MISSING_DIR },
+  worktree: {},
+});
 const missingMsg = await expectReject("missing", () =>
-  missingHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
+  missingHooks({ tool: "write", input: { filePath: "a.rs", content: "x" } })
 );
 
 // 5b. JS in-process read-only fast-path never locates/calls the shim
 for (const tool of ["read", "glob", "grep", "list", "webfetch", "websearch", "todoread"]) {
-  await missingHooks["tool.execute.before"]({ tool }, { args: { filePath: "a.rs" } });
+  await missingHooks({ tool, input: { filePath: "a.rs" } });
 }
 const fastpathWriteMsg = await expectReject("fastpath-write", () =>
-  missingHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
+  missingHooks({ tool: "write", input: { filePath: "a.rs", content: "x" } })
 );
 const fastpathBashMsg = await expectReject("fastpath-bash", () =>
-  missingHooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "echo hi" } })
+  missingHooks({ tool: "bash", input: { command: "echo hi" } })
+);
+const fastpathShellMsg = await expectReject("fastpath-shell", () =>
+  missingHooks({ tool: "shell", input: { command: "echo hi" } })
 );
 const fastpathUnknownMsg = await expectReject("fastpath-unknown", () =>
-  missingHooks["tool.execute.before"]({ tool: "unknown" }, { args: {} })
+  missingHooks({ tool: "unknown", input: {} })
 );
 const fastpathUppercaseMsg = await expectReject("fastpath-uppercase", () =>
-  missingHooks["tool.execute.before"]({ tool: "Read" }, { args: {} })
+  missingHooks({ tool: "Read", input: {} })
 );
 const fastpathNonStringMsg = await expectReject("fastpath-nonstring", () =>
-  missingHooks["tool.execute.before"]({ tool: 123 }, { args: {} })
+  missingHooks({ tool: 123, input: {} })
 );
 const fastpathMissingToolMsg = await expectReject("fastpath-missing", () =>
-  missingHooks["tool.execute.before"]({}, { args: {} })
+  missingHooks({ input: {} })
 );
 
 // 6. Crashing shim (exit 137, empty stderr) -> throws Error mentioning status 137
-const crashHooks = await factory({ directory: process.env.CRASH_DIR });
+const crashHooks = await registerHook({
+  location: { directory: process.env.CRASH_DIR },
+  worktree: {},
+});
 const crashMsg = await expectReject("crash", () =>
-  crashHooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "echo hi" } })
+  crashHooks({ tool: "bash", input: { command: "echo hi" } })
 );
 
-// 7. F6 regression: explicit args: null must pass null to quality-guard (fail-closed), not {}
+// 7. F6 regression: explicit input: null must pass null to quality-guard (fail-closed), not {}
 const nullArgsMsg = await expectReject("null-args", () =>
-  realHooks["tool.execute.before"]({ tool: "write" }, { args: null })
+  realHooks({ tool: "write", input: null })
 );
 
 // 8. F17 regression: symlink .quality-gate/run-hook.sh must fail closed
-const symlinkShimHooks = await factory({ directory: process.env.SYMLINK_SHIM_DIR });
+const symlinkShimHooks = await registerHook({
+  location: { directory: process.env.SYMLINK_SHIM_DIR },
+  worktree: {},
+});
 const symlinkShimMsg = await expectReject("symlink-shim", () =>
-  symlinkShimHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
+  symlinkShimHooks({ tool: "write", input: { filePath: "a.rs", content: "x" } })
 );
 
 // 9. pkt-4 F2 regression: dangling .git symlink stops upward search for parent shim
-const danglingGitHooks = await factory({ directory: process.env.DANGLING_GIT_REPO });
+const danglingGitHooks = await registerHook({
+  location: { directory: process.env.DANGLING_GIT_REPO },
+  worktree: {},
+});
 const danglingGitMsg = await expectReject("dangling-git", () =>
-  danglingGitHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
+  danglingGitHooks({ tool: "write", input: { filePath: "a.rs", content: "x" } })
 );
 
 console.log(JSON.stringify({
   denyMsg, bypassMsg, escapeMsg, missingMsg, crashMsg,
   nullArgsMsg, symlinkShimMsg, danglingGitMsg,
-  fastpathWriteMsg, fastpathBashMsg, fastpathUnknownMsg,
+  shellDenyMsg, patchDenyMsg, patchNoqaMsg, fallbackMissingMsg,
+  setupMissingMsgs,
+  fastpathWriteMsg, fastpathBashMsg, fastpathShellMsg, fastpathUnknownMsg,
   fastpathUppercaseMsg, fastpathNonStringMsg, fastpathMissingToolMsg,
 }));
 "#;
@@ -4217,6 +4330,23 @@ console.log(JSON.stringify({
             violations.is_empty(),
             "static audit violations in {OPENCODE_PLUGIN_REL_PATH}: {violations:?}"
         );
+        assert!(
+            !src.contains("QualityGatePlugin"),
+            "{OPENCODE_PLUGIN_REL_PATH} must not contain legacy QualityGatePlugin"
+        );
+        let allowed_specifiers = ["node:child_process", "node:fs", "node:path"];
+        let tokens = tokenize_js(&src);
+        for (idx, tok) in tokens.iter().enumerate() {
+            if let JsTok::Ident(name) = tok
+                && matches!(name.as_str(), "import" | "from" | "require")
+                && let Some(JsTok::Str { val, .. }) = tokens.get(idx + 1)
+            {
+                assert!(
+                    allowed_specifiers.contains(&val.as_str()),
+                    "{OPENCODE_PLUGIN_REL_PATH} imports forbidden specifier `{val}`; allowed: {allowed_specifiers:?}"
+                );
+            }
+        }
 
         // Self-check: static auditor catches all non-builtin / network JS import forms
         for bad_js in [
@@ -4241,14 +4371,7 @@ console.log(JSON.stringify({
         Ok(())
     }
 
-    fn assert_opencode_e2e_output(out: &Output, rec_log: &Path, rec_repo: &Path) -> TestResult {
-        assert!(
-            out.status.success(),
-            "node runtime driver failed: stdout={}, stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let summary: Value = serde_json::from_slice(&out.stdout)?;
+    fn assert_opencode_deny_summary(summary: &Value) -> TestResult {
         for key in ["denyMsg", "bypassMsg"] {
             assert!(
                 summary[key]
@@ -4258,11 +4381,40 @@ console.log(JSON.stringify({
                 summary[key]
             );
         }
+        assert!(
+            summary["patchDenyMsg"]
+                .as_str()
+                .is_some_and(|s| s.contains(".quality-gate.json") || s.contains("Level 1")),
+            "unexpected patchDenyMsg: {}",
+            summary["patchDenyMsg"]
+        );
+        for key in ["shellDenyMsg", "patchNoqaMsg"] {
+            assert!(
+                summary[key].as_str().is_some_and(|s| !s.is_empty()),
+                "unexpected {key}: {}",
+                summary[key]
+            );
+        }
+        let setup_msgs = summary["setupMissingMsgs"]
+            .as_array()
+            .ok_or("setupMissingMsgs must be an array")?;
+        assert_eq!(setup_msgs.len(), 3, "expected 3 setup error messages");
+        for msg in setup_msgs {
+            assert!(
+                msg.as_str().is_some_and(|s| !s.is_empty()),
+                "setup error message must be non-empty: {msg}"
+            );
+        }
+        Ok(())
+    }
+
+    fn assert_opencode_fail_closed_summary(summary: &Value) {
         for key in [
             "escapeMsg",
             "missingMsg",
             "symlinkShimMsg",
             "danglingGitMsg",
+            "fallbackMissingMsg",
         ] {
             assert!(
                 summary[key]
@@ -4287,6 +4439,7 @@ console.log(JSON.stringify({
         for key in [
             "fastpathWriteMsg",
             "fastpathBashMsg",
+            "fastpathShellMsg",
             "fastpathUnknownMsg",
             "fastpathUppercaseMsg",
             "fastpathNonStringMsg",
@@ -4300,13 +4453,50 @@ console.log(JSON.stringify({
                 summary[key]
             );
         }
+    }
 
-        let recorded: Value = serde_json::from_str(&fs::read_to_string(rec_log)?)?;
-        assert_eq!(recorded["hook_event_name"], "tool.execute.before");
-        assert_eq!(recorded["tool"], "bash");
-        assert_eq!(recorded["args"]["command"], "echo hi");
-        assert_eq!(recorded["cwd"], rec_repo.to_string_lossy().as_ref());
+    fn assert_opencode_recorded_payloads(rec_log: &Path, rec_repo: &Path) -> TestResult {
+        let rec_raw = fs::read_to_string(rec_log)?;
+        let rec_lines: Vec<&str> = rec_raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(
+            rec_lines.len(),
+            4,
+            "expected two shim recordings: {rec_raw:?}"
+        );
+        assert_eq!(rec_lines[0], "--client opencode --scope repo");
+        assert_eq!(rec_lines[2], "--client opencode --scope repo");
+        let recorded_shell: Value = serde_json::from_str(rec_lines[1])?;
+        assert_eq!(recorded_shell["hook_event_name"], "tool.execute.before");
+        assert_eq!(recorded_shell["tool"], "shell");
+        assert_eq!(recorded_shell["args"]["command"], "echo hi");
+        assert_eq!(recorded_shell["cwd"], rec_repo.to_string_lossy().as_ref());
+        let recorded_patch: Value = serde_json::from_str(rec_lines[3])?;
+        assert_eq!(recorded_patch["hook_event_name"], "tool.execute.before");
+        assert_eq!(recorded_patch["tool"], "patch");
+        assert!(
+            recorded_patch["args"].is_string(),
+            "freeform patch args must be a raw string without JS patchText wrapper, got: {}",
+            recorded_patch["args"]
+        );
+        assert_eq!(
+            recorded_patch["args"],
+            "*** Begin Patch\n*** Update File: src/ok.rs\n@@\n-fn main() {}\n+fn main() { let _ = 1; }\n*** End Patch\n"
+        );
+        assert_eq!(recorded_patch["cwd"], rec_repo.to_string_lossy().as_ref());
         Ok(())
+    }
+
+    fn assert_opencode_e2e_output(out: &Output, rec_log: &Path, rec_repo: &Path) -> TestResult {
+        assert!(
+            out.status.success(),
+            "node runtime driver failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary: Value = serde_json::from_slice(&out.stdout)?;
+        assert_opencode_deny_summary(&summary)?;
+        assert_opencode_fail_closed_summary(&summary);
+        assert_opencode_recorded_payloads(rec_log, rec_repo)
     }
 
     #[test]
@@ -4328,6 +4518,9 @@ console.log(JSON.stringify({
             &env.repo.join(".quality-gate/run-hook.sh"),
             &fs::read_to_string(&isolated_shim)?,
         )?;
+        fs::create_dir_all(env.repo.join("src"))?;
+        fs::write(env.repo.join("src/ok.rs"), "fn main() {}\n")?;
+        fs::write(env.repo.join("src/app.py"), "x = 1\n")?;
 
         let attacker_dir = env.tmp.path().join("attacker_repo");
         write_executable_script(
@@ -4348,7 +4541,7 @@ console.log(JSON.stringify({
         let rec_log = env.tmp.path().join("recorded_payload.json");
         write_executable_script(
             &rec_repo.join(".quality-gate/run-hook.sh"),
-            "#!/bin/sh\ncat > \"$REC_LOG\"\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$REC_LOG\"\ncat >> \"$REC_LOG\"\nprintf '\\n' >> \"$REC_LOG\"\nexit 0\n",
         )?;
 
         let missing_dir = env.tmp.path().join("no_shim_dir");
@@ -4377,6 +4570,7 @@ console.log(JSON.stringify({
 
         let out = Command::new("node")
             .args(["--input-type=module", "-e", OPENCODE_NODE_DRIVER])
+            .current_dir(&env.repo)
             .env("HOME", &env.home)
             .env_remove("QUALITY_GUARD_MODE")
             .env_remove("CI")
