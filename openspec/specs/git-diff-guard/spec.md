@@ -7,27 +7,27 @@
 ## Requirements
 
 ### Requirement: Режимы выбора диапазона изменений в check-diff
-Подкоманда `quality-guard check-diff` SHALL проверять изменения текущего Git-репозитория строго оффлайн без внешних diff/textconv-драйверов и сетевого fetch: без флагов — оба перехода `HEAD → index` и `HEAD → working-tree` (включая новые неигнорируемые файлы и unborn `HEAD`), с `--staged` — только индекс относительно `HEAD`, с `--base <ref>` — коммиты `merge-base(<ref>, HEAD)..HEAD`.
+Подкоманда `quality-guard check-diff` SHALL проверять изменения Git-репо оффлайн без внешних diff/textconv-драйверов, сетевого fetch и CLI `-c` (очищая `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_*` и задавая `GIT_PAGER=cat` и `GIT_CONFIG_COUNT=4` для `core.fsmonitor`, `core.quotePath`, `diff.relative`, `log.showSignature` = `false` ради совместимости с `git-ro`): без флагов — `HEAD → index` и `working-tree`, `--staged` — индекс, `--base <ref>` — `merge-base(<ref>, HEAD)..HEAD`.
 
 #### Scenario: Проверка рабочего дерева с застейдженными, незастейдженными и новыми файлами
-- **WHEN** `quality-guard check-diff` запускается без `--staged` и `--base` в репозитории (в том числе до первого коммита при unborn `HEAD`, из подкаталога или при пользовательском `diff.relative=true`), где есть застейдженное нарушение, незастейдженная правка или новый неигнорируемый файл, а также существует gitignored файл вроде `.claude/settings.local.json`
-- **THEN** команда проверяет все git-видимые изменения обоих переходов от корня репозитория (читая симлинки рабочего дерева без следования по ним и отклоняя FIFO/спецфайлы кодом `2`) и не выдаёт ложного срабатывания на штатные записи индекса (`H`) и gitignored `.claude/settings.local.json`
+- **WHEN** `quality-guard check-diff` запускается без флагов (в т.ч. при unborn `HEAD`, `diff.relative=true`, унаследованном `GIT_CONFIG_PARAMETERS` и подложенной в `PATH` обёртке `git-ro`, отклоняющей `-c`), где есть застейдженные, незастейдженные и новые файлы
+- **THEN** команда очищает унаследованные `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_*`, не передаёт `-c` в `git`, применяет `GIT_CONFIG_COUNT=4` и корректно проверяет все git-видимые изменения обоих переходов
 
 #### Scenario: Режим --staged проверяет только индекс и поддерживает unborn HEAD
-- **WHEN** `quality-guard check-diff --staged` запускается перед коммитом (включая временный `GIT_INDEX_FILE` от `git commit -a` и первый коммит при unborn `HEAD` в SHA-1 или SHA-256 репозитории) при наличии незастейдженных правок на диске
-- **THEN** оценивается исключительно содержимое блобов в индексе, а незастейдженные изменения на диске игнорируются
+- **WHEN** `quality-guard check-diff --staged` запускается перед коммитом (в т.ч. с `GIT_INDEX_FILE` и unborn `HEAD`) при наличии незастейдженных правок на диске
+- **THEN** оценивается исключительно содержимое блобов в индексе
 
 #### Scenario: Режим --base вычисляет PR-дифф от merge-base и совместим со sparse-checkout
-- **WHEN** базовая ветка `<ref>` ушла вперёд после ответвления PR (в `<ref>` изменён `Makefile`), локальный индекс использует `sparse-checkout`, и вызывается `quality-guard check-diff --base <ref>`
-- **THEN** дифф файлов и проверка сообщений коммитов (без вызова внешних программ подписи) вычисляются чисто по объектам `merge-base(<ref>, HEAD)..HEAD` без опроса локального индекса
+- **WHEN** базовая ветка `<ref>` ушла вперёд, локальный индекс использует `sparse-checkout`, и вызывается `quality-guard check-diff --base <ref>` (в т.ч. через `git-ro`)
+- **THEN** дифф и сообщения коммитов вычисляются чисто по объектам `merge-base(<ref>, HEAD)..HEAD` без опроса локального индекса и без CLI-флагов `-c`
 
 #### Scenario: Завершение слияния при активном MERGE_HEAD
-- **WHEN** во время `git merge` присутствует валидный `MERGE_HEAD` (один или несколько родителей) и вызывается `check-diff` или `check-diff --staged`
-- **THEN** файлы и удаления, побайтово совпадающие хотя бы с одним из родителей (`HEAD` или `MERGE_HEAD`), не считаются новыми нарушениями мерж-коммита, новый комбинированный блоб проверяется полностью, а битый/пустой/симлинк `MERGE_HEAD` отклоняется с кодом `2`
+- **WHEN** во время `git merge` присутствует валидный `MERGE_HEAD` и вызывается `check-diff` или `check-diff --staged`
+- **THEN** побайтово совпадающие с любым родителем файлы не считаются новыми нарушениями, а битый/симлинк `MERGE_HEAD` отклоняется с кодом `2`
 
 #### Scenario: Скрытые через skip-worktree или assume-unchanged записи и конфликты слияния
-- **WHEN** в локальных режимах (`working-tree` или `--staged`) в индексе присутствуют записи с флагами `skip-worktree` (`S`), `assume-unchanged` (строчные теги индекса `h`, `s` и др.) либо неразрешённые пути слияния (`unmerged`)
-- **THEN** `check-diff` завершается fail-closed с кодом выхода `2` и указанием скрытого или конфликтного пути
+- **WHEN** в локальных режимах (`working-tree` или `--staged`) в индексе присутствуют `skip-worktree`, `assume-unchanged` либо `unmerged` записи
+- **THEN** `check-diff` завершается fail-closed с кодом `2` и указанием пути
 
 ### Requirement: Загрузка базовой политики и первичный онбординг (bootstrap_init)
 Система MUST загружать активный `.quality-gate.json` (обычный файл до `1 MiB`, не symlink) строго из базового коммита (`<ref>` в `--base`, `HEAD` в `working-tree`/`--staged`); если в базе конфиг отсутствует (включая unborn `HEAD`), а целевое состояние добавляет валидный обычный файл `.quality-gate.json`, система MUST проверять весь дифф по встроенному Strict-by-Default baseline с итогом код `3` (`bootstrap_init`) при пустом Class A.
@@ -49,19 +49,19 @@
 - **THEN** `check-diff` завершается fail-closed с кодом выхода `2`
 
 ### Requirement: Трёхуровневая модель кодов выхода check-diff (0 / 2 / 3)
-Команда `check-diff` MUST оценивать все изменённые файлы до конца (без зависимости от состояния живого диска в `--staged`/`--base` и от `$HOME`) и возвращать код `0` только при пустом отчёте, код `2` (`hard_fail`) при любом нарушении Class A или ошибке/панике (доминирует над `3`), и код `3` (`review_required`) при изменениях Class B (`self_protection_changes` и `protected_changes`), не схлопывая `3` в `2` при `CI=true` или `mode: "strict"`.
+Команда `check-diff` MUST оценивать все изменённые файлы до конца и возвращать `0` при пустом отчёте, `2` (`hard_fail`) при Class A или ошибке/панике и `3` (`review_required`) при Class B (`self_protection_changes` и `protected_changes`), не схлопывая `3` в `2` при `CI=true`/`strict`; пути периметра Tier 1B MUST классифицироваться как `Clean` (`exit 0`) при `perimeter: "off"` и как `self_protection_changes` (`exit 3`) при `repo-hardened` | `full`.
 
 #### Scenario: Чистый дифф кода и крупных бинарных ассетов возвращает код 0
-- **WHEN** дифф затрагивает только незащищённые файлы исходного кода (валидный UTF-8 без `\0` до `16 MiB`), обычные зависимости, не-манифестные файлы чистой прозы/данных/lock (включая крупные `package-lock.json`/`*.csv`/`*.json` крупнее `16 MiB`) и не-кодовые бинарные ассеты с `\0` в первых `8000` байтах (в том числе крупнее `16 MiB`) без новых подавлений и test-tampering
-- **THEN** `check-diff` пропускает чтение тела не-манифестной прозы/данных/lock, потоково пропускает бинарные ассеты и завершается с кодом выхода `0` (в том числе в минимальном окружении без `$HOME`)
+- **WHEN** дифф затрагивает только чистый код, обычные зависимости, не-манифестную прозу/lock, бинарные ассеты с `\0` в первых `8000` байтах либо (при `perimeter: "off"` в базовом конфиге) пути периметра Tier 1B (`.mcp.json`, `.agents/mcp.json`, `.gitattributes`, `.opencode/plugins/custom.ts`)
+- **THEN** `check-diff` (включая `--base` в CI) классифицирует их как `Clean` и завершается с кодом выхода `0`
 
 #### Scenario: Безусловное нарушение Class A доминирует над Class B и даёт код 2
-- **WHEN** в диффе присутствует голое подавление, необоснованное security-подавление, маркер test-tampering, суммарное превышение `protect.max_new_suppressions` по неразрешённым парам `(tool, rule)` всех файлов диффа (в `working-tree` — по максимуму из `index` и `working-tree` на каждый путь без двойного счёта), `[ci skip]` в коммитах `merge-base(<ref>, HEAD)..HEAD`, битый манифест, либо размер `> 16 MiB`, `\0` или невалидный UTF-8 в смешанном манифесте, файле кода/инфраструктуры (включая `Dockerfile*`, `Containerfile*`, `Jenkinsfile`, `Rakefile`, `Gemfile` и не-прозовые `#!`-скрипты) или прочем не-прозовом текстовом файле без `\0` в первых `8000` байтах
-- **THEN** `check-diff` проверяет весь дифф до конца и завершается с кодом выхода `2` (при этом починка ранее битого не-UTF-8 не-манифеста в валидный UTF-8 разрешена со сбросом базы файла)
+- **WHEN** в диффе присутствует голое подавление, необоснованное security-подавление, `test_tamper`, превышение `protect.max_new_suppressions`, `[ci skip]`, битый манифест либо невалидный UTF-8/`> 16 MiB` в кодовом файле
+- **THEN** `check-diff` проверяет весь дифф до конца и завершается с кодом выхода `2`
 
 #### Scenario: Изменения B1 и B2 возвращают код 3 даже при CI=true и mode strict
-- **WHEN** при пустом Class A и активном `CI=true` (или `"mode": "strict"`) дифф меняет отслеживаемый путь Уровня 1 (B1 `self_protection_changes`) либо защищённый конфиг Уровня 2, `protect.extra_globs`, защищённую секцию смешанного манифеста, gitlink сабмодуля `160000` или обоснованное security-подавление (B2 `protected_changes`)
-- **THEN** `check-diff` завершается с non-zero кодом выхода `3` и разделяет находки на `self_protection_changes` и `protected_changes`
+- **WHEN** при пустом Class A и активном `CI=true` (или `"mode": "strict"`) дифф меняет путь Tier 1A (`.quality-gate.json`, `.githooks/pre-commit`), путь Tier 1B при `perimeter: "repo-hardened"`/`"full"` (B1 `self_protection_changes`), либо `quality_configs`, `governance_files`, `protect.extra_globs`, защищённую секцию смешанного манифеста, сабмодуль `160000` или обоснованное security-подавление (B2 `protected_changes`)
+- **THEN** `check-diff` завершается с кодом `3` и разделяет находки на `self_protection_changes` и `protected_changes`
 
 ### Requirement: Классификация переименований, удалений и символических ссылок в диффе
 Система MUST проверять переименования (`-M`), удаления, смену режима (`T`) и симлинки (`120000`) чисто по проверяемому дереву: оценивать старый и новый пути, сбрасывать базу подавлений при переносе из `protect.ignore_suppression_paths`, смене типа или симлинк-предке, и отклонять симлинки с пустой/не-UTF-8/`\0`/`\`-целью, абсолютной целью, выходом за корень, сегментом `.git` или циклом кодом `2`.
