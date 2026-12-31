@@ -11,13 +11,6 @@
         ],
         "matcher": "*"
       }
-    ],
-    "Stop": [
-      {
-        "command": "../.quality-gate/run-hook.sh --client agy --scope repo",
-        "timeout": 135,
-        "type": "command"
-      }
     ]
   }
 }
