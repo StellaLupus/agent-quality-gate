@@ -4,8 +4,8 @@
 При `proof_of_done.mode == "off"` (дефолт) и в области `global` `Stop` и `TaskCompleted` MUST немедленно завершаться no-op без вызовов `git`. При `mode` в `diff-only` или `receipt` (после фильтров, лимита `< 3` повторов и проверки Hybrid Baseline) `Stop`/`TaskCompleted` MUST запускать `check-diff`: Class A, Class B1 и `quality_configs`/`extra_globs`/смешанные манифесты блокируют всегда, а `governance_files` и обоснованные security-подавления — только в `strict`.
 
 #### Scenario: Блокировка Class A и Class B1 в любом режиме и Class B2 в режиме strict
-- **WHEN** при `proof_of_done.mode` в `diff-only` или `receipt` и зафиксированном изменении Hybrid Baseline рабочее дерево содержит Class A (`# noqa`, `#[ignore]`), Tier 1A, `quality_configs`/защищённую секцию манифеста (в любом режиме) либо `governance_files` / обоснованное security-подавление в режиме `strict`
-- **THEN** завершение блокируется (`{"decision":"continue","reason":"..."}` для `agy`, код `2` + stderr для `claude`) с перечислением находок
+- **WHEN** при `proof_of_done.mode` в `diff-only` или `receipt` и зафиксированном изменении Hybrid Baseline (либо при `state_home == None` / отсутствии ключа сессии) рабочее дерево содержит Class A (`# noqa`, `#[ignore]`), Tier 1A, `quality_configs`/защищённую секцию манифеста (в любом режиме) либо `governance_files` / обоснованное security-подавление в режиме `strict`
+- **THEN** завершение блокируется (`{"decision":"continue","reason":"..."}` для `agy`, код `2` + stderr для `claude`) с перечислением находок, а Hybrid Baseline сохраняется до завершения хода (не сбрасываясь на `continuationActive: false` / `stop_hook_active: false`)
 
 #### Scenario: Пропуск изменений Class B2 на Stop в режиме interactive без ложного цикла на правках человека
 - **WHEN** при `proof_of_done.mode == "off"` (включая чужое грязное дерево на диске), либо в `--scope global`, либо при `mode == "diff-only"` в `interactive`, когда изменены только `governance_files` (`AGENTS.md`) или обоснованные security-подавления
@@ -14,25 +14,25 @@
 ## ADDED Requirements
 
 ### Requirement: Верифицированный прогон проверок (`quality-guard run-check`) и Hybrid Baseline для opt-in Stop
-Подкоманда `quality-guard run-check` MUST запускать команду из `check_cmd_patterns` (без подмены аргументами) со стримингом вывода, очисткой runtime-инъекций, фильтрацией небезопасного `PATH` и сверкой SHA-256 дерева *до* и *после*, записывая квитанцию только при `exit 0` и `sha_before == sha_after`. При `stop_mode != "off"` первый не-read-only `PreToolUse` MUST сохранять Hybrid Baseline, а `Stop` при отсутствии baseline или совпадении отпечатка MUST сразу возвращать `allow`.
+Команда `quality-guard run-check` MUST запускать `check_cmd_patterns[0]` через `/bin/sh` на Unix (без подмены аргументами) со стримингом, очисткой runner-hijack env, фильтрацией `PATH` и сверкой SHA-256 *до* и *после*, завершаясь `exit 2` при ошибке, мутации или сбое записи квитанции. При `stop_mode != "off"` первый не-read-only `PreToolUse` MUST сохранять SHA-256 Hybrid Baseline (fail-closed при ошибке); сброс baseline MUST происходить только при выходе из хода.
 
 #### Scenario: Кросс-клиентский `quality-guard run-check` (включая фоновый запуск `> 10` с) и прохождение `Stop: receipt`
-- **WHEN** при `proof_of_done.mode: "receipt"` агент правит исходный файл (фиксируется Hybrid Baseline), запускает `quality-guard run-check` (синхронно или в фоне `> 10` с в `agy`/`claude`/`opencode`), команда завершается с кодом `0` без мутации дерева, и срабатывает `Stop`
-- **THEN** `run-check` стримит вывод, подтверждает `sha_before == sha_after`, атомарно пишет SHA-256 квитанцию в `state_dir/receipts/` и возвращает код `0`; `Stop` сверяет квитанцию и разрешает остановку без парсинга транскрипта
+- **WHEN** при `proof_of_done.mode: "receipt"` агент правит исходный файл (фиксируется Hybrid Baseline `{"fingerprint":"<sha256>"}`), запускает `quality-guard run-check` (синхронно или в фоне `> 10` с в `agy`/`claude`/`opencode`), команда завершается с кодом `0` без мутации дерева, и срабатывает `Stop` или `TaskCompleted`
+- **THEN** `run-check` стримит вывод, подтверждает `sha_before == sha_after`, атомарно пишет SHA-256 квитанцию в `state_dir/receipts/` и возвращает код `0`; последующий `Stop`/`TaskCompleted` сверяет квитанцию, разрешает остановку и удаляет baseline
 
-#### Scenario: Отказ в квитанции `run-check` при мутации дерева, инъекции `PATH`/env или ошибке команды
-- **WHEN** команда в `run-check` падает или изменяет git-видимый файл во время прогона, либо в среде переданы runtime-инъекции (`RUSTFLAGS`, `PYTEST_ADDOPTS`, `GIT_INDEX_FILE`, `LD_PRELOAD`, `/tmp` или `.` в `PATH`), либо передан лишний аргумент
-- **THEN** `run-check` очищает инъекции и фильтрует небезопасные сегменты `PATH`, не записывает квитанцию при ошибке или `sha_before != sha_after` и завершается fail-closed с кодом `2`
+#### Scenario: Инвалидация квитанции при правке `+1` байта, FIFO, `MERGE_HEAD`, инъекции `PATH`/env или отсутствии `$HOME`
+- **WHEN** команда в `run-check` падает или изменяет git-видимый файл, переданы runtime-инъекции (`RUSTFLAGS`, `CARGO_HOME`, `CARGO_TARGET_*_RUNNER`, `CARGO_BUILD_RUSTC*`, `RUSTC`, `CLIPPY_CONF_DIR`, `PYTEST_ADDOPTS`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD`, `GNUMAKEFLAGS`, `MFLAGS`, `GIT_INDEX_FILE`, `LD_PRELOAD`, `/tmp` или `.` в `PATH`), отсутствует `$HOME` (`write_receipt` не может сохранить квитанцию), либо после валидного `run-check` меняется 1 байт в файле, создаётся FIFO или остаётся `MERGE_HEAD`
+- **THEN** `run-check` очищает инъекции и небезопасные сегменты `PATH`, не записывает квитанцию при ошибке/мутации и завершается fail-closed `exit 2` (включая отсутствие `$HOME`), а при последующем изменении `+1` байта, FIFO или `MERGE_HEAD` `Stop`/`TaskCompleted` отклоняют устаревшую квитанцию
 
-#### Scenario: Нулевые ложные срабатывания в `/btw` и read-only чатах на чужом грязном дереве при активном `Stop`
-- **WHEN** при `proof_of_done.mode` в `diff-only` или `receipt` на диске уже есть чужое грязное дерево, а пользователь ведёт read-only чат `/btw` (включая `read_file` и read-only `rg`/`cat`, не меняющие дерево)
-- **THEN** при отсутствии baseline или совпадении Hybrid Baseline (`HEAD` OID + `git status -z` + stat грязных файлов) `Stop` мгновенно разрешает остановку и сбрасывает baseline на границе хода
+#### Scenario: Пропуск требования квитанции на незащищённой прозе и `.openspec.yaml`, read-only `/btw`, сохранение baseline между ретраями и fail-closed
+- **WHEN** при `proof_of_done.mode` в `diff-only` или `receipt`: (а) в read-only `/btw` (вкл. `rg`/`cat`) на чужом грязном дереве при валидном `$HOME` и ключе сессии baseline отсутствует или совпадает по `compute_receipt_fingerprint`, (б) при `receipt` без `MERGE_HEAD` изменены только чистая незащищённая проза и `openspec/changes/{,archive/}<a>/.openspec.yaml` (без `T`/`120000`/`160000`), (в) после блокировки `Stop #1` (пришедшего с `continuationActive: false`/`stop_hook_active: false`) агент отвечает текстом и приходит `Stop #2`, либо (г) файл baseline повреждён/симлинк или `$HOME` отсутствует
+- **THEN** в случаях (а) и (б) `Stop`/`TaskCompleted` разрешают остановку и удаляют baseline; в случае (в) baseline НЕ сброшен на `Stop #1` и `Stop #2` продолжает блокировать до прохождения проверки или лимита `< 3` повторов (при исчерпании или `USER_CANCELED` baseline удаляется); в случае (г) срабатывает fail-closed без пропуска гейта
 
 ## REMOVED Requirements
 
 ### Requirement: Верификация свежего прогона проверок в Antigravity Stop
-**Reason**: Парсинг недокументированного внутреннего `transcriptPath` Antigravity несовместим с фоновыми `run_command > 10s` и вызывает ложные блокировки в `/btw` и read-only чатах.
-**Migration**: Заменяется кросс-клиентской подкомандой `quality-guard run-check` с SHA-256 квитанцией и Hybrid Baseline при opt-in `proof_of_done.mode: "receipt"` (дефолт `"off"`).
+**Reason**: Парсинг недокументированного внутреннего `transcriptPath` Antigravity и прямой запуск `check.sh` из `Stop` несовместимы с фоновыми `run_command > 10s` и вызывают ложные блокировки в `/btw` и read-only чатах.
+**Migration**: Заменяется кросс-клиентской подкомандой `quality-guard run-check` с SHA-256 квитанцией и единым SHA-256 Hybrid Baseline при opt-in `proof_of_done.mode: "receipt"` (дефолт `"off"`).
 
 ### Requirement: SHA-256 квитанции состояния рабочего дерева в Claude Code
 **Reason**: Запись квитанций через Claude `PostToolUse` дублировала клиентскую логику и не работала кросс-клиентски; регистрация Claude `PostToolUse` убирается из `init`/`upgrade`/`doctor` (сам CLI-обработчик остаётся no-op для совместимости).

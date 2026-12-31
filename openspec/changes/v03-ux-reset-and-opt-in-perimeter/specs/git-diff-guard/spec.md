@@ -1,11 +1,11 @@
 ## MODIFIED Requirements
 
 ### Requirement: Режимы выбора диапазона изменений в check-diff
-Подкоманда `quality-guard check-diff` SHALL проверять изменения текущего Git-репозитория строго оффлайн без внешних diff/textconv-драйверов, сетевого fetch и без CLI-флагов `-c` (задавая рабочий каталог процесса, `GIT_PAGER=cat` и `core.fsmonitor=false` через `GIT_CONFIG_COUNT=1` для совместимости с `git-ro`): без флагов — `HEAD → index` и `HEAD → working-tree`, с `--staged` — индекс, с `--base <ref>` — `merge-base(<ref>, HEAD)..HEAD`.
+Подкоманда `quality-guard check-diff` SHALL проверять изменения Git-репо оффлайн без внешних diff/textconv-драйверов, сетевого fetch и CLI `-c` (очищая `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_*` и задавая `GIT_PAGER=cat` и `GIT_CONFIG_COUNT=4` для `core.fsmonitor`, `core.quotePath`, `diff.relative`, `log.showSignature` = `false` ради совместимости с `git-ro`): без флагов — `HEAD → index` и `working-tree`, `--staged` — индекс, `--base <ref>` — `merge-base(<ref>, HEAD)..HEAD`.
 
 #### Scenario: Проверка рабочего дерева с застейдженными, незастейдженными и новыми файлами
-- **WHEN** `quality-guard check-diff` запускается без флагов (в т.ч. при unborn `HEAD`, `diff.relative=true` и подложенной в `PATH` обёртке `git-ro`, отклоняющей `-c`), где есть застейдженные, незастейдженные и новые файлы
-- **THEN** команда не передаёт `-c` в `git`, проверяет все git-видимые изменения обоих переходов и корректно пропускает штатные записи (`H`) и gitignored файлы
+- **WHEN** `quality-guard check-diff` запускается без флагов (в т.ч. при unborn `HEAD`, `diff.relative=true`, унаследованном `GIT_CONFIG_PARAMETERS` и подложенной в `PATH` обёртке `git-ro`, отклоняющей `-c`), где есть застейдженные, незастейдженные и новые файлы
+- **THEN** команда очищает унаследованные `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_*`, не передаёт `-c` в `git`, применяет `GIT_CONFIG_COUNT=4` и корректно проверяет все git-видимые изменения обоих переходов
 
 #### Scenario: Режим --staged проверяет только индекс и поддерживает unborn HEAD
 - **WHEN** `quality-guard check-diff --staged` запускается перед коммитом (в т.ч. с `GIT_INDEX_FILE` и unborn `HEAD`) при наличии незастейдженных правок на диске

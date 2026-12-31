@@ -16,7 +16,7 @@ CLI SHALL поддерживать одиночные флаги `--version` / `
 - **THEN** для `hook` возвращается fail-closed отказ в протоколе `agy`, для `--json --help` — JSON-ошибка в stdout с пустым stderr и кодом `2`, а для остальных — ошибка в stderr с кодом `2`
 
 ### Requirement: Строгий fail-closed разбор CLI-аргументов
-CLI MUST принимать только `hook`, `check-diff`, `check-commit-msg <file>`, `inspect`, `init` (`--profile`, `--forge`, `--clients`, `--codeowners`, `--merge-governance`, `--perimeter`, `--proof-of-done`), `configure` (`--global`, `--perimeter`, `--proof-of-done`, `--json`), `run-check` (без позиционных аргументов), `doctor`, `verify`, `upgrade` и `self-update`, отклоняя лишние/дублирующиеся флаги, `--` и не-UTF-8; хинт `--client` отключён вне `hook`.
+CLI MUST принимать только `hook`, `check-diff`, `check-commit-msg <file>`, `inspect`, `init` (`--profile`, `--forge`, `--clients`, `--codeowners`, `--merge-governance`, `--perimeter`, `--proof-of-done`), `configure` (`--global`, `--perimeter`, `--proof-of-done`, `--sync`, `--json`), `run-check` (без позиционных аргументов), `doctor`, `verify`, `upgrade` и `self-update`, отклоняя лишние/дублирующиеся флаги, `--` и не-UTF-8; хинт `--client` отключён вне `hook`.
 
 #### Scenario: Невалидный флаг при однозначно указанном клиенте agy
 - **WHEN** бинарь вызывается с `hook --client agy --unknown-flag`, дублирующимся `--client`/`--scope` либо невалидным `--scope`
