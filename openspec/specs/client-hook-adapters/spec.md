@@ -7,15 +7,19 @@
 ## Requirements
 
 ### Requirement: Разрешение рабочего контекста и области политики (--scope repo|global)
-При вызове `hook` адаптер MUST сначала распознавать конверт события и определять рабочий каталог из поля `cwd` (либо текущего каталога процесса, отклоняя пустой или относительный `cwd`): в области `repo` (по умолчанию) — находить корень Git-репозитория и загружать обычный файл `.quality-gate.json` с проверкой `min_engine_version` (иначе fail-closed отказ), а в области `global` — применять строго Уровень 1 без чтения `.quality-gate.json` и без требования Git-репозитория.
+При `PreToolUse` во всех 3 адаптерах (`agy`, `claude`, `opencode`) строго read-only инструменты и read-only MCP MUST проходить безусловный fast-path **до** `find_repo_root` и загрузки политики; для остальных инструментов в `repo` корень Git MUST находиться чистым обходом ФС без `git -c` (немедленный `Err` на битом/симлинк `.git`, валидация worktree/submodule, отказ на bare-репо/`--separate-git-dir`), а в `global` — загружаться `$HOME/.config/agent-quality-gate/config.json`.
 
 #### Scenario: Оценка в области repo внутри подкаталога репозитория и отказ вне Git или без конфига
-- **WHEN** `quality-guard hook --client <agy|claude|opencode>` вызывается с `--scope repo` (или без `--scope`) с валидным абсолютным `cwd` внутри подкаталога Git-репозитория
-- **THEN** корень репозитория определяется автоматически, загружается и проверяется корневой обычный файл `.quality-gate.json` (Уровень 1 + Уровень 2); если же `cwd` находится вне Git-репозитория, `.quality-gate.json` отсутствует, повреждён, является символической ссылкой или его `min_engine_version` выше версии бинаря — возвращается fail-closed отказ в протоколе события клиента
+- **WHEN** мутирующий `PreToolUse` вызывается в подкаталоге обычного репо, linked worktree (`commondir` + обратный `gitdir`) или submodule (`.../.git/modules/...`) — в отличие от запуска вне Git, внутри `.git/`, в bare-репо, при симлинк/битом `.git` (даже внутри родительского валидного репо), произвольном `--separate-git-dir`, отсутствующем/симлинк `.quality-gate.json` или старой версии бинаря
+- **THEN** в валидном рабочем дереве корень репо определяется чистым обходом ФС без запуска `git`, а при невалидном/симлинк `.git` немедленно (без подъёма к родителю) возвращается fail-closed отказ в протоколе клиента
 
 #### Scenario: Оценка в области global вне Git-репозитория и невалидный относительный cwd
-- **WHEN** `quality-guard hook` вызывается с `--scope global` в обычном каталоге вне Git-репозитория (без `.quality-gate.json`) либо с пустым/относительным полем `cwd` во входном JSON
-- **THEN** при валидном `cwd` в области `global` проверяются только неотключаемые инварианты Уровня 1 (блокируя правку глобальных и проектных путей самозащиты, голые подавления и обходы хуков, но пропуская проектные конфиги Уровня 2 вроде `Makefile`), а при пустом, нестроковом или относительном `cwd` возвращается fail-closed отказ
+- **WHEN** `quality-guard hook` вызывается с `--scope global` при валидном `$HOME/.config/agent-quality-gate/config.json` (`off` либо `agent-configs`/`strict-home`), либо при удалённом/битом машинном конфиге, либо с пустым/относительным полем `cwd`
+- **THEN** при валидном `cwd` и `global_perimeter: "off"` возвращается no-op `allow`, при активном пресете применяются только глобальные правила без `.quality-gate.json`, а при удалённом/битом `config.json` или невалидном `cwd` возвращается fail-closed отказ
+
+#### Scenario: Read-only fast-path до загрузки контекста и работа с обёрткой `git-ro` без `-c`
+- **WHEN** `quality-guard hook --client <agy|claude|opencode>` вызывается на `PreToolUse` для строго read-only инструмента (`read_file`, `Read`, `read`, `grep_search`, `list_dir`) или read-only MCP при подложенной в `PATH` обёртке `git-ro`, отклоняющей `-c` (независимо от `proof_of_done.mode`)
+- **THEN** адаптер безусловно возвращает разрешающий вердикт до `find_repo_root` и `load_context` без запуска `git`
 
 ### Requirement: Оценка стандартных файловых мутаций (запись и частичная правка)
 Для инструментов записи, дописывания и замены текста в файлах (`write_file`, `Write`, `write`, `edit_file`, `Edit`, `MultiEdit`, `edit`, `multiedit`) адаптер MUST реконструировать состояние файла *до* и *после* (включая `Append: true` до `16 MiB`, последовательные замены и параллельные непересекающиеся `Edits` в `edit_file`) и проверять пути, смешанные манифесты, подавления и test-tampering как по переданному, так и по каноническому пути цели симлинка, возвращая строжайший вердикт.
@@ -29,31 +33,31 @@
 - **THEN** адаптер возвращает безусловный fail-closed отказ `deny` в протоколе клиента (даже в режиме `interactive`)
 
 ### Requirement: Оценка shell-инструментов, фонового ввода, специнструментов и ConfigChange
-Адаптер MUST проверять shell-команды (`run_command`, `Bash`, `PowerShell`, `bash`) и фоновый ввод (`manage_task` с `Action: "send_input"`) через shell-гвард; для `NotebookEdit` — проверять путь и Python-код не-`markdown` ячеек; для `apply_patch`/`patch` — извлекать и проверять все пути заголовков (включая канонические цели симлинков) и `+`-строки; для `ConfigChange` в `claude` — пропускать внешние `policy_settings`, блокируя Уровень 1 всегда и `skills` в `strict`.
+Адаптер MUST проверять shell-инструменты и `manage_task` (`Action: "send_input"`) через shell-гвард (`list`/`status`/`kill` → `allow`, неизвестный `Action` → `deny`); `NotebookEdit` и `apply_patch`/`patch` MUST проверять пути и кодовые изменения с `deny` на Tier 1A/`quality_configs` без `force_ask`; `ConfigChange` в `claude` MUST блокировать Tier 1A и активные конфиги периметра; `PostToolUse` в `claude` и `agy` MUST возвращать разрешающий no-op.
 
 #### Scenario: Перехват shell-команд и инъекции команд через manage_task send_input
-- **WHEN** вызывается `run_command`, `Bash`, `PowerShell`, `bash` либо `manage_task` с `Action: "send_input"` и текстом команды, нарушающей правила shell-гварда (например, `rm .quality-gate.json`, `git commit --no-verify` или неразбираемый синтаксис), тогда как `manage_task` с `Action: "list" | "status" | "kill"` не передаёт ввод
-- **THEN** мутирующий или неразбираемый shell-ввод (а также неизвестный `Action`) блокируется fail-closed, а служебные действия `list`/`status`/`kill` получают разрешение
+- **WHEN** вызывается `run_command`, `Bash`, `PowerShell`, `bash` либо `manage_task` с `Action: "send_input"` и нарушающей shell-командой (в отличие от `manage_task` `list`/`status`/`kill` и неизвестного `Action`)
+- **THEN** мутирующий/неразбираемый shell-ввод и неизвестный `Action` получают `deny` (без `force_ask`), а `list`/`status`/`kill` разрешаются
 
 #### Scenario: Проверка NotebookEdit и apply_patch с fail-closed отказом на нераспознанном патче
-- **WHEN** в `claude` вызывается `NotebookEdit` (добавляющий `# noqa` или `@pytest.mark.skip` в кодовую ячейку либо меняющий защищённый путь), либо в `opencode` вызывается `apply_patch`/`patch` (с заголовками `*** Add/Update/Delete File`, `*** Move to`, `diff --git`, `rename from/to` или `---`/`+++` с суффиксом `\t<timestamp>`, симлинком на манифест/код, C-кавычками или без файловых заголовков)
-- **THEN** кодовые ячейки ноутбука и все сырые, очищенные от `a/`/`b/` и канонические пути и `+`-строки патча проверяются гвардами, а патч с C-кавычками, `+`-строками вне файла или без распознанных заголовков отклоняется fail-closed
+- **WHEN** вызывается `NotebookEdit` (с `# noqa`, `@pytest.mark.skip` или защищённым путём) либо `apply_patch`/`patch` (по путям Tier 1A, `quality_configs`, смешанным манифестам, симлинкам либо с C-кавычками / без заголовков)
+- **THEN** кодовые ячейки и все сырые, очищенные от `a/`/`b/` и канонические пути проверяются гвардами с `deny` (без `force_ask`) и fail-closed отказом на нераспознанном патче; `PostToolUse` в `claude`/`agy` возвращает no-op
 
 #### Scenario: Блокировка подмены настроек в середине сессии через ConfigChange
-- **WHEN** в `claude` поступает событие `ConfigChange`: для `policy_settings` с путём вне репозитория и вне домашних каталогов пользователя; либо для `user_settings`, `project_settings`, `local_settings`, неизвестного `source`, отсутствующего `file_path` или любого пути Уровня 1 (включая `policy_settings`, указывающий внутрь репозитория или `$HOME`); либо для `skills` в `interactive` vs `strict`
-- **THEN** внешние `policy_settings` и `skills` в режиме `interactive` пропускаются с кодом `0`, а все остальные случаи и `skills` в режиме `strict` блокируются с кодом `2` и причиной в stderr
+- **WHEN** в `claude` поступает `ConfigChange` для внешнего `policy_settings` или `skills` в `interactive` — против `user_settings`/`project_settings`/`local_settings`, неизвестного `source`, пути Tier 1A или `skills` в `strict`
+- **THEN** внешние `policy_settings` и `skills` в `interactive` пропускаются с кодом `0`, а остальные случаи и `skills` в `strict` блокируются с кодом `2` и причиной в stderr
 
 ### Requirement: Диспетчеризация read-only инструментов, MCP и неизвестных инструментов
-Адаптер MUST пропускать известные read-only инструменты и read-only MCP без срабатывания на чтение защищённых файлов, а для не-read-only MCP (`call_mcp_tool`, `mcp__*`) и неизвестных инструментов MUST обходить объекты и массивы аргументов и проверять только нормализованные путевые ключи (по лексическому и каноническому путям, включая смешанные манифесты как Уровень 2), игнорируя текстовые поля запросов и промптов; неизвестные события хука MUST отклоняться fail-closed.
+Строго read-only инструменты (без `invoke_subagent`/`send_message`/`define_subagent`/`manage_subagents`/`schedule`/`swarm`) и read-only MCP MUST безусловно проходить pre-`load_context` fast-path во всех 3 клиентах; делегирующие инструменты MUST проходить `load_context` без `git -c` и фиксировать Hybrid Baseline при `stop_mode != "off"`; мутирующие MCP/неизвестные тулы MUST проверять путевые ключи (вкл. `filename`, `filenames`, `fileuri` с case-insensitive `file:` URI).
 
 #### Scenario: Беспрепятственное чтение защищённых файлов и текстовые вызовы MCP без ложных отказов
-- **WHEN** вызывается штатный инструмент чтения/поиска (`read_file`, `Read`, `Grep`, `Glob`, `read`, `grep`, `glob`) по `.quality-gate.json` или `Makefile`, read-only MCP (с ведущим глаголом `get`, `read`, `list`, `search`, `find`, `query`, `resolve`, `ask`, `show`, `view`, `inspect`, `analyze`, `detect`, `recall`, `stats`, `diagnose` после снятия префикса сервера, а также `ts_search`) либо MCP памяти с текстом `"Makefile и .quality-gate.json"` в `content`/`query`/`prompt`
-- **THEN** адаптер возвращает разрешающий вердикт без ложного срабатывания на упоминание защищённых имён файлов в тексте или при их чтении
+- **WHEN** вызывается строго read-only инструмент (`read_file`, `Read`, `Grep`, `Glob`), read-only MCP (вкл. `ts_search`) либо MCP памяти с текстом `"Makefile"` в `content`/`query`, а также делегирующий инструмент (`invoke_subagent`, `swarm`) при `proof_of_done.mode == "off"` против активного `Stop`
+- **THEN** строго read-only вызовы возвращают `allow` по fast-path до `load_context`; делегирующие инструменты возвращают `allow`, записывая Hybrid Baseline строго при `stop_mode != "off"`
 
 #### Scenario: Перехват мутирующего MCP или неизвестного инструмента с защищённым путём в аргументах
-- **WHEN** не-read-only MCP (`call_mcp_tool` или `mcp__*`, например `replace_symbol_source` или файловый `write_file`) либо неизвестный инструмент передаёт в путевом ключе любого регистра (`path`, `file_path`, `filePath`, `targetFile`, `destination` и аналогичных, в том числе внутри вложенного массива объектов или через симлинк) путь Уровня 1, защищённый конфиг Уровня 2 или смешанный манифест
-- **THEN** адаптер возвращает безусловный `deny` для Уровня 1 и вердикт Уровня 2 (`force_ask`/`ask` в `interactive`, `deny` в `strict` и `opencode`) для защищённых конфигов и смешанных манифестов
+- **WHEN** не-read-only MCP или неизвестный инструмент передаёт защищённый путь или смешанный манифест в путевом ключе (`path`, `filePath`, `filename`, `filenames`, `fileuri` с `FILE:///repo/%2equality-gate.json`, `file://localhost/repo/.quality-gate.json`, `file:/repo/Cargo.toml`, либо с чужим host `file://evil/x`, `?query`, `#fragment`, битым `%ZZ`/`%00`), в отличие от `HTTPS://example.com/.quality-gate.json`
+- **THEN** декодированные пути Tier 1A, `quality_configs`, смешанные манифесты, чужой authority, `?`/`#` и битое percent-кодирование возвращают `deny` (без `force_ask`), `governance_files` — `allow` в `interactive` и `deny` в `strict`, а `http://`/`https://` (в любом регистре) игнорируются
 
 #### Scenario: Fail-closed отказ на неизвестном событии хука или повреждённой структуре аргументов
-- **WHEN** во входном JSON отсутствует идентификатор события/инструмента, указано неизвестное имя события хука либо поле аргументов инструмента (включая `Arguments` в `call_mcp_tool`) не является JSON-объектом
+- **WHEN** во входном JSON отсутствует идентификатор события/инструмента, указано неизвестное событие хука либо поле аргументов инструмента не является JSON-объектом
 - **THEN** адаптер возвращает fail-closed отказ в протоколе соответствующего клиента
