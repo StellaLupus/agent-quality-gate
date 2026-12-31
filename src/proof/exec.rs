@@ -305,6 +305,9 @@ fn is_safe_git_binary(path: &Path) -> bool {
         if meta.permissions().mode() & 0o111 == 0 {
             return false;
         }
+        if is_world_writable(&meta) {
+            return false;
+        }
     }
     true
 }
@@ -459,6 +462,31 @@ fn format_output_tail(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn is_safe_git_binary_rejects_world_writable_git() -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|err| err.to_string())?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qg-safe-git-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let git = dir.join("git");
+        fs::write(&git, "#!/bin/sh\nexit 0\n").map_err(|err| err.to_string())?;
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o777))
+            .map_err(|err| err.to_string())?;
+        assert!(
+            !is_safe_git_binary(&git),
+            "world-writable git must be rejected"
+        );
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        assert!(is_safe_git_binary(&git), "regular executable git allowed");
+        fs::remove_dir_all(&dir).map_err(|err| err.to_string())?;
+        Ok(())
+    }
 
     #[test]
     fn run_check_command_with_timeout_kills_hanging_child() {

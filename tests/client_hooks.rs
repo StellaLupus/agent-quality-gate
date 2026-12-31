@@ -803,6 +803,87 @@ fn client_output_contracts_for_allow_ask_force_ask_deny_and_post_tool_use() -> T
     Ok(())
 }
 
+fn count_baseline_files(dir: &Path) -> Result<usize, Box<dyn std::error::Error>> {
+    match fs::read_dir(dir) {
+        Ok(entries) => Ok(entries.filter_map(Result::ok).count()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(Box::new(err)),
+    }
+}
+
+#[test]
+fn proof_of_done_baseline_off_vs_diff_only_and_deny_rules() -> TestResult {
+    let env = HookEnv::new("baseline-client-hooks", "interactive")?;
+    let dir = env.home.join(".local/state/agent-quality-gate/baselines");
+    let agy_off = json!({
+        "hookEventName": "PreToolUse", "conversationId": "c-off",
+        "toolName": "write_file",
+        "toolInput": {"Path": ".qg_verify_stop_baseline.txt", "Content": "x\n"}
+    });
+    let out = env.run_json(&["hook", "--client", "agy"], &agy_off)?;
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "allow");
+    assert_eq!(
+        count_baseline_files(&dir)?,
+        0,
+        "off must not write baseline"
+    );
+
+    let cfg = json!({
+        "schema_version": 1,
+        "min_engine_version": "0.1.0",
+        "mode": "interactive",
+        "proof_of_done": {"mode": "diff-only"},
+        "protect": {"extra_globs": [], "ignore_suppression_paths": ["notebooks/ignored/*.ipynb"]}
+    });
+    fs::write(
+        env.repo.join(".quality-gate.json"),
+        serde_json::to_string(&cfg)?,
+    )?;
+    let agy_on = json!({
+        "hookEventName": "PreToolUse", "conversationId": "c-on",
+        "toolName": "write_file",
+        "toolInput": {"Path": ".qg_verify_stop_baseline.txt", "Content": "x\n"}
+    });
+    assert_eq!(
+        parse_agy_stdout(&env.run_json(&["hook", "--client", "agy"], &agy_on)?)?["decision"],
+        "allow"
+    );
+    let claude_on = json!({
+        "hook_event_name": "PreToolUse", "session_id": "s-on",
+        "tool_name": "Write",
+        "tool_input": {"file_path": ".qg_verify_stop_baseline.txt", "content": "x\n"}
+    });
+    assert_claude_allow(&env.run_json(&["hook", "--client", "claude"], &claude_on)?);
+    let claude_del = json!({
+        "hook_event_name": "PreToolUse", "session_id": "s-del",
+        "tool_name": "invoke_subagent", "tool_input": {}
+    });
+    assert_claude_allow(&env.run_json(&["hook", "--client", "claude"], &claude_del)?);
+    assert_eq!(count_baseline_files(&dir)?, 3);
+
+    let agy_deny = json!({
+        "hookEventName": "PreToolUse", "conversationId": "c-deny",
+        "toolName": "write_file",
+        "toolInput": {"Path": ".quality-gate.json", "Content": "{}"}
+    });
+    assert_eq!(
+        parse_agy_stdout(&env.run_json(&["hook", "--client", "agy"], &agy_deny)?)?["decision"],
+        "deny"
+    );
+    let claude_deny = json!({
+        "hook_event_name": "PreToolUse", "session_id": "s-deny",
+        "tool_name": "Write",
+        "tool_input": {"file_path": ".quality-gate.json", "content": "{}"}
+    });
+    assert_claude_deny(&env.run_json(&["hook", "--client", "claude"], &claude_deny)?)?;
+    assert_eq!(
+        count_baseline_files(&dir)?,
+        3,
+        "Deny must not write baseline"
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // (c) File mutations, Append, edit_file, MultiEdit, symlink bypass, shell, manage_task
 // ---------------------------------------------------------------------------

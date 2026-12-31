@@ -11,9 +11,9 @@ use crate::guards::paths::{
 use crate::guards::shell::check_shell_command;
 use crate::policy::{GuardEnv, GuardMode, PolicyEngine, ProofOfDoneMode, Scope};
 use crate::proof::{
-    MAX_STOP_RETRIES, StopRetryState, check_diff_stop_gate, load_stop_retries,
-    record_claude_post_tool_use, reset_stop_retries, save_stop_retries, verify_claude_receipt,
-    worktree_requires_fresh_check,
+    MAX_STOP_RETRIES, StopRetryState, claude_session_key, evaluate_stop_gate, load_stop_retries,
+    proof_mode, record_hybrid_baseline, remove_hybrid_baseline, reset_stop_retries,
+    save_stop_retries,
 };
 use crate::{Client, Decision, DecisionKind, escape_json_string};
 
@@ -52,7 +52,7 @@ pub(crate) fn handle_claude(
     };
 
     match event {
-        "PostToolUse" => return handle_post_tool_use(&obj, scope, process_cwd, env),
+        "PostToolUse" => return handle_post_tool_use(),
         "Stop" => return handle_stop(&obj, scope, process_cwd, env),
         "TaskCompleted" => return handle_task_completed(&obj, scope, process_cwd, env),
         _ => {}
@@ -114,12 +114,35 @@ fn handle_pre_tool_use(
         return format_claude_pre_tool_response(tool_name, None, &Decision::allow());
     }
     if is_delegating_tool(tool_name) {
+        if let Err(msg) = maybe_record_claude_baseline(obj, scope, &repo_root, &engine, env) {
+            return fail_closed_response(Client::Claude, "PreToolUse", &msg);
+        }
         return format_claude_pre_tool_response(tool_name, None, &Decision::allow());
     }
     let ctx = PathContext::new(&repo_root, Some(effective_cwd));
 
     let (target, decision) = eval_claude_tool(tool_name, tool_input, ctx, &engine);
+    if decision.kind() != DecisionKind::Deny
+        && let Err(msg) = maybe_record_claude_baseline(obj, scope, &repo_root, &engine, env)
+    {
+        return fail_closed_response(Client::Claude, "PreToolUse", &msg);
+    }
     format_claude_pre_tool_response(tool_name, target, &decision)
+}
+
+fn maybe_record_claude_baseline(
+    obj: &Map<String, Value>,
+    scope: Scope,
+    repo_root: &Path,
+    engine: &PolicyEngine,
+    env: &GuardEnv,
+) -> Result<(), String> {
+    if scope != Scope::Repo || proof_mode(engine) == ProofOfDoneMode::Off {
+        return Ok(());
+    }
+    let key = claude_session_key(obj);
+    let _ = record_hybrid_baseline(env, repo_root, key.as_deref())?;
+    Ok(())
 }
 
 const CLAUDE_EDIT_KEYS: EditKeySpec<'static> = EditKeySpec {
@@ -477,18 +500,7 @@ fn verify_managed_not_symlink_or_hardlinked(
     Ok(())
 }
 
-fn handle_post_tool_use(
-    obj: &Map<String, Value>,
-    scope: Scope,
-    process_cwd: &Path,
-    env: &GuardEnv,
-) -> HookResponse {
-    if scope == Scope::Repo
-        && let Ok(effective_cwd) = extract_effective_cwd(obj, process_cwd)
-        && let Ok((repo_root, engine)) = load_context(Scope::Repo, &effective_cwd, env)
-    {
-        record_claude_post_tool_use(obj, &repo_root, &effective_cwd, &engine);
-    }
+fn handle_post_tool_use() -> HookResponse {
     claude_allow_response("PostToolUse", None)
 }
 
@@ -499,6 +511,13 @@ fn handle_stop(
     env: &GuardEnv,
 ) -> HookResponse {
     if scope == Scope::Global {
+        return claude_allow_response("Stop", None);
+    }
+    let stop_context = load_claude_stop_context(obj, process_cwd, env);
+    if stop_context
+        .as_ref()
+        .is_ok_and(|(_, engine)| proof_mode(engine) == ProofOfDoneMode::Off)
+    {
         return claude_allow_response("Stop", None);
     }
 
@@ -514,29 +533,23 @@ fn handle_stop(
         let _ = reset_stop_retries(env, &retry_key);
         0
     } else {
-        if env.state_home.is_none() {
-            return claude_allow_response("Stop", None);
-        }
         match load_stop_retries(env, &retry_key) {
             Ok(Some(st)) if st.count >= MAX_STOP_RETRIES => {
+                delete_claude_baseline_from_context(obj, &stop_context, env);
                 return claude_allow_response("Stop", None);
             }
             Ok(Some(st)) => st.count,
-            Ok(None) => 0,
-            Err(_) => return claude_allow_response("Stop", None),
+            Ok(None) | Err(_) => 0,
         }
     };
 
-    match evaluate_claude_stop_or_task(obj, process_cwd, env) {
+    match evaluate_claude_stop_or_task_with_context(&stop_context, obj, env) {
         Ok(()) => claude_allow_response("Stop", None),
         Err(reason) => {
             let next = StopRetryState {
                 count: current_count.saturating_add(1),
             };
-            let persisted = matches!(save_stop_retries(env, &retry_key, &next), Ok(true));
-            if !persisted && stop_hook_active != Some(false) {
-                return claude_allow_response("Stop", None);
-            }
+            let _persisted = save_stop_retries(env, &retry_key, &next);
             fail_closed_response(Client::Claude, "Stop", &reason)
         }
     }
@@ -557,25 +570,59 @@ fn handle_task_completed(
     }
 }
 
+fn load_claude_stop_context(
+    obj: &Map<String, Value>,
+    process_cwd: &Path,
+    env: &GuardEnv,
+) -> Result<(std::path::PathBuf, PolicyEngine), String> {
+    let effective_cwd = extract_effective_cwd(obj, process_cwd)?;
+    load_context(Scope::Repo, &effective_cwd, env)
+}
+
+fn delete_claude_baseline_from_context(
+    obj: &Map<String, Value>,
+    stop_context: &Result<(std::path::PathBuf, PolicyEngine), String>,
+    env: &GuardEnv,
+) {
+    if let Ok((repo_root, engine)) = stop_context {
+        let _ = delete_claude_baseline(obj, repo_root, engine, env);
+    }
+}
+
+fn delete_claude_baseline(
+    obj: &Map<String, Value>,
+    repo_root: &Path,
+    engine: &PolicyEngine,
+    env: &GuardEnv,
+) -> Result<(), String> {
+    if proof_mode(engine) == ProofOfDoneMode::Off {
+        return Ok(());
+    }
+    let key = claude_session_key(obj);
+    let _ = remove_hybrid_baseline(env, repo_root, key.as_deref())?;
+    Ok(())
+}
+
 fn evaluate_claude_stop_or_task(
     obj: &Map<String, Value>,
     process_cwd: &Path,
     env: &GuardEnv,
 ) -> Result<(), String> {
-    let effective_cwd = extract_effective_cwd(obj, process_cwd)?;
-    let (repo_root, engine) = load_context(Scope::Repo, &effective_cwd, env)?;
-    check_diff_stop_gate(&repo_root, &engine)?;
+    let context = load_claude_stop_context(obj, process_cwd, env);
+    evaluate_claude_stop_or_task_with_context(&context, obj, env)
+}
 
-    let require_fresh = engine
-        .project()
-        .is_some_and(|p| !matches!(p.proof_of_done.effective_mode(), ProofOfDoneMode::Off));
-    if !require_fresh {
-        return Ok(());
-    }
-    if !worktree_requires_fresh_check(&repo_root, &engine)? {
-        return Ok(());
-    }
-    verify_claude_receipt(&repo_root, engine.env())
+fn evaluate_claude_stop_or_task_with_context(
+    stop_context: &Result<(std::path::PathBuf, PolicyEngine), String>,
+    obj: &Map<String, Value>,
+    env: &GuardEnv,
+) -> Result<(), String> {
+    let (repo_root, engine) = match stop_context {
+        Ok((root, engine)) => (root, engine),
+        Err(err) => return Err(err.clone()),
+    };
+    let key = claude_session_key(obj);
+    evaluate_stop_gate(repo_root, engine, env, key.as_deref())
 }
 
 fn claude_allow_response(event: &str, target: Option<String>) -> HookResponse {

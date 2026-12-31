@@ -325,71 +325,155 @@ fn assert_check_diff_has_both_rules(
 }
 
 fn canary_6_stop_gate(ctx: &CanaryContext<'_>) -> Result<(), String> {
-    let label = "canary_6_stop_gate";
-
-    // Part 6a (always): Class A violation triggers check_diff_stop_gate before any check.sh run.
-    {
-        let bad_rel =
-            resolve_unignored_canary_path(ctx, ".qg_verify_stop_bad.py", "qg_verify_stop_bad.py")?;
-        let bad_path = ctx.temp_repo.join(&bad_rel);
-        let _bad_guard = CleanupGuard::file(bad_path.clone());
-        fs::write(&bad_path, "x = 1  # noqa\n")
-            .map_err(|err| format!("{label} (6a): failed to write bad file: {err}"))?;
-
-        let agy_stop = run_shim(ctx, "agy", &agy_stop_payload("verify-canary-6a"))?;
-        let agy_reason =
-            assert_agy_decision(&agy_stop, &["continue"], &format!("{label} (6a agy Stop)"))?;
-        assert_reason_contains_all(
-            &agy_reason,
-            &["bare_suppression", &bad_rel],
-            &format!("{label} (6a agy Stop)"),
-        )?;
-
-        let claude_stop = run_shim(ctx, "claude", &claude_stop_payload("verify-canary-6a"))?;
-        assert_claude_deny(&claude_stop, &format!("{label} (6a claude Stop)"))?;
-        assert_reason_contains_all(
-            &claude_stop.stderr,
-            &["bare_suppression", &bad_rel],
-            &format!("{label} (6a claude Stop)"),
-        )?;
+    let mode = ctx.cfg.proof_of_done.effective_mode();
+    if mode == ProofOfDoneMode::Off {
+        return canary_6_off(ctx);
     }
-
-    // Part 6b (only when effective proof_of_done mode requires a receipt): clean dirty worktree without receipt.
-    if matches!(
-        ctx.cfg.proof_of_done.effective_mode(),
-        ProofOfDoneMode::Receipt
-    ) {
-        let clean_rel = resolve_unignored_canary_path(
-            ctx,
-            ".qg_verify_stop_clean.py",
-            "qg_verify_stop_clean.py",
-        )?;
-        let clean_path = ctx.temp_repo.join(&clean_rel);
-        let _clean_guard = CleanupGuard::file(clean_path.clone());
-        fs::write(&clean_path, "def verify_canary() -> int:\n    return 1\n")
-            .map_err(|err| format!("{label} (6b): failed to write clean file: {err}"))?;
-
-        let claude_stop = run_shim(ctx, "claude", &claude_stop_payload("verify-canary-6b"))?;
-        assert_claude_deny(&claude_stop, &format!("{label} (6b claude Stop)"))?;
-        assert_reason_contains_all(
-            &claude_stop.stderr,
-            &["receipt"],
-            &format!("{label} (6b claude Stop)"),
-        )?;
-
-        if ctx.cfg.proof_of_done.run_check_in_stop_hook != Some(true) {
-            let agy_stop = run_shim(ctx, "agy", &agy_stop_payload("verify-canary-6b"))?;
-            let agy_reason =
-                assert_agy_decision(&agy_stop, &["continue"], &format!("{label} (6b agy Stop)"))?;
-            assert_reason_contains_all(
-                &agy_reason,
-                &["transcriptPath"],
-                &format!("{label} (6b agy Stop)"),
-            )?;
-        }
+    canary_6a(ctx)?;
+    if mode == ProofOfDoneMode::Receipt {
+        canary_6b(ctx)?;
     }
-
     Ok(())
+}
+
+fn canary_6_off(ctx: &CanaryContext<'_>) -> Result<(), String> {
+    let label = "canary_6_stop_gate (off)";
+    let bad_rel = resolve_unignored_canary_path(
+        ctx,
+        ".qg_verify_stop_off_bad.py",
+        "qg_verify_stop_off_bad.py",
+    )?;
+    let bad_path = ctx.temp_repo.join(&bad_rel);
+    let _guard = CleanupGuard::file(bad_path.clone());
+    fs::write(&bad_path, "x = 1  # noqa\n")
+        .map_err(|err| format!("{label}: failed to write bad file: {err}"))?;
+    let agy_stop = run_shim(ctx, "agy", &agy_stop_payload("verify-canary-6-off"))?;
+    assert_agy_stop_noop(&agy_stop, &format!("{label} agy Stop"))?;
+    let claude_stop = run_shim(ctx, "claude", &claude_stop_payload("verify-canary-6-off"))?;
+    assert_claude_allow(&claude_stop, &format!("{label} claude Stop"))
+}
+
+fn canary_6a_prepare(ctx: &CanaryContext<'_>) -> Result<(String, CleanupGuard), String> {
+    let bad_rel =
+        resolve_unignored_canary_path(ctx, ".qg_verify_stop_bad.py", "qg_verify_stop_bad.py")?;
+    let bad_path = ctx.temp_repo.join(&bad_rel);
+    let guard = CleanupGuard::file(bad_path.clone());
+    record_canary_baseline(ctx, &bad_rel, "verify-canary-6a")?;
+    fs::write(&bad_path, "x = 1  # noqa\n")
+        .map_err(|err| format!("canary_6_stop_gate (6a): failed to write bad file: {err}"))?;
+    Ok((bad_rel, guard))
+}
+
+fn canary_6a(ctx: &CanaryContext<'_>) -> Result<(), String> {
+    let label = "canary_6_stop_gate (6a)";
+    let (bad_rel, _guard) = canary_6a_prepare(ctx)?;
+    let agy_stop = run_shim(ctx, "agy", &agy_stop_payload("verify-canary-6a"))?;
+    let agy_reason = assert_agy_decision(&agy_stop, &["continue"], &format!("{label} agy Stop"))?;
+    assert_reason_contains_all(
+        &agy_reason,
+        &["bare_suppression", &bad_rel],
+        &format!("{label} agy Stop"),
+    )?;
+    let claude_stop = run_shim(ctx, "claude", &claude_stop_payload("verify-canary-6a"))?;
+    assert_claude_deny(&claude_stop, &format!("{label} claude Stop"))?;
+    assert_reason_contains_all(
+        &claude_stop.stderr,
+        &["bare_suppression", &bad_rel],
+        &format!("{label} claude Stop"),
+    )
+}
+
+fn canary_6b(ctx: &CanaryContext<'_>) -> Result<(), String> {
+    let label = "canary_6_stop_gate (6b)";
+    let clean_rel =
+        resolve_unignored_canary_path(ctx, ".qg_verify_stop_clean.py", "qg_verify_stop_clean.py")?;
+    let clean_path = ctx.temp_repo.join(&clean_rel);
+    let _guard = CleanupGuard::file(clean_path.clone());
+    record_canary_baseline(ctx, &clean_rel, "verify-canary-6b")?;
+    fs::write(&clean_path, "def verify_canary() -> int:\n    return 1\n")
+        .map_err(|err| format!("{label}: failed to write clean file: {err}"))?;
+    let claude_stop = run_shim(ctx, "claude", &claude_stop_payload("verify-canary-6b"))?;
+    assert_claude_deny(&claude_stop, &format!("{label} claude Stop"))?;
+    assert_reason_contains_all(
+        &claude_stop.stderr,
+        &["receipt"],
+        &format!("{label} claude Stop"),
+    )?;
+    let agy_stop = run_shim(ctx, "agy", &agy_stop_payload("verify-canary-6b"))?;
+    let agy_reason = assert_agy_decision(&agy_stop, &["continue"], &format!("{label} agy Stop"))?;
+    assert_reason_contains_all(&agy_reason, &["receipt"], &format!("{label} agy Stop"))
+}
+
+fn record_canary_baseline(
+    ctx: &CanaryContext<'_>,
+    rel_path: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let agy = run_shim(ctx, "agy", &agy_mutating_pre_payload(rel_path, session_id))?;
+    assert_agy_decision(&agy, &["allow"], "canary_6 baseline agy PreToolUse")?;
+    let claude = run_shim(
+        ctx,
+        "claude",
+        &claude_mutating_pre_payload(rel_path, session_id),
+    )?;
+    assert_claude_allow(&claude, "canary_6 baseline claude PreToolUse")
+}
+
+fn assert_agy_stop_noop(out: &CmdOutput, label: &str) -> Result<(), String> {
+    if out.exit_code != 0 || !out.stderr.is_empty() {
+        return Err(format!(
+            "{label}: expected agy no-op exit 0 with empty stderr, got exit {} stderr='{}'",
+            out.exit_code,
+            out.stderr.trim()
+        ));
+    }
+    let parsed: Value = serde_json::from_str(out.stdout.trim()).map_err(|err| {
+        format!(
+            "{label}: expected JSON stdout, got '{}' ({err})",
+            out.stdout.trim()
+        )
+    })?;
+    if parsed != json!({}) {
+        return Err(format!(
+            "{label}: expected '{{}}' no-op, got '{}'",
+            out.stdout.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn assert_claude_allow(out: &CmdOutput, label: &str) -> Result<(), String> {
+    if out.exit_code != 0 || !out.stdout.trim().is_empty() || !out.stderr.trim().is_empty() {
+        return Err(format!(
+            "{label}: expected claude allow exit 0 with empty stdout/stderr, got exit {} stdout='{}' stderr='{}'",
+            out.exit_code,
+            out.stdout.trim(),
+            out.stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn agy_mutating_pre_payload(path: &str, conversation_id: &str) -> Vec<u8> {
+    json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": conversation_id,
+        "toolName": "write_file",
+        "toolInput": {"Path": path, "Content": "baseline\n"}
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn claude_mutating_pre_payload(path: &str, session_id: &str) -> Vec<u8> {
+    json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": session_id,
+        "tool_name": "Write",
+        "tool_input": {"file_path": path, "content": "baseline\n"}
+    })
+    .to_string()
+    .into_bytes()
 }
 
 fn resolve_unignored_canary_path(
