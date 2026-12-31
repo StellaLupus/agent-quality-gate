@@ -1,26 +1,26 @@
-//! Stop-hook and `TaskCompleted` stateless `check-diff` gate, dirty-worktree detection,
-//! and Claude Code `PostToolUse` receipt helpers.
+//! Stop-hook and `TaskCompleted` stateless `check-diff` gate and dirty-worktree detection.
 
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
-use crate::audit::current_timestamp_ms;
 use crate::audit::state_dir::verify_no_symlink_ancestors;
 use crate::git_diff::plumbing::{
-    git_cmd, head_or_empty_tree, load_merge_heads, ls_files_stage_entry, ls_tree_entries,
+    GitExec, git_cmd_with, head_or_empty_tree_sanitized, load_merge_heads,
+    load_merge_heads_sanitized, load_merge_heads_with, ls_files_stage_entry_with,
+    ls_tree_entries_with,
 };
 use crate::git_diff::{DiffMode, DiffReport, Finding, check_diff};
-use crate::guards::paths::{
-    PathContext, RepoPathTier, classify_mixed_manifest, classify_repo_rel_path, resolve_path,
-};
-use crate::policy::{GuardEnv, GuardMode, PolicyEngine};
+use crate::guards::paths::{RepoPathTier, classify_mixed_manifest, classify_repo_rel_path};
+use crate::policy::{GuardEnv, GuardMode, PolicyEngine, ProofOfDoneMode};
 
-use super::worktree::encode_hex;
-use super::{Receipt, compute_worktree_sha256, matches_check_cmd, read_receipt, write_receipt};
+use super::worktree::{
+    compute_worktree_sha256_sanitized, compute_worktree_sha256_with, encode_hex,
+    reject_non_ignored_special_files,
+};
+use super::{baseline_allows_stop, compute_worktree_sha256, read_receipt, remove_hybrid_baseline};
 
 const MAX_REASON_FINDINGS: usize = 5;
 
@@ -33,7 +33,8 @@ const MAX_REASON_FINDINGS: usize = 5;
 ///
 /// Returns an error if `git status` fails or `MERGE_HEAD` is inaccessible/corrupt.
 pub fn is_worktree_dirty(repo_root: &Path) -> Result<bool, String> {
-    let stdout = run_git_status_porcelain_z(repo_root, &["--untracked-files=normal"])?;
+    let stdout =
+        run_git_status_porcelain_z(repo_root, GitExec::Default, &["--untracked-files=normal"])?;
     if !stdout.is_empty() {
         return Ok(true);
     }
@@ -41,8 +42,12 @@ pub fn is_worktree_dirty(repo_root: &Path) -> Result<bool, String> {
     load_merge_heads(repo_root).map(|mh| mh.is_some())
 }
 
-fn run_git_status_porcelain_z(repo_root: &Path, extra_args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut cmd = git_cmd(repo_root);
+fn run_git_status_porcelain_z(
+    repo_root: &Path,
+    exec: GitExec<'_>,
+    extra_args: &[&str],
+) -> Result<Vec<u8>, String> {
+    let mut cmd = git_cmd_with(repo_root, exec);
     cmd.args(["status", "--porcelain=v1", "-z"])
         .args(extra_args);
     let status_out = cmd
@@ -81,15 +86,17 @@ pub fn worktree_requires_fresh_check(
     repo_root: &Path,
     engine: &PolicyEngine,
 ) -> Result<bool, String> {
-    if load_merge_heads(repo_root)?.is_some() {
+    if load_merge_heads_sanitized(repo_root)?.is_some() {
         return Ok(true);
     }
 
     let stdout = run_git_status_porcelain_z(
         repo_root,
+        GitExec::SanitizedEnv,
         &["--untracked-files=all", "--ignore-submodules=none"],
     )?;
     if stdout.is_empty() {
+        reject_non_ignored_special_files(repo_root, true)?;
         return Ok(false);
     }
 
@@ -97,6 +104,7 @@ pub fn worktree_requires_fresh_check(
         return Ok(true);
     };
     if paths.is_empty() {
+        reject_non_ignored_special_files(repo_root, true)?;
         return Ok(false);
     }
 
@@ -106,10 +114,11 @@ pub fn worktree_requires_fresh_check(
         }
     }
 
-    let head_state = head_or_empty_tree(repo_root)?;
+    let head_state = head_or_empty_tree_sanitized(repo_root)?;
     if let Some(head_sha) = head_state.commit_sha() {
         let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let head_entries = ls_tree_entries(repo_root, head_sha, &path_refs)?;
+        let head_entries =
+            ls_tree_entries_with(repo_root, GitExec::SanitizedEnv, head_sha, &path_refs)?;
         for path in &paths {
             if let Some(entry) = head_entries.get(path.as_str())
                 && !is_regular_git_file_mode(&entry.mode)
@@ -120,13 +129,14 @@ pub fn worktree_requires_fresh_check(
     }
 
     for path in &paths {
-        if let Some((mode, _)) = ls_files_stage_entry(repo_root, path)?
+        if let Some((mode, _)) = ls_files_stage_entry_with(repo_root, GitExec::SanitizedEnv, path)?
             && !is_regular_git_file_mode(&mode)
         {
             return Ok(true);
         }
     }
 
+    reject_non_ignored_special_files(repo_root, true)?;
     Ok(false)
 }
 
@@ -278,14 +288,53 @@ fn is_regular_git_file_mode(mode: &str) -> bool {
     matches!(mode, "100644" | "100755")
 }
 
+/// Returns the effective proof-of-done mode for `engine` (`Off` when no project config).
+#[must_use]
+pub(crate) fn proof_mode(engine: &PolicyEngine) -> ProofOfDoneMode {
+    engine
+        .project()
+        .map_or(ProofOfDoneMode::Off, |p| p.proof_of_done.effective_mode())
+}
+
+/// Runs the Stop/TaskCompleted gate with preloaded repository context and Hybrid Baseline.
+///
+/// Skips the gate in `Off` mode, allows when the baseline is absent/matching (removing it),
+/// otherwise runs `check_diff_stop_gate` and, in `Receipt` mode, the fresh-receipt check.
+/// Removes the baseline only after the gate succeeds.
+///
+/// # Errors
+///
+/// Returns an error when baseline handling, `check-diff`, receipt verification, or baseline
+/// removal fails (fail-closed).
+pub(crate) fn evaluate_stop_gate(
+    repo_root: &Path,
+    engine: &PolicyEngine,
+    env: &GuardEnv,
+    session_key: Option<&str>,
+) -> Result<(), String> {
+    let mode = proof_mode(engine);
+    if mode == ProofOfDoneMode::Off {
+        return Ok(());
+    }
+    if baseline_allows_stop(repo_root, env, session_key)? {
+        return Ok(());
+    }
+    check_diff_stop_gate(repo_root, engine)?;
+    if mode == ProofOfDoneMode::Receipt && worktree_requires_fresh_check(repo_root, engine)? {
+        verify_claude_receipt(repo_root, env)?;
+    }
+    let _ = remove_hybrid_baseline(env, repo_root, session_key)?;
+    Ok(())
+}
+
 /// Runs the stateless `check-diff` gate (`2B`) for `Stop` and `TaskCompleted`.
 ///
 /// Blocks on:
 /// - any `hard_violations` (Class A) or `exit_code == 2`;
 /// - any `self_protection_changes` (Class B1);
-/// - any `protected_changes` (Class B2) strictly when `engine.effective_mode() == GuardMode::Strict`.
-///
-/// In `GuardMode::Interactive`, Class B2 `protected_changes` are permitted.
+/// - any `protected_changes` (Class B2) except in `Interactive` mode where only the
+///   governance/justified-suppression allowlist (`governance_file_path`,
+///   `governance_file_symlink`, `security_suppression`) is skipped.
 ///
 /// # Errors
 ///
@@ -295,14 +344,24 @@ pub fn check_diff_stop_gate(repo_root: &Path, engine: &PolicyEngine) -> Result<(
     let mut blocking: Vec<&Finding> = Vec::new();
     blocking.extend(report.hard_violations.iter());
     blocking.extend(report.self_protection_changes.iter());
-    if engine.effective_mode() == GuardMode::Strict {
-        blocking.extend(report.protected_changes.iter());
+    let interactive = engine.effective_mode() == GuardMode::Interactive;
+    for finding in &report.protected_changes {
+        if !(interactive && is_stop_interactive_allowed_rule(&finding.rule)) {
+            blocking.push(finding);
+        }
     }
 
     if blocking.is_empty() && report.exit_code != 2 {
         return Ok(());
     }
     Err(format_blocking_findings(&report, &blocking))
+}
+
+fn is_stop_interactive_allowed_rule(rule: &str) -> bool {
+    matches!(
+        rule,
+        "governance_file_path" | "governance_file_symlink" | "security_suppression"
+    )
 }
 
 fn format_blocking_findings(report: &DiffReport, blocking: &[&Finding]) -> String {
@@ -334,67 +393,47 @@ fn format_blocking_findings(report: &DiffReport, blocking: &[&Finding]) -> Strin
     )
 }
 
-/// Best-effort Claude Code `PostToolUse` handler: writes a worktree+`MERGE_HEAD` SHA-256
-/// receipt when `tool_name == "Bash"`, `effective_cwd` resolves to `repo_root`,
-/// `tool_input.command` matches `check_cmd_patterns`, and `tool_response` (or `tool_output`)
-/// is present, non-null, non-empty, and shows no error signals.
-pub fn record_claude_post_tool_use(
-    obj: &Map<String, Value>,
-    repo_root: &Path,
-    effective_cwd: &Path,
-    engine: &PolicyEngine,
-) {
-    if obj.get("tool_name").and_then(Value::as_str) != Some("Bash") {
-        return;
-    }
-    if !cwd_matches_repo_root(repo_root, effective_cwd) {
-        return;
-    }
-    let Some(cmd) = obj
-        .get("tool_input")
-        .and_then(Value::as_object)
-        .and_then(|input| input.get("command"))
-        .and_then(Value::as_str)
-    else {
-        return;
-    };
-    let response = obj.get("tool_response").or_else(|| obj.get("tool_output"));
-    if !is_valid_claude_tool_response(response) {
-        return;
-    }
-
-    let patterns = engine
-        .project()
-        .map_or(&[][..], |p| p.proof_of_done.check_cmd_patterns.as_slice());
-    let ctx = PathContext::new(repo_root, Some(effective_cwd));
-    if !matches_check_cmd(cmd, patterns, ctx, engine) {
-        return;
-    }
-    let Ok(worktree_sha256) = compute_receipt_fingerprint(repo_root) else {
-        return;
-    };
-    let receipt = Receipt {
-        worktree_sha256,
-        command: cmd.to_owned(),
-        timestamp_ms: current_timestamp_ms(),
-    };
-    let _ = write_receipt(engine.env(), repo_root, &receipt);
-}
-
-fn cwd_matches_repo_root(repo_root: &Path, effective_cwd: &Path) -> bool {
-    let ctx = PathContext::new(repo_root, None);
-    let Ok(repo_res) = resolve_path(repo_root, ctx) else {
-        return false;
-    };
-    let Ok(cwd_res) = resolve_path(effective_cwd, ctx) else {
-        return false;
-    };
-    cwd_res.canonical == repo_res.canonical
-}
-
-fn compute_receipt_fingerprint(repo_root: &Path) -> Result<String, String> {
+/// Computes the SHA-256 receipt fingerprint for `repo_root` (worktree state + `MERGE_HEAD`).
+///
+/// # Errors
+///
+/// Returns an error if worktree hashing or `MERGE_HEAD` loading fails.
+pub fn compute_receipt_fingerprint(repo_root: &Path) -> Result<String, String> {
     let wt_sha = compute_worktree_sha256(repo_root)?;
     let merge_heads = load_merge_heads(repo_root)?;
+    Ok(combine_receipt_fingerprint(&wt_sha, merge_heads))
+}
+
+/// Sanitized variant of [`compute_receipt_fingerprint`] that strips inherited `GIT_*`
+/// environment variables and disables global/system Git config.
+///
+/// # Errors
+///
+/// Returns an error if worktree hashing or `MERGE_HEAD` loading fails.
+pub(crate) fn compute_receipt_fingerprint_sanitized_env(
+    repo_root: &Path,
+) -> Result<String, String> {
+    let wt_sha = compute_worktree_sha256_sanitized(repo_root)?;
+    let merge_heads = load_merge_heads_sanitized(repo_root)?;
+    Ok(combine_receipt_fingerprint(&wt_sha, merge_heads))
+}
+
+/// Computes the receipt fingerprint with inherited `GIT_*` env stripped and an explicit
+/// [`GitExec`] profile.
+///
+/// # Errors
+///
+/// Returns an error if worktree hashing or `MERGE_HEAD` loading fails.
+pub(crate) fn compute_receipt_fingerprint_with(
+    repo_root: &Path,
+    exec: GitExec<'_>,
+) -> Result<String, String> {
+    let wt_sha = compute_worktree_sha256_with(repo_root, exec)?;
+    let merge_heads = load_merge_heads_with(repo_root, exec)?;
+    Ok(combine_receipt_fingerprint(&wt_sha, merge_heads))
+}
+
+fn combine_receipt_fingerprint(wt_sha: &str, merge_heads: Option<Vec<String>>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"WT:");
     hasher.update(wt_sha.as_bytes());
@@ -408,80 +447,7 @@ fn compute_receipt_fingerprint(repo_root: &Path) -> Result<String, String> {
             }
         }
     }
-    Ok(encode_hex(&hasher.finalize()))
-}
-
-fn is_valid_claude_tool_response(response: Option<&Value>) -> bool {
-    let Some(val) = response else {
-        return false;
-    };
-    match val {
-        Value::String(text) => !text.trim().is_empty(),
-        Value::Object(map) => is_valid_claude_response_object(map),
-        _ => false,
-    }
-}
-
-fn is_valid_claude_response_object(map: &Map<String, Value>) -> bool {
-    if map.is_empty() || has_response_error_indicator(map) {
-        return false;
-    }
-    !matches!(extract_structured_exit_code(map), Some(code) if code != 0)
-}
-
-/// Returns `true` when a tool response object carries an explicit error indicator
-/// (`is_error`, `isError`, `interrupted` not strictly `false`; or `status` non-string
-/// or case-insensitively `"error"` / `"failed"`).
-#[must_use]
-pub(crate) fn has_response_error_indicator(obj: &Map<String, Value>) -> bool {
-    for bool_key in ["is_error", "isError", "interrupted"] {
-        if let Some(val) = obj.get(bool_key)
-            && val.as_bool() != Some(false)
-        {
-            return true;
-        }
-    }
-    if let Some(status_val) = obj.get("status") {
-        let Some(status) = status_val.as_str() else {
-            return true;
-        };
-        if status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed") {
-            return true;
-        }
-    }
-    false
-}
-
-/// Extracts a structured exit code from standard response keys
-/// (`exit_code`, `exitCode`, `returnCode`, `status_code`).
-///
-/// Any malformed or non-zero value fails closed by returning a non-zero code (`Some(code)`).
-/// Returns `Some(0)` if at least one key was present and all were `0`, or `None` if absent.
-#[must_use]
-pub(crate) fn extract_structured_exit_code(obj: &Map<String, Value>) -> Option<i64> {
-    let mut saw_zero = false;
-    for key in ["exit_code", "exitCode", "returnCode", "status_code"] {
-        if let Some(val) = obj.get(key) {
-            let Some(code) = parse_exit_code_value(val) else {
-                return Some(1);
-            };
-            if code != 0 {
-                return Some(code);
-            }
-            saw_zero = true;
-        }
-    }
-    if saw_zero { Some(0) } else { None }
-}
-
-fn parse_exit_code_value(val: &Value) -> Option<i64> {
-    if let Some(n) = val.as_i64() {
-        return Some(n);
-    }
-    if let Some(u) = val.as_u64() {
-        return Some(i64::try_from(u).unwrap_or(1));
-    }
-    val.as_str().and_then(|s| s.trim().parse::<i64>().ok())
+    encode_hex(&hasher.finalize())
 }
 
 /// Verifies that a persisted SHA-256 receipt exists for `repo_root` and matches the
@@ -491,7 +457,7 @@ fn parse_exit_code_value(val: &Value) -> Option<i64> {
 ///
 /// Returns an error if the receipt is missing, unreadable, or stale.
 pub fn verify_claude_receipt(repo_root: &Path, env: &GuardEnv) -> Result<(), String> {
-    let current_sha = compute_receipt_fingerprint(repo_root)?;
+    let current_sha = compute_receipt_fingerprint_sanitized_env(repo_root)?;
     let Some(receipt) = read_receipt(env, repo_root)? else {
         return Err(
             "fresh check receipt not found for dirty worktree; run the repository check command before stopping"
@@ -545,5 +511,25 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn is_stop_interactive_allowed_rule_only_allows_known_governance_and_suppression() {
+        for allowed in [
+            "governance_file_path",
+            "governance_file_symlink",
+            "security_suppression",
+        ] {
+            assert!(is_stop_interactive_allowed_rule(allowed), "{allowed}");
+        }
+        for blocked in [
+            "quality_config_path",
+            "quality_config_symlink",
+            "mixed_manifest",
+            "submodule_gitlink",
+            "unknown_rule",
+        ] {
+            assert!(!is_stop_interactive_allowed_rule(blocked), "{blocked}");
+        }
     }
 }

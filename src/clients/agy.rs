@@ -6,20 +6,23 @@ use serde_json::{Map, Value};
 
 use crate::guards::paths::PathContext;
 use crate::guards::shell::check_shell_command;
-use crate::policy::{GuardEnv, PolicyEngine, Scope};
+use crate::policy::{GuardEnv, PolicyEngine, ProofOfDoneMode, Scope};
 use crate::proof::{
-    DEFAULT_STOP_CHECK_TIMEOUT, MAX_STOP_RETRIES, StopRetryState, check_diff_stop_gate,
-    load_stop_retries, reset_stop_retries, run_check_command_with_timeout, save_stop_retries,
-    select_check_command, verify_agy_transcript, worktree_requires_fresh_check,
+    MAX_STOP_RETRIES, StopRetryState, agy_session_key, evaluate_stop_gate, load_stop_retries,
+    proof_mode, record_hybrid_baseline, remove_hybrid_baseline, reset_stop_retries,
+    save_stop_retries,
 };
-use crate::{Client, Decision, escape_json_string, format_agy_json};
+use crate::{Client, Decision, DecisionKind, escape_json_string, format_agy_json};
 
 use super::envelope::{
     extract_effective_cwd, load_context, optional_bool, parse_envelope, require_str,
     validate_path_str,
 };
 use super::eval::{eval_agy_edit_file, eval_file_write, eval_manage_task};
-use super::mcp::{eval_agy_call_mcp_tool, eval_unknown_or_mcp_args, is_builtin_read_only};
+use super::mcp::{
+    agy_call_mcp_is_read_only, eval_agy_call_mcp_tool, eval_unknown_or_mcp_args,
+    is_builtin_read_only, is_delegating_tool,
+};
 use super::{AuditMetadata, HookResponse, fail_closed_response};
 
 /// Handles an Antigravity (`agy`) hook invocation.
@@ -75,14 +78,61 @@ fn handle_pre_tool_use(
         Ok(pair) => pair,
         Err(msg) => return fail_closed_response(Client::Agy, "PreToolUse", &msg),
     };
+    if is_builtin_read_only(tool_name) {
+        return agy_pre_tool_response(tool_name, None, &Decision::allow());
+    }
+    if tool_name == "call_mcp_tool" {
+        match agy_call_mcp_is_read_only(args) {
+            Ok(true) => return agy_pre_tool_response(tool_name, None, &Decision::allow()),
+            Ok(false) => {}
+            Err(msg) => return fail_closed_response(Client::Agy, "PreToolUse", &msg),
+        }
+    }
 
     let (repo_root, engine) = match load_context(scope, effective_cwd, env) {
         Ok(ctx) => ctx,
         Err(msg) => return fail_closed_response(Client::Agy, "PreToolUse", &msg),
     };
+    if scope == Scope::Global && engine.is_global_noop() {
+        return agy_pre_tool_response(tool_name, None, &Decision::allow());
+    }
+    if is_delegating_tool(tool_name) {
+        if let Err(msg) = maybe_record_agy_baseline(obj, scope, &repo_root, &engine, env) {
+            return fail_closed_response(Client::Agy, "PreToolUse", &msg);
+        }
+        return agy_pre_tool_response(tool_name, None, &Decision::allow());
+    }
     let ctx = PathContext::new(&repo_root, Some(effective_cwd));
 
     let (target, decision) = eval_agy_tool(tool_name, args, ctx, &engine);
+    if decision.kind() != DecisionKind::Deny
+        && let Err(msg) = maybe_record_agy_baseline(obj, scope, &repo_root, &engine, env)
+    {
+        return fail_closed_response(Client::Agy, "PreToolUse", &msg);
+    }
+    agy_pre_tool_response(tool_name, target, &decision)
+}
+
+fn maybe_record_agy_baseline(
+    obj: &Map<String, Value>,
+    scope: Scope,
+    repo_root: &Path,
+    engine: &PolicyEngine,
+    env: &GuardEnv,
+) -> Result<(), String> {
+    if scope != Scope::Repo || proof_mode(engine) == ProofOfDoneMode::Off {
+        return Ok(());
+    }
+    let key = agy_session_key(obj);
+    let _ = record_hybrid_baseline(env, repo_root, key.as_deref())?;
+    Ok(())
+}
+
+fn agy_pre_tool_response(
+    tool_name: &str,
+    target: Option<String>,
+    decision: &Decision,
+) -> HookResponse {
     let degraded = decision.degrade_for(Client::Agy.capabilities());
     HookResponse {
         exit_code: 0,
@@ -134,9 +184,6 @@ fn eval_agy_tool(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> (Option<String>, Decision) {
-    if is_builtin_read_only(tool_name) {
-        return (None, Decision::allow());
-    }
     match tool_name {
         "write_file" => eval_agy_write_file(args, ctx, engine),
         "edit_file" => eval_agy_edit_file(args, ctx, engine),
@@ -215,16 +262,36 @@ fn handle_stop(
     process_cwd: &Path,
     env: &GuardEnv,
 ) -> HookResponse {
-    if scope == Scope::Global || should_skip_agy_stop(obj) {
+    if scope == Scope::Global {
         return agy_empty_ok("Stop");
     }
-
+    if is_agy_subagent(obj) || obj.get("fullyIdle").and_then(Value::as_bool) != Some(true) {
+        return agy_empty_ok("Stop");
+    }
+    let stop_context = load_agy_stop_context(obj, process_cwd, env);
+    if stop_context
+        .as_ref()
+        .is_ok_and(|(_, engine)| proof_mode(engine) == ProofOfDoneMode::Off)
+    {
+        return agy_empty_ok("Stop");
+    }
     let conv_id = obj
         .get("conversationId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
     let retry_key = format!("agy-{conv_id}");
+    if obj.get("terminationReason").and_then(Value::as_str) != Some("NO_TOOL_CALL")
+        || obj
+            .get("executionNum")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n >= u64::from(MAX_STOP_RETRIES))
+    {
+        let _ = reset_stop_retries(env, &retry_key);
+        delete_agy_baseline_from_context(obj, &stop_context, env);
+        return agy_empty_ok("Stop");
+    }
+
     let continuation_active = obj.get("continuationActive").and_then(Value::as_bool);
     let execution_num = obj.get("executionNum").and_then(Value::as_u64);
     let should_reset = continuation_active == Some(false)
@@ -235,110 +302,103 @@ fn handle_stop(
         0
     } else {
         if env.state_home.is_none() {
+            delete_agy_baseline_from_context(obj, &stop_context, env);
             return agy_empty_ok("Stop");
         }
         match load_stop_retries(env, &retry_key) {
-            Ok(Some(st)) if st.count >= MAX_STOP_RETRIES => return agy_empty_ok("Stop"),
+            Ok(Some(st)) if st.count >= MAX_STOP_RETRIES => {
+                delete_agy_baseline_from_context(obj, &stop_context, env);
+                return agy_empty_ok("Stop");
+            }
             Ok(Some(st)) => st.count,
             Ok(None) => 0,
-            Err(_) => return agy_empty_ok("Stop"),
+            Err(_) => {
+                delete_agy_baseline_from_context(obj, &stop_context, env);
+                return agy_empty_ok("Stop");
+            }
         }
     };
 
-    match evaluate_agy_stop(obj, process_cwd, env) {
-        Ok(()) => agy_empty_ok("Stop"),
+    match evaluate_agy_stop(&stop_context, obj, env) {
+        Ok(()) => {
+            let _ = reset_stop_retries(env, &retry_key);
+            agy_empty_ok("Stop")
+        }
         Err(reason) => {
-            agy_continue_and_increment(env, &retry_key, current_count, continuation_active, &reason)
+            agy_continue_and_increment(env, obj, &stop_context, &retry_key, current_count, &reason)
         }
     }
 }
 
-fn should_skip_agy_stop(obj: &Map<String, Value>) -> bool {
+fn is_agy_subagent(obj: &Map<String, Value>) -> bool {
     let conv_id = obj.get("conversationId").and_then(Value::as_str);
-    if let Some(root_id) = obj
-        .get("rootConversationId")
+    obj.get("rootConversationId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        && Some(root_id) != conv_id
-    {
-        return true;
-    }
-    if obj.get("terminationReason").and_then(Value::as_str) != Some("NO_TOOL_CALL") {
-        return true;
-    }
-    if obj.get("fullyIdle").and_then(Value::as_bool) != Some(true) {
-        return true;
-    }
-    if obj
-        .get("executionNum")
-        .and_then(Value::as_u64)
-        .is_some_and(|n| n >= u64::from(MAX_STOP_RETRIES))
-    {
-        return true;
-    }
-    false
+        .is_some_and(|root_id| Some(root_id) != conv_id)
 }
 
-fn evaluate_agy_stop(
+fn load_agy_stop_context(
     obj: &Map<String, Value>,
     process_cwd: &Path,
     env: &GuardEnv,
-) -> Result<(), String> {
+) -> Result<(PathBuf, PolicyEngine), String> {
     let effective_cwd = extract_effective_cwd(obj, process_cwd)?;
-    let (repo_root, engine) = load_context(Scope::Repo, &effective_cwd, env)?;
-    check_diff_stop_gate(&repo_root, &engine)?;
+    load_context(Scope::Repo, &effective_cwd, env)
+}
 
-    let Some(project) = engine.project() else {
+fn delete_agy_baseline_from_context(
+    obj: &Map<String, Value>,
+    stop_context: &Result<(PathBuf, PolicyEngine), String>,
+    env: &GuardEnv,
+) {
+    if let Ok((repo_root, engine)) = stop_context {
+        let _ = delete_agy_baseline(obj, repo_root, engine, env);
+    }
+}
+
+fn delete_agy_baseline(
+    obj: &Map<String, Value>,
+    repo_root: &Path,
+    engine: &PolicyEngine,
+    env: &GuardEnv,
+) -> Result<(), String> {
+    if proof_mode(engine) == ProofOfDoneMode::Off {
         return Ok(());
+    }
+    let key = agy_session_key(obj);
+    let _ = remove_hybrid_baseline(env, repo_root, key.as_deref())?;
+    Ok(())
+}
+
+fn evaluate_agy_stop(
+    stop_context: &Result<(PathBuf, PolicyEngine), String>,
+    obj: &Map<String, Value>,
+    env: &GuardEnv,
+) -> Result<(), String> {
+    let (repo_root, engine) = match stop_context {
+        Ok((root, engine)) => (root, engine),
+        Err(err) => return Err(err.clone()),
     };
-    if !project.proof_of_done.require_fresh_check {
-        return Ok(());
-    }
-    if !worktree_requires_fresh_check(&repo_root, &engine)? {
-        return Ok(());
-    }
-
-    let run_direct = engine
-        .env()
-        .is_agy_stop_check_enabled()
-        .map_err(|err| err.to_string())?
-        || project.proof_of_done.run_check_in_stop_hook;
-    if run_direct {
-        let cmd = select_check_command(&project.proof_of_done.check_cmd_patterns);
-        return run_check_command_with_timeout(&repo_root, cmd, DEFAULT_STOP_CHECK_TIMEOUT);
-    }
-
-    let transcript_raw = obj
-        .get("transcriptPath")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            "dirty worktree requires fresh check verification, but 'transcriptPath' is missing (fail-closed)"
-                .to_owned()
-        })?;
-    let transcript_valid = validate_path_str(transcript_raw, "transcriptPath")?;
-    let transcript_path = {
-        let p = Path::new(transcript_valid);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            effective_cwd.join(p)
-        }
-    };
-    verify_agy_transcript(&transcript_path, &repo_root, &effective_cwd, &engine)
+    let key = agy_session_key(obj);
+    evaluate_stop_gate(repo_root, engine, env, key.as_deref())
 }
 
 fn agy_continue_and_increment(
     env: &GuardEnv,
+    obj: &Map<String, Value>,
+    stop_context: &Result<(PathBuf, PolicyEngine), String>,
     retry_key: &str,
     current_count: u32,
-    continuation_active: Option<bool>,
     reason: &str,
 ) -> HookResponse {
     let next = StopRetryState {
         count: current_count.saturating_add(1),
     };
-    let persisted = matches!(save_stop_retries(env, retry_key, &next), Ok(true));
-    if !persisted && continuation_active != Some(false) {
+    let persisted = save_stop_retries(env, retry_key, &next);
+    let continuation_active = obj.get("continuationActive").and_then(Value::as_bool);
+    if !matches!(persisted, Ok(true)) && continuation_active != Some(false) {
+        delete_agy_baseline_from_context(obj, stop_context, env);
         return agy_empty_ok("Stop");
     }
     let escaped = escape_json_string(reason);

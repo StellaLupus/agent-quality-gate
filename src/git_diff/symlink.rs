@@ -83,7 +83,7 @@ pub(super) fn evaluate_symlink(
 ) {
     classify_symlink_own_path(link_path, engine, buckets);
 
-    let (hit_l1, hit_l2) = match walk_symlink_chain(
+    let (hit_l1, hit_quality, hit_governance) = match walk_symlink_chain(
         repo_root,
         link_path,
         initial_target_bytes,
@@ -107,12 +107,19 @@ pub(super) fn evaluate_symlink(
             "self_protection_symlink",
             format!("symlink '{link_path}' targets or aliases a Level 1 self-protected path"),
         ));
-    } else if hit_l2 {
+    } else if hit_quality {
         buckets.protected.push(Finding::new(
             Some(link_path.to_owned()),
             None,
-            "protected_symlink",
-            format!("symlink '{link_path}' targets or aliases a Level 2 protected path"),
+            "quality_config_symlink",
+            format!("symlink '{link_path}' targets or aliases a quality config path"),
+        ));
+    } else if hit_governance {
+        buckets.protected.push(Finding::new(
+            Some(link_path.to_owned()),
+            None,
+            "governance_file_symlink",
+            format!("symlink '{link_path}' targets or aliases a governance file path"),
         ));
     }
 }
@@ -129,7 +136,8 @@ struct SymlinkWalkState {
     depth: usize,
     steps: usize,
     hit_l1: bool,
-    hit_l2: bool,
+    hit_quality_config: bool,
+    hit_governance_file: bool,
 }
 
 impl SymlinkWalkState {
@@ -148,7 +156,8 @@ impl SymlinkWalkState {
             depth: 1,
             steps: 0,
             hit_l1: false,
-            hit_l2: false,
+            hit_quality_config: false,
+            hit_governance_file: false,
         }
     }
 
@@ -159,7 +168,13 @@ impl SymlinkWalkState {
         next_bytes: &[u8],
         engine: &PolicyEngine,
     ) -> Result<(), (&'static str, String)> {
-        record_tier(&cur_path, engine, &mut self.hit_l1, &mut self.hit_l2)?;
+        record_tier(
+            &cur_path,
+            engine,
+            &mut self.hit_l1,
+            &mut self.hit_quality_config,
+            &mut self.hit_governance_file,
+        )?;
         if !self.active_links.insert(cur_path.clone()) {
             return Err((
                 "symlink_cycle",
@@ -191,7 +206,7 @@ fn walk_symlink_chain(
     source: TreeSource<'_>,
     batch: &mut CatFileBatch,
     engine: &PolicyEngine,
-) -> Result<(bool, bool), (&'static str, String)> {
+) -> Result<(bool, bool, bool), (&'static str, String)> {
     let initial_target = validate_raw_symlink_target(link_path, initial_target_bytes)
         .map_err(|msg| ("invalid_symlink", msg))?;
     let mut state = SymlinkWalkState::new(link_path, initial_target);
@@ -243,21 +258,33 @@ fn walk_symlink_chain(
     }
 
     let final_path = state.resolved.join("/");
-    record_tier(&final_path, engine, &mut state.hit_l1, &mut state.hit_l2)?;
-    Ok((state.hit_l1, state.hit_l2))
+    record_tier(
+        &final_path,
+        engine,
+        &mut state.hit_l1,
+        &mut state.hit_quality_config,
+        &mut state.hit_governance_file,
+    )?;
+    Ok((
+        state.hit_l1,
+        state.hit_quality_config,
+        state.hit_governance_file,
+    ))
 }
 
 fn record_tier(
     path: &str,
     engine: &PolicyEngine,
     hit_l1: &mut bool,
-    hit_l2: &mut bool,
+    hit_quality_config: &mut bool,
+    hit_governance_file: &mut bool,
 ) -> Result<(), (&'static str, String)> {
     match classify_repo_rel_path(path, true, engine)
         .map_err(|err| ("policy_error", err.to_string()))?
     {
         RepoPathTier::SelfProtection => *hit_l1 = true,
-        RepoPathTier::Protected => *hit_l2 = true,
+        RepoPathTier::QualityConfig => *hit_quality_config = true,
+        RepoPathTier::GovernanceFile => *hit_governance_file = true,
         RepoPathTier::Clean => {}
     }
     Ok(())
@@ -382,11 +409,17 @@ fn classify_symlink_own_path(path: &str, engine: &PolicyEngine, buckets: &mut Re
             "self_protection_symlink",
             format!("symlink at Level 1 self-protected path '{path}' requires review"),
         )),
-        Ok(RepoPathTier::Protected) => buckets.protected.push(Finding::new(
+        Ok(RepoPathTier::QualityConfig) => buckets.protected.push(Finding::new(
             Some(path.to_owned()),
             None,
-            "protected_symlink",
-            format!("symlink at Level 2 protected path '{path}' requires review"),
+            "quality_config_symlink",
+            format!("symlink at quality config path '{path}' requires review"),
+        )),
+        Ok(RepoPathTier::GovernanceFile) => buckets.protected.push(Finding::new(
+            Some(path.to_owned()),
+            None,
+            "governance_file_symlink",
+            format!("symlink at governance file path '{path}' requires review"),
         )),
         Err(err) => buckets.hard.push(Finding::new(
             Some(path.to_owned()),

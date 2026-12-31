@@ -139,8 +139,8 @@ pub fn check_suppressions_with_lexer_path(
             .justified_security
             .first()
             .map_or_else(Decision::allow, |first| {
-                engine.level2_decision(format!(
-                    "Level 1 security suppression '{}' requires explicit approval",
+                engine.governance_decision(format!(
+                    "Level 1 security suppression '{}' is denied in strict mode",
                     first.marker
                 ))
             });
@@ -198,7 +198,7 @@ fn path_matches_ignore_globs(
 ) -> Result<bool, Decision> {
     let resolved = resolve_path(path, ctx).map_err(|err| err.to_decision())?;
     let glob_set = build_glob_set(patterns).map_err(|err| err.to_decision())?;
-    let self_set = engine.embedded().project_self_protection_set();
+    let self_set = engine.active_project_self_protection_set();
     let normalized_matched = resolved
         .repo_rel_canonical
         .as_deref()

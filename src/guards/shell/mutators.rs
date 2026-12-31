@@ -11,15 +11,15 @@ use super::git::check_git_command;
 use super::globs::check_shell_path_target;
 use super::indirect::{check_find, check_patch, check_xargs};
 use super::interpreters::{
-    check_eval, check_js_interpreter, check_nested_shell, check_perl_or_ruby, check_python,
-    scan_code_for_paths,
+    ScanMode, check_eval, check_js_interpreter, check_nested_shell, check_perl_or_ruby,
+    check_python, scan_code_for_paths,
 };
 use super::self_exec::{check_direct_invocation, check_source_builtin};
 use super::words::EvaluatedWord;
 use super::wrappers::unwrap_wrappers;
 use super::{
     EvalState, HeredocInput, PipeInput, eval_nested_shell, eval_nested_shell_with_opaque_pipe,
-    level2_if_active, update_directory_state,
+    update_directory_state,
 };
 
 const CHMOD_CHOWN_KNOWN_LONG_FLAGS: &[&str] = &[
@@ -192,7 +192,7 @@ pub(super) fn check_command_invocation(
     if mutates_parent_shell && update_directory_state(cmd, args, state) {
         return wrapper_decision;
     }
-    if let Some(builtin_decision) = check_env_builtin(cmd, args, engine) {
+    if let Some(builtin_decision) = check_env_builtin(cmd, args, engine, &mut state.path_mutated) {
         return strictest(wrapper_decision, builtin_decision);
     }
 
@@ -819,6 +819,13 @@ fn check_sed(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
         && let Some(&first_script) = positionals.first()
     {
         sed.scripts.push(first_script);
+        if sed.in_place
+            && let Some(&second) = positionals.get(1)
+            && (first_script.is_empty()
+                || (positionals.len() >= 3 && looks_like_bsd_sed_backup_suffix(first_script)))
+        {
+            sed.scripts.push(second);
+        }
     }
 
     let mut verdict = Decision::allow();
@@ -832,10 +839,7 @@ fn check_sed(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
     if sed.has_external_script_file {
         verdict = strictest(
             verdict,
-            level2_if_active(
-                engine,
-                "sed external script file (-f/--file) requires approval",
-            ),
+            engine.perimeter_1b_decision("sed external script file (-f/--file) requires approval"),
         );
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
@@ -914,6 +918,16 @@ fn parse_sed_long_flag<'a>(
         )));
     }
     Ok(())
+}
+
+fn looks_like_bsd_sed_backup_suffix(s: &str) -> bool {
+    s.is_empty()
+        || (!s.contains('/')
+            && !s.contains(';')
+            && !s.contains(char::is_whitespace)
+            && (s.starts_with('.')
+                || s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')))
 }
 
 fn parse_sed_short_flags<'a>(
@@ -1209,6 +1223,7 @@ struct AwkState<'a> {
     has_explicit_script: bool,
     has_external_script_file: bool,
     scripts: Vec<&'a str>,
+    assign_values: Vec<&'a str>,
 }
 
 fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
@@ -1256,9 +1271,26 @@ fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
         awk.scripts.push(first_script);
     }
 
+    eval_awk_parsed(&mut awk, &positionals, state, engine)
+}
+
+fn eval_awk_parsed(
+    awk: &mut AwkState<'_>,
+    positionals: &[&str],
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
     let mut verdict = Decision::allow();
+    let mut has_output_redirect = false;
     for script in &awk.scripts {
-        verdict = strictest(verdict, check_awk_script(script, state, engine));
+        let (d, script_inplace, script_load, script_redir) =
+            check_awk_script(script, state, engine);
+        awk.in_place |= script_inplace;
+        has_output_redirect |= script_redir;
+        if script_load {
+            return Decision::deny("awk dynamic extension loading (@load) is denied (Level 1)");
+        }
+        verdict = strictest(verdict, d);
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
         }
@@ -1267,8 +1299,7 @@ fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
     if awk.has_external_script_file {
         verdict = strictest(
             verdict,
-            level2_if_active(
-                engine,
+            engine.perimeter_1b_decision(
                 "awk external script file (-f/--file/-E/--exec) requires approval",
             ),
         );
@@ -1277,18 +1308,25 @@ fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
         }
     }
 
-    if !awk.in_place {
-        return verdict;
-    }
     let files = if awk.has_explicit_script {
-        &positionals[..]
+        positionals
     } else {
         positionals.get(1..).unwrap_or(&[])
     };
-    strictest(
-        verdict,
-        check_path_slice(files, PathOp::Write, false, state, engine),
-    )
+
+    if awk.in_place || has_output_redirect {
+        for val in awk.assign_values.iter().chain(files.iter()) {
+            let target = val.split_once('=').map_or(*val, |(_, v)| v);
+            verdict = strictest(
+                verdict,
+                check_path_slice(&[target], PathOp::Write, false, state, engine),
+            );
+            if verdict.kind() == DecisionKind::Deny {
+                return verdict;
+            }
+        }
+    }
+    verdict
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1303,10 +1341,15 @@ struct AwkScanAmbiguity {
     saw_char_class_backslash: bool,
 }
 
-fn check_awk_script(script: &str, state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
-    let mut verdict = scan_code_for_paths(script, state, engine);
+fn check_awk_script(
+    script: &str,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> (Decision, bool, bool, bool) {
+    let (has_inplace, has_load, has_redir) = scan_awk_directives_and_redirects(script);
+    let mut verdict = scan_code_for_paths(script, state, engine, ScanMode::Full);
     if verdict.kind() == DecisionKind::Deny {
-        return verdict;
+        return (verdict, has_inplace, has_load, has_redir);
     }
     let mut visited = [false; 4];
     let mut amb = AwkScanAmbiguity::default();
@@ -1320,7 +1363,7 @@ fn check_awk_script(script: &str, state: &EvalState<'_>, engine: &PolicyEngine) 
         let (d, pass_amb) = scan_awk_exec_constructs(script, mode, state, engine);
         verdict = strictest(verdict, d);
         if verdict.kind() == DecisionKind::Deny {
-            return verdict;
+            return (verdict, has_inplace, has_load, has_redir);
         }
         amb.saw_case_slash |= pass_amb.saw_case_slash;
         amb.saw_char_class_backslash |= pass_amb.saw_char_class_backslash;
@@ -1330,7 +1373,79 @@ fn check_awk_script(script: &str, state: &EvalState<'_>, engine: &PolicyEngine) 
                 && ((m & 2) == 0 || amb.saw_char_class_backslash)
         });
     }
-    verdict
+    (verdict, has_inplace, has_load, has_redir)
+}
+
+fn scan_awk_directives_and_redirects(script: &str) -> (bool, bool, bool) {
+    let bytes = script.as_bytes();
+    let mut has_inplace = false;
+    let mut has_load = false;
+    let mut has_redir = false;
+    let mut in_print = false;
+    let mut paren_depth: usize = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'"' => i = skip_awk_string(bytes, i),
+            b'#' => skip_to_newline(bytes, &mut i),
+            b';' | b'\n' | b'{' | b'}' => {
+                in_print = false;
+                paren_depth = 0;
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'@' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let directive = script.get(start..i).unwrap_or("");
+                if directive == "load" {
+                    has_load = true;
+                } else if directive == "include" {
+                    let after = script.get(i..).unwrap_or("").trim_start();
+                    if let Some((inc, _)) = parse_awk_quoted_string(after, 0)
+                        && is_awk_inplace_value(&inc)
+                    {
+                        has_inplace = true;
+                    }
+                }
+            }
+            b'>' => {
+                if bytes.get(i + 1) == Some(&b'>') {
+                    has_redir = true;
+                    i += 2;
+                } else {
+                    if in_print && paren_depth == 0 {
+                        has_redir = true;
+                    }
+                    i += 1;
+                }
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = script.get(start..i).unwrap_or("");
+                if matches!(ident, "print" | "printf") {
+                    in_print = true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (has_inplace, has_load, has_redir)
 }
 
 fn awk_line_cont_len(bytes: &[u8], i: usize) -> usize {
@@ -1792,40 +1907,26 @@ fn parse_awk_long_flag<'a>(
         return Ok(());
     }
     if matches_long_flag(s, "--file", "--fil") || matches_long_flag(s, "--exec", "--e") {
-        awk.has_explicit_script = true;
-        awk.has_external_script_file = true;
-        let flag_dyn = args[*idx].has_dynamic;
+        return parse_awk_file_or_exec_long_flag(args, idx, awk);
+    }
+    if matches_long_flag(s, "--assign", "--a") {
         if let Some((_, val)) = s.split_once('=') {
-            if flag_dyn || val.is_empty() {
-                return Err(Decision::deny(
-                    "dynamic or empty awk script file path is denied (fail-closed)",
-                ));
-            }
-            if matches_long_flag(s, "--exec", "--e") {
-                awk.scripts.push(val);
-            }
+            awk.assign_values.push(val);
         } else {
+            reject_dynamic_flag(&args[*idx], "awk")?;
             *idx += 1;
-            let Some(next) = args.get(*idx) else {
-                return Err(Decision::deny(
-                    "missing awk script file path is denied (fail-closed)",
-                ));
-            };
-            if flag_dyn || next.has_dynamic {
-                return Err(Decision::deny(
-                    "dynamic awk script file path is denied (fail-closed)",
-                ));
-            }
-            if matches_long_flag(s, "--exec", "--e") {
-                awk.scripts.push(next.literal.as_str());
+            if let Some(next) = args.get(*idx) {
+                awk.assign_values.push(next.literal.as_str());
             }
         }
         return Ok(());
     }
-    if matches_long_flag(s, "--assign", "--a")
-        || matches_long_flag(s, "--field-separator", "--fie")
-        || matches_long_flag(s, "--load", "--lo")
-    {
+    if matches_long_flag(s, "--load", "--lo") {
+        return Err(Decision::deny(
+            "awk dynamic extension loading (-l/--load/@load) is denied (Level 1)",
+        ));
+    }
+    if matches_long_flag(s, "--field-separator", "--fie") {
         if !s.contains('=') {
             reject_dynamic_flag(&args[*idx], "awk")?;
             *idx += 1;
@@ -1836,6 +1937,43 @@ fn parse_awk_long_flag<'a>(
         return Err(Decision::deny(format!(
             "unknown awk option '{s}' is denied (fail-closed)"
         )));
+    }
+    Ok(())
+}
+
+fn parse_awk_file_or_exec_long_flag<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+    awk: &mut AwkState<'a>,
+) -> Result<(), Decision> {
+    let s = args[*idx].literal.as_str();
+    awk.has_explicit_script = true;
+    awk.has_external_script_file = true;
+    let flag_dyn = args[*idx].has_dynamic;
+    if let Some((_, val)) = s.split_once('=') {
+        if flag_dyn || val.is_empty() {
+            return Err(Decision::deny(
+                "dynamic or empty awk script file path is denied (fail-closed)",
+            ));
+        }
+        if matches_long_flag(s, "--exec", "--e") {
+            awk.scripts.push(val);
+        }
+    } else {
+        *idx += 1;
+        let Some(next) = args.get(*idx) else {
+            return Err(Decision::deny(
+                "missing awk script file path is denied (fail-closed)",
+            ));
+        };
+        if flag_dyn || next.has_dynamic {
+            return Err(Decision::deny(
+                "dynamic awk script file path is denied (fail-closed)",
+            ));
+        }
+        if matches_long_flag(s, "--exec", "--e") {
+            awk.scripts.push(next.literal.as_str());
+        }
     }
     Ok(())
 }
@@ -1880,9 +2018,18 @@ fn parse_awk_w_option<'a>(
             "awk '-W {val}' requires '=value' (fail-closed)"
         )));
     }
-    if matches_long_flag(s, "--assign", "--a")
-        || matches_long_flag(s, "--field-separator", "--fie")
-        || matches_long_flag(s, "--load", "--lo")
+    if matches_long_flag(s, "--assign", "--a") {
+        if let Some((_, assign_val)) = val.split_once('=') {
+            awk.assign_values.push(assign_val);
+        }
+        return Ok(());
+    }
+    if matches_long_flag(s, "--load", "--lo") {
+        return Err(Decision::deny(
+            "awk dynamic extension loading (-l/--load/@load) is denied (Level 1)",
+        ));
+    }
+    if matches_long_flag(s, "--field-separator", "--fie")
         || is_known_long_flag(s, AWK_KNOWN_LONG_FLAGS)
     {
         return Ok(());
@@ -1903,17 +2050,7 @@ fn parse_awk_short_flags<'a>(
         let rest = &cluster[pos + ch.len_utf8()..];
         match ch {
             'i' => {
-                let val = if rest.is_empty() {
-                    *idx += 1;
-                    if let Some(next) = args.get(*idx) {
-                        reject_dynamic_flag(next, "awk")?;
-                        next.literal.as_str()
-                    } else {
-                        ""
-                    }
-                } else {
-                    rest
-                };
+                let val = take_awk_short_val(args, idx, rest, true)?;
                 if is_awk_inplace_value(val) {
                     awk.in_place = true;
                 }
@@ -1921,13 +2058,9 @@ fn parse_awk_short_flags<'a>(
             }
             'e' => {
                 awk.has_explicit_script = true;
-                if rest.is_empty() {
-                    *idx += 1;
-                    if let Some(src) = args.get(*idx) {
-                        awk.scripts.push(src.literal.as_str());
-                    }
-                } else {
-                    awk.scripts.push(rest);
+                let src = take_awk_short_val(args, idx, rest, false)?;
+                if !src.is_empty() {
+                    awk.scripts.push(src);
                 }
                 return Ok(());
             }
@@ -1947,16 +2080,26 @@ fn parse_awk_short_flags<'a>(
             'W' => {
                 let (val, is_dyn) = if rest.is_empty() {
                     *idx += 1;
-                    match args.get(*idx) {
-                        Some(w) => (w.literal.as_str(), w.has_dynamic),
-                        None => ("", false),
-                    }
+                    args.get(*idx)
+                        .map_or(("", false), |w| (w.literal.as_str(), w.has_dynamic))
                 } else {
                     (rest, false)
                 };
                 return parse_awk_w_option(val, is_dyn, awk);
             }
-            'F' | 'v' | 'l' => {
+            'v' => {
+                let val = take_awk_short_val(args, idx, rest, false)?;
+                if !val.is_empty() {
+                    awk.assign_values.push(val);
+                }
+                return Ok(());
+            }
+            'l' => {
+                return Err(Decision::deny(
+                    "awk dynamic extension loading (-l/--load/@load) is denied (Level 1)",
+                ));
+            }
+            'F' => {
                 if rest.is_empty() {
                     *idx += 1;
                 }
@@ -1971,6 +2114,25 @@ fn parse_awk_short_flags<'a>(
         }
     }
     Ok(())
+}
+
+fn take_awk_short_val<'a>(
+    args: &'a [EvaluatedWord],
+    idx: &mut usize,
+    rest: &'a str,
+    reject_dyn: bool,
+) -> Result<&'a str, Decision> {
+    if !rest.is_empty() {
+        return Ok(rest);
+    }
+    *idx += 1;
+    let Some(next) = args.get(*idx) else {
+        return Ok("");
+    };
+    if reject_dyn {
+        reject_dynamic_flag(next, "awk")?;
+    }
+    Ok(next.literal.as_str())
 }
 
 fn check_dd(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {

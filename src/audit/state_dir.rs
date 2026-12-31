@@ -324,6 +324,51 @@ pub(crate) fn write_file_atomic_with_mode(
     Ok(())
 }
 
+/// Atomically creates `dir/filename` only if it does not already exist (never clobbering an
+/// existing file). Returns `Ok(true)` if this call created the file, or `Ok(false)` if another
+/// writer already created `dir/filename`.
+///
+/// # Errors
+///
+/// Returns an error if temp-file creation, writing, or linking fails for reasons other than
+/// `ErrorKind::AlreadyExists`.
+pub(crate) fn write_file_atomic_create_new(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<bool, String> {
+    let target = dir.join(filename);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".tmp-{pid}-{nanos}-{seq}"));
+
+    let mut tmp_file = open_create_new_0600(&tmp_path)
+        .map_err(|err| format!("failed to create temp file '{}': {err}", tmp_path.display()))?;
+    if let Err(err) = write_and_finalize_temp_file(&mut tmp_file, bytes, 0o600, false) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temp file '{}': {err}",
+            tmp_path.display()
+        ));
+    }
+    drop(tmp_file);
+
+    let link_res = fs::hard_link(&tmp_path, &target);
+    let _ = fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(format!(
+            "failed to publish new file '{}': {err}",
+            target.display()
+        )),
+    }
+}
+
 fn write_and_finalize_temp_file(
     file: &mut File,
     bytes: &[u8],

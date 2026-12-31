@@ -18,7 +18,7 @@ use super::preparse::MAX_SHELL_CMD_BYTES;
 use super::self_exec;
 use super::words::EvaluatedWord;
 use super::wrappers::{apply_local_chdir, unwrap_wrappers};
-use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell, level2_if_active};
+use super::{EvalState, HeredocInput, PipeInput, eval_nested_shell};
 
 const MAX_XARGS_RECORDS: usize = 4096;
 
@@ -56,22 +56,56 @@ pub(super) fn check_xargs(
     if flags.inner.is_empty() {
         return Decision::allow();
     }
+    if xargs_inner_contains_replace(&flags) {
+        return Decision::deny("xargs replacement string in inner arguments is denied (Level 1)");
+    }
 
     let piped = extract_piped_payload(pipe);
     let mut static_texts: Vec<&str> = heredocs.iter().map(|d| d.literal.as_str()).collect();
     if let PipedPayload::Static(ref text) = piped {
         static_texts.push(text.as_str());
     }
+    let verdict = check_xargs_static_texts(&flags, &static_texts, state, engine);
+    if verdict.kind() == DecisionKind::Deny {
+        return verdict;
+    }
+    check_xargs_inner_state(
+        &flags,
+        heredocs,
+        &piped,
+        &static_texts,
+        state,
+        engine,
+        verdict,
+    )
+}
 
+fn check_xargs_static_texts(
+    flags: &XargsFlags<'_>,
+    static_texts: &[&str],
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
     let mut verdict = Decision::allow();
-    for text in &static_texts {
-        let static_d = check_xargs_with_static_stdin(&flags, text, state, engine);
+    for text in static_texts {
+        let static_d = check_xargs_with_static_stdin(flags, text, state, engine);
         verdict = strictest(verdict, static_d);
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
         }
     }
+    verdict
+}
 
+fn check_xargs_inner_state(
+    flags: &XargsFlags<'_>,
+    heredocs: &[HeredocInput],
+    piped: &PipedPayload,
+    static_texts: &[&str],
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+    mut verdict: Decision,
+) -> Decision {
     let mut local_state = state.clone();
     let no_pipe = PipeInput::default();
     let (unwrapped, wrap_d, _) =
@@ -86,38 +120,43 @@ pub(super) fn check_xargs(
         || has_dyn_heredoc
         || matches!(piped, PipedPayload::Opaque)
         || static_texts.is_empty();
-    if let Some(deny) = check_xargs_dynamic_cmd(
-        &flags,
-        unwrapped,
-        has_unverified_stdin,
-        has_dyn_heredoc,
-        &local_state,
-    ) {
+    if let Some(deny) = check_xargs_dynamic_cmd(unwrapped, has_dyn_heredoc, &local_state) {
         return deny;
     }
 
     let Some(first) = unwrapped.first() else {
         return check_xargs_opaque_wrapper(
             flags.inner,
-            &static_texts,
+            static_texts,
             flags.delimiter,
+            has_unverified_stdin,
             &local_state,
             verdict,
             engine,
         );
     };
     let inner_cmd = cmd_basename(&first.literal);
-    if !(is_mutator_or_shell(inner_cmd) || self_exec::is_self_exec_target(first, &local_state)) {
+    if is_xargs_tier_1a_target(inner_cmd, first, &local_state) {
+        return Decision::deny(format!(
+            "indirect xargs target '{inner_cmd}' is denied (Level 1)"
+        ));
+    }
+    if !is_xargs_mutator_or_shell(inner_cmd) {
         return verdict;
+    }
+    if has_unverified_stdin {
+        return Decision::deny(format!(
+            "xargs with unverified stdin targeting '{inner_cmd}' is denied (Level 1)"
+        ));
     }
 
     strictest(
         verdict,
         check_xargs_mutator_target(
-            &flags,
+            flags,
             inner_cmd,
             unwrapped,
-            &static_texts,
+            static_texts,
             state,
             &local_state,
             engine,
@@ -125,47 +164,53 @@ pub(super) fn check_xargs(
     )
 }
 
+fn xargs_inner_contains_replace(flags: &XargsFlags<'_>) -> bool {
+    flags
+        .replace_str
+        .as_deref()
+        .is_some_and(|repl| flags.inner.iter().any(|w| w.literal.contains(repl)))
+}
+
+fn is_xargs_tier_1a_target(
+    inner_cmd: &str,
+    first: &EvaluatedWord,
+    local_state: &EvalState<'_>,
+) -> bool {
+    is_xargs_shell_or_interpreter(inner_cmd) || self_exec::is_self_exec_target(first, local_state)
+}
+
+fn is_xargs_shell_or_interpreter(cmd: &str) -> bool {
+    is_shell_cmd(cmd)
+        || matches!(
+            cmd,
+            "python" | "python3" | "perl" | "ruby" | "node" | "bun" | "deno"
+        )
+        || cmd
+            .strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_xargs_mutator_or_shell(cmd: &str) -> bool {
+    is_mutator_or_shell(cmd) || cmd == "touch"
+}
+
 fn check_xargs_dynamic_cmd(
-    flags: &XargsFlags<'_>,
     unwrapped: &[EvaluatedWord],
-    has_unverified_stdin: bool,
     has_dyn_heredoc: bool,
     local_state: &EvalState<'_>,
 ) -> Option<Decision> {
-    let prefix_len = flags.inner.len().saturating_sub(unwrapped.len());
-    if has_unverified_stdin
-        && let Some(ref repl) = flags.replace_str
-        && flags
-            .inner
-            .get(..prefix_len)
-            .unwrap_or(&[])
-            .iter()
-            .any(|w| w.literal.contains(repl.as_str()))
-    {
-        return Some(Decision::deny(
-            "xargs wrapper argument populated from unverified stdin is denied (fail-closed)",
-        ));
-    }
     let Some(first) = unwrapped.first() else {
         return has_dyn_heredoc.then(|| {
             Decision::deny("xargs with dynamic heredoc/here-string is denied (fail-closed)")
         });
     };
-    if first.has_dynamic
-        || (has_unverified_stdin
-            && flags
-                .replace_str
-                .as_deref()
-                .is_some_and(|repl| first.literal.contains(repl)))
-    {
+    if first.has_dynamic {
         return Some(Decision::deny(
             "dynamic command in xargs is denied (fail-closed)",
         ));
     }
     let inner_cmd = cmd_basename(&first.literal);
-    if has_dyn_heredoc
-        && is_xargs_dynamic_target(inner_cmd, first, flags.replace_str.as_deref(), local_state)
-    {
+    if has_dyn_heredoc && is_xargs_dynamic_target(inner_cmd, first, local_state) {
         return Some(Decision::deny(
             "xargs with dynamic heredoc/here-string is denied (fail-closed)",
         ));
@@ -209,22 +254,18 @@ fn check_xargs_mutator_target(
 
     strictest(
         verdict,
-        level2_if_active(
-            engine,
-            format!("indirect mutator 'xargs {inner_cmd}' requires approval"),
-        ),
+        engine.perimeter_1b_decision(format!(
+            "indirect mutator 'xargs {inner_cmd}' requires approval"
+        )),
     )
 }
 
 fn is_xargs_dynamic_target(
     inner_cmd: &str,
     first: &EvaluatedWord,
-    replace_str: Option<&str>,
     local_state: &EvalState<'_>,
 ) -> bool {
-    is_mutator_or_shell(inner_cmd)
-        || self_exec::is_self_exec_target(first, local_state)
-        || replace_str.is_some_and(|repl| first.literal.contains(repl))
+    is_xargs_mutator_or_shell(inner_cmd) || self_exec::is_self_exec_target(first, local_state)
 }
 
 fn check_xargs_static_target_paths(
@@ -341,39 +382,14 @@ fn check_xargs_replace_records(
             "xargs input exceeds maximum record limit of {MAX_XARGS_RECORDS} (fail-closed)"
         ));
     }
-
-    let mut verdict = Decision::allow();
-    for raw_rec in records {
-        if delimiter.is_none() {
-            let normalized = match parse_xargs_replace_record(raw_rec) {
-                Ok(n) => n,
-                Err(deny) => return deny,
-            };
-            verdict = strictest(
-                verdict,
-                eval_xargs_replace_candidate(inner, repl, &normalized, state, engine),
-            );
-            if verdict.kind() == DecisionKind::Deny {
-                return verdict;
+    if delimiter.is_none() {
+        for raw_rec in &records {
+            if let Err(deny) = parse_xargs_replace_record(raw_rec) {
+                return deny;
             }
-            let raw_trimmed = raw_rec.strip_suffix('\r').unwrap_or(raw_rec);
-            if normalized != raw_trimmed {
-                verdict = strictest(
-                    verdict,
-                    eval_xargs_replace_candidate(inner, repl, raw_trimmed, state, engine),
-                );
-            }
-        } else {
-            verdict = strictest(
-                verdict,
-                eval_xargs_replace_candidate(inner, repl, raw_rec, state, engine),
-            );
-        }
-        if verdict.kind() == DecisionKind::Deny {
-            return verdict;
         }
     }
-    verdict
+    eval_xargs_replace_candidate(inner, repl, "", state, engine)
 }
 
 fn eval_xargs_replace_candidate(
@@ -821,6 +837,7 @@ fn check_xargs_opaque_wrapper(
     inner: &[EvaluatedWord],
     static_texts: &[&str],
     delimiter: Option<char>,
+    has_unverified_stdin: bool,
     local_state: &EvalState<'_>,
     mut verdict: Decision,
     engine: &PolicyEngine,
@@ -845,13 +862,13 @@ fn check_xargs_opaque_wrapper(
             }
         }
     }
-    strictest(
-        verdict,
-        level2_if_active(
-            engine,
-            "indirect mutator 'xargs' with opaque wrapper requires approval",
-        ),
-    )
+    let wrapper_decision = if has_unverified_stdin {
+        Decision::deny("xargs opaque wrapper with unverified stdin is denied (Level 1)")
+    } else {
+        engine
+            .perimeter_1b_decision("indirect mutator 'xargs' with opaque wrapper requires approval")
+    };
+    strictest(verdict, wrapper_decision)
 }
 
 fn has_env_split_string(words: &[EvaluatedWord]) -> bool {
@@ -1327,7 +1344,7 @@ pub(super) fn check_patch(
     }
     strictest(
         verdict,
-        level2_if_active(engine, "indirect mutator 'patch' requires approval"),
+        engine.perimeter_1b_decision("indirect mutator 'patch' requires approval"),
     )
 }
 

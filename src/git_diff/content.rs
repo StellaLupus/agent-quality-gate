@@ -272,7 +272,7 @@ fn record_scoped_excess_if_applicable(
     let Some(project) = ctx.loaded.engine.project() else {
         return;
     };
-    let self_set = ctx.loaded.engine.embedded().project_self_protection_set();
+    let self_set = ctx.loaded.engine.active_project_self_protection_set();
     if !self_set.is_match(path)
         && is_ignored_suppression_path(path, &project.protect.ignore_suppression_paths)
     {

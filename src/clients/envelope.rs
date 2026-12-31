@@ -84,7 +84,11 @@ pub(crate) fn load_context(
             Ok((repo_root, engine))
         }
         Scope::Global => {
-            let engine = PolicyEngine::baseline(env).map_err(|err| err.to_string())?;
+            let engine = PolicyEngine::load(Scope::Global, effective_cwd, env)
+                .map_err(|err| err.to_string())?;
+            if engine.is_global_noop() {
+                return Ok((effective_cwd.to_path_buf(), engine));
+            }
             let repo_root =
                 find_repo_root(effective_cwd).unwrap_or_else(|_| effective_cwd.to_path_buf());
             Ok((repo_root, engine))

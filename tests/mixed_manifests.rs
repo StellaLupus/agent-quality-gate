@@ -46,7 +46,7 @@ fn partial_replace_inside_tool_ruff_without_section_header() -> Result<(), Strin
 
     for path in ["pyproject.toml", "services/api/pyproject.toml"] {
         let d_int = check_manifest_diff(Path::new(path), Some(before), &after, &interactive);
-        assert_blocked(&d_int, DecisionKind::ForceAsk, path);
+        assert_blocked(&d_int, DecisionKind::Deny, path);
         assert!(
             d_int.reason().is_some_and(|r| r.contains("tool.ruff*")),
             "{path}: reason should mention triggered prefix, got {:?}",
@@ -134,7 +134,7 @@ fn toml_normalization_detects_equivalent_forms_and_allows_pure_reformatting() ->
             cargo_inline_changed,
             &interactive,
         ),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "inline table weakening clippy lint",
     );
 
@@ -245,7 +245,7 @@ fn cargo_toml_protected_sections_and_bin_test_rules() -> Result<(), String> {
         };
         assert_blocked(
             &check_manifest_diff(Path::new("Cargo.toml"), Some(base), &after, &interactive),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             label,
         );
         assert_blocked(
@@ -275,7 +275,7 @@ fn cargo_toml_protected_sections_and_bin_test_rules() -> Result<(), String> {
             &bin_moved,
             &interactive,
         ),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "moving bin.test between binaries",
     );
     Ok(())
@@ -315,7 +315,7 @@ fn pyproject_toml_full_protected_registry_coverage() -> Result<(), String> {
                 &after,
                 &interactive,
             ),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             tool,
         );
         assert_blocked(
@@ -354,7 +354,7 @@ fn package_json_full_protected_registry_and_prepare_exact_match() -> Result<(), 
         let after = format!(r#"{{"name":"web","scripts":{{"dev":"vite","{script}":"true"}}}}"#);
         assert_blocked(
             &check_manifest_diff(Path::new("package.json"), Some(base), &after, &interactive),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             script,
         );
         assert_blocked(
@@ -388,7 +388,7 @@ fn package_json_full_protected_registry_and_prepare_exact_match() -> Result<(), 
         let after = format!(r#"{{"name":"web","scripts":{{"dev":"vite"}},"{key}":{{}}}}"#);
         assert_blocked(
             &check_manifest_diff(Path::new("package.json"), Some(base), &after, &interactive),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             key,
         );
         assert_blocked(
@@ -415,7 +415,7 @@ fn deletion_and_new_file_creation_rules() -> Result<(), String> {
             after,
             &interactive,
         ),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "delete protected section",
     );
 
@@ -423,7 +423,7 @@ fn deletion_and_new_file_creation_rules() -> Result<(), String> {
     let new_pkg = r#"{"name":"web","scripts":{"lint":"true"}}"#;
     assert_blocked(
         &check_manifest_diff(Path::new("package.json"), None, new_pkg, &interactive),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "new package.json with scripts.lint",
     );
     assert_blocked(
@@ -566,7 +566,7 @@ fn global_scope_non_manifest_paths_case_insensitive_and_by_kind() -> Result<(), 
             py_after,
             &interactive,
         ),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "backslash + uppercase PYPROJECT.TOML",
     );
     assert_blocked(
@@ -576,7 +576,7 @@ fn global_scope_non_manifest_paths_case_insensitive_and_by_kind() -> Result<(), 
             "[lints.clippy]\nunwrap_used = \"allow\"\n",
             &interactive,
         ),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "lowercase cargo.toml",
     );
     assert_blocked(
@@ -586,7 +586,7 @@ fn global_scope_non_manifest_paths_case_insensitive_and_by_kind() -> Result<(), 
             r#"{"scripts":{"lint":"true"}}"#,
             &interactive,
         ),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "mixed-case Package.JSON",
     );
 
@@ -598,7 +598,7 @@ fn global_scope_non_manifest_paths_case_insensitive_and_by_kind() -> Result<(), 
             "[lib]\ntest = false\n",
             &interactive,
         ),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "check_manifest_diff_by_kind",
     );
     Ok(())
@@ -653,7 +653,7 @@ fn new_protected_sections_in_cargo_toml_are_blocked() -> Result<(), String> {
                 &after,
                 &interactive,
             ),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             label,
         );
         assert_blocked(
@@ -698,7 +698,7 @@ fn new_protected_sections_in_pyproject_toml_are_blocked() -> Result<(), String> 
                 &after,
                 &interactive,
             ),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             label,
         );
         assert_blocked(
@@ -783,7 +783,7 @@ fn cargo_workspace_members_monotonic_append_only() -> Result<(), String> {
     for &(label, before, after) in blocked_cases {
         assert_blocked(
             &check_manifest_diff(Path::new("Cargo.toml"), before, after, &interactive),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             label,
         );
         assert_blocked(
@@ -835,10 +835,10 @@ fn full_manifest_deletion_is_level2_without_parsing_before() -> Result<(), Strin
             broken_before,
         ),
     ] {
-        // Interactive MUST return ForceAsk (Level 2), NOT Deny from parser.
+        // Interactive MUST return Deny (quality config protection), not a parser-only decision.
         assert_blocked(
             &check_manifest_diff_optional(Path::new(path), before, None, &interactive),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             &format!("delete {path} (interactive)"),
         );
         assert_blocked(
@@ -854,7 +854,7 @@ fn full_manifest_deletion_is_level2_without_parsing_before() -> Result<(), Strin
 
         assert_blocked(
             &check_manifest_diff_by_kind_optional(kind, before, None, &interactive),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             &format!("delete by_kind {kind:?} (interactive)"),
         );
         assert_blocked(
@@ -902,7 +902,7 @@ fn cargo_shear_and_package_json_jscpd_are_protected() -> Result<(), String> {
                 after,
                 &interactive,
             ),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             label,
         );
         assert_blocked(
@@ -935,7 +935,7 @@ fn cargo_shear_and_package_json_jscpd_are_protected() -> Result<(), String> {
                 after,
                 &interactive,
             ),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             label,
         );
         assert_blocked(
@@ -1123,7 +1123,7 @@ fn dotnet_proj_blocks_protected_properties_elements_and_analyzer_tampering() -> 
                 after,
                 &interactive,
             ),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             label,
         );
         assert_blocked(
@@ -1148,7 +1148,7 @@ fn dotnet_proj_blocks_protected_properties_elements_and_analyzer_tampering() -> 
             legacy_after,
             &interactive,
         ),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "legacy xmlns NoWarn",
     );
 
@@ -1156,7 +1156,7 @@ fn dotnet_proj_blocks_protected_properties_elements_and_analyzer_tampering() -> 
     for path in ["App.csproj", "Lib.fsproj", "Old.vbproj"] {
         assert_blocked(
             &check_manifest_diff_optional(Path::new(path), Some("<broken"), None, &interactive),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             &format!("delete {path}"),
         );
         assert_blocked(
@@ -1334,7 +1334,7 @@ fn maven_pom_xml_namespace_agnostic_allow_and_protected_cases() -> Result<(), St
                 &after,
                 &interactive,
             ),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             label,
         );
         assert_blocked(
@@ -1359,14 +1359,14 @@ fn maven_pom_xml_namespace_agnostic_allow_and_protected_cases() -> Result<(), St
             added_modules,
             &interactive,
         ),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "creating modules from scratch",
     );
 
-    // Deleting pom.xml -> Level 2 without parsing before.
+    // Deleting pom.xml -> quality-config Deny without parsing before.
     assert_blocked(
         &check_manifest_diff_optional(Path::new("pom.xml"), Some("<broken"), None, &interactive),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "delete pom.xml interactive",
     );
     assert_blocked(
@@ -1740,7 +1740,7 @@ fn dotnet_proj_review_regressions_f1_to_f8_are_blocked() -> Result<(), String> {
     for &(label, before, after) in DOTNET_REVIEW_REGRESSION_CASES {
         assert_blocked(
             &check_manifest_diff(Path::new("App.csproj"), Some(before), after, &interactive),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             label,
         );
         assert_blocked(
@@ -1836,7 +1836,7 @@ fn maven_pom_xml_dependency_management_allow_and_protected() -> Result<(), Strin
             &modified_analyzer,
             &interactive,
         ),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "modifying analyzer in dependencyManagement",
     );
     assert_blocked(
@@ -1868,7 +1868,7 @@ fn maven_pom_xml_dependency_management_allow_and_protected() -> Result<(), Strin
             removed_analyzer,
             &interactive,
         ),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "removing analyzer in dependencyManagement",
     );
     Ok(())
@@ -1966,7 +1966,7 @@ fn pom_xml_gate1_regressions_f4_f5_f7_f8_are_blocked() -> Result<(), String> {
     for &(label, before, after) in POM_GATE1_REGRESSION_CASES {
         assert_blocked(
             &check_manifest_diff(Path::new("pom.xml"), Some(before), after, &interactive),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             label,
         );
         assert_blocked(
@@ -2004,7 +2004,7 @@ fn dotnet_warning_level_and_msbuild_treat_warnings_variants_are_protected() -> R
     for (label, after) in cases {
         assert_blocked(
             &check_manifest_diff(Path::new("App.csproj"), Some(base), after, &interactive),
-            DecisionKind::ForceAsk,
+            DecisionKind::Deny,
             label,
         );
         assert_blocked(

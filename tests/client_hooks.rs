@@ -3,6 +3,8 @@
 //! `apply_patch`, `ConfigChange`, read-only/MCP dispatch, and isolated `audit.jsonl`.
 
 mod common;
+#[path = "common/git_wrapper.rs"]
+mod git_wrapper;
 
 use std::fs;
 use std::io::Write as _;
@@ -95,6 +97,24 @@ impl HookEnv {
     }
 }
 
+fn write_full_perimeter_config(env: &HookEnv) -> TestResult {
+    let cfg = json!({
+        "schema_version": 1,
+        "min_engine_version": "0.1.0",
+        "mode": "interactive",
+        "perimeter": "full",
+        "protect": {
+            "extra_globs": [],
+            "ignore_suppression_paths": ["notebooks/ignored/*.ipynb"]
+        }
+    });
+    fs::write(
+        env.repo.join(".quality-gate.json"),
+        serde_json::to_string(&cfg)?,
+    )?;
+    Ok(())
+}
+
 fn run_git(repo: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     let out = Command::new("git")
         .arg("-C")
@@ -153,31 +173,6 @@ fn assert_claude_allow(output: &Output) {
         "claude allow must have empty stderr, got {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-fn assert_claude_ask(output: &Output) -> Result<String, Box<dyn std::error::Error>> {
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "claude ask must exit 0, stderr={:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        output.stderr.is_empty(),
-        "claude ask must have empty stderr, got {:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = std::str::from_utf8(&output.stdout)?;
-    assert!(stdout.ends_with('\n'));
-    assert_eq!(stdout.lines().count(), 1);
-    let val: Value = serde_json::from_str(stdout.trim_end_matches('\n'))?;
-    assert_eq!(val["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-    assert_eq!(val["hookSpecificOutput"]["permissionDecision"], "ask");
-    let reason = val["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .ok_or("missing permissionDecisionReason")?;
-    assert_ne!(reason.trim(), "");
-    Ok(reason.to_owned())
 }
 
 fn assert_claude_deny(output: &Output) -> Result<String, Box<dyn std::error::Error>> {
@@ -341,7 +336,7 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
             }
         }),
     )?;
-    assert_eq!(parse_agy_stdout(&out)?["decision"], "force_ask");
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
 
     // Outside git repository in --scope repo -> fail-closed
     let outside = env.tmp.path().join("outside");
@@ -351,8 +346,8 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
         serde_json::to_vec(&json!({
             "hook_event_name": "PreToolUse",
             "cwd": outside.to_string_lossy(),
-            "tool_name": "Read",
-            "tool_input": {"file_path": "notes.txt"}
+            "tool_name": "Write",
+            "tool_input": {"file_path": "notes.txt", "content": "ok\n"}
         }))?
         .as_slice(),
         &outside,
@@ -360,13 +355,13 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
     )?;
     assert_claude_deny(&out)?;
 
-    // Missing .quality-gate.json in git repo -> fail-closed
+    // Missing .quality-gate.json in git repo -> fail-closed for mutating tool
     fs::remove_file(env.repo.join(".quality-gate.json"))?;
     let out = env.run_json(
         &["hook", "--client", "agy", "--scope", "repo"],
         &json!({
             "hookEventName": "PreToolUse",
-            "toolCall": {"name": "read_file", "args": {"Path": "src/a.rs"}}
+            "toolCall": {"name": "write_file", "args": {"Path": "src/a.rs", "Content": "ok\n"}}
         }),
     )?;
     assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
@@ -384,12 +379,18 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
             &["hook", "--client", "agy", "--scope", "repo"],
             &json!({
                 "hookEventName": "PreToolUse",
-                "toolCall": {"name": "read_file", "args": {"Path": "src/a.rs"}}
+                "toolCall": {"name": "write_file", "args": {"Path": "src/a.rs", "Content": "ok\n"}}
             }),
         )?;
         assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
         fs::remove_file(env.repo.join(".quality-gate.json"))?;
     }
+    Ok(())
+}
+
+#[test]
+fn rejects_corrupted_or_future_version_config_for_mutating_tools() -> TestResult {
+    let env = HookEnv::new("repo-root-config-errors", "interactive")?;
 
     // Corrupted .quality-gate.json -> fail-closed
     fs::write(env.repo.join(".quality-gate.json"), "{broken json")?;
@@ -397,8 +398,8 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
         &["hook", "--client", "claude"],
         &json!({
             "hook_event_name": "PreToolUse",
-            "tool_name": "Read",
-            "tool_input": {"file_path": "src/a.rs"}
+            "tool_name": "Write",
+            "tool_input": {"file_path": "src/a.rs", "content": "ok\n"}
         }),
     )?;
     assert_claude_deny(&out)?;
@@ -410,16 +411,26 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
     )?;
     let out = env.run_json(
         &["hook", "--client", "opencode"],
-        &json!({"tool": "read", "args": {"filePath": "src/a.rs"}}),
+        &json!({"tool": "write", "args": {"filePath": "src/a.rs", "content": "ok\n"}}),
     )?;
     assert_opencode_deny(&out)?;
+    Ok(())
+}
 
+fn write_machine_config(home: &Path, raw: &str) -> TestResult {
+    let dir = home.join(".config/agent-quality-gate");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("config.json"), raw)?;
     Ok(())
 }
 
 #[test]
 fn scope_global_works_outside_git_with_level1_only() -> TestResult {
     let env = HookEnv::new("scope-global", "interactive")?;
+    write_machine_config(
+        &env.home,
+        r#"{"schema_version":1,"global_perimeter":"agent-configs"}"#,
+    )?;
     let outside = env.tmp.path().join("plain_dir");
     fs::create_dir_all(&outside)?;
 
@@ -457,6 +468,240 @@ fn scope_global_works_outside_git_with_level1_only() -> TestResult {
     Ok(())
 }
 
+struct GlobalScopeFixture {
+    outside: PathBuf,
+    agy: Vec<u8>,
+    claude: Vec<u8>,
+    opencode: Vec<u8>,
+}
+
+fn global_scope_fixture(env: &HookEnv) -> Result<GlobalScopeFixture, Box<dyn std::error::Error>> {
+    let outside = env.tmp.path().join("outside");
+    fs::create_dir_all(&outside)?;
+    let target = env.home.join(".claude/settings.json");
+    let claude = serde_json::to_vec(&json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": outside.to_string_lossy(),
+        "tool_name": "Write",
+        "tool_input": {"file_path": target.to_string_lossy(), "content": "{}"}
+    }))?;
+    let agy = serde_json::to_vec(&json!({
+        "hookEventName": "PreToolUse",
+        "cwd": outside.to_string_lossy(),
+        "toolCall": {"name": "write_file", "args": {
+            "Path": target.to_string_lossy(), "Content": "{}"
+        }}
+    }))?;
+    let opencode = serde_json::to_vec(&json!({
+        "cwd": outside.to_string_lossy(),
+        "tool": "write",
+        "args": {"filePath": target.to_string_lossy(), "content": "{}"}
+    }))?;
+    Ok(GlobalScopeFixture {
+        outside,
+        agy,
+        claude,
+        opencode,
+    })
+}
+
+fn assert_global_result(
+    env: &HookEnv,
+    fixture: &GlobalScopeFixture,
+    client: &str,
+    payload: &[u8],
+    allow: bool,
+) -> TestResult {
+    let out = HookEnv::run_hook(
+        &["hook", "--client", client, "--scope", "global"],
+        payload,
+        &fixture.outside,
+        Some(&env.home),
+    )?;
+    match (client, allow) {
+        ("agy", true) => assert_eq!(parse_agy_stdout(&out)?, json!({"decision": "allow"})),
+        ("agy", false) => assert_eq!(parse_agy_stdout(&out)?["decision"], "deny"),
+        ("claude", true) => assert_claude_allow(&out),
+        ("claude", false) => {
+            assert_claude_deny(&out)?;
+        }
+        ("opencode", true) => assert_opencode_allow(&out),
+        ("opencode", false) => {
+            assert_opencode_deny(&out)?;
+        }
+        (other, _) => {
+            return Err(format!("unknown client '{other}' in assert_global_result").into());
+        }
+    }
+    Ok(())
+}
+
+fn assert_global_all_clients(
+    env: &HookEnv,
+    fixture: &GlobalScopeFixture,
+    allow: bool,
+) -> TestResult {
+    for (client, payload) in [
+        ("agy", fixture.agy.as_slice()),
+        ("claude", fixture.claude.as_slice()),
+        ("opencode", fixture.opencode.as_slice()),
+    ] {
+        assert_global_result(env, fixture, client, payload, allow)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn scope_global_missing_or_broken_config_fails_closed() -> TestResult {
+    let env = HookEnv::new("scope-global-fail-closed", "interactive")?;
+    let fixture = global_scope_fixture(&env)?;
+
+    // Missing config.json -> fail-closed Deny for every client.
+    assert_global_all_clients(&env, &fixture, false)?;
+
+    // Broken config.json / unknown field / wrong schema -> fail-closed Deny.
+    for raw in [
+        "{broken",
+        r#"{"schema_version":1,"global_perimeter":"off","unknown":true}"#,
+        r#"{"schema_version":2,"global_perimeter":"off"}"#,
+        r#"{"schema_version":1,"global_perimeter":"strict"}"#,
+        r#"{"schema_version":1,"schema_version":1,"global_perimeter":"off"}"#,
+    ] {
+        write_machine_config(&env.home, raw)?;
+        assert_global_result(&env, &fixture, "claude", &fixture.claude, false)?;
+    }
+
+    // Symlinked config.json -> fail-closed Deny.
+    #[cfg(unix)]
+    {
+        write_machine_config(
+            &env.home,
+            r#"{"schema_version":1,"global_perimeter":"off"}"#,
+        )?;
+        let real = env.tmp.path().join("real-config.json");
+        fs::write(&real, r#"{"schema_version":1,"global_perimeter":"off"}"#)?;
+        let link = env.home.join(".config/agent-quality-gate/config.json");
+        fs::remove_file(&link)?;
+        symlink(&real, &link)?;
+        assert_global_result(&env, &fixture, "claude", &fixture.claude, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn scope_global_off_is_noop_allow_for_all_clients() -> TestResult {
+    let env = HookEnv::new("scope-global-off", "interactive")?;
+    let fixture = global_scope_fixture(&env)?;
+    write_machine_config(
+        &env.home,
+        r#"{"schema_version":1,"global_perimeter":"off"}"#,
+    )?;
+    assert_global_all_clients(&env, &fixture, true)
+}
+
+#[test]
+fn scope_global_ignores_xdg_config_home() -> TestResult {
+    let env = HookEnv::new("scope-global-xdg", "interactive")?;
+    let fixture = global_scope_fixture(&env)?;
+    // XDG_CONFIG_HOME is ignored: XDG has off, HOME has missing config -> Deny.
+    let xdg = env.tmp.path().join("xdg");
+    fs::create_dir_all(xdg.join("agent-quality-gate"))?;
+    fs::write(
+        xdg.join("agent-quality-gate/config.json"),
+        r#"{"schema_version":1,"global_perimeter":"off"}"#,
+    )?;
+    let empty_home = env.tmp.path().join("empty-home");
+    fs::create_dir_all(&empty_home)?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quality-guard"));
+    cmd.args(["hook", "--client", "claude", "--scope", "global"])
+        .current_dir(&fixture.outside)
+        .env("HOME", &empty_home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("QUALITY_GUARD_MODE")
+        .env_remove("CI")
+        .env_remove("LLM_LOOP_RUN")
+        .env_remove("AGY_AUTONOMOUS")
+        .env_remove("AGY_STOP_CHECK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&fixture.claude);
+    }
+    let out = child.wait_with_output()?;
+    assert_claude_deny(&out)?;
+    Ok(())
+}
+
+#[test]
+fn justified_security_suppressions_allow_interactive_and_deny_strict_hooks() -> TestResult {
+    let env = HookEnv::new("suppression-governance", "interactive")?;
+    let line = "x = 1  # nosec # justification: verified constant template path\n";
+    let payload = |tool: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        Ok(match tool {
+            "agy" => serde_json::to_vec(&json!({
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "write_file", "args": {"Path": "src/app.py", "Content": line}}
+            }))?,
+            "claude" => serde_json::to_vec(&json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "src/app.py", "content": line}
+            }))?,
+            _ => serde_json::to_vec(&json!({
+                "tool": "write",
+                "args": {"filePath": "src/app.py", "content": line}
+            }))?,
+        })
+    };
+
+    for client in ["agy", "claude", "opencode"] {
+        let bytes = payload(client)?;
+        let out = HookEnv::run_hook(
+            &["hook", "--client", client],
+            &bytes,
+            &env.repo,
+            Some(&env.home),
+        )?;
+        match client {
+            "agy" => assert_eq!(parse_agy_stdout(&out)?, json!({"decision": "allow"})),
+            "claude" => assert_claude_allow(&out),
+            _ => assert_opencode_allow(&out),
+        }
+    }
+
+    // Switch repo config to strict and verify Deny in all clients.
+    let strict_cfg = json!({
+        "schema_version": 1,
+        "min_engine_version": "0.1.0",
+        "mode": "strict"
+    });
+    fs::write(
+        env.repo.join(".quality-gate.json"),
+        serde_json::to_string(&strict_cfg)?,
+    )?;
+    for client in ["agy", "claude", "opencode"] {
+        let bytes = payload(client)?;
+        let out = HookEnv::run_hook(
+            &["hook", "--client", client],
+            &bytes,
+            &env.repo,
+            Some(&env.home),
+        )?;
+        match client {
+            "agy" => assert_eq!(parse_agy_stdout(&out)?["decision"], "deny"),
+            "claude" => {
+                assert_claude_deny(&out)?;
+            }
+            _ => {
+                assert_opencode_deny(&out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // (b) Client wire-protocol contracts: agy / claude / opencode
 // ---------------------------------------------------------------------------
@@ -483,7 +728,7 @@ fn client_output_contracts_for_allow_ask_force_ask_deny_and_post_tool_use() -> T
         }),
     )?;
     let parsed = parse_agy_stdout(&out)?;
-    assert_eq!(parsed["decision"], "force_ask");
+    assert_eq!(parsed["decision"], "deny");
     assert!(parsed["reason"].as_str().is_some_and(|r| !r.is_empty()));
 
     let out = env.run_json(
@@ -523,7 +768,7 @@ fn client_output_contracts_for_allow_ask_force_ask_deny_and_post_tool_use() -> T
             "tool_input": {"file_path": "Makefile", "content": "all:\n\techo hi\n"}
         }),
     )?;
-    assert_claude_ask(&out)?;
+    assert_claude_deny(&out)?;
 
     let out = env.run_json(
         &["hook", "--client", "claude"],
@@ -555,6 +800,87 @@ fn client_output_contracts_for_allow_ask_force_ask_deny_and_post_tool_use() -> T
     )?;
     assert_opencode_deny(&out)?;
 
+    Ok(())
+}
+
+fn count_baseline_files(dir: &Path) -> Result<usize, Box<dyn std::error::Error>> {
+    match fs::read_dir(dir) {
+        Ok(entries) => Ok(entries.filter_map(Result::ok).count()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(Box::new(err)),
+    }
+}
+
+#[test]
+fn proof_of_done_baseline_off_vs_diff_only_and_deny_rules() -> TestResult {
+    let env = HookEnv::new("baseline-client-hooks", "interactive")?;
+    let dir = env.home.join(".local/state/agent-quality-gate/baselines");
+    let agy_off = json!({
+        "hookEventName": "PreToolUse", "conversationId": "c-off",
+        "toolName": "write_file",
+        "toolInput": {"Path": ".qg_verify_stop_baseline.txt", "Content": "x\n"}
+    });
+    let out = env.run_json(&["hook", "--client", "agy"], &agy_off)?;
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "allow");
+    assert_eq!(
+        count_baseline_files(&dir)?,
+        0,
+        "off must not write baseline"
+    );
+
+    let cfg = json!({
+        "schema_version": 1,
+        "min_engine_version": "0.1.0",
+        "mode": "interactive",
+        "proof_of_done": {"mode": "diff-only"},
+        "protect": {"extra_globs": [], "ignore_suppression_paths": ["notebooks/ignored/*.ipynb"]}
+    });
+    fs::write(
+        env.repo.join(".quality-gate.json"),
+        serde_json::to_string(&cfg)?,
+    )?;
+    let agy_on = json!({
+        "hookEventName": "PreToolUse", "conversationId": "c-on",
+        "toolName": "write_file",
+        "toolInput": {"Path": ".qg_verify_stop_baseline.txt", "Content": "x\n"}
+    });
+    assert_eq!(
+        parse_agy_stdout(&env.run_json(&["hook", "--client", "agy"], &agy_on)?)?["decision"],
+        "allow"
+    );
+    let claude_on = json!({
+        "hook_event_name": "PreToolUse", "session_id": "s-on",
+        "tool_name": "Write",
+        "tool_input": {"file_path": ".qg_verify_stop_baseline.txt", "content": "x\n"}
+    });
+    assert_claude_allow(&env.run_json(&["hook", "--client", "claude"], &claude_on)?);
+    let claude_del = json!({
+        "hook_event_name": "PreToolUse", "session_id": "s-del",
+        "tool_name": "invoke_subagent", "tool_input": {}
+    });
+    assert_claude_allow(&env.run_json(&["hook", "--client", "claude"], &claude_del)?);
+    assert_eq!(count_baseline_files(&dir)?, 3);
+
+    let agy_deny = json!({
+        "hookEventName": "PreToolUse", "conversationId": "c-deny",
+        "toolName": "write_file",
+        "toolInput": {"Path": ".quality-gate.json", "Content": "{}"}
+    });
+    assert_eq!(
+        parse_agy_stdout(&env.run_json(&["hook", "--client", "agy"], &agy_deny)?)?["decision"],
+        "deny"
+    );
+    let claude_deny = json!({
+        "hook_event_name": "PreToolUse", "session_id": "s-deny",
+        "tool_name": "Write",
+        "tool_input": {"file_path": ".quality-gate.json", "content": "{}"}
+    });
+    assert_claude_deny(&env.run_json(&["hook", "--client", "claude"], &claude_deny)?)?;
+    assert_eq!(
+        count_baseline_files(&dir)?,
+        3,
+        "Deny must not write baseline"
+    );
     Ok(())
 }
 
@@ -782,7 +1108,7 @@ fn symlink_anti_bypass_for_manifest_and_code_disguised_as_prose() -> TestResult 
             }
         }),
     )?;
-    assert_eq!(parse_agy_stdout(&out)?["decision"], "force_ask");
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
 
     // Breaking TOML syntax through link.txt -> Cargo.toml triggers unconditional Deny
     let out = env.run_json(
@@ -1295,7 +1621,7 @@ fn mutating_mcp_path_keys_enforce_l1_and_l2() -> TestResult {
             "tool_input": {"edits": [{"filePath": "Cargo.toml"}]}
         }),
     )?;
-    assert_claude_ask(&out)?;
+    assert_claude_deny(&out)?;
 
     // Non-string under scalar path key -> fail-closed Deny
     let out = env.run_json(
@@ -1468,7 +1794,7 @@ fn unix_literal_backslash_symlink_reads_real_before_content() -> TestResult {
             }
         }),
     )?;
-    assert_eq!(parse_agy_stdout(&out)?["decision"], "force_ask");
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
 
     // Append via literal symlink `c\d` -> src/app.py joining "# no" + "qa\n" -> Deny
     let out = env.run_json(
@@ -1582,7 +1908,7 @@ fn notebook_delete_and_symlink_targets() -> TestResult {
                     }
                 }),
             )?;
-            assert_claude_ask(&out)?;
+            assert_claude_deny(&out)?;
         }
 
         let out = env.run_json(
@@ -1990,6 +2316,7 @@ fn gate1_policy_settings_source_roots_self_protection_relative_home_and_hardlink
 #[test]
 fn gate1_policy_settings_symlink_home_codex_and_relative_source_root() -> TestResult {
     let env = HookEnv::new("gate1-policy-ext", "interactive")?;
+    write_full_perimeter_config(&env)?;
 
     // F3: Relative QUALITY_GUARD_SOURCE_ROOT -> exit 2
     let out = run_claude_with_source_root(
@@ -2186,6 +2513,7 @@ fn gate1b_patch_context_diff_nonadjacent_headers_and_tab_prefixes() -> TestResul
 #[test]
 fn gate1b_policy_settings_managed_path_l1_intersections() -> TestResult {
     let env = HookEnv::new("gate1b-policy-managed", "interactive")?;
+    write_full_perimeter_config(&env)?;
     let managed = "/etc/claude-code/managed-settings.json";
     let payload = json!({
         "hook_event_name": "ConfigChange",
@@ -2376,6 +2704,350 @@ fn gate1c_patch_legitimate_git_index_and_apply_patch_allowed() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
+// Packet 2 (2.1): Pre-load_context read-only fast-path & git-ro compatibility
+// ---------------------------------------------------------------------------
+
+fn run_hook_with_env(
+    args: &[&str],
+    stdin_bytes: &[u8],
+    cwd: &Path,
+    home: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quality-guard"));
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_remove("QUALITY_GUARD_MODE")
+        .env_remove("CI")
+        .env_remove("LLM_LOOP_RUN")
+        .env_remove("AGY_AUTONOMOUS")
+        .env_remove("AGY_STOP_CHECK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, val) in extra_env {
+        cmd.env(key, val);
+    }
+    match home {
+        Some(h) => {
+            cmd.env("HOME", h);
+        }
+        None => {
+            cmd.env_remove("HOME");
+        }
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_bytes);
+    }
+    Ok(child.wait_with_output()?)
+}
+
+fn assert_client_allow(client: &str, out: &Output) -> TestResult {
+    match client {
+        "agy" => {
+            if parse_agy_stdout(out)?["decision"] != "allow" {
+                return Err(format!("agy must allow, got {:?}", out.stdout).into());
+            }
+        }
+        "claude" => assert_claude_allow(out),
+        "opencode" => assert_opencode_allow(out),
+        other => return Err(format!("unknown client '{other}'").into()),
+    }
+    Ok(())
+}
+
+fn assert_client_deny(client: &str, out: &Output) -> TestResult {
+    match client {
+        "agy" => {
+            assert_eq!(parse_agy_stdout(out)?["decision"], "deny");
+        }
+        "claude" => {
+            assert_claude_deny(out)?;
+        }
+        "opencode" => {
+            assert_opencode_deny(out)?;
+        }
+        other => return Err(format!("unknown client '{other}'").into()),
+    }
+    Ok(())
+}
+
+fn generic_tool_payload(client: &str, tool: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let payload = match client {
+        "agy" => json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": tool, "args": {"Path": "src/a.rs", "Content": "ok\n"}}
+        }),
+        "claude" => json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": {"file_path": "src/a.rs", "content": "ok\n"}
+        }),
+        "opencode" => json!({
+            "tool": tool,
+            "args": {"filePath": "src/a.rs", "content": "ok\n"}
+        }),
+        other => return Err(format!("unknown client '{other}'").into()),
+    };
+    Ok(serde_json::to_vec(&payload)?)
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_fast_path_skips_context_and_git_for_all_clients() -> TestResult {
+    let env = HookEnv::new("ro-fast-path", "interactive")?;
+    fs::remove_file(env.repo.join(".quality-gate.json"))?;
+    let path_env =
+        git_wrapper::install_git_wrapper_with_count(&env.tmp.path().join("fake_git"), false, true)?;
+    let envs = [("PATH", path_env.as_str())];
+    let cases = [
+        (
+            "agy",
+            &[
+                "read_file",
+                "grep_search",
+                "webfetch",
+                "websearch",
+                "todoread",
+            ][..],
+        ),
+        (
+            "claude",
+            &["Read", "Glob", "webfetch", "websearch", "todoread"][..],
+        ),
+        (
+            "opencode",
+            &[
+                "read",
+                "glob",
+                "grep",
+                "list",
+                "webfetch",
+                "websearch",
+                "todoread",
+            ][..],
+        ),
+    ];
+    for (client, tools) in cases {
+        for tool in tools {
+            let bytes = generic_tool_payload(client, tool)?;
+            let out = run_hook_with_env(
+                &["hook", "--client", client, "--scope", "repo"],
+                &bytes,
+                &env.repo,
+                Some(&env.home),
+                &envs,
+            )?;
+            assert_client_allow(client, &out)?;
+        }
+    }
+
+    // Read-only MCP also skips context loading and git.
+    let mcp_payloads: Vec<(&str, Value)> = vec![
+        (
+            "agy",
+            json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+                "ToolName": "ts_search", "Arguments": {"path": ".quality-gate.json"}
+            }}}),
+        ),
+        (
+            "claude",
+            json!({"hook_event_name": "PreToolUse", "tool_name": "mcp__token-savior__ts_search",
+                "tool_input": {"path": ".quality-gate.json"}}),
+        ),
+        (
+            "claude",
+            json!({"hook_event_name": "PreToolUse", "tool_name": "mcp__mnemosyne__mnemosyne_recall",
+                "tool_input": {"path": ".quality-gate.json"}}),
+        ),
+        (
+            "opencode",
+            json!({"tool": "mcp__mnemosyne__mnemosyne_recall",
+                "args": {"path": ".quality-gate.json"}}),
+        ),
+    ];
+    run_assert_payloads(&env, &envs, &mcp_payloads, true)
+}
+
+#[cfg(unix)]
+#[test]
+fn mutating_tool_loads_context_and_fails_closed_without_config() -> TestResult {
+    let env = HookEnv::new("mutating-fast-path-negative", "interactive")?;
+    fs::remove_file(env.repo.join(".quality-gate.json"))?;
+    let path_env =
+        git_wrapper::install_git_wrapper_with_count(&env.tmp.path().join("fake_git"), false, true)?;
+    let envs = [("PATH", path_env.as_str())];
+    let bytes = generic_tool_payload("claude", "Write")?;
+    let out = run_hook_with_env(
+        &["hook", "--client", "claude", "--scope", "repo"],
+        &bytes,
+        &env.repo,
+        Some(&env.home),
+        &envs,
+    )?;
+    assert_claude_deny(&out)?;
+    Ok(())
+}
+
+fn run_assert_payloads(
+    env: &HookEnv,
+    envs: &[(&str, &str)],
+    payloads: &[(&str, Value)],
+    allow: bool,
+) -> TestResult {
+    for (client, payload) in payloads {
+        let client = *client;
+        let bytes = serde_json::to_vec(payload)?;
+        let out = run_hook_with_env(
+            &["hook", "--client", client, "--scope", "repo"],
+            &bytes,
+            &env.repo,
+            Some(&env.home),
+            envs,
+        )?;
+        if allow {
+            assert_client_allow(client, &out)?;
+        } else {
+            assert_client_deny(client, &out)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn read_only_mcp_agy_validates_envelope_before_fast_path() -> TestResult {
+    let env = HookEnv::new("ro-mcp-validation", "interactive")?;
+    fs::remove_file(env.repo.join(".quality-gate.json"))?;
+    let bad_payloads = [
+        json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+            "Arguments": {"path": "src/a.rs"}
+        }}}),
+        json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+            "ToolName": "", "Arguments": {"path": "src/a.rs"}
+        }}}),
+        json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+            "ToolName": "get_status", "Arguments": "not-an-object"
+        }}}),
+        json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+            "ToolName": "get_status", "Arguments": {}, "ServerName": 7
+        }}}),
+    ];
+    for payload in bad_payloads {
+        let out = env.run_json(&["hook", "--client", "agy", "--scope", "repo"], &payload)?;
+        assert_eq!(parse_agy_stdout(&out)?["decision"], "deny");
+    }
+    let good = json!({"hookEventName": "PreToolUse", "toolCall": {"name": "call_mcp_tool", "args": {
+        "ToolName": "get_status", "Arguments": {"path": ".quality-gate.json"}
+    }}});
+    let out = env.run_json(&["hook", "--client", "agy", "--scope", "repo"], &good)?;
+    assert_eq!(parse_agy_stdout(&out)?["decision"], "allow");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn delegating_tools_load_context_and_allow() -> TestResult {
+    let env = HookEnv::new("delegating-tools", "interactive")?;
+    let path_env =
+        git_wrapper::install_git_wrapper_with_count(&env.tmp.path().join("git_ro"), true, true)?;
+    let envs = [("PATH", path_env.as_str())];
+    let tools = [
+        "invoke_subagent",
+        "send_message",
+        "define_subagent",
+        "manage_subagents",
+        "schedule",
+        "swarm",
+    ];
+    for client in ["agy", "claude", "opencode"] {
+        for tool in tools {
+            let bytes = generic_tool_payload(client, tool)?;
+            let out = run_hook_with_env(
+                &["hook", "--client", client, "--scope", "repo"],
+                &bytes,
+                &env.repo,
+                Some(&env.home),
+                &envs,
+            )?;
+            assert_client_allow(client, &out)?;
+        }
+    }
+
+    fs::remove_file(env.repo.join(".quality-gate.json"))?;
+    for (client, tool) in [
+        ("agy", "invoke_subagent"),
+        ("claude", "swarm"),
+        ("opencode", "schedule"),
+    ] {
+        let bytes = generic_tool_payload(client, tool)?;
+        let out = run_hook_with_env(
+            &["hook", "--client", client, "--scope", "repo"],
+            &bytes,
+            &env.repo,
+            Some(&env.home),
+            &envs,
+        )?;
+        assert_client_deny(client, &out)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_works_with_git_ro_wrapper_and_inherited_git_config_parameters() -> TestResult {
+    let env = HookEnv::new("hook-git-ro", "interactive")?;
+    let path_env =
+        git_wrapper::install_git_wrapper_with_count(&env.tmp.path().join("git_ro"), true, true)?;
+    let envs = [
+        ("PATH", path_env.as_str()),
+        (
+            "GIT_CONFIG_PARAMETERS",
+            "'diff.relative=true' 'core.quotePath=true'",
+        ),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "diff.relative"),
+        ("GIT_CONFIG_VALUE_0", "true"),
+    ];
+    let payloads: Vec<(&str, Value)> = vec![
+        (
+            "agy",
+            serde_json::from_slice(&generic_tool_payload("agy", "read_file")?)?,
+        ),
+        (
+            "claude",
+            serde_json::from_slice(&generic_tool_payload("claude", "Write")?)?,
+        ),
+        (
+            "opencode",
+            serde_json::from_slice(&generic_tool_payload("opencode", "write")?)?,
+        ),
+    ];
+    run_assert_payloads(&env, &envs, &payloads, true)?;
+    Ok(())
+}
+
+#[test]
+fn scope_global_noop_config_change_allows_claude_before_source_validation() -> TestResult {
+    let env = HookEnv::new("global-config-change", "interactive")?;
+    let fixture = global_scope_fixture(&env)?;
+    write_machine_config(
+        &env.home,
+        r#"{"schema_version":1,"global_perimeter":"off"}"#,
+    )?;
+    let payload = json!({
+        "hook_event_name": "ConfigChange",
+        "cwd": fixture.outside.to_string_lossy()
+    });
+    let out = env.run_json(
+        &["hook", "--client", "claude", "--scope", "global"],
+        &payload,
+    )?;
+    assert_claude_allow(&out);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Packet 4 (4.1): Offline templates audit & E2E tests
 // ---------------------------------------------------------------------------
 
@@ -2391,8 +3063,8 @@ mod template_hooks {
     use serde_json::{Value, json};
 
     use super::{
-        HookEnv, TestResult, assert_claude_allow, assert_claude_ask, assert_claude_deny,
-        assert_opencode_allow, assert_opencode_deny, parse_agy_stdout,
+        HookEnv, TestResult, assert_claude_allow, assert_claude_deny, assert_opencode_allow,
+        assert_opencode_deny, parse_agy_stdout,
     };
     use crate::common::TempDir;
 
@@ -2846,7 +3518,7 @@ mod template_hooks {
             r,
             Some(&h),
         )?;
-        assert_claude_ask(&out)?;
+        assert_claude_deny(&out)?;
 
         let out = run_shim_json(
             &shim,
@@ -3095,7 +3767,7 @@ const bypassMsg = await expectReject("cwd-bypass", () =>
 // 3. F1 regression: repo without shim inside parent dir that HAS a permissive shim must fail closed
 const parentEscapeHooks = await factory({ directory: process.env.NESTED_NO_SHIM_REPO });
 const escapeMsg = await expectReject("parent-escape", () =>
-  parentEscapeHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+  parentEscapeHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
 );
 
 // 4. Payload recording via ctx.worktree + input.args fallback
@@ -3105,38 +3777,63 @@ await recHooks["tool.execute.before"](
   {}
 );
 
-// 5. Missing .quality-gate/run-hook.sh -> throws Error
+// 5. Missing .quality-gate/run-hook.sh -> throws Error for non-fast-path tools
 const missingHooks = await factory({ directory: process.env.MISSING_DIR });
 const missingMsg = await expectReject("missing", () =>
-  missingHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+  missingHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
+);
+
+// 5b. JS in-process read-only fast-path never locates/calls the shim
+for (const tool of ["read", "glob", "grep", "list", "webfetch", "websearch", "todoread"]) {
+  await missingHooks["tool.execute.before"]({ tool }, { args: { filePath: "a.rs" } });
+}
+const fastpathWriteMsg = await expectReject("fastpath-write", () =>
+  missingHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
+);
+const fastpathBashMsg = await expectReject("fastpath-bash", () =>
+  missingHooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "echo hi" } })
+);
+const fastpathUnknownMsg = await expectReject("fastpath-unknown", () =>
+  missingHooks["tool.execute.before"]({ tool: "unknown" }, { args: {} })
+);
+const fastpathUppercaseMsg = await expectReject("fastpath-uppercase", () =>
+  missingHooks["tool.execute.before"]({ tool: "Read" }, { args: {} })
+);
+const fastpathNonStringMsg = await expectReject("fastpath-nonstring", () =>
+  missingHooks["tool.execute.before"]({ tool: 123 }, { args: {} })
+);
+const fastpathMissingToolMsg = await expectReject("fastpath-missing", () =>
+  missingHooks["tool.execute.before"]({}, { args: {} })
 );
 
 // 6. Crashing shim (exit 137, empty stderr) -> throws Error mentioning status 137
 const crashHooks = await factory({ directory: process.env.CRASH_DIR });
 const crashMsg = await expectReject("crash", () =>
-  crashHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+  crashHooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "echo hi" } })
 );
 
 // 7. F6 regression: explicit args: null must pass null to quality-guard (fail-closed), not {}
 const nullArgsMsg = await expectReject("null-args", () =>
-  realHooks["tool.execute.before"]({ tool: "read" }, { args: null })
+  realHooks["tool.execute.before"]({ tool: "write" }, { args: null })
 );
 
 // 8. F17 regression: symlink .quality-gate/run-hook.sh must fail closed
 const symlinkShimHooks = await factory({ directory: process.env.SYMLINK_SHIM_DIR });
 const symlinkShimMsg = await expectReject("symlink-shim", () =>
-  symlinkShimHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+  symlinkShimHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
 );
 
 // 9. pkt-4 F2 regression: dangling .git symlink stops upward search for parent shim
 const danglingGitHooks = await factory({ directory: process.env.DANGLING_GIT_REPO });
 const danglingGitMsg = await expectReject("dangling-git", () =>
-  danglingGitHooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "a.rs" } })
+  danglingGitHooks["tool.execute.before"]({ tool: "write" }, { args: { filePath: "a.rs" } })
 );
 
 console.log(JSON.stringify({
   denyMsg, bypassMsg, escapeMsg, missingMsg, crashMsg,
   nullArgsMsg, symlinkShimMsg, danglingGitMsg,
+  fastpathWriteMsg, fastpathBashMsg, fastpathUnknownMsg,
+  fastpathUppercaseMsg, fastpathNonStringMsg, fastpathMissingToolMsg,
 }));
 "#;
 
@@ -3353,6 +4050,22 @@ console.log(JSON.stringify({
                 .as_str()
                 .is_some_and(|s| s.contains("137"))
         );
+        for key in [
+            "fastpathWriteMsg",
+            "fastpathBashMsg",
+            "fastpathUnknownMsg",
+            "fastpathUppercaseMsg",
+            "fastpathNonStringMsg",
+            "fastpathMissingToolMsg",
+        ] {
+            assert!(
+                summary[key]
+                    .as_str()
+                    .is_some_and(|s| s.contains("not found")),
+                "unexpected {key}: {}",
+                summary[key]
+            );
+        }
 
         let recorded: Value = serde_json::from_str(&fs::read_to_string(rec_log)?)?;
         assert_eq!(recorded["hook_event_name"], "tool.execute.before");
@@ -3449,4 +4162,167 @@ console.log(JSON.stringify({
             .output()?;
         assert_opencode_e2e_output(&out, &rec_log, &rec_repo)
     }
+}
+
+#[test]
+fn mcp_filename_and_fileuri_path_keys_enforce_protected_paths() -> TestResult {
+    let env = HookEnv::new("mcp-fileuri-keys", "interactive")?;
+    fs::write(env.repo.join("Makefile"), "all:\n")?;
+    let qualify = env.repo.join(".quality-gate.json");
+    let uri_encoded = format!("FILE://{}", qualify.to_string_lossy().replace('.', "%2e"));
+    let uri_localhost = format!(
+        "file://LOCALHOST{}",
+        env.repo.join("Makefile").to_string_lossy()
+    );
+    let uri_single = format!("file:{}", env.repo.join("Cargo.toml").to_string_lossy());
+
+    let deny_cases = [
+        ("filename", json!(".quality-gate.json")),
+        ("filenames", json!(["Makefile"])),
+        ("fileuri", json!(uri_encoded)),
+        ("fileuri", json!(uri_localhost)),
+    ];
+    for (key, value) in deny_cases {
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "mcp__fs__mutate",
+                "tool_input": {key: value}
+            }),
+        )?;
+        assert_claude_deny(&out)?;
+    }
+
+    let out = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__fs__mutate",
+            "tool_input": {"fileUri": uri_single}
+        }),
+    )?;
+    assert_claude_deny(&out)?;
+
+    for value in [
+        json!("HTTPS://example.com/.quality-gate.json"),
+        json!("http://example.com/Makefile"),
+        json!("normal.txt"),
+    ] {
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "mcp__fs__mutate",
+                "tool_input": {"filename": value}
+            }),
+        )?;
+        assert_claude_allow(&out);
+    }
+    Ok(())
+}
+
+#[test]
+fn mcp_fileuri_fails_closed_on_authority_query_fragment_and_bad_percent() -> TestResult {
+    let env = HookEnv::new("mcp-fileuri-failclosed", "interactive")?;
+    let repo = env.repo.to_string_lossy().to_string();
+    let bad_values = [
+        "file://evil/repo/.quality-gate.json".to_owned(),
+        format!("file://{repo}/Makefile?x=1"),
+        format!("file://{repo}/Makefile#frag"),
+        format!(" file://{repo}/.quality-gate.json"),
+        format!("file:{repo}/%ZZ"),
+        format!("file:{repo}/%2"),
+        format!("file://{repo}/%00"),
+        format!("file://{repo}/%FF"),
+        "file:relative.txt".to_owned(),
+    ];
+    for value in bad_values {
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "mcp__fs__mutate",
+                "tool_input": {"fileuri": value}
+            }),
+        )?;
+        assert_claude_deny(&out)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn mcp_http_path_traversal_is_denied() -> TestResult {
+    let env = HookEnv::new("mcp-http-traversal", "interactive")?;
+
+    for value in [
+        json!("http://../.quality-gate.json"),
+        json!("https://a/../../.quality-gate.json"),
+        json!(" https://example.com/../.quality-gate.json"),
+    ] {
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "mcp__fs__mutate",
+                "tool_input": {"filename": value}
+            }),
+        )?;
+        assert_claude_deny(&out)?;
+    }
+
+    let out = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__fs__mutate",
+            "tool_input": {"filename": "HTTPS://example.com/.quality-gate.json"}
+        }),
+    )?;
+    assert_claude_allow(&out);
+    Ok(())
+}
+
+#[test]
+fn audit_mcp_compound_mutating_verbs_uri_key_and_tilde_paths() -> TestResult {
+    let env = HookEnv::new("audit-mcp-compound", "interactive")?;
+    let repo = env.repo.display();
+
+    for tool_name in [
+        "mcp__filesystem__search_and_replace",
+        "mcp__filesystem__find_and_replace",
+        "mcp__filesystem__get_or_create_file",
+        "mcp__filesystem__queryWrite",
+    ] {
+        let out = env.run_json(
+            &["hook", "--client", "claude"],
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool_name,
+                "tool_input": {"path": ".quality-gate.json"}
+            }),
+        )?;
+        assert_claude_deny(&out)?;
+    }
+
+    let uri_out = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__lsp__apply_edit",
+            "tool_input": {"uri": format!("file://{repo}/.quality-gate.json")}
+        }),
+    )?;
+    assert_claude_deny(&uri_out)?;
+
+    let tilde_out = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__filesystem__write_file",
+            "tool_input": {"path": "~/.config/agent-quality-gate/config.json"}
+        }),
+    )?;
+    assert_claude_deny(&tilde_out)?;
+    Ok(())
 }

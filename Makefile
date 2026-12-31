@@ -16,7 +16,30 @@ openspec-validate:
 	OPENSPEC_TELEMETRY=0 openspec lifecycle actions
 
 install-local: check
-	@test -n "$(HOME)" || { echo "HOME is not set" >&2; exit 1; }
+	@set -eu; \
+	home_dir="$${HOME:-}"; \
+	case "$$home_dir" in \
+		/*) ;; \
+		*) echo "install-local: HOME must be a non-empty absolute path" >&2; exit 2 ;; \
+	esac; \
+	while [ "$$home_dir" != "/" ] && [ "$${home_dir%/}" != "$$home_dir" ]; do \
+		home_dir="$${home_dir%/}"; \
+	done; \
+	if [ "$$home_dir" = "/" ] || [ -L "$$home_dir" ] || [ ! -d "$$home_dir" ]; then \
+		echo "install-local: HOME must be a non-symlink directory (not /): $$home_dir" >&2; exit 2; \
+	fi; \
+	for anc in "$$home_dir/.local" "$$home_dir/.local/bin"; do \
+		if [ -L "$$anc" ] || ( [ -e "$$anc" ] && [ ! -d "$$anc" ] ); then \
+			echo "install-local: invalid directory path: $$anc" >&2; exit 2; \
+		fi; \
+	done; \
+	dst="$$home_dir/.local/bin/quality-guard"; \
+	if [ -L "$$dst" ] || [ -d "$$dst" ]; then \
+		echo "install-local: refusing to overwrite symlink or directory at $$dst" >&2; exit 2; \
+	fi; \
+	if [ -e "/usr/local/bin/quality-guard" ] || [ -L "/usr/local/bin/quality-guard" ]; then \
+		echo "install-local: refusing to install shadowed copy while /usr/local/bin/quality-guard exists" >&2; exit 2; \
+	fi
 	cargo build --release --locked --target-dir target
 	mkdir -p "$(HOME)/.local/bin"
 	@set -eu; \
@@ -106,7 +129,8 @@ sync-plugin:
 	if [ -n "$$bad" ]; then \
 		echo "sync-plugin: symlink or special file detected in staged skill" >&2; exit 2; \
 	fi; \
-	chmod 0755 "$$stage_skill"; \
+	find "$$stage_skill" -type d -exec chmod 0755 {} +; \
+	find "$$stage_skill" -type f -exec chmod 0644 {} +; \
 	if [ -d "$$dst_skill" ]; then \
 		bak_skill="$$(mktemp -d "$$dst_skills_dir/.setup-quality-gate.bak.XXXXXX")"; \
 		rmdir "$$bak_skill"; \
@@ -137,8 +161,8 @@ install-global:
 	while [ "$$home_dir" != "/" ] && [ "$${home_dir%/}" != "$$home_dir" ]; do \
 		home_dir="$${home_dir%/}"; \
 	done; \
-	if [ -L "$$home_dir" ] || [ ! -d "$$home_dir" ]; then \
-		echo "install-global: HOME must be a non-symlink directory: $$home_dir" >&2; exit 2; \
+	if [ "$$home_dir" = "/" ] || [ -L "$$home_dir" ] || [ ! -d "$$home_dir" ]; then \
+		echo "install-global: HOME must be a non-symlink directory (not /): $$home_dir" >&2; exit 2; \
 	fi; \
 	src_plugin="plugins/quality-gate"; \
 	src_skill="skills/setup-quality-gate"; \
@@ -183,6 +207,21 @@ install-global:
 			echo "install-global: target exists and is not a directory: $$tgt" >&2; exit 2; \
 		fi; \
 	done; \
+	g_cfg="$$home_dir/.config/agent-quality-gate/config.json"; \
+	for cfg_dir in "$$home_dir/.config" "$$home_dir/.config/agent-quality-gate"; do \
+		if [ -L "$$cfg_dir" ]; then \
+			echo "install-global: symlink ancestor not allowed: $$cfg_dir" >&2; exit 2; \
+		fi; \
+		if [ -e "$$cfg_dir" ] && [ ! -d "$$cfg_dir" ]; then \
+			echo "install-global: ancestor is not a directory: $$cfg_dir" >&2; exit 2; \
+		fi; \
+	done; \
+	if [ -L "$$g_cfg" ]; then \
+		echo "install-global: symlink config not allowed: $$g_cfg" >&2; exit 2; \
+	fi; \
+	if [ -e "$$g_cfg" ] && [ ! -f "$$g_cfg" ]; then \
+		echo "install-global: config.json is not a regular file: $$g_cfg" >&2; exit 2; \
+	fi; \
 	mkdir -p "$$p1" "$$p2" "$$p3"; \
 	for p in "$$p1" "$$p2" "$$p3"; do \
 		if [ -L "$$p" ] || [ ! -d "$$p" ]; then \
@@ -195,7 +234,7 @@ install-global:
 	placed1=0; placed2=0; placed3=0; \
 	done_ok=0; \
 	rollback_dir() { \
-		if [ "$$1" -eq 1 ] && [ -e "$$4" ]; then \
+		if [ "$$1" -eq 1 ] && [ -e "$$4" ] && [ ! -L "$$4" ]; then \
 			chmod -R u+w "$$4" 2>/dev/null || true; \
 			rm -rf -- "$$4" 2>/dev/null || true; \
 		fi; \
@@ -211,7 +250,7 @@ install-global:
 			rollback_dir "$$placed1" "$$backed1" "$$b1" "$$t1"; \
 		fi; \
 		for st in "$$s1" "$$s2" "$$s3"; do \
-			if [ -n "$$st" ] && [ -e "$$st" ]; then \
+			if [ -n "$$st" ] && [ -e "$$st" ] && [ ! -L "$$st" ]; then \
 				chmod -R u+w "$$st" 2>/dev/null || true; \
 				rm -rf -- "$$st" 2>/dev/null || true; \
 			fi; \
@@ -239,7 +278,11 @@ install-global:
 	if [ -L "$$s1/run-hook.sh" ] || [ ! -f "$$s1/run-hook.sh" ]; then \
 		echo "install-global: staged shim check failed" >&2; exit 2; \
 	fi; \
-	chmod 0755 "$$s1/run-hook.sh" "$$s1" "$$s2" "$$s3"; \
+	for st in "$$s1" "$$s2" "$$s3"; do \
+		find "$$st" -type d -exec chmod 0755 {} +; \
+		find "$$st" -type f -exec chmod 0644 {} +; \
+	done; \
+	chmod 0755 "$$s1/run-hook.sh"; \
 	if [ -d "$$t1" ]; then \
 		b1="$$(mktemp -d "$$p1/.quality-gate.bak.XXXXXX")"; \
 		rmdir "$$b1"; \
@@ -270,6 +313,31 @@ install-global:
 	mv -- "$$s3" "$$t3"; \
 	s3=""; \
 	placed3=1; \
+	if [ -e "$$g_cfg" ] || [ -L "$$g_cfg" ]; then \
+		qg_bin=""; \
+		for cand in "/usr/local/bin/quality-guard" "$$home_dir/.local/bin/quality-guard"; do \
+			if [ -n "$$cand" ] && [ ! -L "$$cand" ] && [ -f "$$cand" ] && [ -x "$$cand" ]; then \
+				qg_bin="$$cand"; \
+				break; \
+			fi; \
+		done; \
+		if [ -z "$$qg_bin" ]; then \
+			cand="$$(command -v quality-guard 2>/dev/null || true)"; \
+			case "$$cand" in \
+			/*) \
+				if [ -n "$$cand" ] && [ ! -L "$$cand" ] && [ -f "$$cand" ] && [ -x "$$cand" ]; then \
+					qg_bin="$$cand"; \
+				fi; \
+				;; \
+			esac; \
+		fi; \
+		if [ -z "$$qg_bin" ]; then \
+			echo "install-global: quality-guard binary not found for configure --global --sync" >&2; exit 2; \
+		fi; \
+		if ! HOME="$$home_dir" "$$qg_bin" configure --global --sync </dev/null >/dev/null; then \
+			echo "install-global: configure --global --sync failed (fail-closed)" >&2; exit 2; \
+		fi; \
+	fi; \
 	done_ok=1; \
 	for bak in "$$b1" "$$b2" "$$b3"; do \
 		if [ -n "$$bak" ] && [ -e "$$bak" ]; then \

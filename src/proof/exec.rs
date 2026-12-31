@@ -1,7 +1,7 @@
-//! Direct check-command execution with hard timeout for `AGY_STOP_CHECK=1` /
-//! `proof_of_done.run_check_in_stop_hook`.
+//! Sanitized check-command execution for `quality-guard run-check` and `verify` Contour A.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -9,9 +9,21 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::DEFAULT_CHECK_CMD_PATTERNS;
+use crate::audit::current_timestamp_ms;
+use crate::audit::state_dir::verify_no_symlink_ancestors;
+use crate::git_diff::plumbing::GitExec;
+use crate::onboarding::workspace::find_repo_root;
+use crate::policy::config::validate_project_config;
+use crate::policy::{
+    EmbeddedPolicies, GuardEnv, ProjectConfig, parse_json_no_duplicates,
+    read_verified_regular_bytes,
+};
 
-/// Default timeout (`120` seconds) for direct check-command execution in `Stop`.
+use super::git_sanitized::remove_runtime_env;
+use super::stop::compute_receipt_fingerprint_with;
+use super::{DEFAULT_CHECK_CMD_PATTERNS, Receipt, write_receipt};
+
+/// Default timeout (`120` seconds) for bounded check-command execution (used by `verify` Contour A).
 pub const DEFAULT_STOP_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -134,6 +146,273 @@ pub(crate) fn run_check_command_with_timeout_env(
     }
 }
 
+const CONFIG_REL: &str = ".quality-gate.json";
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+#[cfg(unix)]
+const UNSAFE_PATH_ROOTS: &[&str] = &["/tmp", "/var/tmp", "/dev/shm"];
+#[cfg(not(unix))]
+const UNSAFE_PATH_ROOTS: &[&str] = &[];
+
+/// Runs the configured `proof_of_done.check_cmd_patterns[0]` in the repository root,
+/// streams its output, verifies the worktree fingerprint is unchanged, and atomically
+/// writes a proof-of-done receipt.
+///
+/// # Errors
+///
+/// Returns an error if the repository/config is invalid, the command pattern is empty,
+/// the command fails or mutates the worktree, or the receipt cannot be persisted.
+pub fn run_checked_command(cwd: &Path, env: &GuardEnv) -> Result<(), String> {
+    let repo_root = find_repo_root(cwd)?;
+    let cfg = load_run_check_config(&repo_root)?;
+    let cmd = select_explicit_check_command(&cfg.proof_of_done.check_cmd_patterns)?;
+    if env.state_home.is_none() {
+        return Err(
+            "failed to persist check receipt: no valid HOME/state_home (fail-closed)".to_owned(),
+        );
+    }
+    let safe_path = build_safe_path(std::env::var_os("PATH").as_deref(), &repo_root)?;
+    let git_bin = resolve_safe_git(&safe_path, &repo_root)?;
+    let git_exec = GitExec::Explicit {
+        binary: &git_bin,
+        safe_path: &safe_path,
+    };
+    let sha_before = compute_receipt_fingerprint_with(&repo_root, git_exec)?;
+    run_streaming_shell(&repo_root, cmd, &safe_path)?;
+    let sha_after = compute_receipt_fingerprint_with(&repo_root, git_exec)?;
+    if sha_before != sha_after {
+        return Err(format!(
+            "check command '{cmd}' mutated repository worktree (fail-closed)"
+        ));
+    }
+    let receipt = Receipt {
+        worktree_sha256: sha_after,
+        command: cmd.to_owned(),
+        timestamp_ms: current_timestamp_ms(),
+    };
+    match write_receipt(env, &repo_root, &receipt) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(
+            "failed to persist check receipt: no valid HOME/state_home (fail-closed)".to_owned(),
+        ),
+        Err(err) => Err(format!(
+            "failed to persist check receipt (fail-closed): {err}"
+        )),
+    }
+}
+
+fn select_explicit_check_command(patterns: &[String]) -> Result<&str, String> {
+    patterns
+        .first()
+        .map(String::as_str)
+        .filter(|cmd| !cmd.trim().is_empty())
+        .ok_or_else(|| {
+            "proof_of_done.check_cmd_patterns[0] is missing or empty (fail-closed)".to_owned()
+        })
+}
+
+fn load_run_check_config(repo_root: &Path) -> Result<ProjectConfig, String> {
+    let path = repo_root.join(CONFIG_REL);
+    verify_no_symlink_ancestors(repo_root, &path)?;
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|err| format!("missing or unreadable {CONFIG_REL} (fail-closed): {err}"))?;
+    let bytes = read_verified_regular_bytes(&path, &meta, MAX_CONFIG_BYTES, CONFIG_REL)
+        .map_err(|err| err.to_string())?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|err| format!("{CONFIG_REL} is not valid UTF-8 (fail-closed): {err}"))?;
+    let cfg: ProjectConfig = parse_json_no_duplicates(&raw)
+        .map_err(|err| format!("invalid {CONFIG_REL} (fail-closed): {err}"))?;
+    let embedded = EmbeddedPolicies::load().map_err(|err| err.to_string())?;
+    validate_project_config(&cfg, &embedded, env!("CARGO_PKG_VERSION"))
+        .map_err(|err| err.to_string())?;
+    Ok(cfg)
+}
+
+fn run_streaming_shell(repo_root: &Path, cmd: &str, safe_path: &OsStr) -> Result<(), String> {
+    #[cfg(unix)]
+    let mut command = shell_command(cmd);
+    #[cfg(not(unix))]
+    let mut command = shell_command(cmd)?;
+    command
+        .current_dir(repo_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    configure_sanitized_env(&mut command, safe_path);
+    let status = command
+        .status()
+        .map_err(|err| format!("failed to spawn check command '{cmd}': {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "check command '{cmd}' failed ({status}, fail-closed)"
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn shell_command(cmd: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(cmd);
+    command
+}
+
+#[cfg(not(unix))]
+fn shell_command(cmd: &str) -> Result<Command, String> {
+    let root = std::env::var_os("SystemRoot")
+        .ok_or_else(|| "SystemRoot is not set; cannot resolve absolute cmd.exe".to_owned())?;
+    let root_path = std::path::PathBuf::from(&root);
+    if !root_path.is_absolute() {
+        return Err("SystemRoot is not absolute (fail-closed)".to_owned());
+    }
+    let full = root_path.join("System32").join("cmd.exe");
+    let meta = fs::symlink_metadata(&full)
+        .map_err(|err| format!("cannot stat absolute cmd.exe (fail-closed): {err}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("absolute cmd.exe is not a regular file (fail-closed)".to_owned());
+    }
+    let mut command = Command::new(full);
+    command.arg("/C").arg(cmd);
+    Ok(command)
+}
+
+fn configure_sanitized_env(command: &mut Command, safe_path: &OsStr) {
+    remove_runtime_env(command);
+    command.env("PATH", safe_path);
+}
+
+fn resolve_safe_git(safe_path: &OsStr, repo_root: &Path) -> Result<std::path::PathBuf, String> {
+    let canonical_repo = match fs::canonicalize(repo_root) {
+        Ok(path) => path,
+        Err(_) => repo_root.to_path_buf(),
+    };
+    let exe = if cfg!(windows) { "git.exe" } else { "git" };
+    for dir in std::env::split_paths(safe_path) {
+        let candidate = dir.join(exe);
+        if let Some(resolved) = resolve_safe_git_binary(&candidate, repo_root, &canonical_repo) {
+            return Ok(resolved);
+        }
+    }
+    Err("unable to locate safe absolute git executable in sanitized PATH (fail-closed)".to_owned())
+}
+
+fn resolve_safe_git_binary(
+    path: &Path,
+    repo_root: &Path,
+    canonical_repo: &Path,
+) -> Option<std::path::PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    let (resolved, target_meta) = if meta.file_type().is_symlink() {
+        let canonical = fs::canonicalize(path).ok()?;
+        if canonical.starts_with(repo_root)
+            || canonical.starts_with(canonical_repo)
+            || is_under_unsafe_path_root(&canonical)
+        {
+            return None;
+        }
+        let canon_meta = fs::metadata(&canonical).ok()?;
+        (canonical, canon_meta)
+    } else {
+        (path.to_path_buf(), meta)
+    };
+    if !target_meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if target_meta.permissions().mode() & 0o111 == 0 || is_world_writable(&target_meta) {
+            return None;
+        }
+    }
+    Some(resolved)
+}
+
+fn build_safe_path(original: Option<&OsStr>, repo_root: &Path) -> Result<OsString, String> {
+    let canonical_repo = match fs::canonicalize(repo_root) {
+        Ok(path) => path,
+        Err(_) => repo_root.to_path_buf(),
+    };
+    let mut safe: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(raw) = original {
+        for entry in std::env::split_paths(raw) {
+            if is_safe_path_entry(&entry, repo_root, &canonical_repo) {
+                safe.push(entry);
+            }
+        }
+    }
+    if safe.is_empty() {
+        return Ok(default_safe_path());
+    }
+    std::env::join_paths(&safe)
+        .map_err(|err| format!("failed to construct sanitized PATH (fail-closed): {err}"))
+}
+
+fn is_safe_path_entry(entry: &Path, repo_root: &Path, canonical_repo: &Path) -> bool {
+    if entry.as_os_str().is_empty() || !entry.is_absolute() {
+        return false;
+    }
+    if entry.starts_with(repo_root) || entry.starts_with(canonical_repo) {
+        return false;
+    }
+    if is_under_unsafe_path_root(entry) {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(entry) else {
+        return false;
+    };
+    if !meta.is_dir() || is_world_writable(&meta) {
+        return false;
+    }
+    let Ok(canonical) = fs::canonicalize(entry) else {
+        return false;
+    };
+    if canonical.starts_with(repo_root)
+        || canonical.starts_with(canonical_repo)
+        || is_under_unsafe_path_root(&canonical)
+    {
+        return false;
+    }
+    let Ok(canon_meta) = fs::metadata(&canonical) else {
+        return false;
+    };
+    !is_world_writable(&canon_meta)
+}
+
+fn is_under_unsafe_path_root(path: &Path) -> bool {
+    UNSAFE_PATH_ROOTS.iter().any(|root| {
+        let root_path = Path::new(root);
+        if path.starts_with(root_path) {
+            return true;
+        }
+        fs::canonicalize(root_path).is_ok_and(|canon| path.starts_with(&canon))
+    })
+}
+
+#[cfg(unix)]
+fn is_world_writable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    (meta.permissions().mode() & 0o002) != 0
+}
+
+#[cfg(not(unix))]
+fn is_world_writable(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn default_safe_path() -> OsString {
+    OsString::from("/usr/bin:/bin")
+}
+
+#[cfg(not(unix))]
+fn default_safe_path() -> OsString {
+    OsString::from(r"C:\Windows\System32")
+}
+
 fn drain_reader_by_deadline(
     rx: Option<mpsc::Receiver<Vec<u8>>>,
     deadline: Instant,
@@ -202,6 +481,52 @@ fn format_output_tail(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn is_safe_git_binary_rejects_world_writable_git() -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|err| err.to_string())?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qg-safe-git-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let git = dir.join("git");
+        let fake_repo = dir.join("repo");
+        fs::write(&git, "#!/bin/sh\nexit 0\n").map_err(|err| err.to_string())?;
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o777))
+            .map_err(|err| err.to_string())?;
+        assert!(
+            resolve_safe_git_binary(&git, &fake_repo, &fake_repo).is_none(),
+            "world-writable git must be rejected"
+        );
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        assert!(
+            resolve_safe_git_binary(&git, &fake_repo, &fake_repo).is_some(),
+            "regular executable git allowed"
+        );
+        // Symlink pointing into /tmp (unsafe root) must be rejected.
+        let bad_link = dir.join("git-link-tmp");
+        std::os::unix::fs::symlink(&git, &bad_link).map_err(|err| err.to_string())?;
+        assert!(
+            resolve_safe_git_binary(&bad_link, &fake_repo, &fake_repo).is_none(),
+            "symlink to /tmp git must be rejected"
+        );
+        // Symlink pointing to safe system git (e.g. /usr/bin/git) must be allowed.
+        let sys_git = Path::new("/usr/bin/git");
+        if sys_git.is_file() {
+            let good_link = dir.join("git-link-sys");
+            std::os::unix::fs::symlink(sys_git, &good_link).map_err(|err| err.to_string())?;
+            assert!(
+                resolve_safe_git_binary(&good_link, &fake_repo, &fake_repo).is_some(),
+                "symlink to safe system git must be allowed"
+            );
+        }
+        fs::remove_dir_all(&dir).map_err(|err| err.to_string())?;
+        Ok(())
+    }
 
     #[test]
     fn run_check_command_with_timeout_kills_hanging_child() {

@@ -67,30 +67,6 @@ pub fn matches_check_cmd(
     true
 }
 
-/// Returns `true` iff `cmd` is a single-line `&&`-only shell command where every segment
-/// belongs to the strict read-only allowlist without assignments, redirects, or dynamic words.
-#[must_use]
-pub(crate) fn is_readonly_shell_command(
-    cmd: &str,
-    ctx: PathContext<'_>,
-    engine: &PolicyEngine,
-) -> bool {
-    if !check_shell_command(cmd, ctx, engine).is_allow() {
-        return false;
-    }
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
-        return false;
-    }
-    let Some(segments) = parse_strict_and_chain(trimmed) else {
-        return false;
-    };
-    !segments.is_empty()
-        && segments
-            .iter()
-            .all(|seg| !seg.has_assignments && is_allowed_readonly_tail(&seg.argv))
-}
-
 fn parse_strict_and_chain(cmd: &str) -> Option<Vec<ParsedSegment>> {
     let options = ParserOptions::default();
     let mut parser = Parser::new(Cursor::new(cmd.as_bytes()), &options);
@@ -313,6 +289,9 @@ fn is_forbidden_pre_or_check_cmd(argv: &[String]) -> bool {
     let Some(first) = argv.first() else {
         return true;
     };
+    if cmd_basename(first) == "git" {
+        return !is_allowed_readonly_git(&argv[1..]);
+    }
     matches!(
         cmd_basename(first),
         "cd" | "pushd"

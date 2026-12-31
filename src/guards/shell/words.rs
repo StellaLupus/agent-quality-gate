@@ -36,6 +36,7 @@ pub(super) struct EvaluatedWord {
     pub basename_has_dynamic: bool,
     pub glob_flags: WordGlobFlags,
     pub embedded_commands: Vec<String>,
+    pub path_mutated: bool,
 }
 
 impl EvaluatedWord {
@@ -50,6 +51,7 @@ impl EvaluatedWord {
             basename_has_dynamic: false,
             glob_flags: WordGlobFlags::default(),
             embedded_commands: Vec::new(),
+            path_mutated: false,
         }
     }
 
@@ -62,6 +64,7 @@ impl EvaluatedWord {
             basename_has_dynamic: false,
             glob_flags: WordGlobFlags::default(),
             embedded_commands: Vec::new(),
+            path_mutated: false,
         }
     }
 
@@ -81,6 +84,7 @@ impl EvaluatedWord {
             basename_has_dynamic: self.basename_has_dynamic,
             glob_flags: self.glob_flags,
             embedded_commands: Vec::new(),
+            path_mutated: self.path_mutated,
         }
     }
 }
@@ -167,12 +171,30 @@ pub(super) fn evaluate_word(
     options: &ParserOptions,
     engine: &PolicyEngine,
 ) -> Result<EvaluatedWord, Decision> {
-    evaluate_word_with_depth(raw, WordContext::Unquoted, options, engine, 0)
+    evaluate_word_with_args(raw, &[], options, engine)
+}
+
+/// Parses and inspects a shell word with optional static positional parameters (`$0`, `$1..`, `$@`).
+pub(super) fn evaluate_word_with_args(
+    raw: &str,
+    positional_args: &[EvaluatedWord],
+    options: &ParserOptions,
+    engine: &PolicyEngine,
+) -> Result<EvaluatedWord, Decision> {
+    evaluate_word_with_depth(
+        raw,
+        WordContext::Unquoted,
+        positional_args,
+        options,
+        engine,
+        0,
+    )
 }
 
 fn evaluate_word_with_depth(
     raw: &str,
     ctx: WordContext,
+    positional_args: &[EvaluatedWord],
     options: &ParserOptions,
     engine: &PolicyEngine,
     depth: usize,
@@ -199,7 +221,15 @@ fn evaluate_word_with_depth(
         ))
     })?;
     let mut out = EvaluatedWord::default();
-    walk_pieces(&pieces, ctx, options, engine, depth + 1, &mut out)?;
+    walk_pieces(
+        &pieces,
+        ctx,
+        positional_args,
+        options,
+        engine,
+        depth + 1,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -219,13 +249,22 @@ pub(super) fn evaluate_heredoc(
         ))
     })?;
     let mut out = EvaluatedWord::default();
-    walk_pieces(&pieces, WordContext::Heredoc, options, engine, 1, &mut out)?;
+    walk_pieces(
+        &pieces,
+        WordContext::Heredoc,
+        &[],
+        options,
+        engine,
+        1,
+        &mut out,
+    )?;
     Ok(out)
 }
 
 fn walk_pieces(
     pieces: &[WordPieceWithSource],
     ctx: WordContext,
+    positional_args: &[EvaluatedWord],
     options: &ParserOptions,
     engine: &PolicyEngine,
     depth: usize,
@@ -265,6 +304,7 @@ fn walk_pieces(
                 walk_pieces(
                     inner,
                     WordContext::DoubleQuoted,
+                    positional_args,
                     options,
                     engine,
                     depth + 1,
@@ -283,12 +323,51 @@ fn walk_pieces(
                 inspect_arith_word(&expr.value, ctx, options, engine, depth + 1, out)?;
             }
             WordPiece::ParameterExpansion(param_expr) => {
-                mark_dynamic(out);
+                if !try_expand_positional(param_expr, ctx, positional_args, out) {
+                    mark_dynamic(out);
+                }
                 walk_parameter_expr(param_expr, ctx, options, engine, depth + 1, out)?;
             }
         }
     }
     Ok(())
+}
+
+fn try_expand_positional(
+    expr: &ParameterExpr,
+    ctx: WordContext,
+    positional_args: &[EvaluatedWord],
+    out: &mut EvaluatedWord,
+) -> bool {
+    if positional_args.is_empty() {
+        return false;
+    }
+    let ParameterExpr::Parameter { parameter, .. } = expr else {
+        return false;
+    };
+    match parameter {
+        Parameter::Positional(n) => {
+            let Some(bound) = positional_args.get(*n as usize) else {
+                return false;
+            };
+            push_literal_text(&bound.literal, ctx == WordContext::Unquoted, out);
+            !bound.has_dynamic
+        }
+        Parameter::Special(word::SpecialParameter::AllPositionalParameters { .. }) => {
+            let rest = positional_args.get(1..).unwrap_or(&[]);
+            if rest.is_empty() {
+                return false;
+            }
+            let joined = rest
+                .iter()
+                .map(|w| w.literal.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            push_literal_text(&joined, ctx == WordContext::Unquoted, out);
+            !rest.iter().any(|w| w.has_dynamic)
+        }
+        _ => false,
+    }
 }
 
 fn expand_tilde(tilde: &TildeExpr, engine: &PolicyEngine, out: &mut EvaluatedWord) {
@@ -328,6 +407,9 @@ fn inspect_parameter(
     match parameter {
         Parameter::Named(name) => {
             if check_assign {
+                if name == "PATH" {
+                    out.path_mutated = true;
+                }
                 let d = check_env_var_name(name, engine);
                 if d.kind() == DecisionKind::Deny {
                     return Err(d);
@@ -336,6 +418,9 @@ fn inspect_parameter(
         }
         Parameter::NamedWithIndex { name, index } => {
             if check_assign {
+                if name == "PATH" {
+                    out.path_mutated = true;
+                }
                 let d = check_env_var_name(name, engine);
                 if d.kind() == DecisionKind::Deny {
                     return Err(d);
@@ -438,13 +523,13 @@ fn inspect_arith_word(
     depth: usize,
     out: &mut EvaluatedWord,
 ) -> Result<(), Decision> {
-    let d_raw = check_arithmetic_expr(raw, engine);
+    let d_raw = check_arithmetic_expr(raw, engine, &mut out.path_mutated);
     if d_raw.kind() == DecisionKind::Deny {
         return Err(d_raw);
     }
     let decoded = inspect_nested_word(raw, ctx, options, engine, depth, out)?;
     if decoded != raw {
-        let d_dec = check_arithmetic_expr(&decoded, engine);
+        let d_dec = check_arithmetic_expr(&decoded, engine, &mut out.path_mutated);
         if d_dec.kind() == DecisionKind::Deny {
             return Err(d_dec);
         }
@@ -463,15 +548,19 @@ fn inspect_nested_word(
     if raw.is_empty() {
         return Ok(String::new());
     }
-    let nested = evaluate_word_with_depth(raw, ctx, options, engine, depth)?;
+    let nested = evaluate_word_with_depth(raw, ctx, &[], options, engine, depth)?;
+    out.path_mutated |= nested.path_mutated;
     out.embedded_commands.extend(nested.embedded_commands);
     Ok(nested.literal)
 }
 
 /// Checks an arithmetic expression for assignments (`=`, `+=`, `++`, `--`, etc.) to protected
-/// environment variables. Falls back to a conservative lexical scan when dynamic syntax prevents
-/// static arithmetic parsing.
-pub(super) fn check_arithmetic_expr(expr: &str, engine: &PolicyEngine) -> Decision {
+/// environment variables, and records `PATH` mutation in a single traversal.
+pub(super) fn check_arithmetic_expr(
+    expr: &str,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+) -> Decision {
     if expr.trim().is_empty() {
         return Decision::allow();
     }
@@ -481,11 +570,12 @@ pub(super) fn check_arithmetic_expr(expr: &str, engine: &PolicyEngine) -> Decisi
         std::borrow::Cow::Borrowed(expr)
     };
     if let Err(d) = check_arith_preparse_depth(&normalized) {
+        *path_mutated = true;
         return d;
     }
     match brush_parser::arithmetic::parse(&normalized) {
-        Ok(ast_expr) => walk_arith_expr(&ast_expr, engine, 0),
-        Err(_) => scan_arith_assignments_fallback(&normalized, engine),
+        Ok(ast_expr) => walk_arith_expr(&ast_expr, engine, path_mutated, 0),
+        Err(_) => scan_arith_assignments_fallback(&normalized, engine, path_mutated),
     }
 }
 
@@ -510,8 +600,14 @@ fn check_arith_preparse_depth(expr: &str) -> Result<(), Decision> {
     Ok(())
 }
 
-fn walk_arith_expr(expr: &ArithmeticExpr, engine: &PolicyEngine, depth: usize) -> Decision {
+fn walk_arith_expr(
+    expr: &ArithmeticExpr,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+    depth: usize,
+) -> Decision {
     if depth > MAX_AST_DEPTH {
+        *path_mutated = true;
         return Decision::deny(format!(
             "arithmetic expression nesting depth exceeds maximum limit of {MAX_AST_DEPTH} (fail-closed)"
         ));
@@ -520,42 +616,90 @@ fn walk_arith_expr(expr: &ArithmeticExpr, engine: &PolicyEngine, depth: usize) -
         ArithmeticExpr::Literal(_) => Decision::allow(),
         ArithmeticExpr::Reference(target) => match target {
             ArithmeticTarget::Variable(_) => Decision::allow(),
-            ArithmeticTarget::ArrayElement(_, idx) => walk_arith_expr(idx, engine, depth + 1),
+            ArithmeticTarget::ArrayElement(_, idx) => {
+                walk_arith_expr(idx, engine, path_mutated, depth + 1)
+            }
         },
-        ArithmeticExpr::UnaryOp(_, inner) => walk_arith_expr(inner, engine, depth + 1),
+        ArithmeticExpr::UnaryOp(_, inner) => {
+            walk_arith_expr(inner, engine, path_mutated, depth + 1)
+        }
         ArithmeticExpr::BinaryOp(_, lhs, rhs) => strictest(
-            walk_arith_expr(lhs, engine, depth + 1),
-            walk_arith_expr(rhs, engine, depth + 1),
+            walk_arith_expr(lhs, engine, path_mutated, depth + 1),
+            walk_arith_expr(rhs, engine, path_mutated, depth + 1),
         ),
         ArithmeticExpr::Conditional(cond, then_e, else_e) => {
             let d = strictest(
-                walk_arith_expr(cond, engine, depth + 1),
-                walk_arith_expr(then_e, engine, depth + 1),
+                walk_arith_expr(cond, engine, path_mutated, depth + 1),
+                walk_arith_expr(then_e, engine, path_mutated, depth + 1),
             );
-            strictest(d, walk_arith_expr(else_e, engine, depth + 1))
+            strictest(d, walk_arith_expr(else_e, engine, path_mutated, depth + 1))
         }
         ArithmeticExpr::Assignment(target, rhs)
         | ArithmeticExpr::BinaryAssignment(_, target, rhs) => strictest(
-            check_arith_target(target, engine, depth + 1),
-            walk_arith_expr(rhs, engine, depth + 1),
+            check_arith_target(target, engine, path_mutated, depth + 1),
+            walk_arith_expr(rhs, engine, path_mutated, depth + 1),
         ),
-        ArithmeticExpr::UnaryAssignment(_, target) => check_arith_target(target, engine, depth + 1),
+        ArithmeticExpr::UnaryAssignment(_, target) => {
+            check_arith_target(target, engine, path_mutated, depth + 1)
+        }
     }
 }
 
-fn check_arith_target(target: &ArithmeticTarget, engine: &PolicyEngine, depth: usize) -> Decision {
+fn check_arith_target(
+    target: &ArithmeticTarget,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+    depth: usize,
+) -> Decision {
     match target {
-        ArithmeticTarget::Variable(name) => check_env_var_name(name, engine),
-        ArithmeticTarget::ArrayElement(name, idx) => strictest(
-            check_env_var_name(name, engine),
-            walk_arith_expr(idx, engine, depth + 1),
-        ),
+        ArithmeticTarget::Variable(name) => {
+            if name == "PATH" {
+                *path_mutated = true;
+            }
+            check_env_var_name(name, engine)
+        }
+        ArithmeticTarget::ArrayElement(name, idx) => {
+            if name == "PATH" {
+                *path_mutated = true;
+            }
+            strictest(
+                check_env_var_name(name, engine),
+                walk_arith_expr(idx, engine, path_mutated, depth + 1),
+            )
+        }
     }
 }
 
 /// Conservative identifier scanner for arithmetic expressions that fail static parsing
 /// (e.g. containing `$var` or `$(...)`).
-fn scan_arith_assignments_fallback(expr: &str, engine: &PolicyEngine) -> Decision {
+fn scan_arith_assignments_fallback(
+    expr: &str,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+) -> Decision {
+    let mut denied: Option<Decision> = None;
+    let result = visit_arith_assignment_names(expr, |name| {
+        if name == "PATH" {
+            *path_mutated = true;
+        }
+        if denied.is_none() {
+            let d = check_env_var_name(name, engine);
+            if d.kind() == DecisionKind::Deny {
+                denied = Some(d);
+            }
+        }
+    });
+    if let Err(d) = result {
+        *path_mutated = true;
+        return d;
+    }
+    match denied {
+        Some(d) => d,
+        None => Decision::allow(),
+    }
+}
+
+fn visit_arith_assignment_names(expr: &str, mut visit: impl FnMut(&str)) -> Result<(), Decision> {
     let bytes = expr.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -570,19 +714,13 @@ fn scan_arith_assignments_fallback(expr: &str, engine: &PolicyEngine) -> Decisio
         let name = &expr[start..i];
         let mut after = i;
         if bytes.get(after) == Some(&b'[') {
-            match skip_balanced_brackets(bytes, after) {
-                Ok(end) => after = end,
-                Err(d) => return d,
-            }
+            after = skip_balanced_brackets(bytes, after)?;
         }
         if has_prefix_inc_dec(bytes, start) || has_assign_or_postfix_op(bytes, after) {
-            let d = check_env_var_name(name, engine);
-            if d.kind() == DecisionKind::Deny {
-                return d;
-            }
+            visit(name);
         }
     }
-    Decision::allow()
+    Ok(())
 }
 
 fn skip_balanced_brackets(bytes: &[u8], mut i: usize) -> Result<usize, Decision> {

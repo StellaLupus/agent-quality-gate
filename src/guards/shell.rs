@@ -12,8 +12,10 @@ mod shim_audit;
 mod words;
 mod wrappers;
 
+use std::cell::Cell;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use brush_parser::ast::{
     self, AndOr, AssignmentName, AssignmentValue, Command, CommandPrefixOrSuffixItem,
@@ -29,11 +31,17 @@ use crate::{Decision, DecisionKind};
 pub use preparse::{MAX_AST_DEPTH, MAX_SHELL_CMD_BYTES, MAX_SHELL_NESTING};
 pub use shim_audit::{audit_posix_shell_script, audit_posix_shim_script};
 
-use env_vars::check_env_var_name;
+use env_vars::{
+    check_env_var_name, is_monotonic_env_var, is_static_truthy_value, mark_path_env_var,
+};
 use globs::{check_shell_path_target, contains_glob_meta};
 use mutators::check_command_invocation;
 use preparse::check_preparse_limits;
-use words::{EvaluatedWord, check_arithmetic_expr, evaluate_heredoc, evaluate_word};
+use words::{
+    EvaluatedWord, check_arithmetic_expr, evaluate_heredoc, evaluate_word, evaluate_word_with_args,
+};
+
+use crate::audit::state_dir::verify_no_symlink_ancestors;
 
 /// Upstream pipeline context passed into each command in a pipeline.
 #[derive(Debug, Clone, Default)]
@@ -49,6 +57,12 @@ pub(super) struct HeredocInput {
     pub has_dynamic: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FunctionScope {
+    TopLevel,
+    InsideFunction,
+}
+
 /// Mutable traversal state carried across a shell AST evaluation.
 #[derive(Clone)]
 pub(super) struct EvalState<'a> {
@@ -58,8 +72,13 @@ pub(super) struct EvalState<'a> {
     pub cwd_unknown: bool,
     pub inherited_heredocs: Vec<HeredocInput>,
     inherited_pipe: PipeInput,
+    positional_args: Vec<EvaluatedWord>,
     pub ast_depth: usize,
     pub shell_nesting: usize,
+    pub path_mutated: bool,
+    function_scope: FunctionScope,
+    func_calls_run_check: Rc<Cell<bool>>,
+    func_mutated_path: Rc<Cell<bool>>,
     pub options: ParserOptions,
 }
 
@@ -72,8 +91,13 @@ impl<'a> EvalState<'a> {
             cwd_unknown: false,
             inherited_heredocs: Vec::new(),
             inherited_pipe: PipeInput::default(),
+            positional_args: Vec::new(),
             ast_depth: 0,
             shell_nesting: 0,
+            path_mutated: false,
+            function_scope: FunctionScope::TopLevel,
+            func_calls_run_check: Rc::new(Cell::new(false)),
+            func_mutated_path: Rc::new(Cell::new(false)),
             options: ParserOptions::default(),
         }
     }
@@ -92,6 +116,29 @@ impl<'a> EvalState<'a> {
     fn exit_ast(&mut self) {
         self.ast_depth = self.ast_depth.saturating_sub(1);
     }
+
+    pub(super) fn mark_run_check_in_function(&self) {
+        if self.function_scope == FunctionScope::InsideFunction {
+            self.func_calls_run_check.set(true);
+        }
+    }
+
+    fn calls_run_check(&self) -> bool {
+        self.func_calls_run_check.get()
+    }
+
+    fn check_deferred_run_check(&self) -> Decision {
+        if self.path_mutated && self.function_scope == FunctionScope::InsideFunction {
+            self.func_mutated_path.set(true);
+        }
+        if self.calls_run_check() && (self.path_mutated || self.func_mutated_path.get()) {
+            Decision::deny(
+                "quality-guard run-check in shell function after PATH mutation is denied (Level 1)",
+            )
+        } else {
+            Decision::allow()
+        }
+    }
 }
 
 /// Evaluates a shell command string using a deterministic POSIX/Bash AST + `word::parse`.
@@ -104,25 +151,26 @@ pub fn check_shell_command(command: &str, ctx: PathContext<'_>, engine: &PolicyE
     eval_shell_program(command, &mut state, engine)
 }
 
-/// Escalates to Level 2 when active (`Interactive` -> `ForceAsk`, `Strict` -> `Deny`),
-/// or returns `Allow` in `Scope::Global`.
-pub(super) fn level2_if_active(engine: &PolicyEngine, reason: impl Into<String>) -> Decision {
-    if engine.is_level2_active() {
-        engine.level2_decision(reason)
-    } else {
-        Decision::allow()
-    }
-}
-
 /// Evaluates a nested shell command in an isolated child state (`sh -c`, `$(...)`, backticks, `env -S`).
 pub(super) fn eval_nested_shell(
     command: &str,
     parent_state: &EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    eval_nested_shell_with_args(command, Vec::new(), parent_state, engine)
+}
+
+/// Evaluates a nested shell command with explicit positional parameters (`sh -c '...' $0 $1 ...`).
+fn eval_nested_shell_with_args(
+    command: &str,
+    positional_args: Vec<EvaluatedWord>,
+    parent_state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
     let mut child = parent_state.clone();
     child.inherited_heredocs.clear();
     child.inherited_pipe = PipeInput::default();
+    child.positional_args = positional_args;
     eval_nested_shell_mut(command, &mut child, engine)
 }
 
@@ -183,7 +231,7 @@ fn eval_shell_program(command: &str, state: &mut EvalState<'_>, engine: &PolicyE
             return verdict;
         }
     }
-    verdict
+    strictest(verdict, state.check_deferred_run_check())
 }
 
 fn visit_compound_list(
@@ -198,7 +246,8 @@ fn visit_compound_list(
     for item in &list.0 {
         let d = if matches!(item.1, ast::SeparatorOperator::Async) {
             let mut async_state = state.clone();
-            visit_and_or_list(&item.0, &mut async_state, engine)
+            let d = visit_and_or_list(&item.0, &mut async_state, engine);
+            strictest(d, async_state.check_deferred_run_check())
         } else {
             visit_and_or_list(&item.0, state, engine)
         };
@@ -252,7 +301,11 @@ fn visit_pipeline(
         let (d, words) = if in_pipeline {
             let mut cmd_state = state.clone();
             cmd_state.inherited_pipe = PipeInput::default();
-            visit_command(cmd, &pipe_input, &mut cmd_state, engine)
+            let (cmd_decision, words) = visit_command(cmd, &pipe_input, &mut cmd_state, engine);
+            (
+                strictest(cmd_decision, cmd_state.check_deferred_run_check()),
+                words,
+            )
         } else {
             visit_command(cmd, &pipe_input, state, engine)
         };
@@ -312,34 +365,53 @@ fn visit_compound_with_redirects(
     state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    let mut verdict = Decision::allow();
     let mut collected_heredocs = Vec::new();
+    if isolate_state {
+        let mut isolated = state.clone();
+        isolated.function_scope = FunctionScope::InsideFunction;
+        let redir_verdict =
+            visit_redirect_list(redirects, &mut collected_heredocs, &mut isolated, engine);
+        if redir_verdict.kind() == DecisionKind::Deny {
+            state.path_mutated |= isolated.path_mutated;
+            return redir_verdict;
+        }
+        isolated.inherited_heredocs.extend(collected_heredocs);
+        isolated.inherited_pipe = pipe.clone();
+        let body_verdict = visit_compound_command(compound, &mut isolated, engine);
+        state.path_mutated |= isolated.path_mutated;
+        return strictest(redir_verdict, body_verdict);
+    }
 
+    let redir_verdict = visit_redirect_list(redirects, &mut collected_heredocs, state, engine);
+    if redir_verdict.kind() == DecisionKind::Deny {
+        return redir_verdict;
+    }
+    let prev_len = state.inherited_heredocs.len();
+    let prev_pipe = std::mem::replace(&mut state.inherited_pipe, pipe.clone());
+    state.inherited_heredocs.extend(collected_heredocs);
+    let body_verdict = visit_compound_command(compound, state, engine);
+    state.inherited_heredocs.truncate(prev_len);
+    state.inherited_pipe = prev_pipe;
+    strictest(redir_verdict, body_verdict)
+}
+
+fn visit_redirect_list(
+    redirects: Option<&ast::RedirectList>,
+    heredocs: &mut Vec<HeredocInput>,
+    state: &mut EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut verdict = Decision::allow();
     if let Some(redir_list) = redirects {
         for redir in &redir_list.0 {
-            let d = visit_redirect(redir, &mut collected_heredocs, state, engine);
+            let d = visit_redirect(redir, heredocs, state, engine);
             verdict = strictest(verdict, d);
             if verdict.kind() == DecisionKind::Deny {
                 return verdict;
             }
         }
     }
-
-    let body_verdict = if isolate_state {
-        let mut isolated = state.clone();
-        isolated.inherited_heredocs.extend(collected_heredocs);
-        isolated.inherited_pipe = pipe.clone();
-        visit_compound_command(compound, &mut isolated, engine)
-    } else {
-        let prev_len = state.inherited_heredocs.len();
-        let prev_pipe = std::mem::replace(&mut state.inherited_pipe, pipe.clone());
-        state.inherited_heredocs.extend(collected_heredocs);
-        let d = visit_compound_command(compound, state, engine);
-        state.inherited_heredocs.truncate(prev_len);
-        state.inherited_pipe = prev_pipe;
-        d
-    };
-    strictest(verdict, body_verdict)
+    verdict
 }
 
 fn visit_compound_command(
@@ -351,7 +423,8 @@ fn visit_compound_command(
         CompoundCommand::BraceGroup(bg) => visit_compound_list(&bg.list, state, engine),
         CompoundCommand::Subshell(sub) => {
             let mut sub_state = state.clone();
-            visit_compound_list(&sub.list, &mut sub_state, engine)
+            let d = visit_compound_list(&sub.list, &mut sub_state, engine);
+            strictest(d, sub_state.check_deferred_run_check())
         }
         CompoundCommand::IfClause(if_clause) => visit_if_clause(if_clause, state, engine),
         CompoundCommand::WhileClause(clause) | CompoundCommand::UntilClause(clause) => {
@@ -416,7 +489,7 @@ fn visit_if_clause(
 
 fn visit_coprocess(
     coproc: &ast::CoprocessCommand,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     let mut verdict = Decision::allow();
@@ -424,6 +497,7 @@ fn visit_coprocess(
         match evaluate_and_run_embedded(name_word, state, engine) {
             Ok((eval_w, d)) => {
                 verdict = strictest(verdict, d);
+                mark_path_env_var(&eval_w.literal, state);
                 verdict = strictest(verdict, check_env_var_name(&eval_w.literal, engine));
             }
             Err(d) => return d,
@@ -434,9 +508,10 @@ fn visit_coprocess(
     }
     let mut sub_state = state.clone();
     let no_pipe = PipeInput::default();
+    let body_decision = visit_command(&coproc.body, &no_pipe, &mut sub_state, engine).0;
     strictest(
         verdict,
-        visit_command(&coproc.body, &no_pipe, &mut sub_state, engine).0,
+        strictest(body_decision, sub_state.check_deferred_run_check()),
     )
 }
 
@@ -445,6 +520,7 @@ fn visit_for_clause(
     state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    mark_path_env_var(&for_clause.variable_name, state);
     let mut verdict = check_env_var_name(&for_clause.variable_name, engine);
     if let Some(values) = &for_clause.values {
         for val in values {
@@ -508,6 +584,7 @@ fn merge_branch_cwd(branches: &[EvalState<'_>], target: &mut EvalState<'_>) {
     let Some(first) = branches.first() else {
         return;
     };
+    target.path_mutated |= branches.iter().any(|b| b.path_mutated);
     if branches.iter().any(|b| b.cwd_unknown) {
         target.cwd_unknown = true;
         target.dir_stack.clear();
@@ -556,9 +633,19 @@ fn visit_extended_test(
                         return d;
                     }
                 };
-                d = strictest(d, check_bracket_subscript_arith(&word.value, engine));
+                d = strictest(
+                    d,
+                    check_bracket_subscript_arith(&word.value, engine, &mut state.path_mutated),
+                );
                 if eval_w.literal != word.value {
-                    d = strictest(d, check_bracket_subscript_arith(&eval_w.literal, engine));
+                    d = strictest(
+                        d,
+                        check_bracket_subscript_arith(
+                            &eval_w.literal,
+                            engine,
+                            &mut state.path_mutated,
+                        ),
+                    );
                 }
                 d
             } else {
@@ -582,8 +669,14 @@ fn visit_extended_test(
             };
             let mut d = strictest(d_lhs, d_rhs);
             if is_arith_binary_predicate(pred) {
-                d = strictest(d, check_arithmetic_expr(&eval_lhs.literal, engine));
-                d = strictest(d, check_arithmetic_expr(&eval_rhs.literal, engine));
+                d = strictest(
+                    d,
+                    check_arithmetic_expr(&eval_lhs.literal, engine, &mut state.path_mutated),
+                );
+                d = strictest(
+                    d,
+                    check_arithmetic_expr(&eval_rhs.literal, engine, &mut state.path_mutated),
+                );
             }
             d
         }
@@ -614,13 +707,20 @@ fn visit_simple_command(
     let mut words = Vec::new();
     let mut heredocs = state.inherited_heredocs.clone();
 
+    let has_command_word = simple.word_or_name.is_some();
     if let Some(prefix) = &simple.prefix {
-        for item in &prefix.0 {
-            let d = visit_prefix_or_suffix(item, true, &mut words, &mut heredocs, state, engine);
-            verdict = strictest(verdict, d);
-            if verdict.kind() == DecisionKind::Deny {
-                return (verdict, words);
-            }
+        let d = visit_prefix_or_suffix_list(
+            &prefix.0,
+            true,
+            has_command_word,
+            &mut words,
+            &mut heredocs,
+            state,
+            engine,
+        );
+        verdict = strictest(verdict, d);
+        if verdict.kind() == DecisionKind::Deny {
+            return (verdict, words);
         }
     }
 
@@ -638,12 +738,18 @@ fn visit_simple_command(
     }
 
     if let Some(suffix) = &simple.suffix {
-        for item in &suffix.0 {
-            let d = visit_prefix_or_suffix(item, false, &mut words, &mut heredocs, state, engine);
-            verdict = strictest(verdict, d);
-            if verdict.kind() == DecisionKind::Deny {
-                return (verdict, words);
-            }
+        let d = visit_prefix_or_suffix_list(
+            &suffix.0,
+            false,
+            has_command_word,
+            &mut words,
+            &mut heredocs,
+            state,
+            engine,
+        );
+        verdict = strictest(verdict, d);
+        if verdict.kind() == DecisionKind::Deny {
+            return (verdict, words);
         }
     }
 
@@ -655,9 +761,84 @@ fn visit_simple_command(
     (verdict, words)
 }
 
+fn visit_prefix_or_suffix_list(
+    items: &[CommandPrefixOrSuffixItem],
+    is_prefix: bool,
+    has_command_word: bool,
+    words: &mut Vec<EvaluatedWord>,
+    heredocs: &mut Vec<HeredocInput>,
+    state: &mut EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut verdict = Decision::allow();
+    for (idx, item) in items.iter().enumerate() {
+        if let CommandPrefixOrSuffixItem::Word(word) = item
+            && matches!(
+                items.get(idx + 1),
+                Some(CommandPrefixOrSuffixItem::IoRedirect(_))
+            )
+        {
+            let fd_d = check_named_fd_allocation(&word.value, state, engine);
+            verdict = strictest(verdict, fd_d);
+            if verdict.kind() == DecisionKind::Deny {
+                return verdict;
+            }
+        }
+        let d = visit_prefix_or_suffix(
+            item,
+            is_prefix,
+            has_command_word,
+            words,
+            heredocs,
+            state,
+            engine,
+        );
+        verdict = strictest(verdict, d);
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+    verdict
+}
+
+fn check_named_fd_allocation(
+    raw: &str,
+    state: &mut EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    let Some(inner) = raw.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return Decision::allow();
+    };
+    if inner.is_empty() {
+        return Decision::allow();
+    }
+    let (name, subscript) = match inner.split_once('[') {
+        Some((n, rest)) => (n, rest.strip_suffix(']')),
+        None => (inner, None),
+    };
+    let valid_ident = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_ident {
+        return Decision::allow();
+    }
+    mark_path_env_var(name, state);
+    let mut verdict = check_env_var_name(name, engine);
+    if verdict.kind() == DecisionKind::Deny {
+        return verdict;
+    }
+    if let Some(sub) = subscript {
+        verdict = strictest(verdict, eval_arith_raw_word(sub, state, engine));
+    }
+    verdict
+}
+
 fn visit_prefix_or_suffix(
     item: &CommandPrefixOrSuffixItem,
     is_prefix: bool,
+    has_command_word: bool,
     words: &mut Vec<EvaluatedWord>,
     heredocs: &mut Vec<HeredocInput>,
     state: &mut EvalState<'_>,
@@ -665,6 +846,12 @@ fn visit_prefix_or_suffix(
 ) -> Decision {
     match item {
         CommandPrefixOrSuffixItem::Word(word) => {
+            if matches!(word.value.as_str(), "\"$@\"" | "$@" | "\"${@}\"" | "${@}")
+                && state.positional_args.len() > 1
+            {
+                words.extend(state.positional_args[1..].iter().cloned());
+                return Decision::allow();
+            }
             match evaluate_and_run_embedded(word, state, engine) {
                 Ok((eval_w, d)) => {
                     words.push(eval_w);
@@ -679,8 +866,18 @@ fn visit_prefix_or_suffix(
         CommandPrefixOrSuffixItem::AssignmentWord(assign, raw_word) => {
             if is_prefix {
                 let mut verdict = match &assign.name {
-                    AssignmentName::VariableName(n) => check_env_var_name(n, engine),
+                    AssignmentName::VariableName(n) => {
+                        mark_path_env_var(n, state);
+                        check_prefix_assignment_name(
+                            n,
+                            assign,
+                            is_prefix && has_command_word,
+                            state,
+                            engine,
+                        )
+                    }
                     AssignmentName::ArrayElementName(n, subscript) => {
+                        mark_path_env_var(n, state);
                         let d = check_env_var_name(n, engine);
                         if d.kind() == DecisionKind::Deny {
                             return d;
@@ -707,14 +904,134 @@ fn visit_prefix_or_suffix(
             let mut sub_state = state.clone();
             let d = visit_compound_list(&sub.list, &mut sub_state, engine);
             words.push(EvaluatedWord::dynamic_procsub());
-            d
+            strictest(d, sub_state.check_deferred_run_check())
         }
     }
 }
 
+fn check_prefix_assignment_name(
+    name: &str,
+    assign: &ast::Assignment,
+    is_prefix_command_assignment: bool,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    if is_monotonic_env_var(name) {
+        let static_truthy = static_assignment_scalar(assign, state, engine)
+            .is_some_and(|value| is_static_truthy_value(&value));
+        return if !assign.append && static_truthy {
+            Decision::allow()
+        } else {
+            check_env_var_name(name, engine)
+        };
+    }
+    if name == "PYTHONPATH" {
+        return check_pythonpath_assignment(assign, is_prefix_command_assignment, state, engine);
+    }
+    check_env_var_name(name, engine)
+}
+
+fn static_assignment_scalar(
+    assign: &ast::Assignment,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Option<String> {
+    let AssignmentValue::Scalar(word) = &assign.value else {
+        return None;
+    };
+    let eval = evaluate_word(&word.value, &state.options, engine).ok()?;
+    if eval.has_dynamic || !eval.embedded_commands.is_empty() {
+        return None;
+    }
+    Some(eval.literal)
+}
+
+fn check_pythonpath_assignment(
+    assign: &ast::Assignment,
+    has_command_word: bool,
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
+    if !has_command_word {
+        return Decision::deny("standalone PYTHONPATH assignment is denied (Level 1)");
+    }
+    let Some(value) = static_assignment_scalar(assign, state, engine) else {
+        return Decision::deny("dynamic/array/append PYTHONPATH assignment is denied (Level 1)");
+    };
+    if assign.append {
+        return Decision::deny("dynamic/array/append PYTHONPATH assignment is denied (Level 1)");
+    }
+    check_pythonpath_value(&value, state)
+}
+
+fn check_pythonpath_value(value: &str, state: &EvalState<'_>) -> Decision {
+    if state.cwd_unknown {
+        return Decision::deny("PYTHONPATH after dynamic directory change is denied (fail-closed)");
+    }
+    if value.is_empty() {
+        return Decision::deny("empty PYTHONPATH assignment is denied (Level 1)");
+    }
+    for segment in value.split(':') {
+        if let Err(reason) = validate_pythonpath_segment(segment, state) {
+            return Decision::deny(reason);
+        }
+    }
+    Decision::allow()
+}
+
+fn validate_pythonpath_segment(segment: &str, state: &EvalState<'_>) -> Result<(), String> {
+    if segment.is_empty() {
+        return Err("empty PYTHONPATH segment is denied (Level 1)".to_owned());
+    }
+    if segment.starts_with('/') || segment.starts_with('~') {
+        return Err(format!(
+            "absolute or tilde PYTHONPATH segment '{segment}' is denied (Level 1)"
+        ));
+    }
+    for part in segment.split(['/', '\\']) {
+        if part == ".." {
+            return Err(format!(
+                "parent-traversal PYTHONPATH segment '{segment}' is denied (Level 1)"
+            ));
+        }
+        if is_protected_pythonpath_component(part) {
+            return Err(format!(
+                "protected PYTHONPATH segment '{segment}' is denied (Level 1)"
+            ));
+        }
+    }
+    let repo_canon = std::fs::canonicalize(state.ctx.repo_root)
+        .unwrap_or_else(|_| state.ctx.repo_root.to_path_buf());
+    let cwd_resolved = crate::guards::paths::resolve_path(&state.cwd, state.ctx)
+        .map_err(|err| format!("failed to resolve cwd for PYTHONPATH (fail-closed): {err}"))?;
+    let target = cwd_resolved.canonical.join(segment);
+    verify_no_symlink_ancestors(&repo_canon, &target)?;
+    let rel = target.strip_prefix(&repo_canon).map_err(|_| {
+        format!("PYTHONPATH segment '{segment}' escapes repository root (fail-closed)")
+    })?;
+    for comp in rel.components() {
+        if let std::path::Component::Normal(part) = comp {
+            let name = part.to_string_lossy();
+            if is_protected_pythonpath_component(&name) {
+                return Err(format!(
+                    "protected PYTHONPATH target '{segment}' is denied (Level 1)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_protected_pythonpath_component(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git")
+        || name
+            .get(..".quality-gate".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".quality-gate"))
+}
+
 fn eval_assignment_value(
     value: &AssignmentValue,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     match value {
@@ -741,7 +1058,7 @@ fn eval_assignment_value(
 fn visit_redirect(
     redir: &IoRedirect,
     heredocs: &mut Vec<HeredocInput>,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     match redir {
@@ -772,6 +1089,7 @@ fn visit_redirect(
                 Ok(w) => w,
                 Err(d) => return d,
             };
+            apply_word_path_mutation(&eval_doc, state);
             let verdict = run_embedded_commands(&eval_doc.embedded_commands, state, engine);
             heredocs.push(HeredocInput {
                 literal: eval_doc.literal,
@@ -796,7 +1114,7 @@ fn visit_redirect(
 fn visit_file_redirect(
     kind: &IoFileRedirectKind,
     target: &IoFileRedirectTarget,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     let is_write = matches!(
@@ -828,7 +1146,8 @@ fn visit_file_redirect(
         }
         IoFileRedirectTarget::ProcessSubstitution(_, sub) => {
             let mut sub_state = state.clone();
-            visit_compound_list(&sub.list, &mut sub_state, engine)
+            let d = visit_compound_list(&sub.list, &mut sub_state, engine);
+            strictest(d, sub_state.check_deferred_run_check())
         }
         IoFileRedirectTarget::Fd(_) => Decision::allow(),
         IoFileRedirectTarget::Duplicate(word) => {
@@ -985,41 +1304,63 @@ fn is_dir_stack_offset(s: &str) -> bool {
         && s[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
+fn apply_word_path_mutation(word: &EvaluatedWord, state: &mut EvalState<'_>) {
+    if word.path_mutated {
+        state.path_mutated = true;
+    }
+}
+
 fn evaluate_and_run_embedded(
     word: &ast::Word,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Result<(EvaluatedWord, Decision), Decision> {
-    let eval_w = evaluate_word(&word.value, &state.options, engine)?;
+    let eval_w =
+        evaluate_word_with_args(&word.value, &state.positional_args, &state.options, engine)?;
+    apply_word_path_mutation(&eval_w, state);
     let d = run_embedded_commands(&eval_w.embedded_commands, state, engine);
     Ok((eval_w, d))
 }
 
 fn eval_word_for_embedded(
     word: &ast::Word,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     eval_raw_word_for_embedded(&word.value, state, engine)
 }
 
-fn eval_raw_word_for_embedded(raw: &str, state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
+fn eval_raw_word_for_embedded(
+    raw: &str,
+    state: &mut EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
     match evaluate_word(raw, &state.options, engine) {
-        Ok(eval_w) => run_embedded_commands(&eval_w.embedded_commands, state, engine),
+        Ok(eval_w) => {
+            apply_word_path_mutation(&eval_w, state);
+            run_embedded_commands(&eval_w.embedded_commands, state, engine)
+        }
         Err(d) => d,
     }
 }
 
-fn eval_arith_raw_word(raw: &str, state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
-    let mut verdict = check_arithmetic_expr(raw, engine);
+fn eval_arith_raw_word(raw: &str, state: &mut EvalState<'_>, engine: &PolicyEngine) -> Decision {
+    let mut verdict = check_arithmetic_expr(raw, engine, &mut state.path_mutated);
     if verdict.kind() == DecisionKind::Deny {
         return verdict;
     }
     match evaluate_word(raw, &state.options, engine) {
         Ok(eval_w) => {
             if eval_w.literal != raw {
-                verdict = strictest(verdict, check_arithmetic_expr(&eval_w.literal, engine));
+                verdict = strictest(
+                    verdict,
+                    check_arithmetic_expr(&eval_w.literal, engine, &mut state.path_mutated),
+                );
+                if verdict.kind() == DecisionKind::Deny {
+                    return verdict;
+                }
             }
+            apply_word_path_mutation(&eval_w, state);
             strictest(
                 verdict,
                 run_embedded_commands(&eval_w.embedded_commands, state, engine),
@@ -1029,12 +1370,16 @@ fn eval_arith_raw_word(raw: &str, state: &EvalState<'_>, engine: &PolicyEngine) 
     }
 }
 
-fn check_bracket_subscript_arith(raw: &str, engine: &PolicyEngine) -> Decision {
+fn check_bracket_subscript_arith(
+    raw: &str,
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+) -> Decision {
     let Some((_, rest)) = raw.split_once('[') else {
         return Decision::allow();
     };
     let idx = rest.strip_suffix(']').unwrap_or(rest);
-    check_arithmetic_expr(idx, engine)
+    check_arithmetic_expr(idx, engine, path_mutated)
 }
 
 fn run_embedded_commands(

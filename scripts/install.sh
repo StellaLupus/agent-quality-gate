@@ -181,6 +181,29 @@ verify_global_home_paths() {
 			die "ancestor is not a directory: ${anc}"
 		fi
 	done
+	for config_dir in "${home_dir}/.config" "${home_dir}/.config/agent-quality-gate"; do
+		if [ -L "$config_dir" ]; then
+			die "symlink ancestor not allowed: ${config_dir}"
+		fi
+		if [ -e "$config_dir" ] && [ ! -d "$config_dir" ]; then
+			die "ancestor is not a directory: ${config_dir}"
+		fi
+	done
+	for local_anc in "${home_dir}/.local" "${home_dir}/.local/bin"; do
+		if [ -L "$local_anc" ]; then
+			die "symlink ancestor not allowed: ${local_anc}"
+		fi
+		if [ -e "$local_anc" ] && [ ! -d "$local_anc" ]; then
+			die "ancestor is not a directory: ${local_anc}"
+		fi
+	done
+	config_file="${home_dir}/.config/agent-quality-gate/config.json"
+	if [ -L "$config_file" ]; then
+		die "symlink config not allowed: ${config_file}"
+	fi
+	if [ -e "$config_file" ] && [ ! -f "$config_file" ]; then
+		die "config.json is not a regular file: ${config_file}"
+	fi
 	for tgt in "$g_t1" "$g_t2" "$g_t3"; do
 		if [ -L "$tgt" ]; then
 			die "symlink target not allowed: ${tgt}"
@@ -189,6 +212,15 @@ verify_global_home_paths() {
 			die "target exists and is not a directory: ${tgt}"
 		fi
 	done
+}
+
+verify_install_dir_safe() {
+	if [ -L "$install_dir" ]; then
+		die "symlink install directory not allowed: ${install_dir}"
+	fi
+	if [ -e "$install_dir" ] && [ ! -d "$install_dir" ]; then
+		die "install directory path is not a directory: ${install_dir}"
+	fi
 }
 
 validate_assets_archive() {
@@ -302,6 +334,7 @@ home_dir=""
 g_p1=""
 g_p2=""
 g_p3=""
+g_cfg=""
 
 if [ "$global_mode" -ne 0 ]; then
 	if [ "$uid" = "0" ]; then
@@ -327,6 +360,7 @@ if [ "$global_mode" -ne 0 ]; then
 	g_t1="${g_p1}/quality-gate"
 	g_t2="${g_p2}/setup-quality-gate"
 	g_t3="${g_p3}/setup-quality-gate"
+	g_cfg="${home_dir}/.config/agent-quality-gate/config.json"
 	verify_global_home_paths
 	if [ "$install_dir_set" -ne 0 ]; then
 		install_dir="$custom_install_dir"
@@ -360,6 +394,23 @@ else
 		die "HOME must be a non-empty absolute path for non-root installation"
 		;;
 	esac
+	while [ "$home_dir" != "/" ] && [ "${home_dir%/}" != "$home_dir" ]; do
+		home_dir="${home_dir%/}"
+	done
+	if [ "$home_dir" = "/" ]; then
+		die "HOME must not be / for non-root installation"
+	fi
+	if [ -L "$home_dir" ] || [ ! -d "$home_dir" ]; then
+		die "HOME must be a non-symlink directory: ${home_dir}"
+	fi
+	for local_anc in "${home_dir}/.local" "${home_dir}/.local/bin"; do
+		if [ -L "$local_anc" ]; then
+			die "symlink ancestor not allowed: ${local_anc}"
+		fi
+		if [ -e "$local_anc" ] && [ ! -d "$local_anc" ]; then
+			die "ancestor is not a directory: ${local_anc}"
+		fi
+	done
 	if [ -e "/usr/local/bin/quality-guard" ] || [ -L "/usr/local/bin/quality-guard" ]; then
 		die "refusing to install shadowed copy into ${home_dir}/.local/bin while /usr/local/bin/quality-guard exists; re-run with sudo"
 	fi
@@ -446,9 +497,7 @@ fi
 
 target="${install_dir}/quality-guard"
 if [ "$skip_binary" -eq 0 ]; then
-	if [ -e "$install_dir" ] && [ ! -d "$install_dir" ]; then
-		die "install directory path is not a directory: ${install_dir}"
-	fi
+	verify_install_dir_safe
 	if [ -d "$target" ] || [ -L "$target" ]; then
 		die "refusing to overwrite directory or symlink at ${target}"
 	fi
@@ -506,7 +555,6 @@ if [ "$global_mode" -ne 0 ]; then
 	for req in \
 		"skills/setup-quality-gate/SKILL.md" \
 		"plugins/quality-gate/plugin.json" \
-		"plugins/quality-gate/hooks.json" \
 		"plugins/quality-gate/run-hook.sh" \
 		"plugins/quality-gate/rules/AGENTS.md" \
 		"plugins/quality-gate/skills/setup-quality-gate/SKILL.md"; do
@@ -522,12 +570,14 @@ if [ "$global_mode" -ne 0 ]; then
 fi
 
 if [ "$skip_binary" -eq 0 ]; then
+	verify_install_dir_safe
 	if [ ! -d "$install_dir" ]; then
 		mkdir -p "$install_dir" || die "failed to create install directory: ${install_dir}"
 		if [ "$chmod_dir_0755" -eq 1 ]; then
 			chmod 0755 "$install_dir" || die "failed to set 0755 permissions on ${install_dir}"
 		fi
 	fi
+	verify_install_dir_safe
 	if [ -d "$target" ] || [ -L "$target" ]; then
 		die "refusing to overwrite directory or symlink at ${target}"
 	fi
@@ -573,7 +623,7 @@ if [ "$global_mode" -ne 0 ]; then
 	chmod 0755 "${g_s1}/run-hook.sh" || die "failed to set 0755 on staged run-hook.sh"
 fi
 
-if [ "$skip_binary" -eq 0 ]; then
+if [ "$global_mode" -eq 0 ] && [ "$skip_binary" -eq 0 ]; then
 	mv -f "$staging" "$target" || die "failed to move staging file to ${target}"
 	staging=""
 fi
@@ -635,6 +685,25 @@ if [ "$global_mode" -ne 0 ]; then
 	mv -- "$g_s3" "$g_t3" || die "failed to install ${g_t3}"
 	g_s3=""
 	g_placed3=1
+
+	if [ -e "$g_cfg" ] || [ -L "$g_cfg" ]; then
+		if [ "$skip_binary" -eq 0 ]; then
+			sync_bin="$staging"
+		else
+			sync_bin="/usr/local/bin/quality-guard"
+		fi
+		if [ -L "$sync_bin" ] || [ ! -f "$sync_bin" ] || [ ! -x "$sync_bin" ]; then
+			die "sync binary is not a regular executable file: ${sync_bin}"
+		fi
+		if ! HOME="$home_dir" "$sync_bin" configure --global --sync </dev/null >/dev/null; then
+			die "configure --global --sync failed (fail-closed)"
+		fi
+	fi
+
+	if [ "$skip_binary" -eq 0 ]; then
+		mv -f "$staging" "$target" || die "failed to move staging file to ${target}"
+		staging=""
+	fi
 
 	g_done_ok=1
 	for bak in "$g_b1" "$g_b2" "$g_b3"; do

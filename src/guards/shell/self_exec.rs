@@ -9,13 +9,13 @@ use globset::{GlobBuilder, GlobMatcher};
 #[cfg(unix)]
 use crate::guards::paths::resolve_path_literal;
 use crate::guards::paths::{PathContext, ResolvedPath, resolve_path};
-use crate::policy::PolicyEngine;
+use crate::policy::{PolicyEngine, Scope};
 use crate::{Decision, DecisionKind};
 
 use super::globs::{contains_extglob, expand_braces};
 use super::mutators::{cmd_basename, reject_dynamic_flag};
 use super::words::EvaluatedWord;
-use super::{EvalState, HeredocInput, PipeInput, level2_if_active};
+use super::{EvalState, HeredocInput, PipeInput};
 
 const QUALITY_GUARD_NAMES: &[&str] = &["quality-guard", "quality-guard.exe"];
 const RUN_HOOK_NAMES: &[&str] = &["run-hook.sh"];
@@ -69,7 +69,7 @@ pub(super) fn check_direct_invocation(
                 return path_verdict;
             }
         }
-        return check_quality_guard_subcommand(args, engine);
+        return check_quality_guard_subcommand(args, state, engine);
     }
     if is_script_like_word(cmd_word) {
         return check_script_target(cmd_word, state);
@@ -218,7 +218,11 @@ fn is_script_like_word(word: &EvaluatedWord) -> bool {
         || word_overlaps_basenames(word, RUN_HOOK_NAMES)
 }
 
-fn check_quality_guard_subcommand(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
+fn check_quality_guard_subcommand(
+    args: &[EvaluatedWord],
+    state: &EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
     let Some(sub) = args.first() else {
         return Decision::deny("quality-guard invocation without subcommand is denied (Level 1)");
     };
@@ -230,10 +234,21 @@ fn check_quality_guard_subcommand(args: &[EvaluatedWord], engine: &PolicyEngine)
     }
     let sub_str = sub.literal.as_str();
     if matches!(sub_str, "init" | "upgrade") {
-        return level2_if_active(
-            engine,
-            format!("shell invocation 'quality-guard {sub_str}' requires approval"),
-        );
+        if engine.scope() == Scope::Global {
+            return Decision::allow();
+        }
+        return Decision::deny(format!(
+            "quality-guard subcommand '{sub_str}' is denied in repo scope (Level 1)"
+        ));
+    }
+    if sub_str == "run-check" {
+        if state.path_mutated {
+            return Decision::deny(
+                "quality-guard run-check after PATH mutation is denied (Level 1)",
+            );
+        }
+        state.mark_run_check_in_function();
+        return Decision::allow();
     }
     if QUALITY_GUARD_READONLY_SUBCOMMANDS.contains(&sub_str) {
         return Decision::allow();

@@ -13,7 +13,9 @@ use super::envelope::{
     extract_effective_cwd, load_context, parse_envelope, require_str, require_str_any,
 };
 use super::eval::{EditKeySpec, eval_edit_tool, eval_file_write, eval_multiedit_tool};
-use super::mcp::{eval_unknown_or_mcp_args, is_builtin_read_only, is_read_only_mcp_tool};
+use super::mcp::{
+    eval_unknown_or_mcp_args, is_builtin_read_only, is_delegating_tool, is_read_only_mcp_tool,
+};
 use super::patch::eval_patch;
 use super::{AuditMetadata, EXIT_OPENCODE_DENY, HookResponse, fail_closed_response};
 
@@ -69,11 +71,23 @@ pub(crate) fn handle_opencode(
         Ok(map) => map,
         Err(msg) => return fail_closed_response(Client::OpenCode, EVENT_NAME, &msg),
     };
+    if is_builtin_read_only(tool_name) {
+        return format_opencode_response(tool_name, None, &Decision::allow());
+    }
+    if tool_name.starts_with("mcp__") && is_read_only_mcp_tool(tool_name, None) {
+        return format_opencode_response(tool_name, None, &Decision::allow());
+    }
 
     let (repo_root, engine) = match load_context(scope, &effective_cwd, env) {
         Ok(ctx) => ctx,
         Err(msg) => return fail_closed_response(Client::OpenCode, EVENT_NAME, &msg),
     };
+    if scope == Scope::Global && engine.is_global_noop() {
+        return format_opencode_response(tool_name, None, &Decision::allow());
+    }
+    if is_delegating_tool(tool_name) {
+        return format_opencode_response(tool_name, None, &Decision::allow());
+    }
     let ctx = PathContext::new(&repo_root, Some(&effective_cwd));
 
     let (target, decision) = eval_opencode_tool(tool_name, args, ctx, &engine);
@@ -110,12 +124,6 @@ fn eval_opencode_tool(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> (Option<String>, Decision) {
-    if is_builtin_read_only(tool_name) {
-        return (None, Decision::allow());
-    }
-    if tool_name.starts_with("mcp__") && is_read_only_mcp_tool(tool_name, None) {
-        return (None, Decision::allow());
-    }
     match tool_name {
         "write" => eval_opencode_write(args, ctx, engine),
         "edit" => eval_edit_tool(args, OPENCODE_EDIT_KEYS, ctx, engine),

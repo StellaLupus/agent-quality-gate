@@ -476,20 +476,34 @@ fn level1_security_suppressions_with_substantive_reason_escalate() -> Result<(),
     ];
 
     for (ignored_path, global_path, line) in cases {
+        let interactive =
+            check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_int);
         assert_decision(
-            &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_int),
-            DecisionKind::ForceAsk,
+            &interactive,
+            DecisionKind::Allow,
             &format!("repo interactive ignored path: {line}"),
+        );
+        assert_ne!(
+            interactive.kind(),
+            DecisionKind::ForceAsk,
+            "justified security suppression must never produce ForceAsk: {line}"
         );
         assert_decision(
             &check_suppressions(Path::new(ignored_path), Some(""), line, ctx, &repo_strict),
             DecisionKind::Deny,
             &format!("repo strict ignored path: {line}"),
         );
+        let global_interactive =
+            check_suppressions(Path::new(global_path), Some(""), line, ctx, &glob_int);
         assert_decision(
-            &check_suppressions(Path::new(global_path), Some(""), line, ctx, &glob_int),
-            DecisionKind::ForceAsk,
+            &global_interactive,
+            DecisionKind::Allow,
             &format!("global interactive: {line}"),
+        );
+        assert_ne!(
+            global_interactive.kind(),
+            DecisionKind::ForceAsk,
+            "global justified security suppression must never produce ForceAsk: {line}"
         );
         assert_decision(
             &check_suppressions(Path::new(global_path), Some(""), line, ctx, &glob_strict),
@@ -1613,7 +1627,8 @@ fn m1_m2_security_justification_hardening_regressions() -> Result<(), String> {
         );
     }
 
-    // Valid justifications still escalate to ForceAsk in interactive mode
+    // Valid justifications are allowed in interactive mode (never ForceAsk).
+    let strict = strict_engine()?;
     for (file_path, line) in [
         (
             "src/app.py",
@@ -1637,12 +1652,59 @@ fn m1_m2_security_justification_hardening_regressions() -> Result<(), String> {
             "eval(x); // eslint-disable-next-line no-eval -- reason: no-eval false-positive third-party sdk-bug",
         ),
     ] {
+        let decision = check_suppressions(Path::new(file_path), Some(""), line, ctx, &engine);
         assert_decision(
-            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &engine),
-            DecisionKind::ForceAsk,
-            &format!("M1/m2 valid escalate ({file_path}): {line}"),
+            &decision,
+            DecisionKind::Allow,
+            &format!("M1/m2 valid interactive ({file_path}): {line}"),
+        );
+        assert_ne!(decision.kind(), DecisionKind::ForceAsk);
+        assert_decision(
+            &check_suppressions(Path::new(file_path), Some(""), line, ctx, &strict),
+            DecisionKind::Deny,
+            &format!("M1/m2 valid strict ({file_path}): {line}"),
         );
     }
+    Ok(())
+}
+
+#[test]
+fn justified_security_suppression_is_allow_in_interactive_deny_in_strict_never_force_ask()
+-> Result<(), String> {
+    let repo = TempDir::new("supp-justified-governance")?;
+    let ctx = PathContext::new(repo.path(), None);
+    let interactive = interactive_engine()?;
+    let strict = strict_engine()?;
+    let line = "x = 1  # nosec # justification: verified constant template path";
+
+    for (label, engine, expected) in [
+        ("interactive", &interactive, DecisionKind::Allow),
+        ("strict", &strict, DecisionKind::Deny),
+    ] {
+        let decision = check_suppressions(Path::new("src/app.py"), Some(""), line, ctx, engine);
+        assert_decision(
+            &decision,
+            expected,
+            &format!("justified security suppression {label}"),
+        );
+        assert!(
+            decision.kind() != DecisionKind::ForceAsk,
+            "{label}: justified security suppression must not ForceAsk"
+        );
+    }
+
+    let unjustified = check_suppressions(
+        Path::new("src/app.py"),
+        Some(""),
+        "x = 1  # nosec",
+        ctx,
+        &interactive,
+    );
+    assert_decision(
+        &unjustified,
+        DecisionKind::Deny,
+        "unjustified security suppression remains unconditional Deny",
+    );
     Ok(())
 }
 

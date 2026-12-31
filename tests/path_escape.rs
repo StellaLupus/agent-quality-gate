@@ -27,6 +27,11 @@ fn strict_engine(env: &GuardEnv) -> Result<PolicyEngine, String> {
     PolicyEngine::from_project_json(Some(json), env).map_err(|err| err.to_string())
 }
 
+fn full_engine(env: &GuardEnv) -> Result<PolicyEngine, String> {
+    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","perimeter":"full"}"#;
+    PolicyEngine::from_project_json(Some(json), env).map_err(|err| err.to_string())
+}
+
 #[test]
 fn resolves_relative_paths_from_effective_cwd_and_symlinked_repo_root() -> Result<(), String> {
     let tmp = TempDir::new("cwd-and-symlink-repo")?;
@@ -49,7 +54,7 @@ fn resolves_relative_paths_from_effective_cwd_and_symlinked_repo_root() -> Resul
             &interactive
         )
         .kind(),
-        DecisionKind::ForceAsk
+        DecisionKind::Deny
     );
     // From subdir, `../../.agents/hooks.json` resolves to `.agents/hooks.json` (Level 1).
     assert_eq!(
@@ -82,7 +87,7 @@ fn resolves_relative_paths_from_effective_cwd_and_symlinked_repo_root() -> Resul
                 &interactive
             )
             .kind(),
-            DecisionKind::ForceAsk
+            DecisionKind::Deny
         );
         assert_eq!(
             check_path(Path::new("plain.rs"), PathOp::Write, link_ctx, &interactive).kind(),
@@ -127,7 +132,7 @@ fn symlink_dotdot_escape_and_dangling_symlink_and_eloop_are_caught() -> Result<(
             &interactive
         )
         .kind(),
-        DecisionKind::ForceAsk,
+        DecisionKind::Deny,
         "sub_link/../pwn.yml must resolve to .github/workflows/pwn.yml"
     );
     assert_eq!(
@@ -205,8 +210,8 @@ fn destructive_or_move_protects_parent_directories_statically_and_dynamically() 
                 &interactive
             )
             .kind(),
-            DecisionKind::ForceAsk,
-            "Interactive DestructiveOrMove on Level 2 ancestor '{level2_dir}' must be ForceAsk"
+            DecisionKind::Deny,
+            "Interactive DestructiveOrMove on Level 2 ancestor '{level2_dir}' must be Deny"
         );
         assert_eq!(
             check_path(
@@ -299,8 +304,8 @@ fn destructive_or_move_blocks_repo_ancestors_external_git_hooks_and_deep_extra_g
             &deep_engine
         )
         .kind(),
-        DecisionKind::ForceAsk,
-        "deep ancestor under config/**/rules.toml must trigger ForceAsk"
+        DecisionKind::Deny,
+        "deep ancestor under config/**/rules.toml must trigger Deny"
     );
     Ok(())
 }
@@ -310,10 +315,11 @@ fn destructive_or_move_blocks_repo_ancestors_external_git_hooks_and_deep_extra_g
 fn unix_literal_backslash_and_symlinked_global_hardlinks_are_caught() -> Result<(), String> {
     let tmp = TempDir::new("backslash-and-sym-global")?;
     let home = tmp.path().join("home");
-    let dotfiles = tmp.path().join("dotfiles/claude");
+    let dotfiles = tmp.path().join("dotfiles/quality-gate");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&home).map_err(|err| err.to_string())?;
     fs::create_dir_all(&dotfiles).map_err(|err| err.to_string())?;
+    fs::create_dir_all(home.join(".config")).map_err(|err| err.to_string())?;
     fs::create_dir_all(repo.join(".git")).map_err(|err| err.to_string())?;
 
     // F5: literal backslash symlink and hardlink on Unix.
@@ -322,11 +328,12 @@ fn unix_literal_backslash_and_symlinked_global_hardlinks_are_caught() -> Result<
         .map_err(|err| err.to_string())?;
     fs::hard_link(repo.join(".git/config"), repo.join(r"c\d")).map_err(|err| err.to_string())?;
 
-    // F4: symlinked ~/.claude directory -> dotfiles/claude/settings.json hardlinked into repo.
-    std::os::unix::fs::symlink(&dotfiles, home.join(".claude")).map_err(|err| err.to_string())?;
-    let real_settings = dotfiles.join("settings.json");
+    // F4: symlinked Tier 1A ~/.config/agent-quality-gate -> dotfiles/config.json hardlinked into repo.
+    std::os::unix::fs::symlink(&dotfiles, home.join(".config/agent-quality-gate"))
+        .map_err(|err| err.to_string())?;
+    let real_settings = dotfiles.join("config.json");
     fs::write(&real_settings, "{}\n").map_err(|err| err.to_string())?;
-    let alias_settings = repo.join("alias_sym_claude.txt");
+    let alias_settings = repo.join("alias_sym_global.txt");
     fs::hard_link(&real_settings, &alias_settings).map_err(|err| err.to_string())?;
 
     // F4: symlinked current_exe hardlinked into repo.
@@ -348,8 +355,15 @@ fn unix_literal_backslash_and_symlinked_global_hardlinks_are_caught() -> Result<
     for (label, target) in [
         ("literal backslash symlink", Path::new(r"a\b")),
         ("literal backslash hardlink", Path::new(r"c\d")),
-        ("hardlink to symlinked ~/.claude", alias_settings.as_path()),
+        (
+            "hardlink to symlinked Tier 1A ~/.config/agent-quality-gate",
+            alias_settings.as_path(),
+        ),
         ("hardlink to symlinked current_exe", alias_bin.as_path()),
+        (
+            "direct write to Tier 1A symlink target",
+            real_settings.as_path(),
+        ),
     ] {
         assert_eq!(
             check_path(target, PathOp::Write, ctx, &interactive).kind(),
@@ -418,7 +432,7 @@ fn unix_hardlink_aliases_level1_are_denied() -> Result<(), String> {
         source_roots: vec![src_root],
         ..GuardEnv::default()
     };
-    let interactive = interactive_engine(&env)?;
+    let interactive = full_engine(&env)?;
     let ctx = PathContext::new(&repo, None);
 
     for (label, alias) in &aliases {
@@ -483,8 +497,8 @@ fn unix_hardlink_aliases_level2_and_mixed_manifests_are_escalated() -> Result<()
     for (label, alias) in &aliases {
         assert_eq!(
             check_path(alias, PathOp::Write, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "Interactive hardlink alias to {label} must be ForceAsk"
+            DecisionKind::Deny,
+            "Interactive hardlink alias to {label} must be Deny"
         );
         assert_eq!(
             check_path(alias, PathOp::Write, ctx, &strict).kind(),
@@ -511,7 +525,7 @@ fn direct_access_to_symlinked_global_home_prefix_target_is_denied() -> Result<()
     fs::write(&real_settings, "{}\n").map_err(|err| err.to_string())?;
 
     let env = make_env(&home);
-    let interactive = interactive_engine(&env)?;
+    let interactive = full_engine(&env)?;
     let ctx = PathContext::new(&repo, None);
 
     assert_eq!(
@@ -541,7 +555,7 @@ fn direct_access_to_symlinked_global_home_prefix_target_is_denied() -> Result<()
         .map_err(|err| err.to_string())?;
 
     let env2 = make_env(&home2);
-    let interactive2 = interactive_engine(&env2)?;
+    let interactive2 = full_engine(&env2)?;
     assert_eq!(
         check_path(&real_settings2, PathOp::Write, ctx, &interactive2).kind(),
         DecisionKind::Deny,
@@ -617,8 +631,8 @@ fn unix_hardlink_aliases_to_symlinked_repo_files_and_dirs_are_caught() -> Result
     );
     assert_eq!(
         check_path(&alias_cargo, PathOp::Write, ctx, &interactive).kind(),
-        DecisionKind::ForceAsk,
-        "Interactive hardlink to symlinked Cargo.toml target must be ForceAsk"
+        DecisionKind::Deny,
+        "Interactive hardlink to symlinked Cargo.toml target must be Deny"
     );
     assert_eq!(
         check_path(&alias_cargo, PathOp::Write, ctx, &strict).kind(),
@@ -765,8 +779,8 @@ fn unix_hardlink_aliases_via_nested_symlink_l2_escalation_are_caught() -> Result
     let ctx = PathContext::new(&repo, None);
     assert_eq!(
         check_path(&alias_ci, PathOp::Write, ctx, &interactive).kind(),
-        DecisionKind::ForceAsk,
-        "Interactive hardlink via .github -> outside + workflows -> . must be ForceAsk"
+        DecisionKind::Deny,
+        "Interactive hardlink via .github -> outside + workflows -> . must be Deny"
     );
     assert_eq!(
         check_path(&alias_ci, PathOp::Write, ctx, &strict).kind(),
@@ -807,8 +821,8 @@ fn destructive_or_move_protects_parent_directory_containing_mixed_manifest() -> 
     for dir in ["services/api", "services/rust_svc"] {
         assert_eq!(
             check_path(Path::new(dir), PathOp::DestructiveOrMove, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "Interactive DestructiveOrMove on '{dir}' containing mixed manifest must be ForceAsk"
+            DecisionKind::Deny,
+            "Interactive DestructiveOrMove on '{dir}' containing mixed manifest must be Deny"
         );
         assert_eq!(
             check_path(Path::new(dir), PathOp::DestructiveOrMove, ctx, &strict).kind(),
@@ -865,7 +879,7 @@ fn unix_deep_symlinked_home_entries_are_denied_on_write_and_destructive() -> Res
         .map_err(|err| err.to_string())?;
 
     let env = make_env(&home);
-    let interactive = interactive_engine(&env)?;
+    let interactive = full_engine(&env)?;
     let ctx = PathContext::new(&repo, None);
 
     assert_eq!(
@@ -963,7 +977,7 @@ fn unix_home_scan_skips_out_of_scope_subdirs_and_enforces_symlink_dir_limit() ->
     }
 
     let env = make_env(&home);
-    let interactive = interactive_engine(&env)?;
+    let interactive = full_engine(&env)?;
     let ctx = PathContext::new(&repo, None);
     assert_eq!(
         check_path(&note, PathOp::Write, ctx, &interactive).kind(),
@@ -1205,6 +1219,195 @@ fn unix_home_out_of_scope_5000_subdirs_allows_symlink_and_hardlink_checks() -> R
         check_path(&plain_alias, PathOp::Write, ctx, &interactive).kind(),
         DecisionKind::Allow,
         ">5000 out-of-scope dirs under ~/.claude/projects must not break hardlink check"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn nest_deep_dirs(root: &Path, levels: usize) -> Result<PathBuf, String> {
+    let mut deep = root.to_path_buf();
+    for idx in 0..levels {
+        deep = deep.join(format!("d{idx:02}"));
+    }
+    fs::create_dir_all(&deep).map_err(|err| err.to_string())?;
+    Ok(deep)
+}
+
+#[cfg(unix)]
+fn populate_skip_dir_with_depth_limit(root: &Path) -> Result<(), String> {
+    nest_deep_dirs(root, 34)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_local_hardlink_scan_skips_build_dirs_and_fails_closed_on_depth_limit() -> Result<(), String>
+{
+    let tmp = TempDir::new("hardlink-skip-depth")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    for dir in [&home, &repo.join("src")] {
+        fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    }
+    fs::write(repo.join("src/app.py"), "x = 1\n").map_err(|err| err.to_string())?;
+    let alias = repo.join("alias.txt");
+    fs::hard_link(repo.join("src/app.py"), &alias).map_err(|err| err.to_string())?;
+
+    for skip_dir in ["node_modules", ".venv", "venv", "target", ".git/objects"] {
+        let root = repo.join(skip_dir);
+        fs::create_dir_all(&root).map_err(|err| err.to_string())?;
+        if skip_dir == "target" {
+            fs::write(root.join("CACHEDIR.TAG"), "Signature: cachedir\n")
+                .map_err(|err| err.to_string())?;
+        }
+        populate_skip_dir_with_depth_limit(&root)?;
+    }
+    let cargo_parent = repo.join("crate");
+    let cargo_target = cargo_parent.join("target");
+    fs::create_dir_all(&cargo_target).map_err(|err| err.to_string())?;
+    fs::write(
+        cargo_parent.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .map_err(|err| err.to_string())?;
+    populate_skip_dir_with_depth_limit(&cargo_target)?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+    assert_eq!(
+        check_path(&alias, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Allow,
+        "skipped build/git-object dirs must not trip MAX_REPO_HARDLINK_DEPTH"
+    );
+
+    nest_deep_dirs(&repo.join("deep"), 34)?;
+    assert_eq!(
+        check_path(&alias, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "exceeding MAX_REPO_HARDLINK_DEPTH must fail closed to Deny"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_hardlink_to_extra_glob_inside_build_dirs_is_denied() -> Result<(), String> {
+    let tmp = TempDir::new("hardlink-extra-in-skipped")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+
+    fs::create_dir_all(repo.join("target")).map_err(|err| err.to_string())?;
+    fs::write(repo.join("target/CACHEDIR.TAG"), "Signature: cachedir\n")
+        .map_err(|err| err.to_string())?;
+    let alias_target = create_hardlink_fixture(
+        &repo.join("target/policy.toml"),
+        "x = 1\n",
+        &repo.join("alias_target.txt"),
+    )?;
+    fs::create_dir_all(repo.join("crate/target")).map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join("crate/Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .map_err(|err| err.to_string())?;
+    let alias_cargo = create_hardlink_fixture(
+        &repo.join("crate/target/policy.toml"),
+        "x = 1\n",
+        &repo.join("alias_cargo_target.txt"),
+    )?;
+    fs::create_dir_all(repo.join("node_modules/pkg")).map_err(|err| err.to_string())?;
+    let alias_nm = create_hardlink_fixture(
+        &repo.join("node_modules/pkg/rules.toml"),
+        "rule = 1\n",
+        &repo.join("alias_nm.txt"),
+    )?;
+
+    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","protect":{"extra_globs":["target/policy.toml","crate/target/policy.toml","node_modules/pkg/rules.toml"]}}"#;
+    let env = make_env(&home);
+    let engine =
+        PolicyEngine::from_project_json(Some(json), &env).map_err(|err| err.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+    for (label, alias) in [
+        ("target/ with CACHEDIR.TAG", &alias_target),
+        ("Cargo target with sibling Cargo.toml", &alias_cargo),
+        ("node_modules/", &alias_nm),
+    ] {
+        assert_eq!(
+            check_path(alias, PathOp::Write, ctx, &engine).kind(),
+            DecisionKind::Deny,
+            "hardlink alias to extra_globs file inside {label} must be denied"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_symlink_cachedir_tag_does_not_skip_target_hardlink_scan() -> Result<(), String> {
+    let tmp = TempDir::new("hardlink-symlink-cachedir-tag")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let outside_tag = tmp.path().join("real_cachedir_tag");
+    let ext_gitdir = tmp.path().join("ext_gitdir");
+    let target_dir = ext_gitdir.join("z_dir/target");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&target_dir).map_err(|err| err.to_string())?;
+    fs::write(
+        repo.join(".git"),
+        format!("gitdir: {}\n", ext_gitdir.display()),
+    )
+    .map_err(|err| err.to_string())?;
+    fs::write(&outside_tag, "Signature: cachedir\n").map_err(|err| err.to_string())?;
+    std::os::unix::fs::symlink(&outside_tag, target_dir.join("CACHEDIR.TAG"))
+        .map_err(|err| err.to_string())?;
+    let alias = create_hardlink_fixture(
+        &target_dir.join("payload"),
+        "payload\n",
+        &repo.join("alias_payload.txt"),
+    )?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+    assert_eq!(
+        check_path(&alias, PathOp::Write, ctx, &interactive).kind(),
+        DecisionKind::Deny,
+        "symlink CACHEDIR.TAG must not hide hardlink inside target/"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_dir_destructive_check_detects_descendant_hardlink_to_git_hook() -> Result<(), String> {
+    let tmp = TempDir::new("audit-dir-desc-hl")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join(".git/hooks")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("dir/sub")).map_err(|err| err.to_string())?;
+
+    let hook = repo.join(".git/hooks/pre-commit");
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").map_err(|err| err.to_string())?;
+    fs::hard_link(&hook, repo.join("dir/sub/alias")).map_err(|err| err.to_string())?;
+
+    let env = make_env(&home);
+    let interactive = interactive_engine(&env)?;
+    let ctx = PathContext::new(&repo, None);
+    assert_eq!(
+        check_path(
+            Path::new("dir"),
+            PathOp::DestructiveOrMove,
+            ctx,
+            &interactive
+        )
+        .kind(),
+        DecisionKind::Deny,
+        "destructive/chmod op on dir containing hardlink to .git/hooks/pre-commit must deny"
     );
     Ok(())
 }

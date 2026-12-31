@@ -9,8 +9,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cli::{
-    CliCommand, CliParseOutcome, InitArgs, JsonErrorHint, collect_utf8_args, detect_client_hint,
-    detect_json_error_hint, parse_cli,
+    CliCommand, CliParseOutcome, ConfigureArgs, InitArgs, JsonErrorHint, collect_utf8_args,
+    detect_client_hint, detect_json_error_hint, parse_cli,
 };
 use quality_guard::audit::append_audit_event;
 use quality_guard::clients::{
@@ -21,6 +21,7 @@ use quality_guard::git_diff::{
     DiffMode, DiffReport, check_commit_msg_file, check_diff, format_json_report,
     format_text_report, run_diff_fail_closed,
 };
+use quality_guard::onboarding::configure::{ConfigureOptions, run_configure_cli};
 use quality_guard::onboarding::doctor::{doctor_repo, format_doctor_json, format_doctor_text};
 use quality_guard::onboarding::format_onboarding_json_error;
 use quality_guard::onboarding::init::{InitOptions, format_init_text, init_repo};
@@ -28,7 +29,8 @@ use quality_guard::onboarding::inspect::{format_inspect_json, format_inspect_tex
 use quality_guard::onboarding::self_update::run_self_update_cli;
 use quality_guard::onboarding::upgrade::run_upgrade_cli;
 use quality_guard::onboarding::verify::{format_verify_text, verify_repo};
-use quality_guard::policy::{Forge, GuardEnv, Profile, Scope};
+use quality_guard::policy::{Forge, GuardEnv, PerimeterPreset, Profile, ProofOfDoneMode, Scope};
+use quality_guard::proof::run_checked_command;
 use quality_guard::{Client, Decision, format_agy_json};
 
 const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024;
@@ -82,6 +84,8 @@ fn dispatch_command(cmd: CliCommand) -> ExitCode {
         CliCommand::CheckCommitMsg { file } => run_check_commit_msg_command(&file),
         CliCommand::Inspect { json } => run_inspect_command(json),
         CliCommand::Init(args) => run_init_command(&args),
+        CliCommand::Configure(args) => run_configure_command(&args),
+        CliCommand::RunCheck => run_check_command(),
         CliCommand::Doctor { json } => run_doctor_command(json),
         CliCommand::Verify { skip_check } => run_verify_command(skip_check),
         CliCommand::Upgrade { dry_run, json } => run_upgrade_command(dry_run, json),
@@ -90,6 +94,22 @@ fn dispatch_command(cmd: CliCommand) -> ExitCode {
             version,
             json,
         } => run_self_update_command(check, version.as_deref(), json),
+    }
+}
+
+fn run_check_command() -> ExitCode {
+    let result = match std::env::current_dir() {
+        Ok(cwd) => {
+            let env = GuardEnv::from_process_env();
+            run_checked_command(&cwd, &env)
+        }
+        Err(err) => Err(format!(
+            "failed to determine current directory (fail-closed): {err}"
+        )),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
     }
 }
 
@@ -148,13 +168,51 @@ fn parse_init_options(args: &InitArgs) -> Result<InitOptions, String> {
             ));
         }
     };
+    let perimeter = args
+        .perimeter
+        .as_deref()
+        .map(|raw| {
+            PerimeterPreset::parse(raw).ok_or_else(|| {
+                format!("unsupported --perimeter '{raw}' (expected off, repo-hardened, or full)")
+            })
+        })
+        .transpose()?;
+    let proof_of_done = args
+        .proof_of_done
+        .as_deref()
+        .map(|raw| {
+            ProofOfDoneMode::parse(raw).ok_or_else(|| {
+                format!("unsupported --proof-of-done '{raw}' (expected off, diff-only, or receipt)")
+            })
+        })
+        .transpose()?;
     Ok(InitOptions {
         profile,
         forge,
         clients: args.clients.clone(),
         codeowners: args.codeowners.clone(),
         merge_governance: args.merge_governance,
+        perimeter,
+        proof_of_done,
     })
+}
+
+fn run_configure_command(args: &ConfigureArgs) -> ExitCode {
+    let opts = ConfigureOptions {
+        global: args.global,
+        perimeter: args.perimeter.clone(),
+        proof_of_done: args.proof_of_done.clone(),
+        sync: args.sync,
+        json: args.json,
+    };
+    let result = std::env::current_dir()
+        .map_err(|err| format!("failed to determine current directory (fail-closed): {err}"))
+        .and_then(|cwd| run_configure_cli(&cwd, &opts));
+    match result {
+        Ok(output) => write_stdout_text(&output),
+        Err(msg) if args.json => emit_onboarding_json_error(&msg),
+        Err(msg) => emit_stderr_deny(&Decision::deny(msg), EXIT_CLAUDE_DENY),
+    }
 }
 
 fn run_doctor_command(json: bool) -> ExitCode {

@@ -1,8 +1,11 @@
 //! Canonical `.quality-gate.json` schema and strict fail-closed validation.
 
+use std::fmt;
+
 use globset::GlobBuilder;
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::PolicyError;
 use super::embedded::{EmbeddedPolicies, build_glob_set};
@@ -66,13 +69,192 @@ pub struct ProtectConfig {
     pub allowed_suppressions: Vec<String>,
 }
 
+/// Repository perimeter preset opt-in tier.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PerimeterPreset {
+    #[default]
+    Off,
+    RepoHardened,
+    Full,
+}
+
+impl PerimeterPreset {
+    /// Returns the canonical kebab-case label for this preset.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::RepoHardened => "repo-hardened",
+            Self::Full => "full",
+        }
+    }
+
+    /// Parses a kebab-case perimeter preset name.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "repo-hardened" => Some(Self::RepoHardened),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+/// Proof-of-done stop-gate mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProofOfDoneMode {
+    #[default]
+    Off,
+    DiffOnly,
+    Receipt,
+}
+
+impl ProofOfDoneMode {
+    /// Returns the canonical kebab-case label for this mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::DiffOnly => "diff-only",
+            Self::Receipt => "receipt",
+        }
+    }
+
+    /// Parses a kebab-case proof-of-done mode name.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "diff-only" => Some(Self::DiffOnly),
+            "receipt" => Some(Self::Receipt),
+            _ => None,
+        }
+    }
+}
+
 /// Proof-of-done configuration under `proof_of_done` in `.quality-gate.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+///
+/// New configs use `mode`. Legacy v0.2 configs may omit `mode` and use
+/// `require_fresh_check` / `run_check_in_stop_hook`; mixing both is rejected by validation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ProofOfDoneConfig {
-    pub require_fresh_check: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ProofOfDoneMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_fresh_check: Option<bool>,
     pub check_cmd_patterns: Vec<String>,
-    pub run_check_in_stop_hook: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_check_in_stop_hook: Option<bool>,
+    #[serde(skip)]
+    pub(crate) require_fresh_check_present: bool,
+    #[serde(skip)]
+    pub(crate) run_check_in_stop_hook_present: bool,
+}
+
+impl ProofOfDoneConfig {
+    /// Returns the effective stop-gate mode, mapping legacy v0.2 fields when `mode` is absent.
+    #[must_use]
+    pub const fn effective_mode(&self) -> ProofOfDoneMode {
+        match self.mode {
+            Some(mode) => mode,
+            None if matches!(self.require_fresh_check, Some(true)) => ProofOfDoneMode::Receipt,
+            None => ProofOfDoneMode::Off,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProofOfDoneConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(ProofOfDoneVisitor)
+    }
+}
+
+const PROOF_OF_DONE_FIELDS: &[&str] = &[
+    "mode",
+    "require_fresh_check",
+    "check_cmd_patterns",
+    "run_check_in_stop_hook",
+];
+
+struct ProofOfDoneVisitor;
+
+fn reject_duplicate_field<E: de::Error>(seen: bool, field: &str) -> Result<(), E> {
+    if seen {
+        Err(E::custom(format!("duplicate field `{field}`")))
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_legacy_bool<E: de::Error>(
+    field: &str,
+    value: &serde_json::Value,
+) -> Result<Option<bool>, E> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Bool(val) => Ok(Some(*val)),
+        _ => Err(E::custom(format!(
+            "field `{field}` must be a boolean or null"
+        ))),
+    }
+}
+
+impl<'de> Visitor<'de> for ProofOfDoneVisitor {
+    type Value = ProofOfDoneConfig;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "a proof_of_done object with optional keys mode, require_fresh_check, check_cmd_patterns, run_check_in_stop_hook",
+        )
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut config = ProofOfDoneConfig::default();
+        let mut seen_mode = false;
+        let mut seen_require = false;
+        let mut seen_patterns = false;
+        let mut seen_run_in_stop = false;
+
+        while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+            match key.as_str() {
+                "mode" => {
+                    reject_duplicate_field(seen_mode, "mode")?;
+                    seen_mode = true;
+                    config.mode = Some(serde_json::from_value(value).map_err(de::Error::custom)?);
+                }
+                "require_fresh_check" => {
+                    reject_duplicate_field(seen_require, "require_fresh_check")?;
+                    seen_require = true;
+                    config.require_fresh_check_present = true;
+                    config.require_fresh_check = parse_legacy_bool("require_fresh_check", &value)?;
+                }
+                "check_cmd_patterns" => {
+                    reject_duplicate_field(seen_patterns, "check_cmd_patterns")?;
+                    seen_patterns = true;
+                    config.check_cmd_patterns =
+                        serde_json::from_value(value).map_err(de::Error::custom)?;
+                }
+                "run_check_in_stop_hook" => {
+                    reject_duplicate_field(seen_run_in_stop, "run_check_in_stop_hook")?;
+                    seen_run_in_stop = true;
+                    config.run_check_in_stop_hook_present = true;
+                    config.run_check_in_stop_hook =
+                        parse_legacy_bool("run_check_in_stop_hook", &value)?;
+                }
+                other => return Err(de::Error::unknown_field(other, PROOF_OF_DONE_FIELDS)),
+            }
+        }
+        Ok(config)
+    }
 }
 
 /// Canonical `.quality-gate.json` configuration.
@@ -89,6 +271,8 @@ pub struct ProjectConfig {
     pub stacks: Vec<StackEntry>,
     #[serde(default)]
     pub mode: GuardMode,
+    #[serde(default)]
+    pub perimeter: PerimeterPreset,
     #[serde(default)]
     pub protect: ProtectConfig,
     #[serde(default)]
@@ -173,6 +357,8 @@ fn validate_project_config_body(
     config: &ProjectConfig,
     embedded: &EmbeddedPolicies,
 ) -> Result<(), PolicyError> {
+    validate_proof_of_done_config(&config.proof_of_done)?;
+
     if !config.protect.extra_mixed_manifests.is_empty() {
         return Err(PolicyError::new(
             "protect.extra_mixed_manifests is not supported in v0.1 and must be empty",
@@ -192,6 +378,29 @@ fn validate_project_config_body(
         validate_allowed_suppression(entry, embedded)?;
     }
 
+    Ok(())
+}
+
+fn validate_proof_of_done_config(config: &ProofOfDoneConfig) -> Result<(), PolicyError> {
+    let require_present =
+        config.require_fresh_check_present || config.require_fresh_check.is_some();
+    let run_present =
+        config.run_check_in_stop_hook_present || config.run_check_in_stop_hook.is_some();
+
+    if config.mode.is_some() {
+        if require_present || run_present {
+            return Err(PolicyError::new(
+                "proof_of_done.mode must not be combined with legacy require_fresh_check/run_check_in_stop_hook fields (fail-closed)",
+            ));
+        }
+        return Ok(());
+    }
+
+    if config.run_check_in_stop_hook == Some(true) && config.require_fresh_check != Some(true) {
+        return Err(PolicyError::new(
+            "proof_of_done.run_check_in_stop_hook=true requires legacy require_fresh_check=true when mode is omitted (fail-closed)",
+        ));
+    }
     Ok(())
 }
 
@@ -300,18 +509,23 @@ fn validate_ignore_suppression_path(
         })?
         .compile_matcher();
 
-    let self_set = embedded.project_self_protection_set();
     let opts = GlobOverlapOpts {
         match_policy_ancestors: false,
         wildcard_matches_leading_dot: true,
         cross_slash_wildcards: false,
     };
-    if self_set.is_match(&normalized)
-        || embedded
-            .hard_invariants
-            .project_globs
-            .iter()
-            .any(|pat| glob_overlaps_policy_pattern(&matcher, &normalized, pat, opts))
+    let overlaps_project = embedded
+        .hard_invariants
+        .project_globs
+        .iter()
+        .chain(embedded.hard_invariants.tier_1b_project_globs.iter())
+        .any(|pat| glob_overlaps_policy_pattern(&matcher, &normalized, pat, opts));
+    let normalized_lower = normalized.to_ascii_lowercase();
+    let covers_git_info_exclude =
+        normalized_lower == ".git/info" || normalized_lower.ends_with("/.git/info");
+    if embedded.project_1b_active_set().is_match(&normalized)
+        || overlaps_project
+        || covers_git_info_exclude
     {
         return Err(PolicyError::new(format!(
             "protect.ignore_suppression_paths entry '{raw_pattern}' cannot weaken Level 1 self-protection"

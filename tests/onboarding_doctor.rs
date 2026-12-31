@@ -77,6 +77,7 @@ fn setup_healthy_repo(
     )?;
 
     let init_opts = InitOptions {
+        clients: Some("agy,claude,opencode".to_owned()),
         codeowners: Some("@org/team".to_owned()),
         ..InitOptions::default()
     };
@@ -124,6 +125,20 @@ fn find_check<'a>(report: &'a DoctorReport, id: &str) -> Result<&'a DoctorCheck,
         .iter()
         .find(|c| c.id == id)
         .ok_or_else(|| format!("missing check id '{id}' in report"))
+}
+
+fn set_proof_mode(repo: &Path, mode: &str) -> TestResult {
+    let path = repo.join(".quality-gate.json");
+    let mut val: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+    let proof = val
+        .get_mut("proof_of_done")
+        .and_then(Value::as_object_mut)
+        .ok_or("missing proof_of_done")?;
+    proof.remove("require_fresh_check");
+    proof.remove("run_check_in_stop_hook");
+    proof.insert("mode".to_owned(), Value::String(mode.to_owned()));
+    fs::write(&path, serde_json::to_string_pretty(&val)? + "\n")?;
+    Ok(())
 }
 
 fn run_doctor_cli(cwd: &Path, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
@@ -482,6 +497,7 @@ fn doctor_claude_managed_flags_fails_with_claude_hooks_and_warns_without() -> Te
 fn doctor_client_hooks_rejects_broken_agy_schema_paths_and_low_stop_timeout() -> TestResult {
     let tmp = TempDir::new("doctor-client-hooks")?;
     let (repo, opts) = setup_healthy_repo(&tmp)?;
+    set_proof_mode(&repo, "diff-only")?;
     let agy_path = repo.join(".agents/hooks.json");
 
     // 1. Missing "quality-gate" group -> fail
@@ -978,6 +994,7 @@ fn doctor_config_extracts_local_script_with_quoted_env_and_shell_flags() -> Test
 fn doctor_client_hooks_rejects_secondary_broken_entries_and_claude_stop_timeout() -> TestResult {
     let tmp = TempDir::new("doctor-f17-entries")?;
     let (repo, opts) = setup_healthy_repo(&tmp)?;
+    set_proof_mode(&repo, "diff-only")?;
     let agy_path = repo.join(".agents/hooks.json");
     let claude_path = repo.join(".claude/settings.json");
     let valid_agy = fs::read_to_string(&agy_path)?;
@@ -1139,7 +1156,17 @@ fn doctor_handles_shell_o_flags_env_flags_claude_posttool_and_githook_dollar_has
     }
 
     // 2. Claude PostToolUse with narrow matcher -> fail; omitted Stop timeout -> fail;
-    //    missing ConfigChange/PostToolUse/TaskCompleted -> warn
+    //    missing ConfigChange/TaskCompleted -> warn
+    set_proof_mode(&repo, "diff-only")?;
+    let mut agy_val: Value =
+        serde_json::from_str(&fs::read_to_string(repo.join(".agents/hooks.json"))?)?;
+    agy_val["quality-gate"]["Stop"] = serde_json::json!([
+        {"type":"command","command":"../.quality-gate/run-hook.sh --client agy --scope repo","timeout":135}
+    ]);
+    fs::write(
+        repo.join(".agents/hooks.json"),
+        serde_json::to_string_pretty(&agy_val)? + "\n",
+    )?;
     let claude_path = repo.join(".claude/settings.json");
     fs::write(
         &claude_path,
@@ -1165,7 +1192,7 @@ fn doctor_handles_shell_o_flags_env_flags_claude_posttool_and_githook_dollar_has
     )?;
     let warn_rep = doctor_with_options(&repo, &opts)?;
     let ch = find_check(&warn_rep, "client_hooks")?;
-    assert_eq!(ch.status, DoctorStatus::Warn);
+    assert_eq!(ch.status, DoctorStatus::Warn, "{}", ch.message);
     assert!(ch.message.contains("ConfigChange"), "{}", ch.message);
 
     // 3. Git hook with `[ "$#" -ge 0 ] && exec quality-guard check-diff --staged` must stay Ok
@@ -1177,6 +1204,162 @@ fn doctor_handles_shell_o_flags_env_flags_claude_posttool_and_githook_dollar_has
     assert_eq!(
         find_check(&doctor_with_options(&repo, &opts)?, "git_hooks")?.status,
         DoctorStatus::Ok
+    );
+    Ok(())
+}
+
+#[test]
+fn doctor_client_hooks_warns_on_zero_clients_and_stale_or_incomplete_edit_rules() -> TestResult {
+    let tmp = TempDir::new("doctor-v03-config-aware")?;
+    let (repo, opts) = setup_healthy_repo(&tmp)?;
+    assert_eq!(
+        find_check(&doctor_with_options(&repo, &opts)?, "client_hooks")?.status,
+        DoctorStatus::Ok
+    );
+
+    for rel in [
+        ".agents/hooks.json",
+        ".claude/settings.json",
+        ".opencode/plugins/quality-gate.ts",
+    ] {
+        fs::remove_file(repo.join(rel))?;
+    }
+    let no_clients = doctor_with_options(&repo, &opts)?;
+    assert_eq!(no_clients.status, DoctorStatus::Warn);
+    assert_eq!(no_clients.exit_code, 0);
+    let ch = find_check(&no_clients, "client_hooks")?;
+    assert_eq!(ch.status, DoctorStatus::Warn, "{}", ch.message);
+    assert!(ch.message.contains("--clients"), "{}", ch.message);
+
+    let reinit = InitOptions {
+        clients: Some("agy,claude,opencode".to_owned()),
+        ..InitOptions::default()
+    };
+    init_repo(&repo, &reinit)?;
+    let claude_path = repo.join(".claude/settings.json");
+    let mut claude: Value = serde_json::from_str(&fs::read_to_string(&claude_path)?)?;
+    let deny = claude["permissions"]["deny"].as_array_mut().ok_or("deny")?;
+    let removed_rule = deny
+        .iter()
+        .find_map(|v| v.as_str().filter(|s| s.starts_with("Edit(/")))
+        .ok_or("missing Edit rule")?
+        .to_owned();
+    deny.retain(|v| v.as_str() != Some(removed_rule.as_str()));
+    fs::write(&claude_path, serde_json::to_string_pretty(&claude)? + "\n")?;
+    let incomplete = doctor_with_options(&repo, &opts)?;
+    assert_eq!(incomplete.status, DoctorStatus::Warn);
+    assert_eq!(incomplete.exit_code, 0);
+    let ch = find_check(&incomplete, "client_hooks")?;
+    assert_eq!(ch.status, DoctorStatus::Warn, "{}", ch.message);
+    assert!(ch.message.contains("missing=1, stale=0"), "{}", ch.message);
+    assert!(
+        ch.message.contains("quality-guard upgrade"),
+        "{}",
+        ch.message
+    );
+
+    let deny = claude["permissions"]["deny"].as_array_mut().ok_or("deny")?;
+    deny.push(Value::String(removed_rule));
+    deny.push(Value::String("Edit(/.claude/settings*)".to_owned()));
+    fs::write(&claude_path, serde_json::to_string_pretty(&claude)? + "\n")?;
+    let stale = doctor_with_options(&repo, &opts)?;
+    assert_eq!(stale.status, DoctorStatus::Warn);
+    assert_eq!(stale.exit_code, 0);
+    let ch = find_check(&stale, "client_hooks")?;
+    assert_eq!(ch.status, DoctorStatus::Warn, "{}", ch.message);
+    assert!(ch.message.contains("missing=0, stale=1"), "{}", ch.message);
+    Ok(())
+}
+
+#[test]
+fn doctor_client_hooks_fails_on_missing_pretooluse_and_low_stop_timeout() -> TestResult {
+    let tmp = TempDir::new("doctor-v03-pretooluse-stop")?;
+    let (repo, opts) = setup_healthy_repo(&tmp)?;
+    let reinit = InitOptions {
+        clients: Some("agy,claude,opencode".to_owned()),
+        ..InitOptions::default()
+    };
+    let claude_path = repo.join(".claude/settings.json");
+    let mut claude: Value = serde_json::from_str(&fs::read_to_string(&claude_path)?)?;
+    claude["hooks"]
+        .as_object_mut()
+        .ok_or("hooks")?
+        .remove("PreToolUse");
+    fs::write(&claude_path, serde_json::to_string_pretty(&claude)? + "\n")?;
+    let missing_pre = doctor_with_options(&repo, &opts)?;
+    let ch = find_check(&missing_pre, "client_hooks")?;
+    assert_eq!(ch.status, DoctorStatus::Fail, "{}", ch.message);
+    assert!(ch.message.contains("PreToolUse"), "{}", ch.message);
+
+    init_repo(&repo, &reinit)?;
+    set_proof_mode(&repo, "diff-only")?;
+    let agy_path = repo.join(".agents/hooks.json");
+    let mut agy: Value = serde_json::from_str(&fs::read_to_string(&agy_path)?)?;
+    agy["quality-gate"]["Stop"] = serde_json::json!([{
+        "type": "command",
+        "command": "../.quality-gate/run-hook.sh --client agy --scope repo",
+        "timeout": 135
+    }]);
+    fs::write(&agy_path, serde_json::to_string_pretty(&agy)? + "\n")?;
+    let mut claude: Value = serde_json::from_str(&fs::read_to_string(&claude_path)?)?;
+    claude["hooks"]["Stop"] = serde_json::json!([{
+        "hooks": [{
+            "type": "command",
+            "command": "./.quality-gate/run-hook.sh --client claude --scope repo",
+            "timeout": 60
+        }]
+    }]);
+    fs::write(&claude_path, serde_json::to_string_pretty(&claude)? + "\n")?;
+    let low_timeout = doctor_with_options(&repo, &opts)?;
+    let ch = find_check(&low_timeout, "client_hooks")?;
+    assert_eq!(ch.status, DoctorStatus::Fail, "{}", ch.message);
+    assert!(ch.message.contains("120"), "{}", ch.message);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_doctor_rejects_hardlink_and_corrupt_stop_or_permissions_shape() -> TestResult {
+    let tmp = TempDir::new("audit-doctor-parity")?;
+    let (repo, opts) = setup_healthy_repo(&tmp)?;
+
+    // Corrupt non-array quality-gate.Stop when proof_of_done.mode == "off" must Fail.
+    let agy_path = repo.join(".agents/hooks.json");
+    let mut agy: Value = serde_json::from_str(&fs::read_to_string(&agy_path)?)?;
+    agy["quality-gate"]["Stop"] = serde_json::json!("corrupt");
+    fs::write(&agy_path, serde_json::to_string_pretty(&agy)? + "\n")?;
+    let stop_report = doctor_with_options(&repo, &opts)?;
+    assert_eq!(
+        find_check(&stop_report, "client_hooks")?.status,
+        DoctorStatus::Fail
+    );
+
+    // Restore valid AGY hooks, corrupt Claude permissions.deny with non-string entry -> Fail.
+    agy["quality-gate"]
+        .as_object_mut()
+        .ok_or("qg")?
+        .remove("Stop");
+    fs::write(&agy_path, serde_json::to_string_pretty(&agy)? + "\n")?;
+    let claude_path = repo.join(".claude/settings.json");
+    let mut claude: Value = serde_json::from_str(&fs::read_to_string(&claude_path)?)?;
+    claude["permissions"]["deny"]
+        .as_array_mut()
+        .ok_or("deny")?
+        .push(serde_json::json!(123));
+    fs::write(&claude_path, serde_json::to_string_pretty(&claude)? + "\n")?;
+    let claude_report = doctor_with_options(&repo, &opts)?;
+    assert_eq!(
+        find_check(&claude_report, "client_hooks")?.status,
+        DoctorStatus::Fail
+    );
+
+    // Hardlinked .quality-gate.json must Fail config check.
+    let alias = tmp.path().join("cfg-alias.json");
+    fs::hard_link(repo.join(".quality-gate.json"), &alias)?;
+    let hardlink_report = doctor_with_options(&repo, &opts)?;
+    assert_eq!(
+        find_check(&hardlink_report, "config")?.status,
+        DoctorStatus::Fail
     );
     Ok(())
 }

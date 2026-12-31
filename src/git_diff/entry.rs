@@ -579,11 +579,17 @@ fn classify_single_path(path: &str, engine: &PolicyEngine, buckets: &mut ReportB
             "self_protection_path",
             format!("modification of Level 1 self-protected path '{path}' requires review"),
         )),
-        Ok(RepoPathTier::Protected) => buckets.protected.push(Finding::new(
+        Ok(RepoPathTier::QualityConfig) => buckets.protected.push(Finding::new(
             Some(path.to_owned()),
             None,
-            "protected_path",
-            format!("modification of protected path '{path}' requires review"),
+            "quality_config_path",
+            format!("modification of quality config '{path}' requires review"),
+        )),
+        Ok(RepoPathTier::GovernanceFile) => buckets.protected.push(Finding::new(
+            Some(path.to_owned()),
+            None,
+            "governance_file_path",
+            format!("modification of governance file '{path}' requires review"),
         )),
         Err(err) => buckets.hard.push(Finding::new(
             Some(path.to_owned()),

@@ -8,11 +8,13 @@ use quality_guard::Client;
 use quality_guard::git_diff::DiffMode;
 use quality_guard::policy::Scope;
 
-const NON_HOOK_SUBCOMMANDS: [&str; 8] = [
+const NON_HOOK_SUBCOMMANDS: [&str; 10] = [
     "check-diff",
     "check-commit-msg",
     "inspect",
     "init",
+    "configure",
+    "run-check",
     "doctor",
     "verify",
     "upgrade",
@@ -26,6 +28,17 @@ pub(crate) struct InitArgs {
     pub(crate) clients: Option<String>,
     pub(crate) codeowners: Option<String>,
     pub(crate) merge_governance: bool,
+    pub(crate) perimeter: Option<String>,
+    pub(crate) proof_of_done: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ConfigureArgs {
+    pub(crate) global: bool,
+    pub(crate) perimeter: Option<String>,
+    pub(crate) proof_of_done: Option<String>,
+    pub(crate) sync: bool,
+    pub(crate) json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +58,8 @@ pub(crate) enum CliCommand {
         json: bool,
     },
     Init(InitArgs),
+    Configure(ConfigureArgs),
+    RunCheck,
     Doctor {
         json: bool,
     },
@@ -90,6 +105,8 @@ pub(crate) fn parse_cli(args: &[&str]) -> CliParseOutcome {
             json: sub.get_flag("json"),
         }),
         Some(("init", sub)) => parse_init_subcommand(sub),
+        Some(("configure", sub)) => parse_configure_subcommand(sub),
+        Some(("run-check", _)) => CliParseOutcome::Command(CliCommand::RunCheck),
         Some(("doctor", sub)) => CliParseOutcome::Command(CliCommand::Doctor {
             json: sub.get_flag("json"),
         }),
@@ -165,7 +182,7 @@ pub(crate) fn detect_client_hint(args: &[OsString]) -> Option<Client> {
 pub(crate) fn detect_json_error_hint(args: &[OsString]) -> JsonErrorHint {
     match args.first().and_then(|arg| arg.to_str()) {
         Some("check-diff") if has_check_diff_json_format(args) => JsonErrorHint::CheckDiff,
-        Some("inspect" | "doctor" | "upgrade" | "self-update")
+        Some("inspect" | "configure" | "doctor" | "upgrade" | "self-update")
             if args
                 .iter()
                 .skip(1)
@@ -226,6 +243,8 @@ fn build_cli() -> ClapCommand {
         .subcommand(build_check_commit_msg_subcommand())
         .subcommand(build_inspect_subcommand())
         .subcommand(build_init_subcommand())
+        .subcommand(build_configure_subcommand())
+        .subcommand(build_run_check_subcommand())
         .subcommand(build_doctor_subcommand())
         .subcommand(build_verify_subcommand())
         .subcommand(build_upgrade_subcommand())
@@ -321,6 +340,49 @@ fn build_init_subcommand() -> ClapCommand {
                 .long("merge-governance")
                 .action(ArgAction::SetTrue),
         )
+        .arg(
+            Arg::new("perimeter")
+                .long("perimeter")
+                .value_parser(["off", "repo-hardened", "full"])
+                .action(ArgAction::Set),
+        )
+        .arg(
+            Arg::new("proof-of-done")
+                .long("proof-of-done")
+                .value_parser(["off", "diff-only", "receipt"])
+                .action(ArgAction::Set),
+        )
+}
+
+fn build_configure_subcommand() -> ClapCommand {
+    ClapCommand::new("configure")
+        .about("Configure perimeter presets, proof-of-done mode, and client hooks offline.")
+        .arg(Arg::new("global").long("global").action(ArgAction::SetTrue))
+        .arg(
+            Arg::new("perimeter")
+                .long("perimeter")
+                .value_parser([
+                    "off",
+                    "repo-hardened",
+                    "full",
+                    "agent-configs",
+                    "strict-home",
+                ])
+                .action(ArgAction::Set),
+        )
+        .arg(
+            Arg::new("proof-of-done")
+                .long("proof-of-done")
+                .value_parser(["off", "diff-only", "receipt"])
+                .action(ArgAction::Set),
+        )
+        .arg(Arg::new("sync").long("sync").action(ArgAction::SetTrue))
+        .arg(Arg::new("json").long("json").action(ArgAction::SetTrue))
+}
+
+fn build_run_check_subcommand() -> ClapCommand {
+    ClapCommand::new("run-check")
+        .about("Run the configured repository check command and write a proof-of-done receipt.")
 }
 
 fn build_doctor_subcommand() -> ClapCommand {
@@ -433,5 +495,17 @@ fn parse_init_subcommand(sub: &clap::ArgMatches) -> CliParseOutcome {
         clients: sub.get_one::<String>("clients").cloned(),
         codeowners: sub.get_one::<String>("codeowners").cloned(),
         merge_governance: sub.get_flag("merge-governance"),
+        perimeter: sub.get_one::<String>("perimeter").cloned(),
+        proof_of_done: sub.get_one::<String>("proof-of-done").cloned(),
+    }))
+}
+
+fn parse_configure_subcommand(sub: &clap::ArgMatches) -> CliParseOutcome {
+    CliParseOutcome::Command(CliCommand::Configure(ConfigureArgs {
+        global: sub.get_flag("global"),
+        perimeter: sub.get_one::<String>("perimeter").cloned(),
+        proof_of_done: sub.get_one::<String>("proof-of-done").cloned(),
+        sync: sub.get_flag("sync"),
+        json: sub.get_flag("json"),
     }))
 }
