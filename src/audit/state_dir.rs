@@ -14,6 +14,45 @@ use crate::policy::GuardEnv;
 const BASE_SEGMENTS: [&str; 3] = [".local", "state", "agent-quality-gate"];
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone)]
+pub(crate) struct StateDirError {
+    io_kind: Option<ErrorKind>,
+    message: String,
+}
+
+impl StateDirError {
+    pub(crate) fn from_io(kind: ErrorKind, message: String) -> Self {
+        Self {
+            io_kind: Some(kind),
+            message,
+        }
+    }
+
+    pub(crate) fn policy(message: String) -> Self {
+        Self {
+            io_kind: None,
+            message,
+        }
+    }
+
+    pub(crate) fn is_readonly_or_permission(&self) -> bool {
+        matches!(
+            self.io_kind,
+            Some(ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied)
+        )
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl From<StateDirError> for String {
+    fn from(err: StateDirError) -> Self {
+        err.message
+    }
+}
+
 /// Validates (and optionally creates with `0700`) `<state_home>/.local/state/agent-quality-gate[/subdir]`.
 ///
 /// Returns `Ok(None)` when `env.state_home` is `None` or (when `create == false`) any
@@ -27,15 +66,15 @@ pub(crate) fn resolve_state_dir(
     env: &GuardEnv,
     subdir: Option<&str>,
     create: bool,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<PathBuf>, StateDirError> {
     let Some(home) = env.state_home.as_deref() else {
         return Ok(None);
     };
     if !home.is_absolute() {
-        return Err(format!(
+        return Err(StateDirError::policy(format!(
             "state_home '{}' must be an absolute path (fail-closed)",
             home.display()
-        ));
+        )));
     }
 
     let mut cur = home.to_path_buf();
@@ -54,7 +93,7 @@ pub(crate) fn resolve_state_dir(
     Ok(Some(cur))
 }
 
-fn ensure_dir_segment(path: &Path, create: bool) -> Result<bool, String> {
+fn ensure_dir_segment(path: &Path, create: bool) -> Result<bool, StateDirError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             check_is_real_dir(path, &meta)?;
@@ -66,54 +105,60 @@ fn ensure_dir_segment(path: &Path, create: bool) -> Result<bool, String> {
             }
             create_dir_0700(path)?;
             let meta = fs::symlink_metadata(path).map_err(|e| {
-                format!(
-                    "failed to stat state dir '{}' after create: {e}",
-                    path.display()
+                StateDirError::from_io(
+                    e.kind(),
+                    format!(
+                        "failed to stat state dir '{}' after create: {e}",
+                        path.display()
+                    ),
                 )
             })?;
             check_is_real_dir(path, &meta)?;
             Ok(true)
         }
-        Err(err) => Err(format!(
-            "failed to stat state dir segment '{}': {err}",
-            path.display()
+        Err(err) => Err(StateDirError::from_io(
+            err.kind(),
+            format!(
+                "failed to stat state dir segment '{}': {err}",
+                path.display()
+            ),
         )),
     }
 }
 
-fn check_is_real_dir(path: &Path, meta: &Metadata) -> Result<(), String> {
+fn check_is_real_dir(path: &Path, meta: &Metadata) -> Result<(), StateDirError> {
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(format!(
+        return Err(StateDirError::policy(format!(
             "state dir segment '{}' must be a real directory, not a symlink or file",
             path.display()
-        ));
+        )));
     }
     Ok(())
 }
 
 #[cfg(unix)]
-fn create_dir_0700(path: &Path) -> Result<(), String> {
+fn create_dir_0700(path: &Path) -> Result<(), StateDirError> {
     use std::os::unix::fs::DirBuilderExt as _;
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
     match builder.create(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(format!(
-            "failed to create state dir '{}': {err}",
-            path.display()
+        Err(err) => Err(StateDirError::from_io(
+            err.kind(),
+            format!("failed to create state dir '{}': {err}", path.display()),
         )),
     }
 }
 
 #[cfg(not(unix))]
-fn create_dir_0700(path: &Path) -> Result<(), String> {
+fn create_dir_0700(path: &Path) -> Result<(), StateDirError> {
     match fs::create_dir(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(format!(
-            "failed to create state dir '{}': {err}",
-            path.display()
+        Err(err) => Err(StateDirError::from_io(
+            err.kind(),
+            format!("failed to create state dir '{}': {err}", path.display()),
         )),
     }
 }
@@ -186,15 +231,52 @@ fn verify_fd_matches_link_meta(
     Ok(())
 }
 
-fn check_target_replaceable(target: &Path) -> Result<(), String> {
+pub(crate) fn check_target_replaceable(target: &Path) -> Result<(), StateDirError> {
     match fs::symlink_metadata(target) {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Ok(meta) => verify_link_meta_regular_single(target, &meta),
-        Err(err) => Err(format!(
-            "failed to stat target state file '{}': {err}",
-            target.display()
+        Ok(meta) => verify_link_meta_regular_single(target, &meta).map_err(StateDirError::policy),
+        Err(err) => Err(StateDirError::from_io(
+            err.kind(),
+            format!(
+                "failed to stat target state file '{}': {err}",
+                target.display()
+            ),
         )),
     }
+}
+
+/// Verifies that `dir` accepts creating and removing a new `0600` probe file.
+///
+/// # Errors
+///
+/// Returns an error if creating the probe file or removing it fails.
+pub(crate) fn probe_dir_writable(dir: &Path) -> Result<(), StateDirError> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let probe_path = dir.join(format!(".probe-{pid}-{nanos}-{seq}"));
+    let file = open_create_new_0600(&probe_path).map_err(|err| {
+        StateDirError::from_io(
+            err.kind(),
+            format!(
+                "failed to create probe file '{}': {err}",
+                probe_path.display()
+            ),
+        )
+    })?;
+    drop(file);
+    fs::remove_file(&probe_path).map_err(|err| {
+        StateDirError::from_io(
+            err.kind(),
+            format!(
+                "failed to remove probe file '{}': {err}",
+                probe_path.display()
+            ),
+        )
+    })?;
+    Ok(())
 }
 
 /// Verifies that every path segment from `root` to `target` (including `target` when it
@@ -311,7 +393,7 @@ pub(crate) fn write_file_atomic_with_mode(
 
     if let Err(err) = check_target_replaceable(&target) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+        return Err(err.into());
     }
     if let Err(err) = fs::rename(&tmp_path, &target) {
         let _ = fs::remove_file(&tmp_path);
@@ -512,5 +594,34 @@ pub(crate) fn remove_file_safe(dir: &Path, filename: &str) -> Result<bool, Strin
             "failed to remove state file '{}': {err}",
             target.display()
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_dir_error_is_readonly_or_permission_classifies_kinds() {
+        for kind in [ErrorKind::ReadOnlyFilesystem, ErrorKind::PermissionDenied] {
+            assert!(
+                StateDirError::from_io(kind, "msg".to_owned()).is_readonly_or_permission(),
+                "expected {kind:?} to classify as readonly/permission"
+            );
+        }
+        assert!(!StateDirError::policy("msg".to_owned()).is_readonly_or_permission());
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::AlreadyExists,
+            ErrorKind::InvalidInput,
+        ] {
+            assert!(
+                !StateDirError::from_io(kind, "msg".to_owned()).is_readonly_or_permission(),
+                "expected {kind:?} not to classify as readonly/permission"
+            );
+        }
+        let err = StateDirError::policy("policy message".to_owned());
+        assert_eq!(err.message(), "policy message");
+        assert_eq!(String::from(err), "policy message");
     }
 }
