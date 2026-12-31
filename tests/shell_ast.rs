@@ -9,7 +9,7 @@ use common::TempDir;
 use quality_guard::DecisionKind;
 use quality_guard::guards::paths::PathContext;
 use quality_guard::guards::shell::{MAX_SHELL_CMD_BYTES, check_shell_command};
-use quality_guard::policy::{GuardEnv, PolicyEngine, Scope};
+use quality_guard::policy::{GuardEnv, PolicyEngine};
 
 fn make_env(home_dir: &Path) -> GuardEnv {
     GuardEnv {
@@ -29,7 +29,7 @@ fn strict_engine(env: &GuardEnv) -> Result<PolicyEngine, String> {
 }
 
 fn global_engine(env: &GuardEnv) -> Result<PolicyEngine, String> {
-    PolicyEngine::load(Scope::Global, Path::new("/nonexistent"), env).map_err(|err| err.to_string())
+    PolicyEngine::baseline(env).map_err(|err| err.to_string())
 }
 
 fn setup_workspace(

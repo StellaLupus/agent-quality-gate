@@ -11,7 +11,7 @@ use quality_guard::DecisionKind;
 use quality_guard::guards::paths::{
     PathContext, PathOp, RepoPathTier, check_path, classify_repo_rel_path,
 };
-use quality_guard::policy::{GuardEnv, PolicyEngine, Scope};
+use quality_guard::policy::{GuardEnv, PolicyEngine};
 
 fn make_env(home_dir: &Path) -> GuardEnv {
     GuardEnv {
@@ -530,7 +530,7 @@ fn level2_protected_globs_and_extra_globs_respect_mode_and_scope() -> Result<(),
     let env = make_env(&home);
     let interactive = interactive_engine(&env)?;
     let strict = strict_engine(&env)?;
-    let global = PolicyEngine::load(Scope::Global, &repo, &env).map_err(|err| err.to_string())?;
+    let global = PolicyEngine::baseline(&env).map_err(|err| err.to_string())?;
     let ctx = PathContext::new(&repo, None);
 
     for rel in LEVEL2_SAMPLE_PATHS {

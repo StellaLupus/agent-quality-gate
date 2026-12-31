@@ -147,7 +147,7 @@ fn init_generates_strict_config_openspec_globs_shim_and_is_idempotent()
             .any(|g| g.contains("openspec/specs")),
         "openspec/specs/** must never be added to protect.extra_globs"
     );
-    assert!(cfg.proof_of_done.require_fresh_check);
+    assert_eq!(cfg.proof_of_done.require_fresh_check, Some(true));
     assert_eq!(
         cfg.proof_of_done.check_cmd_patterns,
         vec![
@@ -155,7 +155,7 @@ fn init_generates_strict_config_openspec_globs_shim_and_is_idempotent()
             "bash scripts/check.sh".to_owned(),
         ]
     );
-    assert!(!cfg.proof_of_done.run_check_in_stop_hook);
+    assert_eq!(cfg.proof_of_done.run_check_in_stop_hook, Some(false));
 
     assert_eq!(
         repo.read(".quality-gate/run-hook.sh")?,

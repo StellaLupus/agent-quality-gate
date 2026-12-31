@@ -1448,6 +1448,12 @@ fn plugin_shim_e2e_denies_level1_mutations_with_local_bin_and_minimal_path() -> 
     fs::copy(BIN_PATH, &installed_bin)?;
     #[cfg(unix)]
     fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o755))?;
+    let machine_config_dir = home.join(".config/agent-quality-gate");
+    fs::create_dir_all(&machine_config_dir)?;
+    fs::write(
+        machine_config_dir.join("config.json"),
+        r#"{"schema_version":1,"global_perimeter":"agent-configs"}"#,
+    )?;
 
     let plugin_dir = plugin_root();
     let shim = prepare_shim_without_usr_local(&plugin_dir.join("run-hook.sh"), &tmp)?;

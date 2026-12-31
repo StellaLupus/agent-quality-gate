@@ -417,9 +417,20 @@ fn resolves_repo_root_from_subdir_and_fails_closed_on_missing_or_symlink_or_high
     Ok(())
 }
 
+fn write_machine_config(home: &Path, raw: &str) -> TestResult {
+    let dir = home.join(".config/agent-quality-gate");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("config.json"), raw)?;
+    Ok(())
+}
+
 #[test]
 fn scope_global_works_outside_git_with_level1_only() -> TestResult {
     let env = HookEnv::new("scope-global", "interactive")?;
+    write_machine_config(
+        &env.home,
+        r#"{"schema_version":1,"global_perimeter":"agent-configs"}"#,
+    )?;
     let outside = env.tmp.path().join("plain_dir");
     fs::create_dir_all(&outside)?;
 
@@ -454,6 +465,237 @@ fn scope_global_works_outside_git_with_level1_only() -> TestResult {
     )?;
     assert_claude_allow(&out);
 
+    Ok(())
+}
+
+struct GlobalScopeFixture {
+    outside: PathBuf,
+    agy: Vec<u8>,
+    claude: Vec<u8>,
+    opencode: Vec<u8>,
+}
+
+fn global_scope_fixture(env: &HookEnv) -> Result<GlobalScopeFixture, Box<dyn std::error::Error>> {
+    let outside = env.tmp.path().join("outside");
+    fs::create_dir_all(&outside)?;
+    let target = env.home.join(".claude/settings.json");
+    let claude = serde_json::to_vec(&json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": outside.to_string_lossy(),
+        "tool_name": "Write",
+        "tool_input": {"file_path": target.to_string_lossy(), "content": "{}"}
+    }))?;
+    let agy = serde_json::to_vec(&json!({
+        "hookEventName": "PreToolUse",
+        "cwd": outside.to_string_lossy(),
+        "toolCall": {"name": "write_file", "args": {
+            "Path": target.to_string_lossy(), "Content": "{}"
+        }}
+    }))?;
+    let opencode = serde_json::to_vec(&json!({
+        "cwd": outside.to_string_lossy(),
+        "tool": "write",
+        "args": {"filePath": target.to_string_lossy(), "content": "{}"}
+    }))?;
+    Ok(GlobalScopeFixture {
+        outside,
+        agy,
+        claude,
+        opencode,
+    })
+}
+
+fn assert_global_result(
+    env: &HookEnv,
+    fixture: &GlobalScopeFixture,
+    client: &str,
+    payload: &[u8],
+    allow: bool,
+) -> TestResult {
+    let out = HookEnv::run_hook(
+        &["hook", "--client", client, "--scope", "global"],
+        payload,
+        &fixture.outside,
+        Some(&env.home),
+    )?;
+    match (client, allow) {
+        ("agy", true) => assert_eq!(parse_agy_stdout(&out)?, json!({"decision": "allow"})),
+        ("agy", false) => assert_eq!(parse_agy_stdout(&out)?["decision"], "deny"),
+        ("claude", true) => assert_claude_allow(&out),
+        ("claude", false) => {
+            assert_claude_deny(&out)?;
+        }
+        (_, true) => assert_opencode_allow(&out),
+        (_, false) => {
+            assert_opencode_deny(&out)?;
+        }
+    }
+    Ok(())
+}
+
+fn assert_global_all_clients(
+    env: &HookEnv,
+    fixture: &GlobalScopeFixture,
+    allow: bool,
+) -> TestResult {
+    for (client, payload) in [
+        ("agy", fixture.agy.as_slice()),
+        ("claude", fixture.claude.as_slice()),
+        ("opencode", fixture.opencode.as_slice()),
+    ] {
+        assert_global_result(env, fixture, client, payload, allow)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn scope_global_missing_or_broken_config_fails_closed() -> TestResult {
+    let env = HookEnv::new("scope-global-fail-closed", "interactive")?;
+    let fixture = global_scope_fixture(&env)?;
+
+    // Missing config.json -> fail-closed Deny for every client.
+    assert_global_all_clients(&env, &fixture, false)?;
+
+    // Broken config.json / unknown field / wrong schema -> fail-closed Deny.
+    for raw in [
+        "{broken",
+        r#"{"schema_version":1,"global_perimeter":"off","unknown":true}"#,
+        r#"{"schema_version":2,"global_perimeter":"off"}"#,
+        r#"{"schema_version":1,"global_perimeter":"strict"}"#,
+        r#"{"schema_version":1,"schema_version":1,"global_perimeter":"off"}"#,
+    ] {
+        write_machine_config(&env.home, raw)?;
+        assert_global_result(&env, &fixture, "claude", &fixture.claude, false)?;
+    }
+
+    // Symlinked config.json -> fail-closed Deny.
+    #[cfg(unix)]
+    {
+        write_machine_config(
+            &env.home,
+            r#"{"schema_version":1,"global_perimeter":"off"}"#,
+        )?;
+        let real = env.tmp.path().join("real-config.json");
+        fs::write(&real, r#"{"schema_version":1,"global_perimeter":"off"}"#)?;
+        let link = env.home.join(".config/agent-quality-gate/config.json");
+        fs::remove_file(&link)?;
+        symlink(&real, &link)?;
+        assert_global_result(&env, &fixture, "claude", &fixture.claude, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn scope_global_off_is_noop_allow_for_all_clients() -> TestResult {
+    let env = HookEnv::new("scope-global-off", "interactive")?;
+    let fixture = global_scope_fixture(&env)?;
+    write_machine_config(
+        &env.home,
+        r#"{"schema_version":1,"global_perimeter":"off"}"#,
+    )?;
+    assert_global_all_clients(&env, &fixture, true)
+}
+
+#[test]
+fn scope_global_ignores_xdg_config_home() -> TestResult {
+    let env = HookEnv::new("scope-global-xdg", "interactive")?;
+    let fixture = global_scope_fixture(&env)?;
+    // XDG_CONFIG_HOME is ignored: XDG has off, HOME has missing config -> Deny.
+    let xdg = env.tmp.path().join("xdg");
+    fs::create_dir_all(xdg.join("agent-quality-gate"))?;
+    fs::write(
+        xdg.join("agent-quality-gate/config.json"),
+        r#"{"schema_version":1,"global_perimeter":"off"}"#,
+    )?;
+    let empty_home = env.tmp.path().join("empty-home");
+    fs::create_dir_all(&empty_home)?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quality-guard"));
+    cmd.args(["hook", "--client", "claude", "--scope", "global"])
+        .current_dir(&fixture.outside)
+        .env("HOME", &empty_home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("QUALITY_GUARD_MODE")
+        .env_remove("CI")
+        .env_remove("LLM_LOOP_RUN")
+        .env_remove("AGY_AUTONOMOUS")
+        .env_remove("AGY_STOP_CHECK")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&fixture.claude);
+    }
+    let out = child.wait_with_output()?;
+    assert_claude_deny(&out)?;
+    Ok(())
+}
+
+#[test]
+fn justified_security_suppressions_allow_interactive_and_deny_strict_hooks() -> TestResult {
+    let env = HookEnv::new("suppression-governance", "interactive")?;
+    let line = "x = 1  # nosec # justification: verified constant template path\n";
+    let payload = |tool: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        Ok(match tool {
+            "agy" => serde_json::to_vec(&json!({
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "write_file", "args": {"Path": "src/app.py", "Content": line}}
+            }))?,
+            "claude" => serde_json::to_vec(&json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "src/app.py", "content": line}
+            }))?,
+            _ => serde_json::to_vec(&json!({
+                "tool": "write",
+                "args": {"filePath": "src/app.py", "content": line}
+            }))?,
+        })
+    };
+
+    for client in ["agy", "claude", "opencode"] {
+        let bytes = payload(client)?;
+        let out = HookEnv::run_hook(
+            &["hook", "--client", client],
+            &bytes,
+            &env.repo,
+            Some(&env.home),
+        )?;
+        match client {
+            "agy" => assert_eq!(parse_agy_stdout(&out)?, json!({"decision": "allow"})),
+            "claude" => assert_claude_allow(&out),
+            _ => assert_opencode_allow(&out),
+        }
+    }
+
+    // Switch repo config to strict and verify Deny in all clients.
+    let strict_cfg = json!({
+        "schema_version": 1,
+        "min_engine_version": "0.1.0",
+        "mode": "strict"
+    });
+    fs::write(
+        env.repo.join(".quality-gate.json"),
+        serde_json::to_string(&strict_cfg)?,
+    )?;
+    for client in ["agy", "claude", "opencode"] {
+        let bytes = payload(client)?;
+        let out = HookEnv::run_hook(
+            &["hook", "--client", client],
+            &bytes,
+            &env.repo,
+            Some(&env.home),
+        )?;
+        match client {
+            "agy" => assert_eq!(parse_agy_stdout(&out)?["decision"], "deny"),
+            "claude" => {
+                assert_claude_deny(&out)?;
+            }
+            _ => {
+                assert_opencode_deny(&out)?;
+            }
+        }
+    }
     Ok(())
 }
 

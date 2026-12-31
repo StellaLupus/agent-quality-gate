@@ -139,8 +139,8 @@ pub fn check_suppressions_with_lexer_path(
             .justified_security
             .first()
             .map_or_else(Decision::allow, |first| {
-                engine.level2_decision(format!(
-                    "Level 1 security suppression '{}' requires explicit approval",
+                engine.governance_decision(format!(
+                    "Level 1 security suppression '{}' is denied in strict mode",
                     first.marker
                 ))
             });

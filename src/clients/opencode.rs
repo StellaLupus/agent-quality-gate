@@ -74,6 +74,9 @@ pub(crate) fn handle_opencode(
         Ok(ctx) => ctx,
         Err(msg) => return fail_closed_response(Client::OpenCode, EVENT_NAME, &msg),
     };
+    if scope == Scope::Global && engine.is_global_noop() {
+        return format_opencode_response(tool_name, None, &Decision::allow());
+    }
     let ctx = PathContext::new(&repo_root, Some(&effective_cwd));
 
     let (target, decision) = eval_opencode_tool(tool_name, args, ctx, &engine);

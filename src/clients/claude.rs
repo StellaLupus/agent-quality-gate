@@ -9,7 +9,7 @@ use crate::guards::paths::{
     check_path_strict_source_roots, path_starts_with_ci, resolve_path, validate_env_roots,
 };
 use crate::guards::shell::check_shell_command;
-use crate::policy::{GuardEnv, GuardMode, PolicyEngine, Scope};
+use crate::policy::{GuardEnv, GuardMode, PolicyEngine, ProofOfDoneMode, Scope};
 use crate::proof::{
     MAX_STOP_RETRIES, StopRetryState, check_diff_stop_gate, load_stop_retries,
     record_claude_post_tool_use, reset_stop_retries, save_stop_retries, verify_claude_receipt,
@@ -101,6 +101,9 @@ fn handle_pre_tool_use(
         Ok(ctx) => ctx,
         Err(msg) => return fail_closed_response(Client::Claude, "PreToolUse", &msg),
     };
+    if scope == Scope::Global && engine.is_global_noop() {
+        return format_claude_pre_tool_response(tool_name, None, &Decision::allow());
+    }
     let ctx = PathContext::new(&repo_root, Some(effective_cwd));
 
     let (target, decision) = eval_claude_tool(tool_name, tool_input, ctx, &engine);
@@ -556,7 +559,7 @@ fn evaluate_claude_stop_or_task(
 
     let require_fresh = engine
         .project()
-        .is_some_and(|p| p.proof_of_done.require_fresh_check);
+        .is_some_and(|p| !matches!(p.proof_of_done.effective_mode(), ProofOfDoneMode::Off));
     if !require_fresh {
         return Ok(());
     }

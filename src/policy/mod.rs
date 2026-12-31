@@ -5,6 +5,7 @@ pub mod embedded;
 pub mod env;
 pub(crate) mod glob_overlap;
 pub mod json_strict;
+pub mod machine_config;
 
 use std::fmt;
 use std::fs::{self, File};
@@ -16,8 +17,8 @@ use crate::Decision;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 pub use config::{
-    Forge, GuardMode, Profile, ProjectConfig, ProofOfDoneConfig, ProtectConfig, StackEntry,
-    TestTamperGuard, validate_candidate_project_config,
+    Forge, GuardMode, PerimeterPreset, Profile, ProjectConfig, ProofOfDoneConfig, ProofOfDoneMode,
+    ProtectConfig, StackEntry, TestTamperGuard, validate_candidate_project_config,
 };
 pub use embedded::{
     EmbeddedPolicies, HardInvariants, MixedManifests, ProtectedGlobs, SuppressionRules,
@@ -25,6 +26,7 @@ pub use embedded::{
 };
 pub use env::GuardEnv;
 pub use json_strict::{parse_json_no_duplicates, parse_json_value_no_duplicates};
+pub use machine_config::{GlobalPerimeter, MachineConfig, load_machine_config};
 
 /// Evaluation scope controlling whether project-level `.quality-gate.json` is loaded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -81,6 +83,8 @@ pub struct PolicyEngine {
     project: Option<ProjectConfig>,
     scope: Scope,
     effective_mode: GuardMode,
+    perimeter: PerimeterPreset,
+    global_perimeter: GlobalPerimeter,
     env: GuardEnv,
 }
 
@@ -99,6 +103,8 @@ impl PolicyEngine {
             project: None,
             scope: Scope::Global,
             effective_mode,
+            perimeter: PerimeterPreset::Off,
+            global_perimeter: GlobalPerimeter::AgentConfigs,
             env: env.clone(),
         })
     }
@@ -123,6 +129,7 @@ impl PolicyEngine {
             profile: None,
             stacks: Vec::new(),
             mode: GuardMode::Strict,
+            perimeter: PerimeterPreset::Off,
             protect: ProtectConfig::default(),
             proof_of_done: ProofOfDoneConfig::default(),
         };
@@ -131,6 +138,8 @@ impl PolicyEngine {
             project: Some(project),
             scope: Scope::Repo,
             effective_mode,
+            perimeter: PerimeterPreset::Off,
+            global_perimeter: GlobalPerimeter::Off,
             env: env.clone(),
         })
     }
@@ -156,27 +165,42 @@ impl PolicyEngine {
             .map_err(|err| PolicyError::new(format!("invalid .quality-gate.json: {err}")))?;
         config::validate_project_config(&project, &embedded, env!("CARGO_PKG_VERSION"))?;
         let effective_mode = env.resolve_mode(project.mode)?;
+        let perimeter = project.perimeter;
         Ok(Self {
             embedded,
             project: Some(project),
             scope: Scope::Repo,
             effective_mode,
+            perimeter,
+            global_perimeter: GlobalPerimeter::Off,
             env: env.clone(),
         })
     }
 
     /// Loads a [`PolicyEngine`] for the given [`Scope`] and repository root.
     ///
-    /// - [`Scope::Global`] never reads `.quality-gate.json` and enforces only Level 1.
+    /// - [`Scope::Global`] never reads `.quality-gate.json`; it strictly reads
+    ///   `$HOME/.config/agent-quality-gate/config.json` (fail-closed when missing/broken).
     /// - [`Scope::Repo`] requires a valid `.quality-gate.json` at `repo_root/.quality-gate.json`.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError`] if `.quality-gate.json` is missing, is a symlink or
+    /// Returns [`PolicyError`] if the relevant config is missing, is a symlink or
     /// non-regular file, cannot be read, or fails validation.
     pub fn load(scope: Scope, repo_root: &Path, env: &GuardEnv) -> Result<Self, PolicyError> {
         if scope == Scope::Global {
-            return Self::baseline(env);
+            let machine = machine_config::load_machine_config(env)?;
+            let embedded = EmbeddedPolicies::load()?;
+            let effective_mode = env.resolve_mode(GuardMode::Interactive)?;
+            return Ok(Self {
+                embedded,
+                project: None,
+                scope: Scope::Global,
+                effective_mode,
+                perimeter: PerimeterPreset::Off,
+                global_perimeter: machine.global_perimeter,
+                env: env.clone(),
+            });
         }
 
         let config_path = repo_root.join(".quality-gate.json");
@@ -232,13 +256,64 @@ impl PolicyEngine {
         &self.env
     }
 
+    /// Returns the repository perimeter preset for this engine.
+    #[must_use]
+    pub const fn perimeter(&self) -> PerimeterPreset {
+        self.perimeter
+    }
+
+    /// Returns the machine (OS/home) perimeter preset loaded for this engine.
+    #[must_use]
+    pub const fn global_perimeter(&self) -> GlobalPerimeter {
+        self.global_perimeter
+    }
+
+    /// Returns `true` when `--scope global` resolved to a valid `global_perimeter: off` no-op.
+    #[must_use]
+    pub const fn is_global_noop(&self) -> bool {
+        matches!(self.scope, Scope::Global)
+            && matches!(self.global_perimeter, GlobalPerimeter::Off)
+            && self.project.is_none()
+    }
+
     /// Returns `true` when Level 2 project rules are active (`Scope::Repo` with project config).
     #[must_use]
     pub const fn is_level2_active(&self) -> bool {
         matches!(self.scope, Scope::Repo) && self.project.is_some()
     }
 
+    /// Builds a `quality_configs` decision: always `Deny` (never `ForceAsk`).
+    #[must_use]
+    pub fn quality_config_decision(&self, reason: impl Into<String>) -> Decision {
+        let _ = self.scope();
+        Decision::deny(reason)
+    }
+
+    /// Builds a `governance_files` / justified-security decision:
+    /// `Allow` in `Interactive`, `Deny` in `Strict` (never `ForceAsk`).
+    #[must_use]
+    pub fn governance_decision(&self, reason: impl Into<String>) -> Decision {
+        match self.effective_mode {
+            GuardMode::Interactive => Decision::allow(),
+            GuardMode::Strict => Decision::deny(reason),
+        }
+    }
+
+    /// Builds a Tier 1B perimeter decision: `Allow` when `perimeter: off`,
+    /// otherwise `Deny` (never `ForceAsk`).
+    #[must_use]
+    pub fn perimeter_1b_decision(&self, reason: impl Into<String>) -> Decision {
+        if matches!(self.perimeter, PerimeterPreset::Off) {
+            Decision::allow()
+        } else {
+            Decision::deny(reason)
+        }
+    }
+
     /// Builds a Level 2 decision (`ForceAsk` in `Interactive`, `Deny` in `Strict`).
+    ///
+    /// Kept temporarily until all legacy Level 2 calls are migrated to
+    /// `quality_config_decision` / `governance_decision` / `perimeter_1b_decision`.
     #[must_use]
     pub fn level2_decision(&self, reason: impl Into<String>) -> Decision {
         match self.effective_mode {

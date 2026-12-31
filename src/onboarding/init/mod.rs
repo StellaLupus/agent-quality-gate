@@ -16,8 +16,9 @@ use crate::git_diff::plumbing;
 use crate::onboarding::{inspect, workspace};
 use crate::policy::config::validate_project_config;
 use crate::policy::{
-    EmbeddedPolicies, Forge, GuardMode, Profile, ProjectConfig, ProofOfDoneConfig, ProtectConfig,
-    StackEntry, TestTamperGuard, parse_json_no_duplicates, read_verified_regular_bytes,
+    EmbeddedPolicies, Forge, GuardMode, PerimeterPreset, Profile, ProjectConfig, ProofOfDoneConfig,
+    ProtectConfig, StackEntry, TestTamperGuard, parse_json_no_duplicates,
+    read_verified_regular_bytes,
 };
 
 pub use check_sh::PLACEHOLDER_CHECK_MARKER;
@@ -488,6 +489,7 @@ fn build_default_project_config(
         profile: Some(profile),
         stacks: stacks.to_vec(),
         mode: GuardMode::Interactive,
+        perimeter: PerimeterPreset::Off,
         protect: ProtectConfig {
             extra_globs,
             extra_mixed_manifests: Vec::new(),
@@ -497,12 +499,15 @@ fn build_default_project_config(
             allowed_suppressions: Vec::new(),
         },
         proof_of_done: ProofOfDoneConfig {
-            require_fresh_check: true,
+            mode: None,
+            require_fresh_check: Some(true),
             check_cmd_patterns: vec![
                 "./scripts/check.sh".to_owned(),
                 "bash scripts/check.sh".to_owned(),
             ],
-            run_check_in_stop_hook: false,
+            run_check_in_stop_hook: Some(false),
+            require_fresh_check_present: true,
+            run_check_in_stop_hook_present: true,
         },
     }
 }

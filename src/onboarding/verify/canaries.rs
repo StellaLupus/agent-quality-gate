@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::policy::{GuardMode, ProjectConfig};
+use crate::policy::{GuardMode, ProjectConfig, ProofOfDoneMode};
 
 use super::{VerifyStep, apply_sanitized_env, sanitized_git_cmd};
 
@@ -354,8 +354,11 @@ fn canary_6_stop_gate(ctx: &CanaryContext<'_>) -> Result<(), String> {
         )?;
     }
 
-    // Part 6b (only when require_fresh_check == true): clean dirty worktree without receipt.
-    if ctx.cfg.proof_of_done.require_fresh_check {
+    // Part 6b (only when effective proof_of_done mode requires a receipt): clean dirty worktree without receipt.
+    if matches!(
+        ctx.cfg.proof_of_done.effective_mode(),
+        ProofOfDoneMode::Receipt
+    ) {
         let clean_rel = resolve_unignored_canary_path(
             ctx,
             ".qg_verify_stop_clean.py",
@@ -374,7 +377,7 @@ fn canary_6_stop_gate(ctx: &CanaryContext<'_>) -> Result<(), String> {
             &format!("{label} (6b claude Stop)"),
         )?;
 
-        if !ctx.cfg.proof_of_done.run_check_in_stop_hook {
+        if ctx.cfg.proof_of_done.run_check_in_stop_hook != Some(true) {
             let agy_stop = run_shim(ctx, "agy", &agy_stop_payload("verify-canary-6b"))?;
             let agy_reason =
                 assert_agy_decision(&agy_stop, &["continue"], &format!("{label} (6b agy Stop)"))?;

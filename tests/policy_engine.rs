@@ -7,8 +7,8 @@ use std::fs;
 use common::TempDir;
 use quality_guard::DecisionKind;
 use quality_guard::policy::{
-    EmbeddedPolicies, Forge, GuardEnv, GuardMode, PolicyEngine, Profile, Scope, TestTamperGuard,
-    validate_candidate_project_config,
+    EmbeddedPolicies, Forge, GlobalPerimeter, GuardEnv, GuardMode, PerimeterPreset, PolicyEngine,
+    Profile, ProofOfDoneMode, Scope, TestTamperGuard, validate_candidate_project_config,
 };
 
 fn minimal_config_json(mode: Option<&str>) -> String {
@@ -183,9 +183,12 @@ fn minimal_project_config_applies_strict_defaults() -> Result<(), String> {
     assert_eq!(cfg.protect.extra_mixed_manifests.len(), 0);
     assert_eq!(cfg.protect.ignore_suppression_paths.len(), 0);
     assert_eq!(cfg.protect.allowed_suppressions.len(), 0);
-    assert!(!cfg.proof_of_done.require_fresh_check);
+    assert_eq!(cfg.perimeter, PerimeterPreset::Off);
+    assert_eq!(cfg.proof_of_done.mode, None);
+    assert_eq!(cfg.proof_of_done.effective_mode(), ProofOfDoneMode::Off);
+    assert_eq!(cfg.proof_of_done.require_fresh_check, None);
     assert_eq!(cfg.proof_of_done.check_cmd_patterns.len(), 0);
-    assert!(!cfg.proof_of_done.run_check_in_stop_hook);
+    assert_eq!(cfg.proof_of_done.run_check_in_stop_hook, None);
     Ok(())
 }
 
@@ -234,7 +237,8 @@ fn full_canonical_project_config_loads_successfully() -> Result<(), String> {
         cfg.protect.allowed_suppressions,
         vec!["ruff:E501", "ruff:SIM102"]
     );
-    assert!(cfg.proof_of_done.require_fresh_check);
+    assert_eq!(cfg.proof_of_done.require_fresh_check, Some(true));
+    assert_eq!(cfg.proof_of_done.effective_mode(), ProofOfDoneMode::Receipt);
     Ok(())
 }
 
@@ -375,9 +379,28 @@ fn scope_repo_requires_valid_config_and_fails_on_missing_or_broken_symlink() -> 
     Ok(())
 }
 
+fn machine_env(home: &std::path::Path) -> GuardEnv {
+    GuardEnv {
+        state_home: Some(home.to_path_buf()),
+        home_dirs: vec![home.to_path_buf()],
+        ..GuardEnv::default()
+    }
+}
+
+fn write_machine_config(home: &std::path::Path, raw: &str) -> Result<(), String> {
+    let dir = home.join(".config").join("agent-quality-gate");
+    fs::create_dir_all(&dir).map_err(|err| format!("create_dir_all failed: {err}"))?;
+    fs::write(dir.join("config.json"), raw).map_err(|err| format!("write failed: {err}"))
+}
+
 #[test]
 fn scope_global_ignores_project_config_and_level2() -> Result<(), String> {
-    let env = GuardEnv::default();
+    let home = TempDir::new("global-home")?;
+    write_machine_config(
+        home.path(),
+        r#"{"schema_version":1,"global_perimeter":"agent-configs"}"#,
+    )?;
+    let env = machine_env(home.path());
     let empty_dir = TempDir::new("global-empty")?;
     let engine_empty =
         PolicyEngine::load(Scope::Global, empty_dir.path(), &env).map_err(|err| err.to_string())?;
@@ -920,8 +943,7 @@ fn scope_repo_rejects_any_symlink_including_valid_target_2a() -> Result<(), Stri
             "Scope::Repo valid symlink .quality-gate.json must be rejected (2A)",
         );
 
-        let global =
-            PolicyEngine::load(Scope::Global, dir.path(), &env).map_err(|err| err.to_string())?;
+        let global = PolicyEngine::baseline(&env).map_err(|err| err.to_string())?;
         assert_eq!(global.scope(), Scope::Global);
         assert!(!global.is_level2_active());
 
@@ -1104,5 +1126,415 @@ fn rejects_malformed_extra_globs_and_accepts_flat_relative_globs() -> Result<(),
     );
     let _ = validate_candidate_project_config(valid_json, None, &embedded)
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn assert_invalid_perimeter_or_mode_denied(
+    env: &GuardEnv,
+    embedded: &EmbeddedPolicies,
+    kind: &str,
+    bad_value: &str,
+) {
+    let json = if kind == "perimeter" {
+        format!(r#"{{"schema_version":1,"min_engine_version":"0.1.0","perimeter":"{bad_value}"}}"#)
+    } else {
+        format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","proof_of_done":{{"mode":"{bad_value}"}}}}"#
+        )
+    };
+    assert_denied(
+        PolicyEngine::from_project_json(Some(&json), env),
+        &format!("invalid {kind} {bad_value}"),
+    );
+    assert_denied(
+        validate_candidate_project_config(&json, None, embedded),
+        &format!("candidate invalid {kind} {bad_value}"),
+    );
+}
+
+fn assert_valid_perimeter_modes(env: &GuardEnv, embedded: &EmbeddedPolicies) -> Result<(), String> {
+    for (raw, expected) in [
+        ("off", PerimeterPreset::Off),
+        ("repo-hardened", PerimeterPreset::RepoHardened),
+        ("full", PerimeterPreset::Full),
+    ] {
+        let json =
+            format!(r#"{{"schema_version":1,"min_engine_version":"0.1.0","perimeter":"{raw}"}}"#);
+        let engine =
+            PolicyEngine::from_project_json(Some(&json), env).map_err(|err| err.to_string())?;
+        assert_eq!(engine.perimeter(), expected);
+        validate_candidate_project_config(&json, None, embedded)
+            .map_err(|err| format!("valid perimeter {raw} rejected: {err}"))?;
+    }
+    Ok(())
+}
+
+fn assert_valid_proof_modes(env: &GuardEnv, embedded: &EmbeddedPolicies) -> Result<(), String> {
+    for (raw, expected) in [
+        ("off", ProofOfDoneMode::Off),
+        ("diff-only", ProofOfDoneMode::DiffOnly),
+        ("receipt", ProofOfDoneMode::Receipt),
+    ] {
+        let json = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","proof_of_done":{{"mode":"{raw}"}}}}"#
+        );
+        let engine =
+            PolicyEngine::from_project_json(Some(&json), env).map_err(|err| err.to_string())?;
+        let cfg = engine
+            .project()
+            .ok_or_else(|| "missing project config".to_owned())?;
+        assert_eq!(cfg.proof_of_done.mode, Some(expected));
+        assert_eq!(cfg.proof_of_done.effective_mode(), expected);
+        validate_candidate_project_config(&json, None, embedded)
+            .map_err(|err| format!("valid proof_of_done mode {raw} rejected: {err}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn schema_perimeter_and_proof_of_done_modes_parse_with_defaults_and_reject_invalid()
+-> Result<(), String> {
+    let env = GuardEnv::default();
+    let embedded = EmbeddedPolicies::load().map_err(|err| err.to_string())?;
+
+    let minimal = r#"{"schema_version":1,"min_engine_version":"0.1.0"}"#;
+    let engine =
+        PolicyEngine::from_project_json(Some(minimal), &env).map_err(|err| err.to_string())?;
+    let cfg = engine
+        .project()
+        .ok_or_else(|| "missing project config".to_owned())?;
+    assert_eq!(cfg.perimeter, PerimeterPreset::Off);
+    assert_eq!(engine.perimeter(), PerimeterPreset::Off);
+    assert_eq!(cfg.proof_of_done.mode, None);
+    assert_eq!(cfg.proof_of_done.effective_mode(), ProofOfDoneMode::Off);
+
+    assert_valid_perimeter_modes(&env, &embedded)?;
+    assert_valid_proof_modes(&env, &embedded)?;
+
+    for bad_perimeter in ["", "on", "repo_hardened", "strict", "REPO-HARDENED", "null"] {
+        assert_invalid_perimeter_or_mode_denied(&env, &embedded, "perimeter", bad_perimeter);
+    }
+    let null_perimeter = r#"{"schema_version":1,"min_engine_version":"0.1.0","perimeter":null}"#;
+    assert_denied(
+        PolicyEngine::from_project_json(Some(null_perimeter), &env),
+        "null perimeter",
+    );
+
+    for bad_mode in ["", "always", "diff_only", "receipt ", "DIFF-ONLY", "null"] {
+        assert_invalid_perimeter_or_mode_denied(&env, &embedded, "proof_of_done.mode", bad_mode);
+    }
+    let null_mode =
+        r#"{"schema_version":1,"min_engine_version":"0.1.0","proof_of_done":{"mode":null}}"#;
+    assert_denied(
+        PolicyEngine::from_project_json(Some(null_mode), &env),
+        "null proof_of_done.mode",
+    );
+    Ok(())
+}
+
+fn assert_mixed_mode_legacy_denied(env: &GuardEnv, embedded: &EmbeddedPolicies) {
+    let mixed_cases = [
+        r#"{"mode":"off","require_fresh_check":false}"#,
+        r#"{"mode":"off","require_fresh_check":true}"#,
+        r#"{"mode":"off","require_fresh_check":null}"#,
+        r#"{"mode":"receipt","require_fresh_check":true}"#,
+        r#"{"mode":"diff-only","run_check_in_stop_hook":false}"#,
+        r#"{"mode":"off","run_check_in_stop_hook":true}"#,
+        r#"{"mode":"off","run_check_in_stop_hook":null}"#,
+        r#"{"mode":"receipt","require_fresh_check":true,"run_check_in_stop_hook":false}"#,
+    ];
+    for proof in mixed_cases {
+        let json = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","proof_of_done":{proof}}}"#
+        );
+        assert_denied(
+            PolicyEngine::from_project_json(Some(&json), env),
+            &format!("mixed mode+legacy: {proof}"),
+        );
+        assert_denied(
+            validate_candidate_project_config(&json, None, embedded),
+            &format!("candidate mixed mode+legacy: {proof}"),
+        );
+    }
+}
+
+fn assert_legacy_proof_modes_valid(
+    env: &GuardEnv,
+    embedded: &EmbeddedPolicies,
+) -> Result<(), String> {
+    let ok_cases = [
+        (r#"{"require_fresh_check":true}"#, ProofOfDoneMode::Receipt),
+        (
+            r#"{"require_fresh_check":true,"run_check_in_stop_hook":false}"#,
+            ProofOfDoneMode::Receipt,
+        ),
+        (
+            r#"{"require_fresh_check":true,"run_check_in_stop_hook":null}"#,
+            ProofOfDoneMode::Receipt,
+        ),
+        (
+            r#"{"require_fresh_check":true,"run_check_in_stop_hook":true}"#,
+            ProofOfDoneMode::Receipt,
+        ),
+        (r#"{"require_fresh_check":false}"#, ProofOfDoneMode::Off),
+        (r#"{"require_fresh_check":null}"#, ProofOfDoneMode::Off),
+        (r#"{"run_check_in_stop_hook":false}"#, ProofOfDoneMode::Off),
+        (r#"{"run_check_in_stop_hook":null}"#, ProofOfDoneMode::Off),
+        ("{}", ProofOfDoneMode::Off),
+    ];
+    for (proof, expected) in ok_cases {
+        let json = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","proof_of_done":{proof}}}"#
+        );
+        let engine =
+            PolicyEngine::from_project_json(Some(&json), env).map_err(|err| err.to_string())?;
+        let cfg = engine
+            .project()
+            .ok_or_else(|| "missing project config".to_owned())?;
+        assert_eq!(
+            cfg.proof_of_done.effective_mode(),
+            expected,
+            "legacy proof_of_done={proof}"
+        );
+        validate_candidate_project_config(&json, None, embedded)
+            .map_err(|err| format!("candidate legacy proof_of_done={proof} rejected: {err}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn proof_of_done_legacy_compatibility_rules_mix_and_effective_mode() -> Result<(), String> {
+    let env = GuardEnv::default();
+    let embedded = EmbeddedPolicies::load().map_err(|err| err.to_string())?;
+
+    assert_mixed_mode_legacy_denied(&env, &embedded);
+    assert_legacy_proof_modes_valid(&env, &embedded)?;
+
+    // Rule 2 fail-closed: run_check_in_stop_hook true without require_fresh_check true.
+    let denied_legacy_cases = [
+        r#"{"run_check_in_stop_hook":true}"#,
+        r#"{"require_fresh_check":false,"run_check_in_stop_hook":true}"#,
+        r#"{"require_fresh_check":null,"run_check_in_stop_hook":true}"#,
+    ];
+    for proof in denied_legacy_cases {
+        let json = format!(
+            r#"{{"schema_version":1,"min_engine_version":"0.1.0","proof_of_done":{proof}}}"#
+        );
+        assert_denied(
+            PolicyEngine::from_project_json(Some(&json), &env),
+            &format!("run_check_in_stop_hook without require_fresh_check: {proof}"),
+        );
+        assert_denied(
+            validate_candidate_project_config(&json, None, &embedded),
+            &format!("candidate run_check_in_stop_hook without require: {proof}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn machine_config_global_perimeter_loading_noop_and_fail_closed() -> Result<(), String> {
+    let home = TempDir::new("machine-home")?;
+    let repo = TempDir::new("machine-repo")?;
+    let env = machine_env(home.path());
+
+    // Missing config.json -> fail-closed deny.
+    assert_denied(
+        PolicyEngine::load(Scope::Global, repo.path(), &env),
+        "missing machine config",
+    );
+    // Missing state_home -> fail-closed deny.
+    let no_home_env = GuardEnv::default();
+    assert_denied(
+        PolicyEngine::load(Scope::Global, repo.path(), &no_home_env),
+        "missing state_home",
+    );
+
+    // Valid off -> global no-op.
+    write_machine_config(
+        home.path(),
+        r#"{"schema_version":1,"global_perimeter":"off"}"#,
+    )?;
+    let off_engine =
+        PolicyEngine::load(Scope::Global, repo.path(), &env).map_err(|err| err.to_string())?;
+    assert_eq!(off_engine.scope(), Scope::Global);
+    assert_eq!(off_engine.global_perimeter(), GlobalPerimeter::Off);
+    assert_eq!(off_engine.perimeter(), PerimeterPreset::Off);
+    assert!(off_engine.is_global_noop());
+    assert!(!off_engine.is_level2_active());
+    assert!(off_engine.project().is_none());
+
+    // Invalid repo .quality-gate.json must never be read in global scope.
+    fs::write(repo.path().join(".quality-gate.json"), "{broken")
+        .map_err(|err| format!("write failed: {err}"))?;
+    let off_engine_again =
+        PolicyEngine::load(Scope::Global, repo.path(), &env).map_err(|err| err.to_string())?;
+    assert!(off_engine_again.is_global_noop());
+
+    for (raw, expected) in [
+        ("agent-configs", GlobalPerimeter::AgentConfigs),
+        ("strict-home", GlobalPerimeter::StrictHome),
+    ] {
+        write_machine_config(
+            home.path(),
+            &format!(r#"{{"schema_version":1,"global_perimeter":"{raw}"}}"#),
+        )?;
+        let engine =
+            PolicyEngine::load(Scope::Global, repo.path(), &env).map_err(|err| err.to_string())?;
+        assert_eq!(engine.global_perimeter(), expected);
+        assert!(!engine.is_global_noop());
+    }
+
+    assert_machine_config_invalid_and_deleted_denied(home.path(), repo.path(), &env)
+}
+
+fn assert_machine_config_invalid_and_deleted_denied(
+    home: &std::path::Path,
+    repo: &std::path::Path,
+    env: &GuardEnv,
+) -> Result<(), String> {
+    // Broken/invalid machine configs are fail-closed.
+    for (label, raw) in [
+        ("broken json", "{not json"),
+        ("empty", ""),
+        (
+            "wrong schema",
+            r#"{"schema_version":2,"global_perimeter":"off"}"#,
+        ),
+        (
+            "unknown field",
+            r#"{"schema_version":1,"global_perimeter":"off","extra":true}"#,
+        ),
+        (
+            "duplicate key",
+            r#"{"schema_version":1,"schema_version":1,"global_perimeter":"off"}"#,
+        ),
+        (
+            "invalid perimeter",
+            r#"{"schema_version":1,"global_perimeter":"strict"}"#,
+        ),
+        ("missing perimeter", r#"{"schema_version":1}"#),
+        (
+            "null perimeter",
+            r#"{"schema_version":1,"global_perimeter":null}"#,
+        ),
+    ] {
+        write_machine_config(home, raw)?;
+        assert_denied(
+            PolicyEngine::load(Scope::Global, repo, env),
+            &format!("invalid machine config {label}"),
+        );
+    }
+
+    // Deleted config.json after being valid -> fail-closed deny.
+    write_machine_config(home, r#"{"schema_version":1,"global_perimeter":"off"}"#)?;
+    fs::remove_file(
+        home.join(".config")
+            .join("agent-quality-gate")
+            .join("config.json"),
+    )
+    .map_err(|err| format!("remove failed: {err}"))?;
+    assert_denied(
+        PolicyEngine::load(Scope::Global, repo, env),
+        "deleted machine config",
+    );
+
+    // Directory in place of config.json -> fail-closed deny.
+    fs::create_dir(
+        home.join(".config")
+            .join("agent-quality-gate")
+            .join("config.json"),
+    )
+    .map_err(|err| format!("create_dir failed: {err}"))?;
+    assert_denied(
+        PolicyEngine::load(Scope::Global, repo, env),
+        "directory machine config",
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn machine_config_rejects_symlinks_ancestors_fifo_and_oversized() -> Result<(), String> {
+    use std::os::unix::fs::symlink;
+
+    let target = TempDir::new("machine-target")?;
+    let valid = r#"{"schema_version":1,"global_perimeter":"off"}"#;
+    let target_cfg = target.path().join("config.json");
+    fs::write(&target_cfg, valid).map_err(|err| format!("write failed: {err}"))?;
+
+    // Symlink config.json.
+    let home_link_file = TempDir::new("machine-home-link-file")?;
+    let dir = home_link_file.path().join(".config/agent-quality-gate");
+    fs::create_dir_all(&dir).map_err(|err| format!("create_dir_all failed: {err}"))?;
+    symlink(&target_cfg, dir.join("config.json"))
+        .map_err(|err| format!("symlink failed: {err}"))?;
+    assert_denied(
+        PolicyEngine::load(
+            Scope::Global,
+            target.path(),
+            &machine_env(home_link_file.path()),
+        ),
+        "symlink config.json",
+    );
+
+    // Symlink .config ancestor.
+    let real_config = target.path().join("real-config");
+    fs::create_dir_all(real_config.join("agent-quality-gate"))
+        .map_err(|err| format!("create_dir_all failed: {err}"))?;
+    fs::write(real_config.join("agent-quality-gate/config.json"), valid)
+        .map_err(|err| format!("write failed: {err}"))?;
+    let home_link_config = TempDir::new("machine-home-link-config")?;
+    symlink(&real_config, home_link_config.path().join(".config"))
+        .map_err(|err| format!("symlink failed: {err}"))?;
+    assert_denied(
+        PolicyEngine::load(
+            Scope::Global,
+            target.path(),
+            &machine_env(home_link_config.path()),
+        ),
+        "symlink .config ancestor",
+    );
+
+    // Symlink .config/agent-quality-gate ancestor.
+    let home_link_app = TempDir::new("machine-home-link-app")?;
+    let app_dir = home_link_app.path().join(".config");
+    fs::create_dir_all(&app_dir).map_err(|err| format!("create_dir_all failed: {err}"))?;
+    symlink(
+        real_config.join("agent-quality-gate"),
+        app_dir.join("agent-quality-gate"),
+    )
+    .map_err(|err| format!("symlink failed: {err}"))?;
+    assert_denied(
+        PolicyEngine::load(
+            Scope::Global,
+            target.path(),
+            &machine_env(home_link_app.path()),
+        ),
+        "symlink agent-quality-gate ancestor",
+    );
+
+    // FIFO config.json (must reject without hanging).
+    let home_fifo = TempDir::new("machine-home-fifo")?;
+    let fifo_dir = home_fifo.path().join(".config/agent-quality-gate");
+    fs::create_dir_all(&fifo_dir).map_err(|err| format!("create_dir_all failed: {err}"))?;
+    let status = std::process::Command::new("mkfifo")
+        .arg(fifo_dir.join("config.json"))
+        .status()
+        .map_err(|err| format!("mkfifo failed: {err}"))?;
+    assert!(status.success(), "mkfifo must succeed");
+    assert_denied(
+        PolicyEngine::load(Scope::Global, target.path(), &machine_env(home_fifo.path())),
+        "FIFO config.json",
+    );
+
+    // Oversized config.json.
+    let home_big = TempDir::new("machine-home-big")?;
+    let big = format!("{}\n", " ".repeat(1024 * 1024 + 16));
+    write_machine_config(home_big.path(), &big)?;
+    assert_denied(
+        PolicyEngine::load(Scope::Global, target.path(), &machine_env(home_big.path())),
+        "oversized config.json",
+    );
     Ok(())
 }

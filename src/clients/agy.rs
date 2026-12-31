@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::guards::paths::PathContext;
 use crate::guards::shell::check_shell_command;
-use crate::policy::{GuardEnv, PolicyEngine, Scope};
+use crate::policy::{GuardEnv, PolicyEngine, ProofOfDoneMode, Scope};
 use crate::proof::{
     DEFAULT_STOP_CHECK_TIMEOUT, MAX_STOP_RETRIES, StopRetryState, check_diff_stop_gate,
     load_stop_retries, reset_stop_retries, run_check_command_with_timeout, save_stop_retries,
@@ -80,9 +80,20 @@ fn handle_pre_tool_use(
         Ok(ctx) => ctx,
         Err(msg) => return fail_closed_response(Client::Agy, "PreToolUse", &msg),
     };
+    if scope == Scope::Global && engine.is_global_noop() {
+        return agy_pre_tool_response(tool_name, None, &Decision::allow());
+    }
     let ctx = PathContext::new(&repo_root, Some(effective_cwd));
 
     let (target, decision) = eval_agy_tool(tool_name, args, ctx, &engine);
+    agy_pre_tool_response(tool_name, target, &decision)
+}
+
+fn agy_pre_tool_response(
+    tool_name: &str,
+    target: Option<String>,
+    decision: &Decision,
+) -> HookResponse {
     let degraded = decision.degrade_for(Client::Agy.capabilities());
     HookResponse {
         exit_code: 0,
@@ -291,7 +302,7 @@ fn evaluate_agy_stop(
     let Some(project) = engine.project() else {
         return Ok(());
     };
-    if !project.proof_of_done.require_fresh_check {
+    if matches!(project.proof_of_done.effective_mode(), ProofOfDoneMode::Off) {
         return Ok(());
     }
     if !worktree_requires_fresh_check(&repo_root, &engine)? {
@@ -302,7 +313,7 @@ fn evaluate_agy_stop(
         .env()
         .is_agy_stop_check_enabled()
         .map_err(|err| err.to_string())?
-        || project.proof_of_done.run_check_in_stop_hook;
+        || project.proof_of_done.run_check_in_stop_hook == Some(true);
     if run_direct {
         let cmd = select_check_command(&project.proof_of_done.check_cmd_patterns);
         return run_check_command_with_timeout(&repo_root, cmd, DEFAULT_STOP_CHECK_TIMEOUT);
