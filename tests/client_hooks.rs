@@ -1438,6 +1438,240 @@ fn opencode_apply_patch_headers_symlinks_suppressions_and_fail_closed() -> TestR
 }
 
 #[test]
+fn opencode_shell_bash_and_workdir_fail_closed() -> TestResult {
+    let env = HookEnv::new("opencode-shell-workdir", "interactive")?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::write(env.repo.join("src/app.py"), "x = 1\n")?;
+    fs::write(env.repo.join("config"), "x = 1\n")?;
+    let repo_name = env
+        .repo
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("repo path must have a valid UTF-8 file name")?;
+    let parent_git_workdir = format!("../{repo_name}/.git");
+
+    for tool in ["shell", "bash"] {
+        // Dangerous commands are denied with exit 1 and stderr.
+        for cmd in ["git commit --no-verify -m x", "quality-guard configure"] {
+            let out = env.run_json(
+                &["hook", "--client", "opencode"],
+                &json!({"tool": tool, "args": {"command": cmd}}),
+            )?;
+            assert_opencode_deny(&out)?;
+        }
+
+        // Safe commands are allowed.
+        for cmd in ["echo ok", "cargo test", "git -c core.pager=cat status"] {
+            let out = env.run_json(
+                &["hook", "--client", "opencode"],
+                &json!({"tool": tool, "args": {"command": cmd}}),
+            )?;
+            assert_opencode_allow(&out);
+        }
+
+        // Safe command in valid relative and absolute subdirectories is allowed.
+        for workdir in [
+            Value::String("src".to_owned()),
+            Value::String(env.repo.join("src").to_string_lossy().into_owned()),
+        ] {
+            let out = env.run_json(
+                &["hook", "--client", "opencode"],
+                &json!({"tool": tool, "args": {"command": "echo ok", "workdir": workdir}}),
+            )?;
+            assert_opencode_allow(&out);
+        }
+
+        // Mutating commands targeting protected directories via workdir are denied.
+        for workdir in [".git", ".quality-gate", parent_git_workdir.as_str()] {
+            for cmd in ["rm -f config", "echo x > config", "tee config"] {
+                let out = env.run_json(
+                    &["hook", "--client", "opencode"],
+                    &json!({
+                        "tool": tool,
+                        "args": {"command": cmd, "workdir": workdir}
+                    }),
+                )?;
+                assert_opencode_deny(&out)?;
+            }
+        }
+
+        // Non-string workdir (including null) fails closed.
+        for workdir in [
+            Value::Null,
+            json!(42),
+            json!([]),
+            json!({}),
+            Value::String(String::new()),
+            Value::String("   ".to_owned()),
+            Value::String("\0".to_owned()),
+        ] {
+            let out = env.run_json(
+                &["hook", "--client", "opencode"],
+                &json!({
+                    "tool": tool,
+                    "args": {"command": "echo ok", "workdir": workdir}
+                }),
+            )?;
+            assert_opencode_deny(&out)?;
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn opencode_freeform_patch_args_input_and_order() -> TestResult {
+    let env = HookEnv::new("opencode-freeform-patch", "interactive")?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::write(env.repo.join("src/app.py"), "x = 1\n")?;
+
+    let clean = "*** Begin Patch\n*** Update File: src/app.py\n@@\n-x = 1\n+x = 2\n*** End Patch\n";
+    let protected = "*** Begin Patch\n*** Delete File: .quality-gate.json\n*** End Patch\n";
+    let makefile = "*** Begin Patch\n*** Update File: Makefile\n@@\n-x\n+y\n*** End Patch\n";
+    let suppressed =
+        "*** Begin Patch\n*** Update File: src/app.py\n@@\n-x = 1\n+x = 2  # noqa\n*** End Patch\n";
+    let broken_patches = [
+        "not a patch",
+        "",
+        "   \n\t\n",
+        "*** Update File: src/app.py\0\n@@\n+x = 2\n",
+        "+orphan line before header\n*** Update File: src/app.py\n",
+    ];
+
+    for tool in ["patch", "apply_patch"] {
+        for field in ["input", "args"] {
+            // Safe freeform string patch is allowed.
+            let out = env.run_json(
+                &["hook", "--client", "opencode"],
+                &json!({"tool": tool, field: clean}),
+            )?;
+            assert_opencode_allow(&out);
+
+            // Protected path and suppression are denied.
+            for bad in [protected, makefile, suppressed] {
+                let out = env.run_json(
+                    &["hook", "--client", "opencode"],
+                    &json!({"tool": tool, field: bad}),
+                )?;
+                assert_opencode_deny(&out)?;
+            }
+
+            // Broken / empty / NUL freeform patches are denied.
+            for bad in broken_patches {
+                let out = env.run_json(
+                    &["hook", "--client", "opencode"],
+                    &json!({"tool": tool, field: bad}),
+                )?;
+                assert_opencode_deny(&out)?;
+            }
+
+            // Non-string, non-object freeform argument fails closed.
+            for bad in [Value::Null, json!(42), json!([])] {
+                let out = env.run_json(
+                    &["hook", "--client", "opencode"],
+                    &json!({"tool": tool, field: bad}),
+                )?;
+                assert_opencode_deny(&out)?;
+            }
+        }
+
+        // Conflicting args + input is denied even when string/object/string mix.
+        for payload in [
+            json!({"tool": tool, "args": clean, "input": clean}),
+            json!({"tool": tool, "args": {"patchText": clean}, "input": clean}),
+            json!({"tool": tool, "args": clean, "input": {"patchText": clean}}),
+            json!({"tool": tool, "args": clean, "input": {"patchText": protected}}),
+        ] {
+            let out = env.run_json(&["hook", "--client", "opencode"], &payload)?;
+            let stderr = assert_opencode_deny(&out)?;
+            assert!(
+                stderr.contains("conflicting"),
+                "conflict must be rejected before context/patch evaluation, stderr={stderr:?}"
+            );
+        }
+
+        // Existing object keys patchText / patch / diff continue to work.
+        for key in ["patchText", "patch", "diff"] {
+            let out = env.run_json(
+                &["hook", "--client", "opencode"],
+                &json!({"tool": tool, "args": {key: clean}}),
+            )?;
+            assert_opencode_allow(&out);
+        }
+    }
+
+    // String input/args for non-patch tools fails closed.
+    for tool in ["write", "shell", "bash", "custom_tool"] {
+        for field in ["input", "args"] {
+            let out = env.run_json(
+                &["hook", "--client", "opencode"],
+                &json!({"tool": tool, field: clean}),
+            )?;
+            assert_opencode_deny(&out)?;
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn opencode_freeform_patch_scope_order() -> TestResult {
+    let env = HookEnv::new("opencode-freeform-patch-scope", "interactive")?;
+    let clean = "*** Begin Patch\n*** Update File: src/app.py\n@@\n-x = 1\n+x = 2\n*** End Patch\n";
+    let protected = "*** Begin Patch\n*** Delete File: .quality-gate.json\n*** End Patch\n";
+
+    // Ordering: --scope global with global_perimeter off makes freeform patch Allow,
+    // while args+input conflict is denied before noop/load_context.
+    write_machine_config(
+        &env.home,
+        r#"{"schema_version":1,"global_perimeter":"off"}"#,
+    )?;
+    let outside = env.tmp.path().join("outside");
+    fs::create_dir_all(&outside)?;
+    for tool in ["patch", "apply_patch"] {
+        let out = HookEnv::run_hook(
+            &["hook", "--client", "opencode", "--scope", "global"],
+            serde_json::to_vec(&json!({"tool": tool, "input": protected}))?.as_slice(),
+            &outside,
+            Some(&env.home),
+        )?;
+        assert_opencode_allow(&out);
+
+        let out = HookEnv::run_hook(
+            &["hook", "--client", "opencode", "--scope", "global"],
+            serde_json::to_vec(&json!({
+                "tool": tool,
+                "args": clean,
+                "input": clean
+            }))?
+            .as_slice(),
+            &outside,
+            Some(&env.home),
+        )?;
+        let stderr = assert_opencode_deny(&out)?;
+        assert!(
+            stderr.contains("conflicting"),
+            "global conflict must fail before load_context/noop, stderr={stderr:?}"
+        );
+    }
+
+    // Ordering: outside Git with --scope repo, string patch fails closed at load_context.
+    let empty_home = env.tmp.path().join("empty-home");
+    fs::create_dir_all(&empty_home)?;
+    for tool in ["patch", "apply_patch"] {
+        let out = HookEnv::run_hook(
+            &["hook", "--client", "opencode", "--scope", "repo"],
+            serde_json::to_vec(&json!({"tool": tool, "input": clean}))?.as_slice(),
+            &outside,
+            Some(&empty_home),
+        )?;
+        assert_opencode_deny(&out)?;
+    }
+
+    Ok(())
+}
+
+#[test]
 fn claude_config_change_policy_user_project_local_and_skills() -> TestResult {
     let interactive = HookEnv::new("cfg-change-int", "interactive")?;
     let strict = HookEnv::new("cfg-change-strict", "strict")?;

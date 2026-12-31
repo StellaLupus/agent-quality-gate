@@ -1,6 +1,6 @@
 //! `OpenCode` (`opencode`) hook adapter (`tool.execute.before`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
@@ -11,6 +11,7 @@ use crate::{Client, Decision, DecisionKind};
 
 use super::envelope::{
     extract_effective_cwd, load_context, parse_envelope, require_str, require_str_any,
+    validate_path_str,
 };
 use super::eval::{EditKeySpec, eval_edit_tool, eval_file_write, eval_multiedit_tool};
 use super::mcp::{
@@ -67,8 +68,8 @@ pub(crate) fn handle_opencode(
         Err(msg) => return fail_closed_response(Client::OpenCode, EVENT_NAME, &msg),
     };
 
-    let args = match extract_opencode_args(&obj) {
-        Ok(map) => map,
+    let args = match extract_opencode_args(&obj, tool_name) {
+        Ok(val) => val,
         Err(msg) => return fail_closed_response(Client::OpenCode, EVENT_NAME, &msg),
     };
     if is_builtin_read_only(tool_name) {
@@ -90,7 +91,14 @@ pub(crate) fn handle_opencode(
     }
     let ctx = PathContext::new(&repo_root, Some(&effective_cwd));
 
-    let (target, decision) = eval_opencode_tool(tool_name, args, ctx, &engine);
+    let (target, decision) = match args {
+        Value::String(text) => eval_patch(text, ctx, &engine),
+        Value::Object(map) => eval_opencode_tool(tool_name, map, ctx, &engine),
+        _ => (
+            None,
+            Decision::deny("opencode tool arguments must be a JSON object (fail-closed)"),
+        ),
+    };
     format_opencode_response(tool_name, target, &decision)
 }
 
@@ -101,7 +109,10 @@ const OPENCODE_EDIT_KEYS: EditKeySpec<'static> = EditKeySpec {
     replace_all: &["replaceAll", "replace_all"],
 };
 
-fn extract_opencode_args(obj: &Map<String, Value>) -> Result<&Map<String, Value>, String> {
+fn extract_opencode_args<'a>(
+    obj: &'a Map<String, Value>,
+    tool_name: &str,
+) -> Result<&'a Value, String> {
     let val = match (obj.get("args"), obj.get("input")) {
         (Some(_), Some(_)) => {
             return Err(
@@ -114,8 +125,14 @@ fn extract_opencode_args(obj: &Map<String, Value>) -> Result<&Map<String, Value>
             return Err("missing required 'args' or 'input' JSON object (fail-closed)".to_owned());
         }
     };
-    val.as_object()
-        .ok_or_else(|| "opencode tool arguments must be a JSON object (fail-closed)".to_owned())
+    match val {
+        Value::Object(_) => Ok(val),
+        Value::String(_) if matches!(tool_name, "patch" | "apply_patch") => Ok(val),
+        _ => Err(
+            "opencode tool arguments must be a JSON object (or a freeform string for patch tools) (fail-closed)"
+                .to_owned(),
+        ),
+    }
 }
 
 fn eval_opencode_tool(
@@ -129,7 +146,7 @@ fn eval_opencode_tool(
         "edit" => eval_edit_tool(args, OPENCODE_EDIT_KEYS, ctx, engine),
         "multiedit" => eval_multiedit_tool(args, OPENCODE_EDIT_KEYS, ctx, engine),
         "patch" | "apply_patch" => eval_opencode_patch(args, ctx, engine),
-        "bash" => eval_opencode_bash(args, ctx, engine),
+        "bash" | "shell" => eval_opencode_bash(args, ctx, engine),
         _ => eval_unknown_or_mcp_args(args, ctx, engine),
     }
 }
@@ -174,7 +191,34 @@ fn eval_opencode_bash(
         Ok(c) => c,
         Err(msg) => return (None, Decision::deny(msg)),
     };
-    (Some(cmd.to_owned()), check_shell_command(cmd, ctx, engine))
+    let workdir: Option<PathBuf> = match args.get("workdir") {
+        None => None,
+        Some(Value::String(raw)) => match validate_path_str(raw, "workdir") {
+            Ok(valid) => {
+                let p = Path::new(valid);
+                if p.is_absolute() {
+                    Some(p.to_path_buf())
+                } else {
+                    Some(ctx.effective_cwd().join(p))
+                }
+            }
+            Err(msg) => return (Some(cmd.to_owned()), Decision::deny(msg)),
+        },
+        Some(_) => {
+            return (
+                Some(cmd.to_owned()),
+                Decision::deny("field 'workdir' must be a string (fail-closed)"),
+            );
+        }
+    };
+    let effective_ctx = match workdir.as_deref() {
+        Some(dir) => PathContext::new(ctx.repo_root, Some(dir)),
+        None => ctx,
+    };
+    (
+        Some(cmd.to_owned()),
+        check_shell_command(cmd, effective_ctx, engine),
+    )
 }
 
 fn format_opencode_response(
