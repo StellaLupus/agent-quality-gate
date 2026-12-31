@@ -261,7 +261,7 @@ fn check_git_add(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
             || split_git_long_flag_eq(s, "--chmod", 3).is_some()
             || (s.starts_with('-') && !s.starts_with("--") && s.len() > 1 && s[1..].contains('f'))
         {
-            return level2_if_active(engine, format!("git add flag '{s}' requires approval"));
+            return engine.perimeter_1b_decision(format!("git add flag '{s}' requires approval"));
         }
         idx += 1;
     }
@@ -938,10 +938,8 @@ fn check_git_apply(
     }
     verdict = strictest(
         verdict,
-        level2_if_active(
-            gctx.engine,
-            "indirect mutator 'git apply' requires approval",
-        ),
+        gctx.engine
+            .perimeter_1b_decision("indirect mutator 'git apply' requires approval"),
     );
     verdict
 }
@@ -1219,10 +1217,9 @@ fn check_git_reset(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
             || is_git_long_flag(s, "--merge", 4)
             || is_git_long_flag(s, "--keep", 3)
         {
-            return level2_if_active(
-                engine,
-                format!("global mutator 'git reset {s}' requires approval"),
-            );
+            return engine.perimeter_1b_decision(format!(
+                "global mutator 'git reset {s}' requires approval"
+            ));
         }
     }
     Decision::allow()
@@ -1240,7 +1237,7 @@ fn check_git_clean(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
         if is_git_long_flag(s, "--force", 3)
             || (s.starts_with('-') && !s.starts_with("--") && s[1..].contains(['f', 'x']))
         {
-            return level2_if_active(engine, "global mutator 'git clean' requires approval");
+            return engine.perimeter_1b_decision("global mutator 'git clean' requires approval");
         }
     }
     Decision::allow()
@@ -1457,7 +1454,8 @@ fn check_git_checkout(
             {
                 verdict = strictest(
                     verdict,
-                    level2_if_active(gctx.engine, "git checkout --force requires approval"),
+                    gctx.engine
+                        .perimeter_1b_decision("git checkout --force requires approval"),
                 );
                 if verdict.kind() == DecisionKind::Deny {
                     return verdict;
@@ -1506,10 +1504,9 @@ fn check_pathspec_from_file(
     gctx: &GitCtx<'_>,
 ) -> Decision {
     if !is_stdin_path(file) {
-        return level2_if_active(
-            gctx.engine,
-            format!("git --pathspec-from-file '{file}' requires approval"),
-        );
+        return gctx.engine.perimeter_1b_decision(format!(
+            "git --pathspec-from-file '{file}' requires approval"
+        ));
     }
 
     let mut verdict = Decision::allow();
@@ -1522,8 +1519,7 @@ fn check_pathspec_from_file(
     if heredocs.iter().any(|d| d.has_dynamic) {
         verdict = strictest(
             verdict,
-            level2_if_active(
-                gctx.engine,
+            gctx.engine.perimeter_1b_decision(
                 "git --pathspec-from-file with dynamic heredoc requires approval",
             ),
         );
@@ -1535,8 +1531,7 @@ fn check_pathspec_from_file(
         PipedPayload::Opaque => {
             verdict = strictest(
                 verdict,
-                level2_if_active(
-                    gctx.engine,
+                gctx.engine.perimeter_1b_decision(
                     "git --pathspec-from-file with opaque stdin requires approval",
                 ),
             );
@@ -1545,8 +1540,7 @@ fn check_pathspec_from_file(
             if heredocs.is_empty() {
                 verdict = strictest(
                     verdict,
-                    level2_if_active(
-                        gctx.engine,
+                    gctx.engine.perimeter_1b_decision(
                         "git --pathspec-from-file with opaque stdin requires approval",
                     ),
                 );

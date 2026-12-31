@@ -1040,6 +1040,7 @@ fn slice_flag_value_word(flag_word: &EvaluatedWord, val: &str) -> EvaluatedWord 
         basename_has_dynamic: flag_word.basename_has_dynamic,
         glob_flags: flag_word.glob_flags,
         embedded_commands: Vec::new(),
+        path_mutated: flag_word.path_mutated,
     }
 }
 

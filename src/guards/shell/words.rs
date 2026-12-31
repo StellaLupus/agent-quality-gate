@@ -36,6 +36,7 @@ pub(super) struct EvaluatedWord {
     pub basename_has_dynamic: bool,
     pub glob_flags: WordGlobFlags,
     pub embedded_commands: Vec<String>,
+    pub path_mutated: bool,
 }
 
 impl EvaluatedWord {
@@ -50,6 +51,7 @@ impl EvaluatedWord {
             basename_has_dynamic: false,
             glob_flags: WordGlobFlags::default(),
             embedded_commands: Vec::new(),
+            path_mutated: false,
         }
     }
 
@@ -62,6 +64,7 @@ impl EvaluatedWord {
             basename_has_dynamic: false,
             glob_flags: WordGlobFlags::default(),
             embedded_commands: Vec::new(),
+            path_mutated: false,
         }
     }
 
@@ -81,6 +84,7 @@ impl EvaluatedWord {
             basename_has_dynamic: self.basename_has_dynamic,
             glob_flags: self.glob_flags,
             embedded_commands: Vec::new(),
+            path_mutated: self.path_mutated,
         }
     }
 }
@@ -442,11 +446,17 @@ fn inspect_arith_word(
     if d_raw.kind() == DecisionKind::Deny {
         return Err(d_raw);
     }
+    if arithmetic_mutates_path(raw) {
+        out.path_mutated = true;
+    }
     let decoded = inspect_nested_word(raw, ctx, options, engine, depth, out)?;
     if decoded != raw {
         let d_dec = check_arithmetic_expr(&decoded, engine);
         if d_dec.kind() == DecisionKind::Deny {
             return Err(d_dec);
+        }
+        if arithmetic_mutates_path(&decoded) {
+            out.path_mutated = true;
         }
     }
     Ok(())
@@ -464,8 +474,81 @@ fn inspect_nested_word(
         return Ok(String::new());
     }
     let nested = evaluate_word_with_depth(raw, ctx, options, engine, depth)?;
+    out.path_mutated |= nested.path_mutated;
     out.embedded_commands.extend(nested.embedded_commands);
     Ok(nested.literal)
+}
+
+/// Returns `true` if the arithmetic expression assigns to, increments, or decrements `PATH`.
+pub(super) fn arithmetic_mutates_path(expr: &str) -> bool {
+    if expr.trim().is_empty() {
+        return false;
+    }
+    let normalized: std::borrow::Cow<'_, str> = if expr.contains("\\\n") {
+        std::borrow::Cow::Owned(expr.replace("\\\n", ""))
+    } else {
+        std::borrow::Cow::Borrowed(expr)
+    };
+    if check_arith_preparse_depth(&normalized).is_err() {
+        return true;
+    }
+    match brush_parser::arithmetic::parse(&normalized) {
+        Ok(ast_expr) => arith_ast_mutates_path(&ast_expr, 0),
+        Err(_) => arith_fallback_mutates_path(&normalized),
+    }
+}
+
+fn arith_ast_mutates_path(expr: &ArithmeticExpr, depth: usize) -> bool {
+    if depth > MAX_AST_DEPTH {
+        return true;
+    }
+    match expr {
+        ArithmeticExpr::Literal(_) => false,
+        ArithmeticExpr::Reference(target) => arith_target_index_mutates_path(target, depth + 1),
+        ArithmeticExpr::UnaryOp(_, inner) => arith_ast_mutates_path(inner, depth + 1),
+        ArithmeticExpr::BinaryOp(_, lhs, rhs) => {
+            arith_ast_mutates_path(lhs, depth + 1) || arith_ast_mutates_path(rhs, depth + 1)
+        }
+        ArithmeticExpr::Conditional(cond, then_e, else_e) => {
+            arith_ast_mutates_path(cond, depth + 1)
+                || arith_ast_mutates_path(then_e, depth + 1)
+                || arith_ast_mutates_path(else_e, depth + 1)
+        }
+        ArithmeticExpr::Assignment(target, rhs)
+        | ArithmeticExpr::BinaryAssignment(_, target, rhs) => {
+            arith_target_mutates_path(target)
+                || arith_target_index_mutates_path(target, depth + 1)
+                || arith_ast_mutates_path(rhs, depth + 1)
+        }
+        ArithmeticExpr::UnaryAssignment(_, target) => {
+            arith_target_mutates_path(target) || arith_target_index_mutates_path(target, depth + 1)
+        }
+    }
+}
+
+fn arith_target_mutates_path(target: &ArithmeticTarget) -> bool {
+    match target {
+        ArithmeticTarget::Variable(name) | ArithmeticTarget::ArrayElement(name, _) => {
+            name == "PATH"
+        }
+    }
+}
+
+fn arith_target_index_mutates_path(target: &ArithmeticTarget, depth: usize) -> bool {
+    match target {
+        ArithmeticTarget::ArrayElement(_, idx) => arith_ast_mutates_path(idx, depth),
+        ArithmeticTarget::Variable(_) => false,
+    }
+}
+
+fn arith_fallback_mutates_path(expr: &str) -> bool {
+    let mut mutated = false;
+    let result = visit_arith_assignment_names(expr, |name| {
+        if name == "PATH" {
+            mutated = true;
+        }
+    });
+    result.is_err() || mutated
 }
 
 /// Checks an arithmetic expression for assignments (`=`, `+=`, `++`, `--`, etc.) to protected
@@ -556,6 +639,25 @@ fn check_arith_target(target: &ArithmeticTarget, engine: &PolicyEngine, depth: u
 /// Conservative identifier scanner for arithmetic expressions that fail static parsing
 /// (e.g. containing `$var` or `$(...)`).
 fn scan_arith_assignments_fallback(expr: &str, engine: &PolicyEngine) -> Decision {
+    let mut denied: Option<Decision> = None;
+    let result = visit_arith_assignment_names(expr, |name| {
+        if denied.is_none() {
+            let d = check_env_var_name(name, engine);
+            if d.kind() == DecisionKind::Deny {
+                denied = Some(d);
+            }
+        }
+    });
+    if let Err(d) = result {
+        return d;
+    }
+    match denied {
+        Some(d) => d,
+        None => Decision::allow(),
+    }
+}
+
+fn visit_arith_assignment_names(expr: &str, mut visit: impl FnMut(&str)) -> Result<(), Decision> {
     let bytes = expr.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -570,19 +672,13 @@ fn scan_arith_assignments_fallback(expr: &str, engine: &PolicyEngine) -> Decisio
         let name = &expr[start..i];
         let mut after = i;
         if bytes.get(after) == Some(&b'[') {
-            match skip_balanced_brackets(bytes, after) {
-                Ok(end) => after = end,
-                Err(d) => return d,
-            }
+            after = skip_balanced_brackets(bytes, after)?;
         }
         if has_prefix_inc_dec(bytes, start) || has_assign_or_postfix_op(bytes, after) {
-            let d = check_env_var_name(name, engine);
-            if d.kind() == DecisionKind::Deny {
-                return d;
-            }
+            visit(name);
         }
     }
-    Decision::allow()
+    Ok(())
 }
 
 fn skip_balanced_brackets(bytes: &[u8], mut i: usize) -> Result<usize, Decision> {

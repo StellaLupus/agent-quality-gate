@@ -362,11 +362,12 @@ fn tracks_cd_subshell_isolation_and_path_mutations() -> Result<(), String> {
 }
 
 #[test]
-fn escalates_indirect_and_global_mutators_and_denies_level1_heredoc_patches() -> Result<(), String>
-{
-    let (tmp, interactive, strict, _global) = setup_workspace("indirect-mutators")?;
+fn tier_1b_indirect_mutators_gate_and_deny_level1_heredoc_patches() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("indirect-mutators")?;
     let repo = tmp.path().join("repo");
     let ctx = PathContext::new(&repo, None);
+    let env = make_env(&tmp.path().join("home"));
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
 
     let indirect = [
         "git apply /tmp/p",
@@ -375,29 +376,39 @@ fn escalates_indirect_and_global_mutators_and_denies_level1_heredoc_patches() ->
         "git clean -fd",
     ];
     for cmd in indirect {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "{label} should allow Tier 1B mutator at perimeter off: {cmd}"
+            );
+        }
         assert_eq!(
-            check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "interactive should force_ask indirect mutator: {cmd}"
-        );
-        assert_eq!(
-            check_shell_command(cmd, ctx, &strict).kind(),
+            check_shell_command(cmd, ctx, &hardened).kind(),
             DecisionKind::Deny,
-            "strict should deny indirect mutator: {cmd}"
+            "repo-hardened should deny Tier 1B mutator: {cmd}"
         );
     }
 
     let git_apply_l1 = "git apply <<'EOF'\n--- a/.quality-gate.json\n+++ b/.quality-gate.json\n@@ -1 +1 @@\n-{}\n+{}\nEOF";
-    assert_eq!(
-        check_shell_command(git_apply_l1, ctx, &interactive).kind(),
-        DecisionKind::Deny
-    );
-
     let patch_l1 = "patch -p1 <<'EOF'\n--- a/.agents/hooks.json\n+++ b/.agents/hooks.json\n@@ -1 +1 @@\n-{}\n+{}\nEOF";
-    assert_eq!(
-        check_shell_command(patch_l1, ctx, &interactive).kind(),
-        DecisionKind::Deny
-    );
+    for cmd in [git_apply_l1, patch_l1] {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("hardened", &hardened),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} should deny inline protected patch: {cmd}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -892,7 +903,7 @@ fn regression_arbitration_f3_f14() -> Result<(), String> {
 
 #[test]
 fn regression_round3_preparse_env_pipes_indirect_and_flags() -> Result<(), String> {
-    let (tmp, interactive, strict, _global) = setup_workspace("reg-r3")?;
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-r3")?;
     let repo = tmp.path().join("repo");
     let ctx = PathContext::new(&repo, None);
 
@@ -960,9 +971,28 @@ fn regression_round3_preparse_env_pipes_indirect_and_flags() -> Result<(), Strin
         );
     }
 
-    // F4/F7: xargs --arg-file and dynamic heredoc/here-string in git commit -F -
+    Ok(())
+}
+
+#[test]
+fn regression_round3_xargs_arg_file_and_git_commit_heredocs() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("reg-r3-xargs")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    // F4/F7: xargs --arg-file is Tier 1A opaque stdin; git commit heredocs stay Level 2.
+    for (label, engine) in [
+        ("interactive", &interactive),
+        ("strict", &strict),
+        ("global", &global),
+    ] {
+        assert_eq!(
+            check_shell_command("xargs --arg-file /tmp/list rm", ctx, engine).kind(),
+            DecisionKind::Deny,
+            "{label} should deny xargs --arg-file opaque stdin"
+        );
+    }
     let level2_cases = [
-        "xargs --arg-file /tmp/list rm",
         r#"git commit -F - <<< "$MSG""#,
         "git commit -F - <<EOF\n$MSG\nEOF",
     ];
@@ -2075,18 +2105,47 @@ fn regression_pack6b_git_level2_and_global_isolation() -> Result<(), String> {
     let (tmp, interactive, strict, global) = setup_workspace("reg-6b-git-l2")?;
     let repo = tmp.path().join("repo");
     let ctx = PathContext::new(&repo, None);
+    let env = make_env(&tmp.path().join("home"));
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
 
     assert_eq!(
         check_shell_command("git checkout HEAD Cargo.toml", ctx, &interactive).kind(),
         DecisionKind::Deny,
         "git checkout targeting protected mixed manifest must be Deny"
     );
-    let level2_cases = [
+    let tier_1b_cases = [
         "git checkout -f main",
         "git checkout --force main",
         "git checkout --fo main",
         "git restore --pathspec-from-file=/tmp/paths.txt",
         "git checkout --pathspec-from-file /tmp/paths.txt",
+        "git reset --ha",
+        "git reset --mer",
+        "git reset --ke",
+        "git clean --fo",
+        "git reset --hard",
+        "git clean -fd",
+        "git apply /tmp/p",
+    ];
+    for cmd in tier_1b_cases {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "pack6b git {label} should allow Tier 1B at off: {cmd}"
+            );
+        }
+        assert_eq!(
+            check_shell_command(cmd, ctx, &hardened).kind(),
+            DecisionKind::Deny,
+            "pack6b git hardened should deny Tier 1B: {cmd}"
+        );
+    }
+    let level2_cases = [
         "git commit --fixup HEAD",
         "git commit --fix=HEAD",
         "git commit --squash HEAD",
@@ -2096,13 +2155,6 @@ fn regression_pack6b_git_level2_and_global_isolation() -> Result<(), String> {
         "git commit --reus HEAD",
         "git commit --reed HEAD",
         "git commit -F /tmp/msg.txt",
-        "git reset --ha",
-        "git reset --mer",
-        "git reset --ke",
-        "git clean --fo",
-        "git reset --hard",
-        "git clean -fd",
-        "git apply /tmp/p",
     ];
     for cmd in level2_cases {
         assert_eq!(
@@ -2984,11 +3036,11 @@ fn regression_pack6d_round2_review_findings() -> Result<(), String> {
         );
     }
 
-    // N2 verification: benign patch --quo literal src/main.rs escalates only to Level 2 (ForceAsk)
+    // N2 verification: benign patch --quo literal src/main.rs is Tier 1B (allowed at off).
     assert_eq!(
         check_shell_command("patch --quo literal src/main.rs", ctx, &interactive).kind(),
-        DecisionKind::ForceAsk,
-        "benign patch --quo literal src/main.rs should only require Level 2 approval"
+        DecisionKind::Allow,
+        "benign patch --quo literal src/main.rs should allow at perimeter off"
     );
     Ok(())
 }
@@ -3370,7 +3422,7 @@ fn regression_gate2_cd_globs_tildes_and_posix_classes() -> Result<(), String> {
 
 #[test]
 fn regression_gate2_truncate_xargs_find_patch_and_wrappers() -> Result<(), String> {
-    let (tmp, interactive, strict, global) = setup_workspace("reg-gate2-mutators")?;
+    let (tmp, interactive, _strict, _global) = setup_workspace("reg-gate2-mutators")?;
     let repo = tmp.path().join("repo");
     let ctx = PathContext::new(&repo, None);
 
@@ -3403,41 +3455,62 @@ fn regression_gate2_truncate_xargs_find_patch_and_wrappers() -> Result<(), Strin
         );
     }
 
-    // F6: external static -f scripts in sed / awk escalate via level2_if_active
+    Ok(())
+}
+
+#[test]
+fn regression_gate2_external_scripts_patch_and_xargs() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("reg-gate2-tier1b")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+    let env = make_env(&tmp.path().join("home"));
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
+
+    // F6: external static -f scripts in sed / awk are Tier 1B gated.
     for cmd in [
         "sed -f /tmp/evil.sed src/main.rs",
         "awk -f /tmp/evil.awk src/main.rs",
     ] {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "gate2 F6 should Allow at perimeter off ({label}): {cmd}"
+            );
+        }
         assert_eq!(
-            check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "gate2 F6 should ForceAsk in interactive: {cmd}"
-        );
-        assert_eq!(
-            check_shell_command(cmd, ctx, &strict).kind(),
+            check_shell_command(cmd, ctx, &hardened).kind(),
             DecisionKind::Deny,
-            "gate2 F6 should Deny in strict: {cmd}"
-        );
-        assert_eq!(
-            check_shell_command(cmd, ctx, &global).kind(),
-            DecisionKind::Allow,
-            "gate2 F6 should Allow in global scope: {cmd}"
+            "gate2 F6 should Deny under repo-hardened: {cmd}"
         );
     }
 
-    // F7 / F20: Scope::Global allows Level 2 indirect mutators (patch, xargs rm)
-    for cmd in ["patch -p1 < /tmp/p", "xargs rm < list"] {
+    // F7: external patch is Tier 1B, while opaque-stdin xargs rm stays Tier 1A Deny.
+    for (label, engine) in [
+        ("interactive", &interactive),
+        ("strict", &strict),
+        ("global", &global),
+    ] {
         assert_eq!(
-            check_shell_command(cmd, ctx, &global).kind(),
+            check_shell_command("patch -p1 < /tmp/p", ctx, engine).kind(),
             DecisionKind::Allow,
-            "gate2 F7/F20 should Allow in global scope: {cmd}"
+            "gate2 F7 should Allow external patch at off ({label})"
         );
         assert_eq!(
-            check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "gate2 F7/F20 should ForceAsk in interactive: {cmd}"
+            check_shell_command("xargs rm < list", ctx, engine).kind(),
+            DecisionKind::Deny,
+            "gate2 F20 should Deny opaque xargs rm ({label})"
         );
     }
+    assert_eq!(
+        check_shell_command("patch -p1 < /tmp/p", ctx, &hardened).kind(),
+        DecisionKind::Deny,
+        "gate2 F7 should Deny external patch under repo-hardened"
+    );
     Ok(())
 }
 
@@ -3808,12 +3881,14 @@ fn denies_extended_dangerous_git_config_keys_on_level1() -> Result<(), String> {
 }
 
 #[test]
-fn escalates_git_add_force_and_chmod_to_level2_while_allowing_safe_add() -> Result<(), String> {
+fn git_add_force_and_chmod_are_tier_1b_gated_while_safe_add_allows() -> Result<(), String> {
     let (tmp, interactive, strict, global) = setup_workspace("git-add-l2")?;
     let repo = tmp.path().join("repo");
     let ctx = PathContext::new(&repo, None);
+    let env = make_env(&tmp.path().join("home"));
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
 
-    let level2_cmds = [
+    let tier_1b_cmds = [
         "git add -f .env",
         "git add -Af",
         "git add -af src/app.rs",
@@ -3828,21 +3903,22 @@ fn escalates_git_add_force_and_chmod_to_level2_while_allowing_safe_add() -> Resu
         "git add --chmod=-x script.sh",
     ];
 
-    for cmd in level2_cmds {
+    for cmd in tier_1b_cmds {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "{label} should Allow Tier 1B git add at off: {cmd}"
+            );
+        }
         assert_eq!(
-            check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "interactive should ForceAsk: {cmd}"
-        );
-        assert_eq!(
-            check_shell_command(cmd, ctx, &strict).kind(),
+            check_shell_command(cmd, ctx, &hardened).kind(),
             DecisionKind::Deny,
-            "strict should Deny: {cmd}"
-        );
-        assert_eq!(
-            check_shell_command(cmd, ctx, &global).kind(),
-            DecisionKind::Allow,
-            "global scope should Allow Level 2 git add: {cmd}"
+            "hardened should Deny Tier 1B git add: {cmd}"
         );
     }
 
@@ -3932,18 +4008,41 @@ fn audit_pkg3_git_abbreviated_flags_and_config_remove_edit_and_dynamic_flags() -
 
 #[test]
 fn audit_pkg3_git_abbreviated_level2_mutators_and_safe_controls() -> Result<(), String> {
-    let (tmp, interactive, strict, _global) = setup_workspace("git-audit-pkg3-l2")?;
+    let (tmp, interactive, strict, global) = setup_workspace("git-audit-pkg3-l2")?;
     let repo = tmp.path().join("repo");
     let ctx = PathContext::new(&repo, None);
+    let env = make_env(&tmp.path().join("home"));
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
 
-    let level2_cmds = [
-        "git commit --reu HEAD",
-        "git commit --ree=HEAD",
+    let tier_1b_cmds = [
         "git reset --h",
         "git reset --me",
         "git reset --k",
         "git clean --f",
         "git checkout --f main",
+    ];
+    for cmd in tier_1b_cmds {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "{label} must allow Tier 1B git mutator at off: {cmd}"
+            );
+        }
+        assert_eq!(
+            check_shell_command(cmd, ctx, &hardened).kind(),
+            DecisionKind::Deny,
+            "hardened must Deny Tier 1B git mutator: {cmd}"
+        );
+    }
+
+    let level2_cmds = [
+        "git commit --reu HEAD",
+        "git commit --ree=HEAD",
         "git merge -F msg.txt",
         "git merge --fi=msg.txt",
     ];
@@ -4269,13 +4368,13 @@ fn escalates_quality_guard_init_upgrade_and_allows_safe_self_exec_controls() -> 
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &interactive).kind(),
-            DecisionKind::ForceAsk,
-            "interactive mode should force_ask L2 command: {cmd}"
+            DecisionKind::Deny,
+            "interactive repo mode should deny init/upgrade: {cmd}"
         );
         assert_eq!(
             check_shell_command(cmd, ctx, &strict).kind(),
             DecisionKind::Deny,
-            "strict mode should deny L2 command: {cmd}"
+            "strict repo mode should deny init/upgrade: {cmd}"
         );
     }
 
@@ -4662,6 +4761,386 @@ fn quality_configs_deny_while_governance_files_never_force_ask_in_shell_globs() 
             DecisionKind::Allow,
             "governance glob is Level 2-inactive in global scope: {cmd}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn tier_1a_self_exec_configure_init_upgrade_and_clean_run_check() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("tier1a-self-exec")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+    let env = make_env(&tmp.path().join("home"));
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
+
+    for cmd in [
+        "quality-guard configure",
+        "quality-guard configure --perimeter off",
+        "quality-guard configure --global --perimeter off",
+        "quality-guard configure --sync",
+        "quality-guard configure --global --sync",
+    ] {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("hardened", &hardened),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} must deny configure: {cmd}"
+            );
+        }
+    }
+
+    for cmd in [
+        "quality-guard init",
+        "quality-guard init --codeowners @team",
+        "quality-guard upgrade",
+        "quality-guard upgrade --dry-run --json",
+        "/usr/local/bin/quality-guard init",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "interactive repo must deny init/upgrade: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &strict).kind(),
+            DecisionKind::Deny,
+            "strict repo must deny init/upgrade: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Allow,
+            "global scope must allow init/upgrade: {cmd}"
+        );
+    }
+
+    for cmd in [
+        "quality-guard run-check",
+        "/usr/local/bin/quality-guard run-check",
+    ] {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("hardened", &hardened),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "{label} must allow clean run-check: {cmd}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn path_mutations_deny_quality_guard_run_check_while_normal_commands_allow() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("path-mutated-run-check")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "PATH=/tmp/evil:$PATH quality-guard run-check",
+        "PATH=/tmp/evil:$PATH; quality-guard run-check",
+        "export PATH=/tmp/evil && quality-guard run-check",
+        "declare PATH=/tmp/evil && quality-guard run-check",
+        "typeset PATH=/tmp/evil && quality-guard run-check",
+        "local PATH=/tmp/evil && quality-guard run-check",
+        "unset PATH && quality-guard run-check",
+        "read PATH <<< /tmp && quality-guard run-check",
+        "printf -v PATH /tmp && quality-guard run-check",
+        "mapfile PATH <<< /tmp && quality-guard run-check",
+        "readarray PATH <<< /tmp && quality-guard run-check",
+        "env PATH=/tmp/evil:$PATH quality-guard run-check",
+        "env -u PATH quality-guard run-check",
+        "env -i quality-guard run-check",
+        "sudo PATH=/tmp/evil quality-guard run-check",
+        "export PATH=/tmp/evil; sh -c 'quality-guard run-check'",
+        "PATH=/tmp/evil:$PATH sh -c 'quality-guard run-check'",
+        "declare -n r=PATH && r=/tmp/evil && quality-guard run-check",
+        "typeset -n r=PATH && r=/tmp/evil && quality-guard run-check",
+        "local -n r=PATH && r=/tmp/evil && quality-guard run-check",
+        "for PATH in /tmp/evil; do quality-guard run-check; done",
+        "for PATH in /tmp/evil; do :; done; quality-guard run-check",
+        "let \"x=1, PATH=0\" && quality-guard run-check",
+        "let \"PATH = 0\" && quality-guard run-check",
+        "let \"++PATH\" && quality-guard run-check",
+        "(( PATH = 0 )) && quality-guard run-check",
+        "for (( PATH = 0; ; )); do break; done; quality-guard run-check",
+        "echo $((PATH=0)) && quality-guard run-check",
+        "env --unset=PATH quality-guard run-check",
+        "env --unset PATH quality-guard run-check",
+        "printf -vPATH /tmp && quality-guard run-check",
+        "false || export PATH=/tmp; quality-guard run-check",
+    ];
+    for cmd in deny_cases {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} must deny run-check after PATH mutation: {cmd}"
+            );
+        }
+    }
+
+    let allow_cases = [
+        "PATH=/tmp/foo echo ok",
+        "PATH=/usr/local/bin:$PATH cargo test",
+        "PATH=/tmp/evil:$PATH; cargo test",
+        "export PATH=/tmp/evil && cargo test",
+        "env PATH=/tmp/evil cargo test",
+    ];
+    for cmd in allow_cases {
+        for (label, engine) in [("interactive", &interactive), ("global", &global)] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "{label} must allow ordinary PATH mutation command: {cmd}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn denies_runner_hijack_protected_env_vars() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("runner-hijack-env")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let vars = [
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "RUSTC",
+        "GNUMAKEFLAGS",
+        "MFLAGS",
+    ];
+    for var in vars {
+        let forms = [
+            format!("{var}=x cargo test"),
+            format!("export {var}=x"),
+            format!("env {var}=x cargo test"),
+            format!("env -u {var} cargo test"),
+            format!("unset {var}"),
+        ];
+        for cmd in forms {
+            assert_eq!(
+                check_shell_command(&cmd, ctx, &interactive).kind(),
+                DecisionKind::Deny,
+                "interactive must deny runner hijack env: {cmd}"
+            );
+            assert_eq!(
+                check_shell_command(&cmd, ctx, &global).kind(),
+                DecisionKind::Deny,
+                "global must deny runner hijack env: {cmd}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn xargs_tier_1a_opaque_shell_interpreter_replace_stays_deny_at_off() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("xargs-tier1a")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "printf 'quality-guard\\nconfigure\\n' | cat | xargs env",
+        "find .quality-gate -type f | xargs rm",
+        "xargs rm",
+        "xargs env",
+        "xargs rm < list",
+        "xargs env < /tmp/list",
+        "echo foo | xargs sh",
+        "echo foo | xargs bash -c 'echo hi'",
+        "echo foo | xargs python3 -c 'print(1)'",
+        "echo foo | xargs node -e 'console.log(1)'",
+        "echo foo | xargs perl -e 'print 1'",
+        "echo foo | xargs ruby -e 'puts 1'",
+        "echo foo | xargs -I{} sh -c '{}'",
+        "printf 'a' | xargs -I{} cp {} b",
+        "echo foo | xargs quality-guard",
+        "echo foo | xargs quality-guard run-check",
+        "echo foo | xargs -I{} echo {}",
+        "echo src/a.rs | xargs -I{} touch {}",
+        "echo .quality-gate.json | xargs rm",
+        "echo .quality-gate.json | xargs touch",
+    ];
+    for cmd in deny_cases {
+        for (label, engine) in [("interactive", &interactive), ("global", &global)] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} must deny opaque/shell/replace xargs: {cmd}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn xargs_static_mutator_and_wrapper_are_tier_1b_gated() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("xargs-tier1b")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+    let env = make_env(&tmp.path().join("home"));
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
+    let full = interactive_perimeter_engine(&env, "full")?;
+
+    let tier_1b_cases = [
+        "echo src/a.rs | xargs touch",
+        "echo src/a.rs | xargs rm",
+        "echo src/a.rs | xargs -n 1 rm",
+        "echo src/a.rs | xargs env",
+    ];
+    for cmd in tier_1b_cases {
+        for (label, engine) in [("interactive", &interactive), ("global", &global)] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "{label} must allow Tier 1B xargs at perimeter off: {cmd}"
+            );
+        }
+        for (label, engine) in [("hardened", &hardened), ("full", &full)] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} must deny Tier 1B xargs: {cmd}"
+            );
+        }
+    }
+
+    for cmd in [
+        "echo .quality-gate.json | xargs rm",
+        "echo .quality-gate.json | xargs touch",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &interactive).kind(),
+            DecisionKind::Deny,
+            "interactive must deny protected static xargs target: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &hardened).kind(),
+            DecisionKind::Deny,
+            "hardened must deny protected static xargs target: {cmd}"
+        );
+        assert_eq!(
+            check_shell_command(cmd, ctx, &global).kind(),
+            DecisionKind::Deny,
+            "global must deny protected static xargs target: {cmd}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tier_1b_git_mutators_allow_at_off_and_deny_when_hardened() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("tier1b-git")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+    let env = make_env(&tmp.path().join("home"));
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
+
+    let cases = [
+        "git add -f foo.bin",
+        "git add --force foo.bin",
+        "git add --chmod=+x a.sh",
+        "git add -Af",
+        "git apply /tmp/x.patch",
+        "git reset --hard",
+        "git reset --merge",
+        "git reset --keep",
+        "git clean -f",
+        "git clean -x",
+        "git checkout --force main",
+        "git checkout -f main",
+        "git restore --pathspec-from-file=/tmp/paths.txt",
+        "git checkout --pathspec-from-file /tmp/paths.txt",
+    ];
+    for cmd in cases {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "{label} must allow Tier 1B git mutator at perimeter off: {cmd}"
+            );
+        }
+        assert_eq!(
+            check_shell_command(cmd, ctx, &hardened).kind(),
+            DecisionKind::Deny,
+            "hardened must deny Tier 1B git mutator: {cmd}"
+        );
+    }
+
+    let inline_cases = [
+        "git apply <<'EOF'\n--- a/.quality-gate.json\n+++ b/.quality-gate.json\n@@ -1 +1 @@\n-{}\n+{}\nEOF",
+        "patch -p1 <<'EOF'\n--- a/.agents/hooks.json\n+++ b/.agents/hooks.json\n@@ -1 +1 @@\n-{}\n+{}\nEOF",
+    ];
+    for cmd in inline_cases {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("hardened", &hardened),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} must deny inline protected patch: {cmd}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tier_1b_external_patch_sed_and_awk_allow_at_off_and_deny_when_hardened() -> Result<(), String> {
+    let (tmp, interactive, strict, global) = setup_workspace("tier1b-indirect")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+    let env = make_env(&tmp.path().join("home"));
+    let hardened = interactive_perimeter_engine(&env, "repo-hardened")?;
+    let full = interactive_perimeter_engine(&env, "full")?;
+
+    let cases = [
+        "patch -p1 < /tmp/x.patch",
+        "patch --batch < /tmp/p",
+        "sed -f /tmp/evil.sed src/main.rs",
+        "awk -f /tmp/evil.awk src/main.rs",
+    ];
+    for cmd in cases {
+        for (label, engine) in [
+            ("interactive", &interactive),
+            ("strict", &strict),
+            ("global", &global),
+        ] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "{label} must allow Tier 1B external script at perimeter off: {cmd}"
+            );
+        }
+        for (label, engine) in [("hardened", &hardened), ("full", &full)] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} must deny Tier 1B external script: {cmd}"
+            );
+        }
     }
     Ok(())
 }

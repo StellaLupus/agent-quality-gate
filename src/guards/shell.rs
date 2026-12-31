@@ -29,11 +29,13 @@ use crate::{Decision, DecisionKind};
 pub use preparse::{MAX_AST_DEPTH, MAX_SHELL_CMD_BYTES, MAX_SHELL_NESTING};
 pub use shim_audit::{audit_posix_shell_script, audit_posix_shim_script};
 
-use env_vars::check_env_var_name;
+use env_vars::{check_env_var_name, mark_path_env_var};
 use globs::{check_shell_path_target, contains_glob_meta};
 use mutators::check_command_invocation;
 use preparse::check_preparse_limits;
-use words::{EvaluatedWord, check_arithmetic_expr, evaluate_heredoc, evaluate_word};
+use words::{
+    EvaluatedWord, arithmetic_mutates_path, check_arithmetic_expr, evaluate_heredoc, evaluate_word,
+};
 
 /// Upstream pipeline context passed into each command in a pipeline.
 #[derive(Debug, Clone, Default)]
@@ -60,6 +62,7 @@ pub(super) struct EvalState<'a> {
     inherited_pipe: PipeInput,
     pub ast_depth: usize,
     pub shell_nesting: usize,
+    pub path_mutated: bool,
     pub options: ParserOptions,
 }
 
@@ -74,6 +77,7 @@ impl<'a> EvalState<'a> {
             inherited_pipe: PipeInput::default(),
             ast_depth: 0,
             shell_nesting: 0,
+            path_mutated: false,
             options: ParserOptions::default(),
         }
     }
@@ -416,7 +420,7 @@ fn visit_if_clause(
 
 fn visit_coprocess(
     coproc: &ast::CoprocessCommand,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     let mut verdict = Decision::allow();
@@ -445,6 +449,7 @@ fn visit_for_clause(
     state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    mark_path_env_var(&for_clause.variable_name, state);
     let mut verdict = check_env_var_name(&for_clause.variable_name, engine);
     if let Some(values) = &for_clause.values {
         for val in values {
@@ -508,6 +513,7 @@ fn merge_branch_cwd(branches: &[EvalState<'_>], target: &mut EvalState<'_>) {
     let Some(first) = branches.first() else {
         return;
     };
+    target.path_mutated |= branches.iter().any(|b| b.path_mutated);
     if branches.iter().any(|b| b.cwd_unknown) {
         target.cwd_unknown = true;
         target.dir_stack.clear();
@@ -582,6 +588,11 @@ fn visit_extended_test(
             };
             let mut d = strictest(d_lhs, d_rhs);
             if is_arith_binary_predicate(pred) {
+                if arithmetic_mutates_path(&eval_lhs.literal)
+                    || arithmetic_mutates_path(&eval_rhs.literal)
+                {
+                    state.path_mutated = true;
+                }
                 d = strictest(d, check_arithmetic_expr(&eval_lhs.literal, engine));
                 d = strictest(d, check_arithmetic_expr(&eval_rhs.literal, engine));
             }
@@ -679,8 +690,12 @@ fn visit_prefix_or_suffix(
         CommandPrefixOrSuffixItem::AssignmentWord(assign, raw_word) => {
             if is_prefix {
                 let mut verdict = match &assign.name {
-                    AssignmentName::VariableName(n) => check_env_var_name(n, engine),
+                    AssignmentName::VariableName(n) => {
+                        mark_path_env_var(n, state);
+                        check_env_var_name(n, engine)
+                    }
                     AssignmentName::ArrayElementName(n, subscript) => {
+                        mark_path_env_var(n, state);
                         let d = check_env_var_name(n, engine);
                         if d.kind() == DecisionKind::Deny {
                             return d;
@@ -714,7 +729,7 @@ fn visit_prefix_or_suffix(
 
 fn eval_assignment_value(
     value: &AssignmentValue,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     match value {
@@ -741,7 +756,7 @@ fn eval_assignment_value(
 fn visit_redirect(
     redir: &IoRedirect,
     heredocs: &mut Vec<HeredocInput>,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     match redir {
@@ -772,6 +787,7 @@ fn visit_redirect(
                 Ok(w) => w,
                 Err(d) => return d,
             };
+            apply_word_path_mutation(&eval_doc, state);
             let verdict = run_embedded_commands(&eval_doc.embedded_commands, state, engine);
             heredocs.push(HeredocInput {
                 literal: eval_doc.literal,
@@ -796,7 +812,7 @@ fn visit_redirect(
 fn visit_file_redirect(
     kind: &IoFileRedirectKind,
     target: &IoFileRedirectTarget,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     let is_write = matches!(
@@ -985,41 +1001,65 @@ fn is_dir_stack_offset(s: &str) -> bool {
         && s[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
+fn apply_word_path_mutation(word: &EvaluatedWord, state: &mut EvalState<'_>) {
+    if word.path_mutated {
+        state.path_mutated = true;
+    }
+}
+
 fn evaluate_and_run_embedded(
     word: &ast::Word,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Result<(EvaluatedWord, Decision), Decision> {
     let eval_w = evaluate_word(&word.value, &state.options, engine)?;
+    apply_word_path_mutation(&eval_w, state);
     let d = run_embedded_commands(&eval_w.embedded_commands, state, engine);
     Ok((eval_w, d))
 }
 
 fn eval_word_for_embedded(
     word: &ast::Word,
-    state: &EvalState<'_>,
+    state: &mut EvalState<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
     eval_raw_word_for_embedded(&word.value, state, engine)
 }
 
-fn eval_raw_word_for_embedded(raw: &str, state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
+fn eval_raw_word_for_embedded(
+    raw: &str,
+    state: &mut EvalState<'_>,
+    engine: &PolicyEngine,
+) -> Decision {
     match evaluate_word(raw, &state.options, engine) {
-        Ok(eval_w) => run_embedded_commands(&eval_w.embedded_commands, state, engine),
+        Ok(eval_w) => {
+            apply_word_path_mutation(&eval_w, state);
+            run_embedded_commands(&eval_w.embedded_commands, state, engine)
+        }
         Err(d) => d,
     }
 }
 
-fn eval_arith_raw_word(raw: &str, state: &EvalState<'_>, engine: &PolicyEngine) -> Decision {
+fn eval_arith_raw_word(raw: &str, state: &mut EvalState<'_>, engine: &PolicyEngine) -> Decision {
     let mut verdict = check_arithmetic_expr(raw, engine);
     if verdict.kind() == DecisionKind::Deny {
         return verdict;
+    }
+    if arithmetic_mutates_path(raw) {
+        state.path_mutated = true;
     }
     match evaluate_word(raw, &state.options, engine) {
         Ok(eval_w) => {
             if eval_w.literal != raw {
                 verdict = strictest(verdict, check_arithmetic_expr(&eval_w.literal, engine));
+                if verdict.kind() == DecisionKind::Deny {
+                    return verdict;
+                }
+                if arithmetic_mutates_path(&eval_w.literal) {
+                    state.path_mutated = true;
+                }
             }
+            apply_word_path_mutation(&eval_w, state);
             strictest(
                 verdict,
                 run_embedded_commands(&eval_w.embedded_commands, state, engine),

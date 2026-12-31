@@ -7,7 +7,7 @@ use crate::guards::paths::{PathOp, strictest};
 use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
-use super::env_vars::check_env_var_name;
+use super::env_vars::{check_env_var_name, mark_path_env_var};
 use super::globs::{check_shell_path_target, contains_glob_meta};
 use super::interpreters::check_nested_shell;
 use super::mutators::{cmd_basename, reject_dynamic_flag};
@@ -519,6 +519,7 @@ fn unwrap_sudo<'a>(
         if let Some((lhs, _)) = s.split_once('=')
             && is_env_var_identifier(lhs)
         {
+            mark_path_env_var(lhs, state);
             verdict = strictest(verdict, check_env_var_name(lhs, engine));
             if verdict.kind() == DecisionKind::Deny {
                 return (&[], verdict);
@@ -710,6 +711,7 @@ fn unwrap_env<'a>(
             }
             if let Some((lhs, _)) = s.split_once('=') {
                 saw_assignment = true;
+                mark_path_env_var(lhs, state);
                 verdict = strictest(verdict, check_env_var_name(lhs, engine));
                 if verdict.kind() == DecisionKind::Deny {
                     return (&[], verdict);
@@ -760,10 +762,12 @@ fn handle_env_arg<'a>(
         ));
     }
     if let Some(var) = s.strip_prefix("--unset=") {
+        mark_path_env_var(var, state);
         *verdict = strictest(verdict.clone(), check_env_var_name(var, engine));
     } else if s == "--unset" {
         *idx += 1;
         if let Some(var) = args.get(*idx) {
+            mark_path_env_var(&var.literal, state);
             *verdict = strictest(verdict.clone(), check_env_var_name(&var.literal, engine));
         }
     } else if let Some(script) = s.strip_prefix("--split-string=") {
@@ -809,6 +813,7 @@ fn handle_env_arg<'a>(
         }
     } else if let Some((lhs, _)) = s.split_once('=') {
         *saw_assignment = true;
+        mark_path_env_var(lhs, state);
         *verdict = strictest(verdict.clone(), check_env_var_name(lhs, engine));
     } else {
         return Some((args.get(*idx..).unwrap_or(&[]), verdict.clone()));
@@ -947,6 +952,7 @@ fn parse_env_short_flags(
                 } else {
                     rest
                 };
+                mark_path_env_var(var, state);
                 return (check_env_var_name(var, engine), false);
             }
             'S' => {

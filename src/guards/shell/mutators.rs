@@ -19,7 +19,7 @@ use super::words::EvaluatedWord;
 use super::wrappers::unwrap_wrappers;
 use super::{
     EvalState, HeredocInput, PipeInput, eval_nested_shell, eval_nested_shell_with_opaque_pipe,
-    level2_if_active, update_directory_state,
+    update_directory_state,
 };
 
 const CHMOD_CHOWN_KNOWN_LONG_FLAGS: &[&str] = &[
@@ -192,7 +192,7 @@ pub(super) fn check_command_invocation(
     if mutates_parent_shell && update_directory_state(cmd, args, state) {
         return wrapper_decision;
     }
-    if let Some(builtin_decision) = check_env_builtin(cmd, args, engine) {
+    if let Some(builtin_decision) = check_env_builtin(cmd, args, engine, &mut state.path_mutated) {
         return strictest(wrapper_decision, builtin_decision);
     }
 
@@ -832,10 +832,7 @@ fn check_sed(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
     if sed.has_external_script_file {
         verdict = strictest(
             verdict,
-            level2_if_active(
-                engine,
-                "sed external script file (-f/--file) requires approval",
-            ),
+            engine.perimeter_1b_decision("sed external script file (-f/--file) requires approval"),
         );
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
@@ -1267,8 +1264,7 @@ fn check_awk(args: &[EvaluatedWord], state: &EvalState<'_>, engine: &PolicyEngin
     if awk.has_external_script_file {
         verdict = strictest(
             verdict,
-            level2_if_active(
-                engine,
+            engine.perimeter_1b_decision(
                 "awk external script file (-f/--file/-E/--exec) requires approval",
             ),
         );

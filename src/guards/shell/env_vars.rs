@@ -4,7 +4,8 @@ use crate::guards::paths::strictest;
 use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
-use super::words::{EvaluatedWord, check_arithmetic_expr};
+use super::EvalState;
+use super::words::{EvaluatedWord, arithmetic_mutates_path, check_arithmetic_expr};
 
 /// Returns `true` if `name` matches any pattern in `hard_invariants.protected_env_vars`.
 pub(super) fn is_protected_env_var(name: &str, engine: &PolicyEngine) -> bool {
@@ -14,6 +15,12 @@ pub(super) fn is_protected_env_var(name: &str, engine: &PolicyEngine) -> bool {
         .protected_env_vars
         .iter()
         .any(|pattern| wildcard_match(pattern, name))
+}
+
+pub(super) fn mark_path_env_var(name: &str, state: &mut EvalState<'_>) {
+    if name == "PATH" {
+        state.path_mutated = true;
+    }
 }
 
 /// Checks a variable assignment or unset targeting `name`.
@@ -33,16 +40,28 @@ pub(super) fn check_env_builtin(
     cmd_name: &str,
     args: &[EvaluatedWord],
     engine: &PolicyEngine,
+    path_mutated: &mut bool,
 ) -> Option<Decision> {
     match cmd_name {
-        "export" | "readonly" => Some(check_declare_like(args, false, engine)),
-        "declare" | "typeset" | "local" => Some(check_declare_like(args, true, engine)),
-        "unset" => Some(check_unset(args, engine)),
-        "printf" => Some(check_printf(args, engine)),
-        "read" => Some(check_read(args, engine)),
-        "mapfile" | "readarray" => Some(check_mapfile(args, engine)),
-        "let" => Some(check_let(args, engine)),
+        "export" | "readonly" => Some(check_declare_like(args, false, engine, path_mutated)),
+        "declare" | "typeset" | "local" => {
+            Some(check_declare_like(args, true, engine, path_mutated))
+        }
+        "unset" => Some(check_unset(args, engine, path_mutated)),
+        "printf" => Some(check_printf(args, engine, path_mutated)),
+        "read" => Some(check_read(args, engine, path_mutated)),
+        "mapfile" | "readarray" => Some(check_mapfile(args, engine, path_mutated)),
+        "let" => Some(check_let(args, engine, path_mutated)),
         _ => None,
+    }
+}
+
+fn mark_path_target(raw: &str, path_mutated: &mut bool) {
+    let lhs = raw.split_once('=').map_or(raw, |(lhs, _)| lhs);
+    let lhs = lhs.strip_suffix('+').unwrap_or(lhs);
+    let base = lhs.split_once('[').map_or(lhs, |(base, _)| base);
+    if base == "PATH" {
+        *path_mutated = true;
     }
 }
 
@@ -50,6 +69,7 @@ fn check_declare_like(
     args: &[EvaluatedWord],
     supports_nameref_and_int: bool,
     engine: &PolicyEngine,
+    path_mutated: &mut bool,
 ) -> Decision {
     let mut has_nameref = false;
     let mut has_integer = false;
@@ -76,11 +96,13 @@ fn check_declare_like(
 
         let (raw_lhs, rhs) = split_assignment_outside_brackets(s);
         let lhs_raw = raw_lhs.strip_suffix('+').unwrap_or(raw_lhs);
+        mark_path_target(lhs_raw, path_mutated);
         verdict = strictest(verdict, check_var_target(lhs_raw, engine));
 
         if has_nameref {
             let nr_decision = match rhs {
                 Some(target) if !arg.has_dynamic && !target.is_empty() => {
+                    mark_path_target(target, path_mutated);
                     check_var_target(target, engine)
                 }
                 _ => {
@@ -107,7 +129,7 @@ fn check_declare_like(
     verdict
 }
 
-fn check_unset(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
+fn check_unset(args: &[EvaluatedWord], engine: &PolicyEngine, path_mutated: &mut bool) -> Decision {
     let mut end_of_flags = false;
     for arg in args {
         let s = arg.literal.as_str();
@@ -118,6 +140,7 @@ fn check_unset(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
         if !end_of_flags && s.starts_with('-') {
             continue;
         }
+        mark_path_target(s, path_mutated);
         let d = check_var_target(s, engine);
         if d.kind() == DecisionKind::Deny {
             return d;
@@ -126,7 +149,11 @@ fn check_unset(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
     Decision::allow()
 }
 
-fn check_printf(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
+fn check_printf(
+    args: &[EvaluatedWord],
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+) -> Decision {
     let mut i = 0;
     while i < args.len() {
         let s = args[i].literal.as_str();
@@ -135,6 +162,7 @@ fn check_printf(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
         }
         if s == "-v" {
             if let Some(target) = args.get(i + 1) {
+                mark_path_target(&target.literal, path_mutated);
                 let d = check_var_target(&target.literal, engine);
                 if d.kind() == DecisionKind::Deny {
                     return d;
@@ -144,6 +172,7 @@ fn check_printf(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
             continue;
         }
         if let Some(inline_target) = s.strip_prefix("-v") {
+            mark_path_target(inline_target, path_mutated);
             let d = check_var_target(inline_target, engine);
             if d.kind() == DecisionKind::Deny {
                 return d;
@@ -154,7 +183,7 @@ fn check_printf(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
     Decision::allow()
 }
 
-fn check_read(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
+fn check_read(args: &[EvaluatedWord], engine: &PolicyEngine, path_mutated: &mut bool) -> Decision {
     let mut i = 0;
     let mut end_of_flags = false;
     while i < args.len() {
@@ -165,7 +194,7 @@ fn check_read(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
             continue;
         }
         if !end_of_flags && s.starts_with('-') && s.len() > 1 {
-            if let Some(decision) = inspect_read_flag(args, &mut i, engine)
+            if let Some(decision) = inspect_read_flag(args, &mut i, engine, path_mutated)
                 && decision.kind() == DecisionKind::Deny
             {
                 return decision;
@@ -173,6 +202,7 @@ fn check_read(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
             i += 1;
             continue;
         }
+        mark_path_target(s, path_mutated);
         let d = check_var_target(s, engine);
         if d.kind() == DecisionKind::Deny {
             return d;
@@ -186,6 +216,7 @@ fn inspect_read_flag(
     args: &[EvaluatedWord],
     i: &mut usize,
     engine: &PolicyEngine,
+    path_mutated: &mut bool,
 ) -> Option<Decision> {
     let bytes = args[*i].literal.as_bytes();
     let mut j = 1;
@@ -198,6 +229,7 @@ fn inspect_read_flag(
                     *i += 1;
                     args.get(*i).map_or("", |w| w.literal.as_str())
                 };
+                mark_path_target(target, path_mutated);
                 return Some(check_var_target(target, engine));
             }
             b'd' | b'i' | b'n' | b'N' | b'p' | b't' | b'u' => {
@@ -212,7 +244,11 @@ fn inspect_read_flag(
     None
 }
 
-fn check_mapfile(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
+fn check_mapfile(
+    args: &[EvaluatedWord],
+    engine: &PolicyEngine,
+    path_mutated: &mut bool,
+) -> Decision {
     let mut i = 0;
     let mut end_of_flags = false;
     while i < args.len() {
@@ -237,6 +273,7 @@ fn check_mapfile(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
             i += 1;
             continue;
         }
+        mark_path_target(s, path_mutated);
         let d = check_var_target(s, engine);
         if d.kind() == DecisionKind::Deny {
             return d;
@@ -246,7 +283,7 @@ fn check_mapfile(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
     Decision::allow()
 }
 
-fn check_let(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
+fn check_let(args: &[EvaluatedWord], engine: &PolicyEngine, path_mutated: &mut bool) -> Decision {
     let mut verdict = Decision::allow();
     for (idx, arg) in args.iter().enumerate() {
         if idx == 0 && arg.literal == "--" {
@@ -255,6 +292,9 @@ fn check_let(args: &[EvaluatedWord], engine: &PolicyEngine) -> Decision {
         verdict = strictest(verdict, check_arithmetic_expr(&arg.literal, engine));
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
+        }
+        if arithmetic_mutates_path(&arg.literal) {
+            *path_mutated = true;
         }
     }
     verdict
