@@ -11,6 +11,15 @@ import { lstatSync } from "node:fs";
 import path from "node:path";
 
 const SHIM_TIMEOUT_MS = 15_000;
+const READ_ONLY_TOOLS = new Set([
+  "read",
+  "glob",
+  "grep",
+  "list",
+  "webfetch",
+  "websearch",
+  "todoread",
+]);
 
 /**
  * Check whether `filePath` exists and is a regular file (never following symlinks).
@@ -21,6 +30,20 @@ const SHIM_TIMEOUT_MS = 15_000;
 function isRegularFile(filePath) {
   try {
     return lstatSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Check whether `dirPath` exists and is a real directory (never following symlinks).
+ *
+ * @param {string} dirPath
+ * @returns {boolean}
+ */
+function isNonSymlinkDir(dirPath) {
+  try {
+    return lstatSync(dirPath).isDirectory();
   } catch {
     return false;
   }
@@ -56,8 +79,9 @@ function findLocalShim(startDir) {
     if (hasEntry(path.join(current, ".git"))) {
       let cursor = resolvedStart;
       while (true) {
-        const candidate = path.join(cursor, ".quality-gate", "run-hook.sh");
-        if (isRegularFile(candidate)) {
+        const dir = path.join(cursor, ".quality-gate");
+        const candidate = path.join(dir, "run-hook.sh");
+        if (isNonSymlinkDir(dir) && isRegularFile(candidate)) {
           return candidate;
         }
         if (cursor === current) {
@@ -68,8 +92,9 @@ function findLocalShim(startDir) {
     }
     const parent = path.dirname(current);
     if (parent === current) {
-      const direct = path.join(resolvedStart, ".quality-gate", "run-hook.sh");
-      return isRegularFile(direct) ? direct : null;
+      const dir = path.join(resolvedStart, ".quality-gate");
+      const direct = path.join(dir, "run-hook.sh");
+      return isNonSymlinkDir(dir) && isRegularFile(direct) ? direct : null;
     }
     current = parent;
   }
@@ -94,6 +119,12 @@ export const QualityGatePlugin = async (ctx) => {
      * @param {Record<string, unknown>} output
      */
     "tool.execute.before": async (input, output) => {
+      const tool =
+        input && typeof input.tool === "string" ? input.tool : "";
+      if (READ_ONLY_TOOLS.has(tool)) {
+        return;
+      }
+
       const shimPath = findLocalShim(cwd);
       if (!shimPath) {
         throw new Error(
@@ -101,8 +132,6 @@ export const QualityGatePlugin = async (ctx) => {
         );
       }
 
-      const tool =
-        input && typeof input.tool === "string" ? input.tool : "";
       let args;
       if (output && output.args !== undefined) {
         args = output.args;

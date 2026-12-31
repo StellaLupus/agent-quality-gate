@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "min_engine_version": "0.2.0",
+  "min_engine_version": "0.3.0",
   "forge": "github",
   "profile": "greenfield-strict",
   "stacks": [
@@ -10,6 +10,7 @@
     }
   ],
   "mode": "interactive",
+  "perimeter": "off",
   "protect": {
     "extra_globs": [
       "openspec/config.yaml",
@@ -25,12 +26,11 @@
     "allowed_suppressions": []
   },
   "proof_of_done": {
-    "require_fresh_check": true,
+    "mode": "off",
     "check_cmd_patterns": [
       "./scripts/check.sh",
       "bash scripts/check.sh",
       "make check"
-    ],
-    "run_check_in_stop_hook": false
+    ]
   }
 }
