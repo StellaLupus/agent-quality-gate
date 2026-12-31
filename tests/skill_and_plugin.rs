@@ -25,7 +25,7 @@ const BIN_PATH: &str = env!("CARGO_BIN_EXE_quality-guard");
 const SKILL_MD_MAX_BYTES: usize = 12_000;
 const REFERENCE_MD_MAX_BYTES: usize = 16_000;
 const PLUGIN_AGENTS_MD_MAX_BYTES: usize = 2_500;
-const EXPECTED_PLUGIN_VERSION: &str = "0.2.1";
+const EXPECTED_PLUGIN_VERSION: &str = "0.3.0";
 const EXPECTED_PLUGIN_REPOSITORY: &str = "https://github.com/StellaLupus/agent-quality-gate";
 
 fn repo_root() -> PathBuf {
@@ -1652,6 +1652,10 @@ fn setup_make_fixture(prefix: &str) -> Result<MakeFixture, Box<dyn std::error::E
     let root = repo_root();
     let disabled_sys = tmp.path().join("disabled-sys-bin/quality-guard");
     let makefile_raw = fs::read_to_string(root.join("Makefile"))?;
+    assert!(
+        makefile_raw.contains("/usr/local/bin/quality-guard"),
+        "Makefile must reference /usr/local/bin/quality-guard for the disabled-sys fixture"
+    );
     let patched_makefile = makefile_raw.replace(
         "/usr/local/bin/quality-guard",
         &disabled_sys.to_string_lossy(),
@@ -2286,7 +2290,7 @@ fn make_targets_fail_closed_when_find_fails() -> TestResult {
 
 #[test]
 fn package_version_is_synchronized_across_cargo_lock_and_plugin() -> TestResult {
-    const EXPECTED_VERSION: &str = "0.2.1";
+    const EXPECTED_VERSION: &str = "0.3.0";
 
     assert_eq!(
         env!("CARGO_PKG_VERSION"),

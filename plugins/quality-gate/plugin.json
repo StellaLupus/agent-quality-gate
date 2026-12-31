@@ -1,7 +1,7 @@
 {
   "name": "quality-gate",
   "displayName": "Agent Quality Gate",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Fail-closed offline self-protection hooks, global policy rules, and repository onboarding skill for quality-guard.",
   "repository": "https://github.com/StellaLupus/agent-quality-gate",
   "suggestedPrompts": [

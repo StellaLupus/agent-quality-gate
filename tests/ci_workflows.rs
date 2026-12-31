@@ -1630,17 +1630,28 @@ fn repo_release_workflow_e2e_validate_tag() -> TestResult {
     let work = tmp.path().join("repo");
     fs::create_dir_all(&work)?;
 
+    let version = env!("CARGO_PKG_VERSION");
+    let next_patch = version
+        .rsplit_once('.')
+        .and_then(|(prefix, patch)| patch.parse::<u32>().ok().map(|n| (prefix, n)))
+        .map(|(prefix, patch)| format!("{prefix}.{}", patch + 1))
+        .ok_or("CARGO_PKG_VERSION must be strict X.Y.Z")?;
     write_file(
         &work.join("Cargo.toml"),
-        "[package]\nname = \"quality-guard\"\nrust-version = \"1.98\"\nversion = \"0.2.0\"\n\n[dependencies]\nfoo = { version = \"0.2.1\" }\n",
+        &format!(
+            "[package]\nname = \"quality-guard\"\nrust-version = \"1.98\"\nversion = \"{version}\"\n\n[dependencies]\nfoo = {{ version = \"{next_patch}\" }}\n"
+        ),
     )?;
 
+    let valid_tag = format!("v{version}");
+    let pre_release_tag = format!("v{version}-rc1");
+    let next_tag = format!("v{next_patch}");
     for (tag, expected_code) in [
-        ("v0.2.0", Some(0)),
-        ("v0.2.0-rc1", Some(1)),
-        ("v0.2.1", Some(1)),
+        (valid_tag.as_str(), Some(0)),
+        (pre_release_tag.as_str(), Some(1)),
+        (next_tag.as_str(), Some(1)),
         ("v1.98", Some(1)),
-        ("0.2.0", Some(1)),
+        (version, Some(1)),
     ] {
         let out = Command::new("bash")
             .args(["-c", &validate_script])
@@ -1712,7 +1723,7 @@ fn run_release_publish_script(
         .args(["-c", pub_script])
         .current_dir(work)
         .env("PATH", format!("{}:{base_path}", stub_bin.display()))
-        .env("RELEASE_TAG", "v0.2.1")
+        .env("RELEASE_TAG", format!("v{}", env!("CARGO_PKG_VERSION")))
         .env("GH_TOKEN", "dummy-token")
         .output()?;
     Ok(out)
@@ -1807,7 +1818,11 @@ fn repo_release_workflow_e2e_publish_sha256sums() -> TestResult {
         "publish script failed: {}",
         String::from_utf8_lossy(&pub_out.stderr)
     );
-    assert_eq!(fs::read_to_string(dist.join("VERSION"))?, "0.2.1\n");
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        fs::read_to_string(dist.join("VERSION"))?,
+        format!("{version}\n")
+    );
     assert!(dist.join("install.sh").is_file());
     assert_assets_tarball_clean(&dist.join("quality-guard-assets.tar.gz"))?;
 
@@ -1837,7 +1852,10 @@ fn repo_release_workflow_e2e_publish_sha256sums() -> TestResult {
     assert!(verify_sums.status.success());
 
     let gh_args = fs::read_to_string(&gh_log)?;
-    assert!(gh_args.contains("release create v0.2.1 --verify-tag --title v0.2.1 --generate-notes"));
+    let tag = format!("v{version}");
+    assert!(gh_args.contains(&format!(
+        "release create {tag} --verify-tag --title {tag} --generate-notes"
+    )));
     assert!(
         gh_args.contains("dist-artifacts/quality-guard-assets.tar.gz"),
         "gh release create must upload dist-artifacts/quality-guard-assets.tar.gz: {gh_args}"
