@@ -345,7 +345,7 @@ fn try_parse_apply_patch_header(
         .strip_prefix("*** Add File:")
         .or_else(|| line.strip_prefix("*** Update File:"))
     {
-        let path = validate_header_path(rest.trim())?;
+        let path = validate_apply_patch_header_path(rest.trim())?;
         files.push(single_path_file(
             SectionKind::ApplyPatch,
             path,
@@ -356,7 +356,7 @@ fn try_parse_apply_patch_header(
         return Ok(true);
     }
     if let Some(rest) = line.strip_prefix("*** Delete File:") {
-        let path = validate_header_path(rest.trim())?;
+        let path = validate_apply_patch_header_path(rest.trim())?;
         files.push(single_path_file(
             SectionKind::ApplyPatch,
             path,
@@ -367,7 +367,7 @@ fn try_parse_apply_patch_header(
         return Ok(true);
     }
     if let Some(rest) = line.strip_prefix("*** Move to:") {
-        let dest = validate_header_path(rest.trim())?;
+        let dest = validate_apply_patch_header_path(rest.trim())?;
         let Some(curr) = files.last_mut() else {
             return Err("'*** Move to:' without preceding file header (fail-closed)".to_owned());
         };
@@ -526,13 +526,28 @@ fn strip_unified_timestamp(raw: &str) -> &str {
     raw.split('\t').next().unwrap_or(raw).trim()
 }
 
+fn validate_apply_patch_header_path(raw: &str) -> Result<String, String> {
+    let path = validate_header_path(raw)?;
+    if path.contains(':') {
+        return Err(format!(
+            "colon-containing path '{path}' in ApplyPatch header is denied (fail-closed)"
+        ));
+    }
+    Ok(path)
+}
+
 fn validate_header_path(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("empty file path in patch header (fail-closed)".to_owned());
     }
-    if raw.contains('"') || raw.contains('\\') || raw.contains('\0') {
+    if raw.contains('"')
+        || raw.contains('\\')
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{FEFF}' | '\u{180E}'))
+    {
         return Err(format!(
-            "quoted, backslash-escaped, or NUL path '{raw}' in patch header is denied (fail-closed)"
+            "quoted, backslash-escaped, control, or BOM/special-whitespace path '{raw}' in patch header is denied (fail-closed)"
         ));
     }
     Ok(raw.to_owned())

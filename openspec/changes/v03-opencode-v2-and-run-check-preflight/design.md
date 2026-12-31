@@ -13,8 +13,8 @@
      - `tool: "write"`, `input: { path: "...", content: "..." }`
      - `tool: "edit"`, `input: { path: "...", oldString: "...", newString: "...", replaceAll?: boolean }`
      - `tool: "patch"` (объявлен в `ctx.tool.list()` с `freeform` Lark-грамматикой `*** Begin Patch`).
-3. В `src/onboarding/doctor.rs:1565-1586` `verify_opencode_plugin` уже сравнивает `.opencode/plugins/quality-gate.ts` побайтово с `init::OPENCODE_PLUGIN_TEMPLATE`, но при отличии возвращает `Warn` с подсказкой ``run `quality-guard init` ``. При этом `.opencode/plugins/quality-gate.ts` — 100% управляемый файл (`prepare_opencode_plugin` в `src/onboarding/init/client_hooks.rs:499-535` безоговорочно перезаписывает его при любом отличии, а пользовательские плагины OpenCode живут в соседних `.opencode/plugins/*.ts`).
-4. В терминальной песочнице Antigravity каталог `~/.local/` смонтирован read-only (без `state/`). В `src/proof/exec.rs:164-201` `run_checked_command` проверяет только `env.state_home.is_none()`, затем запускает `build_safe_path`, `resolve_safe_git`, `compute_receipt_fingerprint_with` и полностью прогоняет `check_cmd_patterns[0]`, и лишь затем падает на `write_receipt` с `Read-only file system (os error 30)`.
+3. В `src/onboarding/doctor.rs` (`verify_opencode_plugin`) уже сравнивается `.opencode/plugins/quality-gate.ts` побайтово с `init::OPENCODE_PLUGIN_TEMPLATE`, но при отличии возвращался `Warn` с подсказкой ``run `quality-guard init` ``. При этом `.opencode/plugins/quality-gate.ts` — 100% управляемый файл (`prepare_opencode_plugin` в `src/onboarding/init/client_hooks.rs` безоговорочно перезаписывает его при любом отличии, а пользовательские плагины OpenCode живут в соседних `.opencode/plugins/*.ts`).
+4. В терминальной песочнице Antigravity каталог `~/.local/` смонтирован read-only (без `state/`). В `src/proof/exec.rs` (`run_checked_command`) раньше проверялось только `env.state_home.is_none()`, затем запускались `build_safe_path`, `resolve_safe_git`, `compute_receipt_fingerprint_with` и полностью прогонялся `check_cmd_patterns[0]`, и лишь затем команда падала на `write_receipt` с `Read-only file system (os error 30)`.
 
 ## Goals / Non-Goals
 
@@ -48,10 +48,10 @@
      - Если `READ_ONLY_TOOLS.has(tool)` — немедленный `return` (in-process fast-path без спавна шима).
      - Извлекает `args`: если `event !== null && typeof event === "object" && "input" in event`, берёт `event.input` **как есть** (сохраняя `null`, строки для freeform `patch`, массивы, объекты и prototype-геттеры без подмены в JS); иначе `{}`. Это гарантирует, что: (а) явный `input: null` доходит до Rust и даёт fail-closed `Deny` (регрессия F6), (б) строковый freeform `patch` нормализуется в единственном месте — в `src/clients/opencode.rs`.
      - Находит локальный `.quality-gate/run-hook.sh` через `findLocalShim(cwd)` (не выходит выше `.git`, не следует симлинкам); при отсутствии бросает `Error`.
-     - Формирует JSON-конверт для шима: `JSON.stringify({ hook_event_name: "tool.execute.before", tool, args, cwd })` (точный контракт `src/clients/opencode.rs:36-73`).
+     - Формирует JSON-конверт для шима: `JSON.stringify({ hook_event_name: "tool.execute.before", tool, args, cwd })` (точный контракт `handle_opencode` в `src/clients/opencode.rs`).
      - Синхронно запускает `spawnSync("sh", [shimPath, "--client", "opencode", "--scope", "repo"], { cwd, input: payload, encoding: "utf8", timeout: SHIM_TIMEOUT_MS })`; при `res.error`, `res.signal` или `res.status !== 0` бросает `new Error(reason)`.
 - **Оффлайн-гарантия и аудит:** только встроенные `node:child_process`, `node:fs`, `node:path`; проходит `opencode_plugin_static_audit` (ноль внешних npm-зависимостей и сетевых вызовов).
-- **Node runtime E2E (`tests/client_hooks.rs`):** драйвер `OPENCODE_NODE_DRIVER` переводится на реальный OpenCode v2 контракт (`mod.default.id === "quality-gate"`, `await mod.default.setup(mockCtx)` с захватом `execute.before`, отсутствие `mod.QualityGatePlugin`) с **обязательным сохранением всех 6 существующих security-регрессий** (`tests/client_hooks.rs:3759-3831`):
+- **Node runtime E2E (`tests/client_hooks.rs`):** драйвер `OPENCODE_NODE_DRIVER` переводится на реальный OpenCode v2 контракт (`mod.default.id === "quality-gate"`, `await mod.default.setup(mockCtx)` с захватом `execute.before`, отсутствие `mod.QualityGatePlugin`) с **обязательным сохранением всех 6 существующих security-регрессий** (`opencode_plugin_node_runtime_e2e`):
   - `cwd-bypass` (подменённый `event.cwd` не обходит `ctx.location.directory`),
   - `parent-escape` (вложенный репо без шима не поднимается к родительскому шиму),
   - `crash` (`exit 137` шима → `Error`),
@@ -65,32 +65,32 @@
 - **Shell-инструмент (`"bash" | "shell"`):**
   - В `eval_opencode_tool` обе ветки `"bash" | "shell"` вызывают `eval_opencode_bash(args, ctx, engine)`.
   - `eval_opencode_bash` извлекает обязательную строку `args.command` и опциональный `args.workdir` (отсутствие поля → используется `ctx.effective_cwd()`):
-    - Нестроковое значение `args.workdir` (включая `null`) → fail-closed `Decision::deny(...)` (по паритету с `eval_agy_run_command` в `src/clients/agy.rs:242-247`).
+    - Нестроковое значение `args.workdir` (включая `null`) → fail-closed `Decision::deny(...)` (по паритету с `eval_agy_run_command` в `src/clients/agy.rs` через общий `resolve_optional_cwd` в `src/clients/envelope.rs`).
     - Строка валидируется через `validate_path_str` (запрет пустой/whitespace и NUL), разрешается относительно `ctx.effective_cwd()` (или берётся как абсолютная), после чего `PathContext::new(ctx.repo_root, Some(&resolved_dir))` передаётся в `check_shell_command(cmd, effective_ctx, engine)`.
     - Защита целевых путей при `workdir` (например, `workdir: ".git"`, `".quality-gate"`, `"../<repo>/.git"`) обеспечивается стандартными правилами `PathContext` + `check_shell_command` (Tier 1A/1B/1C согласно активному `perimeter`, без изобретения противоречащего `perimeter: "off"` запрета на произвольные внешние пути).
 - **Патч-инструмент (`"patch" | "apply_patch"`):**
   - Извлечение `args`/`input` сохраняет строгий порядок:
-    1. Проверка отсутствия конфликта `args` + `input` (`src/clients/opencode.rs:105-115`) и проверка типа до read-only fast-path: для `"patch" | "apply_patch"` допускается `Value::Object` или `Value::String`; для всех остальных инструментов — строго `Value::Object` (иначе fail-closed `Deny`).
+    1. Проверка отсутствия конфликта `args` + `input` (`extract_opencode_args` в `src/clients/opencode.rs`) и проверка типа до read-only fast-path: для `"patch" | "apply_patch"` допускается `Value::Object` или `Value::String`; для всех остальных инструментов — строго `Value::Object` (иначе fail-closed `Deny`).
     2. Pre-`load_context` read-only fast-path (для `patch` не срабатывает).
     3. `load_context` → проверка `scope == Scope::Global && engine.is_global_noop()` → `is_delegating_tool`.
-    4. Для `"patch" | "apply_patch"`: если `Value::String(text)` — напрямую `eval_patch(text, ctx, engine)`; если `Value::Object(map)` — существующие ключи `require_str_any(map, &["patchText", "patch", "diff"])` → `eval_patch` (без добавления спекулятивных алиасов).
+    4. Для `"patch" | "apply_patch"`: если `OpencodeArgs::FreeformPatch(text)` — напрямую `eval_patch(text, ctx, engine)`; если `OpencodeArgs::Object(map)` — существующие ключи `require_str_any(map, &["patchText", "patch", "diff"])` → `eval_patch` (без добавления спекулятивных алиасов).
 - **Деградация `Decision` и перехват паник:**
-  - `Client::OpenCode` имеет `DenyOnly`: `Allow` → `exit 0` (пустой stdout/stderr), `Ask`/`ForceAsk`/`Deny` → `Deny` (`exit 1` + stderr); паники перехватываются в `handle_hook_fail_closed` (`src/clients/mod.rs:74-90`).
-  - `agy`, `claude` и `src/clients/mcp.rs` не затрагиваются.
+  - `Client::OpenCode` имеет `DenyOnly`: `Allow` → `exit 0` (пустой stdout/stderr), `Ask`/`ForceAsk`/`Deny` → `Deny` (`exit 1` + stderr); паники перехватываются в `handle_hook_fail_closed` (`src/clients/mod.rs`).
+  - `agy`, `claude` и `src/clients/mcp.rs` не затрагиваются (кроме выноса общего `resolve_optional_cwd` для `agy.rs` и `opencode.rs`).
 
 ### 3. Строгая проверка OpenCode-плагина в `quality-guard doctor` (`src/onboarding/doctor.rs`)
 
-- В `verify_opencode_plugin(repo_root)` (`src/onboarding/doctor.rs:1565-1586`, строго read-only, без Node/Bun и без хрупких JS-эвристик):
-  1. Читает `.opencode/plugins/quality-gate.ts` через `read_repo_diag_file` (симлинк/не-файл/не-UTF-8/пустой файл → `Fail`).
+- В `verify_opencode_plugin(repo_root)` (`src/onboarding/doctor.rs`, строго read-only, без Node/Bun и без хрупких JS-эвристик):
+  1. Читает `.opencode/plugins/quality-gate.ts` через `read_repo_diag_file` (симлинк/не-файл → `Fail`; не-UTF-8/пустой файл → `Fail` с подсказкой ``run `quality-guard upgrade` to refresh``).
   2. Если `src == init::OPENCODE_PLUGIN_TEMPLATE` → `Ok`.
-  3. Иначе (любое отличие — устаревший v1-плагин, no-op заглушка или рассинхронизированная копия) → **`Fail`** (`exit 2`) с сообщением ``plugin differs from canonical OpenCode v2 template; run `quality-guard upgrade` to refresh`` (стиль бэктиков единый с `doctor.rs:1028,1557`).
-  - Обоснование: файл `.opencode/plugins/quality-gate.ts` полностью управляется `quality-guard` (`prepare_opencode_plugin` в `src/onboarding/init/client_hooks.rs:499-535` безоговорочно перезаписывает его; пользовательские плагины OpenCode живут в соседних `.opencode/plugins/*.ts`, `tests/onboarding_init.rs:1633`).
+  3. Иначе (любое отличие — устаревший v1-плагин, no-op заглушка или рассинхронизированная копия) → **`Fail`** (`exit 2`) с сообщением ``plugin differs from canonical OpenCode v2 template; run `quality-guard upgrade` to refresh`` (стиль бэктиков единый с `check_client_hooks` / `check_claude_edit_rules`).
+  - Обоснование: файл `.opencode/plugins/quality-gate.ts` полностью управляется `quality-guard` (`prepare_opencode_plugin` в `src/onboarding/init/client_hooks.rs` безоговорочно перезаписывает его; пользовательские плагины OpenCode живут в соседних `.opencode/plugins/*.ts`, `tests/onboarding_init.rs`).
 
 ### 4. Fail-fast pre-flight в `quality-guard run-check` (`src/audit/state_dir.rs`, `src/proof/exec.rs`)
 
 - В `src/audit/state_dir.rs` (без дублирующих `*_detailed` функций и без дублирования пути):
   - Вводится `pub(crate) struct StateDirError { io_kind: Option<std::io::ErrorKind>, message: String }` с `impl From<StateDirError> for String` и `pub(crate) fn is_readonly_or_permission(&self) -> bool` (`matches!(self.io_kind, Some(ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied))`, стабильно на MSRV 1.98). Все сообщения в `state_dir.rs` уже содержат `path.display()`, поэтому отдельное поле `path` не требуется.
-  - `pub(crate) fn resolve_state_dir` переводится на `Result<Option<PathBuf>, StateDirError>`, а приватная `fn check_target_replaceable` (`src/audit/state_dir.rs:189`) поднимается до `pub(crate) fn` и также переводится на `Result<(), StateDirError>` — 10 существующих вызовов `resolve_state_dir` и вызов `check_target_replaceable(...)?` на `:290` компилируются через `?` без изменений, а явный `return Err(err)` на `:312-315` обновляется до `return Err(err.into())`.
+  - `pub(crate) fn resolve_state_dir` переводится на `Result<Option<PathBuf>, StateDirError>`, а приватная `fn check_target_replaceable` поднимается до `pub(crate) fn` и также переводится на `Result<(), StateDirError>` — все существующие вызовы `resolve_state_dir` и `check_target_replaceable(...)?` компилируются через `?` без изменений, а явный `return Err(err)` в `write_file_atomic_with_mode` обновляется до `return Err(err.into())`.
   - Добавляется `pub(crate) fn probe_dir_writable(dir: &Path) -> Result<(), StateDirError>`, локально генерирующая уникальное имя `.probe-<pid>-<nanos>-<seq>` (без рефакторинга `write_file_atomic_*`), создающая файл через `open_create_new_0600` (`O_CREAT | O_EXCL`, `0600`), закрывающая fd и удаляющая его через `fs::remove_file` (ошибка создания или удаления сохраняет `io_kind` и возвращает `Err`).
 - В `src/proof/mod.rs`: видимость `receipt_filename` менять не требуется (`mod exec` является дочерним модулем `proof` и уже видит `super::receipt_filename`; публичная сигнатура `pub fn write_receipt` остаётся `Result<bool, String>`).
 - В `src/proof/exec.rs` внутри `run_checked_command` порядок шагов фиксируется так:
@@ -103,6 +103,19 @@
      - При ошибке: возвращает `Err` (`exit 2`) с `err.message`; **строго если** `err.is_readonly_or_permission()`, добавляет подсказку: «ask the user to allow write access to `~/.local/state/agent-quality-gate` or run `quality-guard run-check` outside the sandbox». Для симлинков, hardlink, FIFO и не-каталогов (`io_kind: None`) подсказка не добавляется.
      - Замечание по Windows (`cfg(not(unix))`): `nlink` на Windows не проверяется (`state_dir.rs:139-149`), а блокировка/RO предсуществующего файла квитанции перехватывается на `fs::rename` в `write_receipt` (fail-closed `exit 2`).
   4. Только после успешного pre-flight выполняются `build_safe_path` → `resolve_safe_git` → `sha_before` → `run_streaming_shell` → `sha_after` → `write_receipt` (повторная двухфазная проверка закрывает TOCTOU).
+
+### 5. Интерактивный `Ask` / `--dry-run` для `quality-guard upgrade` в `--scope repo` (`src/guards/shell/self_exec.rs`, `src/guards/shell.rs`)
+
+- В `check_quality_guard_subcommand` (`src/guards/shell/self_exec.rs`) подкоманда `init` остаётся без изменений (`Allow` в `Scope::Global`, `Deny` в `Scope::Repo`), а `upgrade` выносится в отдельную проверку `check_quality_guard_upgrade(rest_args, state, engine)`:
+  1. **Защита от PATH-hijack (все скоупы и режимы):** при `state.path_mutated` немедленно возвращает `Decision::deny(...)` (Tier 1A), и помечает вызов в `EvalState` (обобщение `func_calls_run_check` → `func_calls_path_sensitive_qg`), чтобы отложенный вызов `f() { quality-guard upgrade; }; PATH=/evil; f` также давал `Deny`.
+  2. **`Scope::Global`:** возвращает `Decision::allow()` (при отсутствии мутации `PATH`).
+  3. **`Scope::Repo` + `GuardMode::Strict`** (`mode: "strict"`, `CI=true`, `LLM_LOOP_RUN=1`, `AGY_AUTONOMOUS=1`): всегда `Decision::deny(...)` (включая `--dry-run`).
+  4. **`Scope::Repo` + `GuardMode::Interactive`:** валидирует хвостовые аргументы `rest_args` строго по CLI-контракту `build_upgrade_subcommand`:
+     - любой динамический/glob-аргумент → `Decision::deny(...)` (fail-closed);
+     - точный `["--help"]` или `["-h"]` → `Decision::allow()`;
+     - любой флаг/позиционный аргумент кроме `"--dry-run"` и `"--json"` → `Decision::deny(...)` (fail-closed);
+     - наличие `"--dry-run"` (например, `upgrade --dry-run` или `upgrade --dry-run --json`) → `Decision::allow()` (строго read-only);
+     - иначе (`upgrade` или `upgrade --json`) → `Decision::ask("quality-guard upgrade modifies managed repository guardrails; confirm to proceed")` (1-клик подтверждение в `agy` и `claude`; автоматическая деградация в `Deny` в `opencode`, имеющем `DenyOnly`).
 
 ## Risks / Trade-offs
 

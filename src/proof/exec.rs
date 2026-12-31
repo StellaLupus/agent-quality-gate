@@ -151,6 +151,8 @@ pub(crate) fn run_check_command_with_timeout_env(
 
 const CONFIG_REL: &str = ".quality-gate.json";
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const MISSING_STATE_HOME_ERR: &str =
+    "failed to persist check receipt: no valid HOME/state_home (fail-closed)";
 #[cfg(unix)]
 const UNSAFE_PATH_ROOTS: &[&str] = &["/tmp", "/var/tmp", "/dev/shm"];
 #[cfg(not(unix))]
@@ -169,9 +171,7 @@ pub fn run_checked_command(cwd: &Path, env: &GuardEnv) -> Result<(), String> {
     let cfg = load_run_check_config(&repo_root)?;
     let cmd = select_explicit_check_command(&cfg.proof_of_done.check_cmd_patterns)?;
     if env.state_home.is_none() {
-        return Err(
-            "failed to persist check receipt: no valid HOME/state_home (fail-closed)".to_owned(),
-        );
+        return Err(MISSING_STATE_HOME_ERR.to_owned());
     }
     verify_receipt_storage_writable(env, &repo_root)?;
     let safe_path = build_safe_path(std::env::var_os("PATH").as_deref(), &repo_root)?;
@@ -195,9 +195,7 @@ pub fn run_checked_command(cwd: &Path, env: &GuardEnv) -> Result<(), String> {
     };
     match write_receipt(env, &repo_root, &receipt) {
         Ok(true) => Ok(()),
-        Ok(false) => Err(
-            "failed to persist check receipt: no valid HOME/state_home (fail-closed)".to_owned(),
-        ),
+        Ok(false) => Err(MISSING_STATE_HOME_ERR.to_owned()),
         Err(err) => Err(format!(
             "failed to persist check receipt (fail-closed): {err}"
         )),
@@ -208,9 +206,7 @@ fn verify_receipt_storage_writable(env: &GuardEnv, repo_root: &Path) -> Result<(
     let Some(dir) = resolve_state_dir(env, Some(super::RECEIPTS_SUBDIR), true)
         .map_err(|err| format_preflight_error(&err))?
     else {
-        return Err(
-            "failed to persist check receipt: no valid HOME/state_home (fail-closed)".to_owned(),
-        );
+        return Err(MISSING_STATE_HOME_ERR.to_owned());
     };
     let target = dir.join(super::receipt_filename(repo_root));
     check_target_replaceable(&target).map_err(|err| format_preflight_error(&err))?;

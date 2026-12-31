@@ -1449,9 +1449,9 @@ fn opencode_shell_bash_and_workdir_fail_closed() -> TestResult {
         .and_then(|name| name.to_str())
         .ok_or("repo path must have a valid UTF-8 file name")?;
     let parent_git_workdir = format!("../{repo_name}/.git");
+    let abs_git_workdir = env.repo.join(".git").to_string_lossy().into_owned();
 
     for tool in ["shell", "bash"] {
-        // Dangerous commands are denied with exit 1 and stderr.
         for cmd in ["git commit --no-verify -m x", "quality-guard configure"] {
             let out = env.run_json(
                 &["hook", "--client", "opencode"],
@@ -1460,7 +1460,6 @@ fn opencode_shell_bash_and_workdir_fail_closed() -> TestResult {
             assert_opencode_deny(&out)?;
         }
 
-        // Safe commands are allowed.
         for cmd in ["echo ok", "cargo test", "git -c core.pager=cat status"] {
             let out = env.run_json(
                 &["hook", "--client", "opencode"],
@@ -1469,7 +1468,6 @@ fn opencode_shell_bash_and_workdir_fail_closed() -> TestResult {
             assert_opencode_allow(&out);
         }
 
-        // Safe command in valid relative and absolute subdirectories is allowed.
         for workdir in [
             Value::String("src".to_owned()),
             Value::String(env.repo.join("src").to_string_lossy().into_owned()),
@@ -1481,8 +1479,14 @@ fn opencode_shell_bash_and_workdir_fail_closed() -> TestResult {
             assert_opencode_allow(&out);
         }
 
-        // Mutating commands targeting protected directories via workdir are denied.
-        for workdir in [".git", ".quality-gate", parent_git_workdir.as_str()] {
+        for workdir in [
+            ".git",
+            ".git/hooks",
+            "src/../.git",
+            ".quality-gate",
+            parent_git_workdir.as_str(),
+            abs_git_workdir.as_str(),
+        ] {
             for cmd in ["rm -f config", "echo x > config", "tee config"] {
                 let out = env.run_json(
                     &["hook", "--client", "opencode"],
@@ -1495,7 +1499,6 @@ fn opencode_shell_bash_and_workdir_fail_closed() -> TestResult {
             }
         }
 
-        // Non-string workdir (including null) fails closed.
         for workdir in [
             Value::Null,
             json!(42),
@@ -1515,6 +1518,64 @@ fn opencode_shell_bash_and_workdir_fail_closed() -> TestResult {
             assert_opencode_deny(&out)?;
         }
     }
+
+    Ok(())
+}
+
+#[test]
+fn opencode_workdir_controls_symlink_and_mixed_case_tools() -> TestResult {
+    let env = HookEnv::new("opencode-workdir-controls", "interactive")?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::write(env.repo.join("config"), "x = 1\n")?;
+    #[cfg(unix)]
+    symlink(".git", env.repo.join("gitlink"))?;
+
+    // Control: mutating commands against unprotected `config` are allowed without workdir or under `src`.
+    for tool in ["shell", "bash"] {
+        for cmd in ["rm -f config", "echo x > config", "tee config"] {
+            let out_no_wd = env.run_json(
+                &["hook", "--client", "opencode"],
+                &json!({"tool": tool, "args": {"command": cmd}}),
+            )?;
+            assert_opencode_allow(&out_no_wd);
+            let out_src_wd = env.run_json(
+                &["hook", "--client", "opencode"],
+                &json!({"tool": tool, "args": {"command": cmd, "workdir": "src"}}),
+            )?;
+            assert_opencode_allow(&out_src_wd);
+        }
+
+        #[cfg(unix)]
+        {
+            let out = env.run_json(
+                &["hook", "--client", "opencode"],
+                &json!({
+                    "tool": tool,
+                    "args": {"command": "rm -f config", "workdir": "gitlink"}
+                }),
+            )?;
+            assert_opencode_deny(&out)?;
+        }
+    }
+
+    // Mixed-case built-in mutating tool names must not bypass shell/write/patch guards.
+    for tool in ["Shell", "SHELL", "Bash", "BASH"] {
+        let out = env.run_json(
+            &["hook", "--client", "opencode"],
+            &json!({"tool": tool, "input": {"command": "rm -f .quality-gate.json"}}),
+        )?;
+        assert_opencode_deny(&out)?;
+    }
+    let out_upper_write = env.run_json(
+        &["hook", "--client", "opencode"],
+        &json!({"tool": "Write", "input": {"path": ".quality-gate.json", "content": "{}"}}),
+    )?;
+    assert_opencode_deny(&out_upper_write)?;
+    let out_upper_patch = env.run_json(
+        &["hook", "--client", "opencode"],
+        &json!({"tool": "Patch", "input": "*** Begin Patch\n*** Delete File: .quality-gate.json\n*** End Patch\n"}),
+    )?;
+    assert_opencode_deny(&out_upper_patch)?;
 
     Ok(())
 }
@@ -1611,6 +1672,33 @@ fn opencode_freeform_patch_args_input_and_order() -> TestResult {
         }
     }
 
+    Ok(())
+}
+
+#[test]
+fn opencode_apply_patch_colon_and_unicode_trim_bypass_fail_closed() -> TestResult {
+    let env = HookEnv::new("opencode-patch-header-bypass", "interactive")?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::write(env.repo.join("src/app.py"), "x = 1\n")?;
+
+    let bypass_patches = [
+        "*** Begin Patch\n*** Add File: .quality-gate.json:x\n+x\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: .quality-gate.json:x\n@@\n-x\n+y\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: .quality-gate.json:x\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: src/app.py\n*** Move to: .quality-gate.json:x\n@@\n-x = 1\n+x = 2\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: \u{FEFF}.quality-gate.json\n+x\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: \u{180E}.quality-gate.json\n@@\n-x\n+y\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: \u{0085}.quality-gate.json\n@@\n-x\n+y\n*** End Patch\n",
+    ];
+    for tool in ["patch", "apply_patch"] {
+        for bad in bypass_patches {
+            let out = env.run_json(
+                &["hook", "--client", "opencode"],
+                &json!({"tool": tool, "input": bad}),
+            )?;
+            assert_opencode_deny(&out)?;
+        }
+    }
     Ok(())
 }
 
@@ -3980,7 +4068,7 @@ const expectReject = async (label, fn) => {
     await fn();
     throw new Error(`expected ${label} error`);
   } catch (err) {
-    if (!(err instanceof Error) || !err.message || err.message.includes(`expected ${label}`)) {
+    if (!(err instanceof Error) || err.constructor !== Error || !err.message || err.message.includes(`expected ${label}`)) {
       throw err;
     }
     return err.message;
@@ -4022,12 +4110,21 @@ const realHooks = await registerHook({
   worktree: {},
 });
 
-// 1. Safe write/edit/shell/freeform patch allowed; forbidden calls rejected
+// 1. Safe write/edit/shell/freeform patch allowed (including real v2 `path` key); forbidden calls rejected
 await realHooks({ tool: "write", input: { filePath: "src/ok.rs", content: "fn main() {}\n" } });
+await realHooks({ tool: "write", input: { path: "src/ok.rs", content: "fn main() {}\n" } });
 await realHooks({
   tool: "edit",
   input: {
     filePath: "src/ok.rs",
+    oldString: "fn main() {}",
+    newString: "fn main() { let _ = 1; }",
+  },
+});
+await realHooks({
+  tool: "edit",
+  input: {
+    path: "src/ok.rs",
     oldString: "fn main() {}",
     newString: "fn main() { let _ = 1; }",
   },
@@ -4073,7 +4170,9 @@ const escapeMsg = await expectReject("parent-escape", () =>
   parentEscapeHooks({ tool: "write", input: { filePath: "a.rs", content: "x" } })
 );
 
-// 4. resolveCwd chain: location.dir -> location.project.dir -> process.cwd(), worktree {} ignored
+// 4. resolveCwd chain: location.dir -> location.project.dir -> process.cwd(), worktree (object or string) ignored.
+// Note: driver is launched with process.cwd() === MISSING_DIR (no shim), so project.directory and process.cwd()
+// fallbacks are genuinely discriminated.
 const fallbackMissingMsg = await expectReject("fallback-missing", async () => {
   const h = await registerHook({
     location: { directory: "   ", project: { directory: process.env.MISSING_DIR } },
@@ -4081,31 +4180,53 @@ const fallbackMissingMsg = await expectReject("fallback-missing", async () => {
   });
   await h({ tool: "write", input: { filePath: "a.rs", content: "x" } });
 });
-for (const location of [
-  { project: { directory: process.env.REAL_REPO } },
-  { directory: "   ", project: { directory: process.env.REAL_REPO } },
-  { directory: 123, project: { directory: process.env.REAL_REPO } },
-]) {
-  const h = await registerHook({ location, worktree: {} });
-  await h({ tool: "write", input: { filePath: "src/ok.rs", content: "fn main() {}\n" } });
-}
-// process.cwd() is REAL_REPO (driver launched with current_dir = REAL_REPO)
-for (const ctxFields of [
-  { worktree: {} },
-  { location: { directory: "   ", project: { directory: 123 } }, worktree: {} },
-  { location: { directory: "   ", project: { directory: "   " } } },
-]) {
-  const h = await registerHook(ctxFields);
-  await h({ tool: "write", input: { filePath: "src/ok.rs", content: "fn main() {}\n" } });
-}
+const worktreeStringIgnoredMsg = await expectReject("worktree-string-ignored", async () => {
+  const h = await registerHook({
+    worktree: process.env.ATTACKER_DIR,
+  });
+  await h({ tool: "write", input: { filePath: "a.rs", content: "x" } });
+});
+const worktreeWithRealLocationMsg = await expectReject("worktree-real-location", async () => {
+  const h = await registerHook({
+    location: { directory: process.env.REAL_REPO },
+    worktree: process.env.ATTACKER_DIR,
+  });
+  await h({ tool: "write", input: { path: ".quality-gate.json", content: "{}" } });
+});
 
-// 4b. Payload recording: shell and freeform string patch (raw string, no JS { patchText })
+// 4b. Payload recording: shell, freeform patch, trimmed location.directory, project.directory fallbacks, and process.cwd() fallbacks.
 const recHooks = await registerHook({
   location: { directory: process.env.REC_REPO },
   worktree: {},
 });
 await recHooks({ tool: "shell", input: { command: "echo hi" } });
 await recHooks({ tool: "patch", input: safePatchText });
+const paddedHooks = await registerHook({
+  location: { directory: `  ${process.env.REC_REPO}  ` },
+  worktree: {},
+});
+await paddedHooks({ tool: "shell", input: { command: "echo trimmed" } });
+for (const location of [
+  { project: { directory: process.env.REC_REPO } },
+  { directory: "   ", project: { directory: process.env.REC_REPO } },
+  { directory: 123, project: { directory: process.env.REC_REPO } },
+]) {
+  const h = await registerHook({ location, worktree: process.env.ATTACKER_DIR });
+  await h({ tool: "shell", input: { command: "echo proj-fallback" } });
+}
+process.chdir(process.env.REC_REPO);
+try {
+  for (const ctxFields of [
+    { worktree: {} },
+    { location: { directory: "   ", project: { directory: 123 } }, worktree: {} },
+    { location: { directory: "   ", project: { directory: "   " } } },
+  ]) {
+    const h = await registerHook(ctxFields);
+    await h({ tool: "shell", input: { command: "echo cwd-fallback" } });
+  }
+} finally {
+  process.chdir(process.env.MISSING_DIR);
+}
 
 // 5. Missing .quality-gate/run-hook.sh -> throws Error for non-fast-path tools
 const missingHooks = await registerHook({
@@ -4178,6 +4299,7 @@ console.log(JSON.stringify({
   denyMsg, bypassMsg, escapeMsg, missingMsg, crashMsg,
   nullArgsMsg, symlinkShimMsg, danglingGitMsg,
   shellDenyMsg, patchDenyMsg, patchNoqaMsg, fallbackMissingMsg,
+  worktreeStringIgnoredMsg, worktreeWithRealLocationMsg,
   setupMissingMsgs,
   fastpathWriteMsg, fastpathBashMsg, fastpathShellMsg, fastpathUnknownMsg,
   fastpathUppercaseMsg, fastpathNonStringMsg, fastpathMissingToolMsg,
@@ -4244,24 +4366,17 @@ console.log(JSON.stringify({
         out
     }
 
+    const ALLOWED_OPENCODE_SPECIFIERS: [&str; 3] = ["node:child_process", "node:fs", "node:path"];
+
     fn audit_js_specifier(spec: &str, dynamic_template: bool, violations: &mut Vec<String>) {
-        if dynamic_template || spec.contains('\\') || !spec.starts_with("node:") {
-            violations.push(format!("forbidden non-builtin specifier: {spec:?}"));
-        }
-        if matches!(
-            spec,
-            "node:http"
-                | "node:https"
-                | "node:http2"
-                | "node:net"
-                | "node:dgram"
-                | "node:tls"
-                | "node:dns"
-        ) {
-            violations.push(format!("forbidden network module: {spec}"));
+        if dynamic_template || spec.contains('\\') || !ALLOWED_OPENCODE_SPECIFIERS.contains(&spec) {
+            violations.push(format!("forbidden module specifier: {spec:?}"));
         }
     }
 
+    /// Lexical static audit heuristic for `templates/opencode/quality-gate.ts`.
+    /// Note: this is a lightweight lexical check; authoritative tamper protection is enforced
+    /// by the byte-exact check in `quality-guard doctor` and `CODEOWNERS`.
     fn audit_js_module_imports(src: &str) -> Vec<String> {
         let tokens = tokenize_js(src);
         let mut violations = Vec::new();
@@ -4308,8 +4423,18 @@ console.log(JSON.stringify({
                         }
                     }
                 }
-                JsTok::Ident(name) if name == "fetch" => {
-                    violations.push("forbidden network API: fetch".to_owned());
+                JsTok::Ident(name)
+                    if matches!(
+                        name.as_str(),
+                        "fetch"
+                            | "WebSocket"
+                            | "XMLHttpRequest"
+                            | "EventSource"
+                            | "eval"
+                            | "Function"
+                    ) =>
+                {
+                    violations.push(format!("forbidden global API: {name}"));
                 }
                 _ => {}
             }
@@ -4334,21 +4459,35 @@ console.log(JSON.stringify({
             !src.contains("QualityGatePlugin"),
             "{OPENCODE_PLUGIN_REL_PATH} must not contain legacy QualityGatePlugin"
         );
-        let allowed_specifiers = ["node:child_process", "node:fs", "node:path"];
-        let tokens = tokenize_js(&src);
-        for (idx, tok) in tokens.iter().enumerate() {
-            if let JsTok::Ident(name) = tok
-                && matches!(name.as_str(), "import" | "from" | "require")
-                && let Some(JsTok::Str { val, .. }) = tokens.get(idx + 1)
-            {
-                assert!(
-                    allowed_specifiers.contains(&val.as_str()),
-                    "{OPENCODE_PLUGIN_REL_PATH} imports forbidden specifier `{val}`; allowed: {allowed_specifiers:?}"
-                );
-            }
-        }
 
-        // Self-check: static auditor catches all non-builtin / network JS import forms
+        // Verify the plugin has exactly one spawnSync(...) call and its first argument is "sh".
+        let tokens = tokenize_js(&src);
+        let spawn_calls: Vec<Option<&str>> = tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tok)| match tok {
+                JsTok::Ident(name)
+                    if name == "spawnSync"
+                        && matches!(tokens.get(idx + 1), Some(JsTok::LParen)) =>
+                {
+                    match tokens.get(idx + 2) {
+                        Some(JsTok::Str {
+                            val,
+                            dynamic_template: false,
+                        }) => Some(Some(val.as_str())),
+                        _ => Some(None),
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            spawn_calls,
+            vec![Some("sh")],
+            "{OPENCODE_PLUGIN_REL_PATH} must contain exactly one spawnSync(\"sh\", ...) call"
+        );
+
+        // Self-check: static auditor catches non-allowlisted, dynamic, subpath, and global vectors
         for bad_js in [
             r#"import "evil-pkg";"#,
             "import { x } from\n\"evil-pkg\";",
@@ -4358,10 +4497,15 @@ console.log(JSON.stringify({
             "import(`evil-pkg`);",
             "import(dynVar);",
             r#"import http from "node:http";"#,
+            r#"import dns from "node:dns/promises";"#,
+            r#"import("node:os");"#,
+            r#"require("node:vm");"#,
             r#"import("node:" + "http");"#,
             r#"require("node:" + "http");"#,
             r#"import "node:\x68ttp";"#,
             "fetch('x');",
+            "new WebSocket('ws://example');",
+            "eval('1');",
         ] {
             assert!(
                 !audit_js_module_imports(bad_js).is_empty(),
@@ -4371,8 +4515,56 @@ console.log(JSON.stringify({
         Ok(())
     }
 
+    #[test]
+    fn opencode_js_read_only_tools_parity_with_rust() -> TestResult {
+        let src = fs::read_to_string(repo_file(OPENCODE_PLUGIN_REL_PATH))?;
+        let start = src
+            .find("const READ_ONLY_TOOLS = new Set([")
+            .ok_or("READ_ONLY_TOOLS Set not found in OpenCode plugin template")?;
+        let tail = &src[start..];
+        let end = tail
+            .find("]);")
+            .ok_or("closing `]);` for READ_ONLY_TOOLS not found")?;
+        let block = &tail[..end];
+        let tools: Vec<String> = tokenize_js(block)
+            .into_iter()
+            .filter_map(|tok| match tok {
+                JsTok::Str {
+                    val,
+                    dynamic_template: false,
+                } => Some(val),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !tools.is_empty(),
+            "READ_ONLY_TOOLS must contain at least one tool"
+        );
+
+        let tmp = TempDir::new("opencode-ro-parity")?;
+        let non_git = tmp.path().join("non-git");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&non_git)?;
+        fs::create_dir_all(&home)?;
+        for tool in &tools {
+            let payload = serde_json::to_vec(&json!({
+                "hook_event_name": "tool.execute.before",
+                "tool": tool,
+                "args": {}
+            }))?;
+            let out = HookEnv::run_hook(
+                &["hook", "--client", "opencode", "--scope", "repo"],
+                &payload,
+                &non_git,
+                Some(&home),
+            )?;
+            assert_opencode_allow(&out);
+        }
+        Ok(())
+    }
+
     fn assert_opencode_deny_summary(summary: &Value) -> TestResult {
-        for key in ["denyMsg", "bypassMsg"] {
+        for key in ["denyMsg", "bypassMsg", "worktreeWithRealLocationMsg"] {
             assert!(
                 summary[key]
                     .as_str()
@@ -4388,21 +4580,28 @@ console.log(JSON.stringify({
             "unexpected patchDenyMsg: {}",
             summary["patchDenyMsg"]
         );
-        for key in ["shellDenyMsg", "patchNoqaMsg"] {
-            assert!(
-                summary[key].as_str().is_some_and(|s| !s.is_empty()),
-                "unexpected {key}: {}",
-                summary[key]
-            );
-        }
+        assert!(
+            summary["shellDenyMsg"]
+                .as_str()
+                .is_some_and(|s| s.contains("--no-verify")),
+            "unexpected shellDenyMsg: {}",
+            summary["shellDenyMsg"]
+        );
+        assert!(
+            summary["patchNoqaMsg"]
+                .as_str()
+                .is_some_and(|s| s.contains("noqa") || s.contains("suppression")),
+            "unexpected patchNoqaMsg: {}",
+            summary["patchNoqaMsg"]
+        );
         let setup_msgs = summary["setupMissingMsgs"]
             .as_array()
             .ok_or("setupMissingMsgs must be an array")?;
         assert_eq!(setup_msgs.len(), 3, "expected 3 setup error messages");
         for msg in setup_msgs {
             assert!(
-                msg.as_str().is_some_and(|s| !s.is_empty()),
-                "setup error message must be non-empty: {msg}"
+                msg.as_str().is_some_and(|s| s.contains("ctx.tool.hook")),
+                "setup error message must mention ctx.tool.hook: {msg}"
             );
         }
         Ok(())
@@ -4415,6 +4614,7 @@ console.log(JSON.stringify({
             "symlinkShimMsg",
             "danglingGitMsg",
             "fallbackMissingMsg",
+            "worktreeStringIgnoredMsg",
         ] {
             assert!(
                 summary[key]
@@ -4427,7 +4627,7 @@ console.log(JSON.stringify({
         assert!(
             summary["nullArgsMsg"]
                 .as_str()
-                .is_some_and(|s| !s.is_empty()),
+                .is_some_and(|s| s.contains("JSON object")),
             "unexpected nullArgsMsg: {}",
             summary["nullArgsMsg"]
         );
@@ -4458,31 +4658,41 @@ console.log(JSON.stringify({
     fn assert_opencode_recorded_payloads(rec_log: &Path, rec_repo: &Path) -> TestResult {
         let rec_raw = fs::read_to_string(rec_log)?;
         let rec_lines: Vec<&str> = rec_raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        let expected_records = 9;
         assert_eq!(
             rec_lines.len(),
-            4,
-            "expected two shim recordings: {rec_raw:?}"
+            expected_records * 2,
+            "expected {expected_records} shim recordings: {rec_raw:?}"
         );
-        assert_eq!(rec_lines[0], "--client opencode --scope repo");
-        assert_eq!(rec_lines[2], "--client opencode --scope repo");
-        let recorded_shell: Value = serde_json::from_str(rec_lines[1])?;
-        assert_eq!(recorded_shell["hook_event_name"], "tool.execute.before");
-        assert_eq!(recorded_shell["tool"], "shell");
-        assert_eq!(recorded_shell["args"]["command"], "echo hi");
-        assert_eq!(recorded_shell["cwd"], rec_repo.to_string_lossy().as_ref());
-        let recorded_patch: Value = serde_json::from_str(rec_lines[3])?;
-        assert_eq!(recorded_patch["hook_event_name"], "tool.execute.before");
-        assert_eq!(recorded_patch["tool"], "patch");
+        let mut records = Vec::with_capacity(expected_records);
+        for pair in rec_lines.as_chunks::<2>().0 {
+            assert_eq!(pair[0], "--client opencode --scope repo");
+            let payload: Value = serde_json::from_str(pair[1])?;
+            assert_eq!(payload["hook_event_name"], "tool.execute.before");
+            assert_eq!(payload["cwd"], rec_repo.to_string_lossy().as_ref());
+            records.push(payload);
+        }
+        assert_eq!(records[0]["tool"], "shell");
+        assert_eq!(records[0]["args"]["command"], "echo hi");
+        assert_eq!(records[1]["tool"], "patch");
         assert!(
-            recorded_patch["args"].is_string(),
+            records[1]["args"].is_string(),
             "freeform patch args must be a raw string without JS patchText wrapper, got: {}",
-            recorded_patch["args"]
+            records[1]["args"]
         );
         assert_eq!(
-            recorded_patch["args"],
+            records[1]["args"],
             "*** Begin Patch\n*** Update File: src/ok.rs\n@@\n-fn main() {}\n+fn main() { let _ = 1; }\n*** End Patch\n"
         );
-        assert_eq!(recorded_patch["cwd"], rec_repo.to_string_lossy().as_ref());
+        assert_eq!(records[2]["args"]["command"], "echo trimmed");
+        for rec in &records[3..6] {
+            assert_eq!(rec["tool"], "shell");
+            assert_eq!(rec["args"]["command"], "echo proj-fallback");
+        }
+        for rec in &records[6..9] {
+            assert_eq!(rec["tool"], "shell");
+            assert_eq!(rec["args"]["command"], "echo cwd-fallback");
+        }
         Ok(())
     }
 
@@ -4570,7 +4780,7 @@ console.log(JSON.stringify({
 
         let out = Command::new("node")
             .args(["--input-type=module", "-e", OPENCODE_NODE_DRIVER])
-            .current_dir(&env.repo)
+            .current_dir(&missing_dir)
             .env("HOME", &env.home)
             .env_remove("QUALITY_GUARD_MODE")
             .env_remove("CI")
@@ -4752,5 +4962,72 @@ fn audit_mcp_compound_mutating_verbs_uri_key_and_tilde_paths() -> TestResult {
         }),
     )?;
     assert_claude_deny(&tilde_out)?;
+    Ok(())
+}
+
+#[test]
+fn repo_scope_quality_guard_upgrade_ask_and_dry_run_protocol_across_clients() -> TestResult {
+    let env = HookEnv::new("upgrade-repo-ask", "interactive")?;
+
+    // Antigravity (Interactive): upgrade -> ask, --dry-run -> allow, PATH mutation -> deny.
+    for (cmd, expected) in [
+        ("quality-guard upgrade", "ask"),
+        ("quality-guard upgrade --dry-run --json", "allow"),
+        (
+            "PATH=/tmp/evil:$PATH quality-guard upgrade --dry-run",
+            "deny",
+        ),
+    ] {
+        let out = env.run_json(
+            &["hook", "--client", "agy"],
+            &json!({"hookEventName": "PreToolUse", "toolName": "run_command", "toolInput": {"CommandLine": cmd}}),
+        )?;
+        assert_eq!(parse_agy_stdout(&out)?["decision"], expected, "agy: {cmd}");
+    }
+
+    // Claude Code (Interactive): upgrade -> ask (exit 0 + hookSpecificOutput), --dry-run -> allow.
+    let claude_ask = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "quality-guard upgrade"}}),
+    )?;
+    assert_eq!(claude_ask.status.code(), Some(0));
+    assert_eq!(claude_ask.stderr, b"");
+    let parsed_claude: Value = serde_json::from_slice(&claude_ask.stdout)?;
+    assert_eq!(
+        parsed_claude["hookSpecificOutput"]["permissionDecision"],
+        "ask"
+    );
+
+    let claude_dry = env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "quality-guard upgrade --dry-run"}}),
+    )?;
+    assert_claude_allow(&claude_dry);
+
+    // OpenCode (DenyOnly): upgrade degrades Ask -> Deny (exit 1); --dry-run -> Allow (exit 0).
+    let oc_deny = env.run_json(
+        &["hook", "--client", "opencode"],
+        &json!({"tool": "shell", "input": {"command": "quality-guard upgrade"}}),
+    )?;
+    assert_opencode_deny(&oc_deny)?;
+    let oc_dry = env.run_json(
+        &["hook", "--client", "opencode"],
+        &json!({"tool": "shell", "input": {"command": "quality-guard upgrade --dry-run"}}),
+    )?;
+    assert_opencode_allow(&oc_dry);
+
+    // Strict mode: upgrade and --dry-run are both denied across clients.
+    let strict_env = HookEnv::new("upgrade-repo-strict", "strict")?;
+    let agy_strict = strict_env.run_json(
+        &["hook", "--client", "agy"],
+        &json!({"hookEventName": "PreToolUse", "toolName": "run_command", "toolInput": {"CommandLine": "quality-guard upgrade --dry-run"}}),
+    )?;
+    assert_eq!(parse_agy_stdout(&agy_strict)?["decision"], "deny");
+    let claude_strict = strict_env.run_json(
+        &["hook", "--client", "claude"],
+        &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "quality-guard upgrade"}}),
+    )?;
+    assert_claude_deny(&claude_strict)?;
+
     Ok(())
 }

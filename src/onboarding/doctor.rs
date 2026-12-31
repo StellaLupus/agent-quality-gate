@@ -1568,10 +1568,16 @@ fn verify_opencode_plugin(repo_root: &Path) -> (DoctorStatus, Option<String>) {
         Err(err) => return (DoctorStatus::Fail, Some(err)),
     };
     let Ok(src) = String::from_utf8(bytes) else {
-        return (DoctorStatus::Fail, Some("not valid UTF-8".to_owned()));
+        return (
+            DoctorStatus::Fail,
+            Some("not valid UTF-8; run `quality-guard upgrade` to refresh".to_owned()),
+        );
     };
     if src.trim().is_empty() {
-        return (DoctorStatus::Fail, Some("plugin file is empty".to_owned()));
+        return (
+            DoctorStatus::Fail,
+            Some("plugin file is empty; run `quality-guard upgrade` to refresh".to_owned()),
+        );
     }
     if src != init::OPENCODE_PLUGIN_TEMPLATE {
         return (

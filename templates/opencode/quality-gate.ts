@@ -105,7 +105,7 @@ function findLocalShim(startDir) {
  * Order: ctx.location.directory -> ctx.location.project.directory -> process.cwd().
  * `ctx.worktree` is an object in OpenCode v2 and is intentionally ignored.
  *
- * @param {Record<string, unknown> | undefined} ctx
+ * @param {{ location?: { directory?: unknown, project?: { directory?: unknown } } } | null | undefined} ctx
  * @returns {string}
  */
 function resolveCwd(ctx) {
@@ -115,7 +115,7 @@ function resolveCwd(ctx) {
   ];
   for (const value of candidates) {
     if (typeof value === "string" && value.trim().length > 0) {
-      return value;
+      return value.trim();
     }
   }
   return process.cwd();
@@ -124,7 +124,7 @@ function resolveCwd(ctx) {
 export default {
   id: "quality-gate",
   /**
-   * @param {{ location?: { directory?: unknown, project?: { directory?: unknown } }, tool?: { hook?: (name: string, cb: (event: unknown) => Promise<void>) => unknown } } | undefined} ctx
+   * @param {{ location?: { directory?: unknown, project?: { directory?: unknown } }, tool?: { hook?: (name: string, cb: (event: { tool?: unknown, input?: unknown } | null | undefined) => Promise<void>) => unknown } } | null | undefined} ctx
    * @returns {Promise<void>}
    */
   async setup(ctx) {

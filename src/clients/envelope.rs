@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::git_diff::plumbing::find_repo_root;
+use crate::guards::paths::PathContext;
 use crate::policy::{GuardEnv, PolicyEngine, Scope, parse_json_value_no_duplicates};
 
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -104,6 +105,27 @@ pub(crate) fn validate_path_str<'a>(raw: &'a str, field: &str) -> Result<&'a str
         ));
     }
     Ok(raw)
+}
+
+/// Resolves an optional command working-directory field (`Cwd` / `workdir`) against `ctx`.
+pub(crate) fn resolve_optional_cwd(
+    args: &Map<String, Value>,
+    key: &str,
+    ctx: PathContext<'_>,
+) -> Result<Option<PathBuf>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::String(raw)) => {
+            let valid = validate_path_str(raw, key)?;
+            let path = Path::new(valid);
+            if path.is_absolute() {
+                Ok(Some(path.to_path_buf()))
+            } else {
+                Ok(Some(ctx.effective_cwd().join(path)))
+            }
+        }
+        Some(_) => Err(format!("field '{key}' must be a string (fail-closed)")),
+    }
 }
 
 /// Extracts a required string field from a JSON object.

@@ -32,6 +32,9 @@
   - Внутренние `resolve_state_dir` и `check_target_replaceable` переводятся на `StateDirError` (с `impl From<StateDirError> for String`, без дублирующих `*_detailed` функций), добавляется `probe_dir_writable`.
   - Сразу после проверки `$HOME` и до `build_safe_path`/`compute_receipt_fingerprint_with`/`run_streaming_shell` выполняется проверка каталога `<state_home>/.local/state/agent-quality-gate/receipts`, заменяемости целевого файла квитанции `receipts/<sha256(repo_root)>.json` (симлинк/hardlink/FIFO) и атомарная create/remove проба записываемости.
   - Строго при read-only ФС или ошибке прав (`ErrorKind::ReadOnlyFilesystem | PermissionDenied`) выводится подсказка попросить пользователя разрешить запись в `~/.local/state/agent-quality-gate` или запустить `quality-guard run-check` вне песочницы.
+- **Управляемый UX для `quality-guard upgrade` в `--scope repo` (`src/guards/shell/self_exec.rs`, `src/guards/shell.rs`):**
+  - В `--scope repo` команда `quality-guard upgrade` остаётся строго оффлайн-операцией без даунгрейда `min_engine_version` и без ослабления `perimeter`/`proof_of_done`: в режиме `interactive` чистый `quality-guard upgrade --dry-run [--json]` (и `upgrade --help|-h`) получает `Allow`, а `quality-guard upgrade [--json]` — `Ask` (подтверждение пользователя в 1 клик в `agy` и `claude`, автоматическая деградация в `Deny` в OpenCode `DenyOnly`).
+  - В режиме `strict` (`mode: "strict"`, `CI=true`, `LLM_LOOP_RUN=1`, `AGY_AUTONOMOUS=1`), при любой мутации `PATH` (включая вызов из shell-функции) или при динамических/неизвестных аргументах `upgrade` получает безусловный `Deny` Tier 1A; `init`, `configure` и `self-update` не ослабляются.
 - **Документация и self-dogfooding:**
   - Краткая заметка в `skills/setup-quality-gate/SKILL.md` (и 1:1 копии `plugins/quality-gate/skills/setup-quality-gate/SKILL.md`) о песочнице при `proof_of_done.mode: "receipt"`, плюс актуализация корневого `design.md` (OpenCode v2 plugin + `shell`, `doctor` exact v2-check, `run-check` pre-flight).
   - После реализации — пересборка локального бинаря (`make install-local`), обновление `.opencode/plugins/quality-gate.ts` через `quality-guard upgrade`, обновление глобального плагина/скилла Antigravity (`make install-global`) и опциональный ручной smoke-тест на OpenCode `v2.6.7`.
@@ -41,6 +44,7 @@
 - **Входит в scope (стабилизация этапа `v0.3` из `design.md`, до тега `v0.3.0`):**
   - Поддержка OpenCode v2.x в `templates/opencode/quality-gate.ts` (чистый v2 без legacy `QualityGatePlugin`), `src/clients/opencode.rs` и `src/onboarding/doctor.rs`.
   - Fail-fast pre-flight проверка каталога и целевого файла квитанций в `quality-guard run-check`.
+  - Разрешение `quality-guard upgrade --dry-run` (`Allow`) и `quality-guard upgrade` (`Ask`) в `--scope repo` в режиме `interactive` при сохранении `Deny` в `strict`, при мутации `PATH` и для `init`/`configure`/`self-update`.
   - Обновление `skills/setup-quality-gate/SKILL.md` (+ 1:1 копии в `plugins/quality-gate/`), корневого `design.md` и self-dogfooding текущего репо.
 - **Out of Scope:**
   - Поддержка устаревшего OpenCode v1.x (v1-хоста для проверки нет; целевая версия для v0.3 — OpenCode v2.x).
@@ -75,3 +79,4 @@
 - `client-hook-adapters`: маршрутизация OpenCode v2 `shell` (и `bash`) с опциональным `workdir` в shell-гвард и поддержка freeform-строки в `patch`/`apply_patch`.
 - `proof-of-done`: добавление отдельного требования fail-fast pre-flight проверки каталога и целевого файла квитанций в `quality-guard run-check` (существующее требование `run-check` / Hybrid Baseline сохраняется нетронутым).
 - `onboarding-doctor-verify`: добавление требования строгой проверки побайтового соответствия `.opencode/plugins/quality-gate.ts` каноническому OpenCode v2 шаблону в `quality-guard doctor` (`fail` при любом отличии с подсказкой `quality-guard upgrade`).
+- `shell-ast-guard`: ослабление `quality-guard upgrade` в `--scope repo` строго в режиме `interactive` (`--dry-run` → `Allow`, `upgrade [--json]` → `Ask`, с `Deny` в `strict`, при любой мутации `PATH` и при динамических/неизвестных аргументах; `init`/`configure`/`self-update` остаются `Deny`).

@@ -3314,6 +3314,10 @@ fn run_check_preflight_rejects_readonly_dirs_with_hint_before_check_command() ->
     fs::create_dir_all(&local).map_err(|e| e.to_string())?;
     fs::set_permissions(&local, fs::Permissions::from_mode(0o500)).map_err(|e| e.to_string())?;
     if directory_is_writable_for_test(&local) {
+        eprintln!(
+            "SKIP: 0o500 directory {} remained writable (likely running as root)",
+            local.display()
+        );
         fs::set_permissions(&local, fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
     } else {
@@ -3334,6 +3338,30 @@ fn run_check_preflight_rejects_readonly_dirs_with_hint_before_check_command() ->
         );
     }
 
+    let (_tmp, home, repo, marker) = init_preflight_case("run-check-preflight-ro-app-dir")?;
+    let app_dir = home.join(".local").join("state").join("agent-quality-gate");
+    fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
+    fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o500)).map_err(|e| e.to_string())?;
+    if directory_is_writable_for_test(&app_dir) {
+        eprintln!(
+            "SKIP: 0o500 directory {} remained writable (likely running as root)",
+            app_dir.display()
+        );
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    } else {
+        let _restore = RestoreDirMode700(app_dir.clone());
+        let out = run_guard_cli(&["run-check"], &repo, Some(&home), &[])?;
+        let receipts = app_dir.join("receipts");
+        assert_preflight_rejected(
+            "readonly agent-quality-gate without receipts",
+            &out,
+            &marker,
+            Some(&receipts),
+            true,
+        );
+    }
+
     let (_tmp, home, repo, marker) = init_preflight_case("run-check-preflight-ro-receipts")?;
     let receipts = home
         .join(".local")
@@ -3343,6 +3371,10 @@ fn run_check_preflight_rejects_readonly_dirs_with_hint_before_check_command() ->
     fs::create_dir_all(&receipts).map_err(|e| e.to_string())?;
     fs::set_permissions(&receipts, fs::Permissions::from_mode(0o500)).map_err(|e| e.to_string())?;
     if directory_is_writable_for_test(&receipts) {
+        eprintln!(
+            "SKIP: 0o500 directory {} remained writable (likely running as root)",
+            receipts.display()
+        );
         fs::set_permissions(&receipts, fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
     } else {
@@ -3403,6 +3435,29 @@ fn run_check_preflight_success_leaves_only_valid_receipt() -> Result<(), String>
     let env = make_env(Some(&home));
     let receipt = read_receipt(&env, &repo)?.ok_or("expected valid receipt to be written")?;
     assert_eq!(receipt.command, "./scripts/check.sh");
+
+    // Second run cleanly replaces the existing regular receipt without probe/tmp leftovers.
+    let second = run_guard_cli(&["run-check"], &repo, Some(&home), &[])?;
+    assert_eq!(
+        second.code, 0,
+        "second run-check replacing existing receipt must succeed, stdout={:?} stderr={:?}",
+        second.stdout, second.stderr
+    );
+    let mut second_names = Vec::new();
+    for entry in fs::read_dir(&receipts).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        second_names.push(
+            entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "non-UTF-8 receipt filename".to_owned())?,
+        );
+    }
+    assert_eq!(
+        second_names,
+        vec![expected_receipt_filename(&repo)?],
+        "replacing existing receipt must leave only the valid receipt file"
+    );
     Ok(())
 }
 

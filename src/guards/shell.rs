@@ -117,7 +117,7 @@ impl<'a> EvalState<'a> {
         self.ast_depth = self.ast_depth.saturating_sub(1);
     }
 
-    pub(super) fn mark_run_check_in_function(&self) {
+    pub(super) fn mark_path_sensitive_qg_in_function(&self) {
         if self.function_scope == FunctionScope::InsideFunction {
             self.func_calls_run_check.set(true);
         }
@@ -133,7 +133,7 @@ impl<'a> EvalState<'a> {
         }
         if self.calls_run_check() && (self.path_mutated || self.func_mutated_path.get()) {
             Decision::deny(
-                "quality-guard run-check in shell function after PATH mutation is denied (Level 1)",
+                "quality-guard run-check/upgrade in shell function after PATH mutation is denied (Level 1)",
             )
         } else {
             Decision::allow()
