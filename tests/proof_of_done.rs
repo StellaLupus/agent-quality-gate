@@ -632,6 +632,9 @@ fn run_hook_bin(
         .current_dir(cwd)
         .env_remove("CI")
         .env_remove("LLM_LOOP_RUN")
+        .env_remove("LLM_LOOP_ROLE")
+        .env_remove("LLM_LOOP_UNLOCK")
+        .env_remove("LLM_LOOP_TURN")
         .env_remove("AGY_AUTONOMOUS")
         .env_remove("AGY_STOP_CHECK")
         .env_remove("QUALITY_GUARD_MODE")
@@ -952,6 +955,286 @@ fn e2e_stop_quality_config_rules_block_both_modes() -> Result<(), String> {
         )?;
         Ok(())
     })
+}
+
+const STOP_UNLOCK_JSON: &str = r#"["Makefile","skills/**","Cargo.toml","AGENTS.md","REVIEW.md"]"#;
+
+fn unlock_stop_env(unlock: &str) -> [(&str, &str); 4] {
+    [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        ("LLM_LOOP_UNLOCK", unlock),
+    ]
+}
+
+fn init_unlock_stop_repo(
+    label: &str,
+    config_json: &str,
+) -> Result<(TempDir, std::path::PathBuf, std::path::PathBuf), String> {
+    let (tmp, home) = init_proof_repo(label, config_json)?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("skills")).map_err(|e| e.to_string())?;
+    fs::write(repo.join("AGENTS.md"), "# Repo rules\n").map_err(|e| e.to_string())?;
+    fs::write(repo.join("REVIEW.md"), "# Review rules\n").map_err(|e| e.to_string())?;
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"forbid\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(repo.join("skills/keep.txt"), "keep\n").map_err(|e| e.to_string())?;
+    fs::write(repo.join("skills/app.py"), "x = 1\n").map_err(|e| e.to_string())?;
+    run_git(
+        &repo,
+        &["add", "AGENTS.md", "REVIEW.md", "Cargo.toml", "skills"],
+    )?;
+    run_git(&repo, &["commit", "-q", "-m", "add unlock fixtures"])?;
+    Ok((tmp, home, repo))
+}
+
+#[test]
+fn e2e_stop_unlocked_session_unlocks_skip_allowed_rules_and_allowlist_only() -> Result<(), String> {
+    let cfg = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","proof_of_done":{"mode":"diff-only"}}"#;
+    let (_tmp, home, repo) = init_unlock_stop_repo("e2e-stop-unlock-allow", cfg)?;
+    record_pair_baselines(&repo, &home, "c-unlock-allow", "s-unlock-allow")?;
+    fs::write(repo.join("Makefile"), "all:\n\t@echo changed\n").map_err(|e| e.to_string())?;
+    fs::write(repo.join("AGENTS.md"), "# Updated governance\n").map_err(|e| e.to_string())?;
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"allow\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Without SessionUnlocks the same diff is blocked.
+    assert_stop_blocks_for_env(
+        &repo,
+        &home,
+        "unlock-allow control",
+        "quality_config_path",
+        "c-unlock-allow",
+        "s-unlock-allow",
+        &[("LLM_LOOP_RUN", "1")],
+    )?;
+
+    let unlock = unlock_stop_env(STOP_UNLOCK_JSON);
+    assert_stop_allows_for_env(
+        &repo,
+        &home,
+        "unlock-allow diff-only",
+        "c-unlock-allow",
+        "s-unlock-allow",
+        &unlock,
+    )?;
+    Ok(())
+}
+
+fn assert_unlocked_stop_blocks_both_modes(
+    label: &str,
+    expected_rule: &str,
+    mutate: impl Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    for (mode, cfg) in [
+        (
+            "diff-only",
+            r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","proof_of_done":{"mode":"diff-only"}}"#
+                .to_owned(),
+        ),
+        ("receipt", run_check_config(&["./scripts/check.sh"])),
+    ] {
+        let repo_label = format!("e2e-stop-unlock-block-{label}-{mode}");
+        let (_tmp, home, repo) = init_unlock_stop_repo(&repo_label, &cfg)?;
+        let conv = format!("c-{label}-{mode}");
+        let sid = format!("s-{label}-{mode}");
+        record_pair_baselines(&repo, &home, &conv, &sid)?;
+        mutate(&repo)?;
+        let unlock = unlock_stop_env(STOP_UNLOCK_JSON);
+        assert_stop_blocks_for_env(
+            &repo,
+            &home,
+            &format!("{label} {mode}"),
+            expected_rule,
+            &conv,
+            &sid,
+            &unlock,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_stop_unlocked_session_unlocks_never_skip_symlink_findings() -> Result<(), String> {
+    use std::os::unix::fs::symlink;
+
+    assert_unlocked_stop_blocks_both_modes(
+        "quality-config-symlink",
+        "quality_config_symlink",
+        |repo| symlink("../scripts/check.sh", repo.join("skills/evil")).map_err(|e| e.to_string()),
+    )?;
+    assert_unlocked_stop_blocks_both_modes(
+        "governance-symlink",
+        "governance_file_symlink",
+        |repo| symlink("../AGENTS.md", repo.join("skills/evil")).map_err(|e| e.to_string()),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn e2e_stop_unlocked_session_unlocks_never_skip_suppression_gitlink_class_a_tier1()
+-> Result<(), String> {
+    assert_unlocked_stop_blocks_both_modes(
+        "security-suppression",
+        "security_suppression",
+        |repo| {
+            fs::write(
+                repo.join("skills/app.py"),
+                "x = 1  # nosec # justification: verified constant template path\n",
+            )
+            .map_err(|e| e.to_string())
+        },
+    )?;
+    assert_unlocked_stop_blocks_both_modes("submodule-gitlink", "submodule_gitlink", |repo| {
+        let head = run_git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+        run_git(
+            repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},skills/sub"),
+            ],
+        )?;
+        Ok(())
+    })?;
+    assert_unlocked_stop_blocks_both_modes("class-a-noqa", "bare_suppression", |repo| {
+        fs::write(repo.join("skills/app.py"), "x = 1  # noqa\n").map_err(|e| e.to_string())
+    })?;
+    assert_unlocked_stop_blocks_both_modes(
+        "class-a-broken-toml",
+        "mixed_manifest_error",
+        |repo| {
+            fs::write(repo.join("Cargo.toml"), "[package\nname = \"demo\"\n")
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    assert_unlocked_stop_blocks_both_modes("tier1a-config", "self_protection_config", |repo| {
+        let raw = fs::read_to_string(repo.join(".quality-gate.json")).map_err(|e| e.to_string())?;
+        fs::write(
+            repo.join(".quality-gate.json"),
+            format!("{}\n", raw.trim_end()),
+        )
+        .map_err(|e| e.to_string())
+    })?;
+    assert_unlocked_stop_blocks_both_modes("locked-level2", "quality_config_path", |repo| {
+        fs::write(
+            repo.join("clippy.toml"),
+            "cognitive-complexity-threshold = 30\n",
+        )
+        .map_err(|e| e.to_string())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn e2e_stop_unlocked_receipt_still_requires_fresh_check_for_governance_files() -> Result<(), String>
+{
+    let cfg = run_check_config(&["./scripts/check.sh"]);
+    for (label, rel, updated) in [
+        ("agents", "AGENTS.md", "# Updated governance\n"),
+        ("review", "REVIEW.md", "# Updated review\n"),
+    ] {
+        let (_tmp, home, repo) = init_unlock_stop_repo(&format!("e2e-stop-unlock-{label}"), &cfg)?;
+        let conv = format!("c-receipt-{label}");
+        let sid = format!("s-receipt-{label}");
+        record_pair_baselines(&repo, &home, &conv, &sid)?;
+        fs::write(repo.join(rel), updated).map_err(|e| e.to_string())?;
+        let unlock = unlock_stop_env(STOP_UNLOCK_JSON);
+        let agy = run_hook_bin(
+            "agy",
+            "repo",
+            &repo,
+            Some(&home),
+            &unlock,
+            &agy_stop_payload(&conv, 0, false),
+        )?;
+        let reason = assert_agy_continue(&agy, &format!("{label} agy receipt block"))?;
+        assert!(
+            reason.contains("receipt"),
+            "{label}: expected receipt reason, got {reason}"
+        );
+        let claude = run_hook_bin(
+            "claude",
+            "repo",
+            &repo,
+            Some(&home),
+            &unlock,
+            &claude_stop_payload(&sid, false),
+        )?;
+        assert_claude_block_contains(&claude, &format!("{label} claude receipt block"), "receipt");
+        let task = serde_json::json!({
+            "hook_event_name": "TaskCompleted",
+            "session_id": sid,
+            "task_id": "t-1"
+        })
+        .to_string();
+        let task_out = run_hook_bin("claude", "repo", &repo, Some(&home), &unlock, &task)?;
+        assert_claude_block_contains(
+            &task_out,
+            &format!("{label} claude TaskCompleted receipt block"),
+            "receipt",
+        );
+
+        let run = run_guard_cli(&["run-check"], &repo, Some(&home), &unlock)?;
+        assert_eq!(
+            run.code, 0,
+            "{label}: run-check must succeed: {:?} {:?}",
+            run.stdout, run.stderr
+        );
+        assert_stop_allows_for_env(
+            &repo,
+            &home,
+            &format!("{label} receipt after fresh check"),
+            &conv,
+            &sid,
+            &unlock,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn run_check_strips_all_llm_loop_env_vars() -> Result<(), String> {
+    let (tmp, home) = init_proof_repo(
+        "run-check-strip-llm-loop",
+        &run_check_config(&["./scripts/check.sh"]),
+    )?;
+    let repo = tmp.path().join("repo");
+    fs::write(
+        repo.join("scripts/check.sh"),
+        "#!/bin/sh\nset -eu\nif env | grep -q '^LLM_LOOP_'; then echo leaked; exit 1; fi\necho check-ok\n",
+    )
+    .map_err(|e| e.to_string())?;
+    make_script_executable(&repo.join("scripts/check.sh"))?;
+    run_git(&repo, &["add", "scripts/check.sh"])?;
+    run_git(&repo, &["commit", "-q", "-m", "env probe script"])?;
+
+    let out = run_guard_cli(
+        &["run-check"],
+        &repo,
+        Some(&home),
+        &unlock_stop_env(r#"["Makefile"]"#),
+    )?;
+    assert_eq!(
+        out.code, 0,
+        "run-check must sanitize LLM_LOOP_*: stdout={:?} stderr={:?}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        out.stdout.contains("check-ok"),
+        "expected probe script output, got {:?}",
+        out.stdout
+    );
+    Ok(())
 }
 
 #[test]
@@ -2822,6 +3105,9 @@ fn run_guard_cli(
         .current_dir(cwd)
         .env_remove("CI")
         .env_remove("LLM_LOOP_RUN")
+        .env_remove("LLM_LOOP_ROLE")
+        .env_remove("LLM_LOOP_UNLOCK")
+        .env_remove("LLM_LOOP_TURN")
         .env_remove("AGY_AUTONOMOUS")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

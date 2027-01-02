@@ -16,6 +16,9 @@ pub struct GuardEnv {
     pub quality_guard_mode: Option<String>,
     pub ci: Option<String>,
     pub llm_loop_run: Option<String>,
+    pub llm_loop_role: Option<String>,
+    pub llm_loop_unlock: Option<String>,
+    pub llm_loop_turn: Option<String>,
     pub agy_autonomous: Option<String>,
     pub agy_stop_check: Option<String>,
     pub home_dirs: Vec<PathBuf>,
@@ -35,6 +38,9 @@ impl GuardEnv {
             quality_guard_mode: read_env_lossy("QUALITY_GUARD_MODE"),
             ci: read_env_lossy("CI"),
             llm_loop_run: read_env_lossy("LLM_LOOP_RUN"),
+            llm_loop_role: read_env_lossy("LLM_LOOP_ROLE"),
+            llm_loop_unlock: read_env_lossy("LLM_LOOP_UNLOCK"),
+            llm_loop_turn: read_env_lossy("LLM_LOOP_TURN"),
             agy_autonomous: read_env_lossy("AGY_AUTONOMOUS"),
             agy_stop_check: read_env_lossy("AGY_STOP_CHECK"),
             home_dirs,
@@ -156,7 +162,7 @@ fn parse_mode_env(raw: &str) -> Result<GuardMode, PolicyError> {
     }
 }
 
-fn is_truthy_env(raw: &str) -> bool {
+pub(super) fn is_truthy_env(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed.eq_ignore_ascii_case("1")
         || trimmed.eq_ignore_ascii_case("true")

@@ -5,6 +5,7 @@ mod git;
 mod globs;
 mod indirect;
 mod interpreters;
+mod js_scan;
 mod mutators;
 mod preparse;
 mod self_exec;

@@ -6,6 +6,7 @@ pub mod env;
 pub(crate) mod glob_overlap;
 pub mod json_strict;
 pub mod machine_config;
+pub(crate) mod unlocks;
 
 use std::fmt;
 use std::fs::{self, File};
@@ -14,6 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::Decision;
+use unlocks::SessionUnlocks;
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -86,6 +88,7 @@ pub struct PolicyEngine {
     effective_mode: GuardMode,
     perimeter: PerimeterPreset,
     global_perimeter: GlobalPerimeter,
+    session_unlocks: Arc<SessionUnlocks>,
     env: GuardEnv,
 }
 
@@ -109,6 +112,7 @@ impl PolicyEngine {
             effective_mode,
             perimeter: PerimeterPreset::Off,
             global_perimeter: GlobalPerimeter::AgentConfigs,
+            session_unlocks: Arc::new(SessionUnlocks::empty()),
             env: env.clone(),
         })
     }
@@ -144,6 +148,7 @@ impl PolicyEngine {
             effective_mode,
             perimeter: PerimeterPreset::Off,
             global_perimeter: GlobalPerimeter::Off,
+            session_unlocks: Arc::new(SessionUnlocks::empty()),
             env: env.clone(),
         })
     }
@@ -177,6 +182,7 @@ impl PolicyEngine {
             effective_mode,
             perimeter,
             global_perimeter: GlobalPerimeter::Off,
+            session_unlocks: Arc::new(SessionUnlocks::empty()),
             env: env.clone(),
         })
     }
@@ -203,6 +209,7 @@ impl PolicyEngine {
                 effective_mode,
                 perimeter: PerimeterPreset::Off,
                 global_perimeter: machine.global_perimeter,
+                session_unlocks: Arc::new(SessionUnlocks::empty()),
                 env: env.clone(),
             });
         }
@@ -289,9 +296,69 @@ impl PolicyEngine {
     /// Returns a clone with Level 2 project rules disabled so only Tier 1 applies.
     #[must_use]
     pub(crate) fn tier1_only(&self) -> Self {
-        let mut cloned = self.clone();
+        let mut cloned = self.without_session_unlocks();
         cloned.project = None;
         cloned
+    }
+
+    /// Parses and activates [`SessionUnlocks`] from the captured environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError`] when `LLM_LOOP_*` contains invalid UTF-8 or a
+    /// malformed, oversized, or overbroad `LLM_LOOP_UNLOCK`/`LLM_LOOP_TURN`
+    /// value on an executor turn (fail-closed).
+    pub fn with_session_unlocks_from_env(mut self) -> Result<Self, PolicyError> {
+        let unlocks = SessionUnlocks::from_env(self.scope, &self.env)?;
+        self.session_unlocks = Arc::new(unlocks);
+        Ok(self)
+    }
+
+    /// Returns a clone with session unlocks disabled (used for hardlink checks).
+    #[must_use]
+    pub(crate) fn without_session_unlocks(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.session_unlocks = Arc::new(SessionUnlocks::empty());
+        cloned
+    }
+
+    /// Returns `true` when a valid executor turn activated session unlocks.
+    #[must_use]
+    pub fn is_session_unlocks_active(&self) -> bool {
+        self.is_level2_active() && self.session_unlocks.is_active()
+    }
+
+    /// Returns `true` when the repo-relative path is unlocked for Level 2 in this turn.
+    #[must_use]
+    pub fn is_level2_path_unlocked(&self, repo_rel: &str) -> bool {
+        if !self.is_level2_active() {
+            return false;
+        }
+        let normalized = unlocks::normalize_repo_rel(repo_rel);
+        self.session_unlocks.matches_path(&normalized)
+    }
+
+    /// Returns `true` when the repo-relative directory subtree is unlocked for Level 2.
+    #[must_use]
+    pub fn is_level2_subtree_unlocked(&self, repo_rel_dir: &str) -> bool {
+        if !self.is_level2_active() {
+            return false;
+        }
+        let normalized = unlocks::normalize_repo_rel(repo_rel_dir);
+        self.session_unlocks.matches_subtree(&normalized)
+    }
+
+    /// Builds the contextual unlock hint suffix for a `Deny` reason.
+    #[must_use]
+    pub(crate) fn format_unlock_deny_suffix(
+        &self,
+        repo_rel: Option<&str>,
+        is_tier1: bool,
+    ) -> String {
+        if !self.is_level2_active() {
+            return String::new();
+        }
+        self.session_unlocks.format_deny_suffix(repo_rel, is_tier1)
     }
 
     /// Returns `true` when Tier 1B project perimeter is active (`repo-hardened` or `full`).
@@ -551,4 +618,54 @@ fn read_open_file_bytes_bounded(
         )));
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active_unlock_engine() -> Result<PolicyEngine, PolicyError> {
+        let env = GuardEnv {
+            llm_loop_run: Some("1".to_owned()),
+            llm_loop_role: Some("executor".to_owned()),
+            llm_loop_turn: Some("turn-1".to_owned()),
+            llm_loop_unlock: Some(r#"["Makefile"]"#.to_owned()),
+            ..GuardEnv::default()
+        };
+        let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive"}"#;
+        PolicyEngine::from_project_json(Some(json), &env)?.with_session_unlocks_from_env()
+    }
+
+    #[test]
+    fn tier1_only_and_without_session_unlocks_strip_unlocks() -> Result<(), String> {
+        let engine = active_unlock_engine().map_err(|err| err.to_string())?;
+        assert!(engine.is_session_unlocks_active());
+        assert!(engine.is_level2_path_unlocked("Makefile"));
+
+        let tier1 = engine.tier1_only();
+        assert!(!tier1.is_session_unlocks_active());
+        assert!(!tier1.is_level2_path_unlocked("Makefile"));
+        assert_eq!(tier1.format_unlock_deny_suffix(Some("Makefile"), true), "");
+
+        let stripped = engine.without_session_unlocks();
+        assert!(!stripped.is_session_unlocks_active());
+        assert!(!stripped.is_level2_path_unlocked("Makefile"));
+        assert!(engine.is_level2_path_unlocked("Makefile"));
+        Ok(())
+    }
+
+    #[test]
+    fn format_unlock_deny_suffix_delegates_only_when_level2_active() -> Result<(), String> {
+        let engine = active_unlock_engine().map_err(|err| err.to_string())?;
+        assert_eq!(
+            engine.format_unlock_deny_suffix(Some("Makefile"), true),
+            " (Tier 1 self-protection cannot be unlocked via LLM_LOOP_UNLOCK / --unlock)"
+        );
+        assert_eq!(
+            engine.format_unlock_deny_suffix(Some("Makefile"), false),
+            " (LLM_LOOP_UNLOCK entry 'Makefile' matches only that exact path; use 'Makefile/' or 'Makefile/**')"
+        );
+        assert_eq!(engine.format_unlock_deny_suffix(Some("other"), false), "");
+        Ok(())
+    }
 }

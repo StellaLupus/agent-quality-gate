@@ -36,11 +36,10 @@ const SANITIZED_ENV_REMOVALS: &[&str] = &[
     "CI",
     "QUALITY_GUARD_MODE",
     "QUALITY_GUARD_SOURCE_ROOT",
-    "LLM_LOOP_RUN",
     "AGY_AUTONOMOUS",
     "AGY_STOP_CHECK",
 ];
-const SANITIZED_ENV_PREFIXES: &[&str] = &["GIT_"];
+const SANITIZED_ENV_PREFIXES: &[&str] = &["GIT_", "LLM_LOOP_"];
 
 /// Hermetic path/check overrides for integration tests (never exposed via CLI or env).
 #[doc(hidden)]
@@ -740,9 +739,7 @@ fn sanitized_git_cmd_with_pairs(
     let mut pairs: Vec<(&str, &str)> = vec![("core.autocrlf", "false")];
     pairs.extend_from_slice(extra_pairs);
     let mut cmd = git_cmd_sanitized_with_config(cwd, &pairs);
-    for key in SANITIZED_ENV_REMOVALS {
-        cmd.env_remove(key);
-    }
+    strip_sanitized_env(&mut cmd, EnvStripMode::PreserveGitIsolation);
     if let Some(home) = temp_home {
         cmd.env("HOME", OsStr::new(home.as_os_str()));
     }
@@ -779,21 +776,35 @@ fn run_sanitized_git_with_pairs(
     Ok(out.stdout)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvStripMode {
+    All,
+    PreserveGitIsolation,
+}
+
 pub(super) fn apply_sanitized_env(cmd: &mut Command, temp_home: Option<&Path>) {
-    for key in SANITIZED_ENV_REMOVALS {
+    strip_sanitized_env(cmd, EnvStripMode::All);
+    if let Some(home) = temp_home {
+        cmd.env("HOME", OsStr::new(home.as_os_str()));
+    }
+}
+
+fn strip_sanitized_env(cmd: &mut Command, mode: EnvStripMode) {
+    let preserve_git = mode == EnvStripMode::PreserveGitIsolation;
+    for &key in SANITIZED_ENV_REMOVALS {
+        if preserve_git && key == "XDG_CONFIG_HOME" {
+            continue;
+        }
         cmd.env_remove(key);
     }
     for (key, _) in std::env::vars_os() {
         let key_bytes = key.as_encoded_bytes();
-        if SANITIZED_ENV_PREFIXES
-            .iter()
-            .any(|prefix| key_bytes.starts_with(prefix.as_bytes()))
-        {
+        if SANITIZED_ENV_PREFIXES.iter().any(|&prefix| {
+            !(preserve_git && prefix == "GIT_")
+                && crate::proof::git_sanitized::ascii_starts_with(key_bytes, prefix.as_bytes())
+        }) {
             cmd.env_remove(&key);
         }
-    }
-    if let Some(home) = temp_home {
-        cmd.env("HOME", OsStr::new(home.as_os_str()));
     }
 }
 
@@ -872,6 +883,67 @@ mod tests {
         assert!(
             err.contains("canonicalize symlink"),
             "expected canonicalize symlink error, got: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sanitized_git_cmd_preserves_git_isolation_and_xdg_dev_null()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let guard = TempDirGuard::create(None)?;
+        let cmd =
+            sanitized_git_cmd_with_pairs(guard.path(), None, &[("core.hooksPath", "/dev/null")]);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("XDG_CONFIG_HOME")),
+            Some(&Some(OsStr::new("/dev/null"))),
+            "sanitized_git_cmd_with_pairs must preserve XDG_CONFIG_HOME=/dev/null on Unix"
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG_GLOBAL")),
+            Some(&Some(OsStr::new("/dev/null")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG_NOSYSTEM")),
+            Some(&Some(OsStr::new("1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_PAGER")),
+            Some(&Some(OsStr::new("cat")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_NO_LAZY_FETCH")),
+            Some(&Some(OsStr::new("1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_LITERAL_PATHSPECS")),
+            Some(&Some(OsStr::new("1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("GIT_CONFIG_COUNT")),
+            Some(&Some(OsStr::new("6")))
+        );
+        for removed in [
+            "CI",
+            "QUALITY_GUARD_MODE",
+            "QUALITY_GUARD_SOURCE_ROOT",
+            "AGY_AUTONOMOUS",
+            "AGY_STOP_CHECK",
+        ] {
+            assert_eq!(
+                envs.get(OsStr::new(removed)),
+                Some(&None),
+                "expected {removed} to be removed"
+            );
+        }
+
+        let mut plain = Command::new("true");
+        apply_sanitized_env(&mut plain, None);
+        let plain_envs: std::collections::HashMap<_, _> = plain.get_envs().collect();
+        assert_eq!(
+            plain_envs.get(OsStr::new("XDG_CONFIG_HOME")),
+            Some(&None),
+            "apply_sanitized_env must remove XDG_CONFIG_HOME"
         );
         Ok(())
     }

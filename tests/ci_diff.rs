@@ -3722,3 +3722,95 @@ fn sha256_repo_unborn_head_staged_base_and_merge_head_work() -> Result<(), Strin
     );
     Ok(())
 }
+
+#[test]
+fn check_diff_cli_is_isolated_from_llm_loop_session_unlocks_and_profile_env() -> Result<(), String>
+{
+    let tmp = TempDir::new("check-diff-unlock-isolation")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    write_repo_file(repo, "Makefile", b"all:\n\techo ok\n")?;
+    write_repo_file(
+        repo,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"forbid\"\n",
+    )?;
+    run_git(repo, &["add", "Makefile", "Cargo.toml"])?;
+    run_git(repo, &["commit", "-m", "add Makefile and Cargo.toml"])?;
+
+    let unlock_env = [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        ("LLM_LOOP_UNLOCK", r#"["Makefile","Cargo.toml"]"#),
+    ];
+
+    let has_protected = |json: &serde_json::Value, path: &str| {
+        json["protected_changes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|f| f["path"].as_str() == Some(path)))
+    };
+
+    // working-tree: unstaged protected changes to Makefile and Cargo.toml [lints].
+    write_repo_file(repo, "Makefile", b"all:\n\techo changed\n")?;
+    write_repo_file(
+        repo,
+        "Cargo.toml",
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"allow\"\n",
+    )?;
+    let wt = run_qg_bin(repo, &["check-diff", "--format", "json"], &unlock_env, &[])?;
+    assert_eq!(
+        wt.status.code(),
+        Some(3),
+        "working-tree check-diff must ignore LLM_LOOP_UNLOCK: stderr={}",
+        String::from_utf8_lossy(&wt.stderr)
+    );
+    let wt_json = parse_json_stdout(&wt)?;
+    assert!(
+        has_protected(&wt_json, "Makefile") && has_protected(&wt_json, "Cargo.toml"),
+        "expected protected_changes for Makefile and Cargo.toml in working-tree report: {wt_json}"
+    );
+
+    // --staged: same protected changes staged.
+    run_git(repo, &["add", "Makefile", "Cargo.toml"])?;
+    let staged = run_qg_bin(
+        repo,
+        &["check-diff", "--staged", "--format", "json"],
+        &unlock_env,
+        &[],
+    )?;
+    assert_eq!(
+        staged.status.code(),
+        Some(3),
+        "--staged check-diff must ignore LLM_LOOP_UNLOCK: stderr={}",
+        String::from_utf8_lossy(&staged.stderr)
+    );
+    let staged_json = parse_json_stdout(&staged)?;
+    assert!(
+        has_protected(&staged_json, "Makefile") && has_protected(&staged_json, "Cargo.toml"),
+        "expected protected_changes for Makefile and Cargo.toml in --staged report: {staged_json}"
+    );
+
+    // --base main: committed protected changes on a feature branch.
+    run_git(repo, &["checkout", "-b", "feature"])?;
+    run_git(repo, &["commit", "-m", "change Makefile and Cargo.toml"])?;
+    let base = run_qg_bin(
+        repo,
+        &["check-diff", "--base", "main", "--format", "json"],
+        &unlock_env,
+        &[],
+    )?;
+    assert_eq!(
+        base.status.code(),
+        Some(3),
+        "--base check-diff must ignore LLM_LOOP_UNLOCK: stderr={}",
+        String::from_utf8_lossy(&base.stderr)
+    );
+    let base_json = parse_json_stdout(&base)?;
+    assert!(
+        has_protected(&base_json, "Makefile") && has_protected(&base_json, "Cargo.toml"),
+        "expected protected_changes for Makefile and Cargo.toml in --base report: {base_json}"
+    );
+
+    Ok(())
+}

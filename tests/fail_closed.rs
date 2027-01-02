@@ -21,6 +21,10 @@ fn run_bin(args: &[&str], stdin_bytes: &[u8]) -> Result<Output, Box<dyn std::err
 fn run_bin_os(args: &[&OsStr], stdin_bytes: &[u8]) -> Result<Output, Box<dyn std::error::Error>> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_quality-guard"))
         .args(args)
+        .env_remove("LLM_LOOP_RUN")
+        .env_remove("LLM_LOOP_ROLE")
+        .env_remove("LLM_LOOP_UNLOCK")
+        .env_remove("LLM_LOOP_TURN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

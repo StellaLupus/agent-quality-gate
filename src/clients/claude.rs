@@ -6,10 +6,11 @@ use serde_json::{Map, Value};
 
 use crate::guards::paths::{
     PathContext, PathOp, ResolvedPath, check_path, check_path_level1_excluding_global_absolute,
-    check_path_strict_source_roots, path_starts_with_ci, resolve_path, validate_env_roots,
+    check_path_strict_source_roots, is_unlocked_candidate, path_starts_with_ci, resolve_path,
+    validate_env_roots,
 };
 use crate::guards::shell::check_shell_command;
-use crate::policy::{GuardEnv, GuardMode, PolicyEngine, ProofOfDoneMode, Scope};
+use crate::policy::{GuardEnv, GuardMode, PolicyEngine, PolicyError, ProofOfDoneMode, Scope};
 use crate::proof::{
     MAX_STOP_RETRIES, StopRetryState, claude_session_key, evaluate_stop_gate, load_stop_retries,
     proof_mode, record_hybrid_baseline, remove_hybrid_baseline, reset_stop_retries,
@@ -342,12 +343,68 @@ fn eval_skills_change(
     if engine.effective_mode() == GuardMode::Interactive {
         claude_allow_response("ConfigChange", Some(raw.to_owned()))
     } else {
-        fail_closed_response(
-            Client::Claude,
-            "ConfigChange",
-            "ConfigChange 'skills' is denied in strict mode",
-        )
+        match check_unlocked_repo_skill_path(raw, ctx, engine) {
+            Ok(SkillPathVerdict::Unlocked) => {
+                claude_allow_response("ConfigChange", Some(raw.to_owned()))
+            }
+            Ok(SkillPathVerdict::Denied(rel_opt)) => {
+                let reason = format!(
+                    "ConfigChange 'skills' is denied in strict mode{}",
+                    engine.format_unlock_deny_suffix(rel_opt.as_deref(), false)
+                );
+                fail_closed_response(Client::Claude, "ConfigChange", &reason)
+            }
+            Err(err) => fail_closed_response(Client::Claude, "ConfigChange", &err.to_string()),
+        }
     }
+}
+
+enum SkillPathVerdict {
+    Unlocked,
+    Denied(Option<String>),
+}
+
+fn check_unlocked_repo_skill_path(
+    raw: &str,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Result<SkillPathVerdict, PolicyError> {
+    let path = Path::new(raw);
+    let resolved = resolve_path(path, ctx)?;
+    if let SkillPathVerdict::Denied(rel_opt) =
+        resolved_unlocked_repo_skill_verdict(&resolved, engine)
+    {
+        return Ok(SkillPathVerdict::Denied(rel_opt));
+    }
+    #[cfg(unix)]
+    if raw.contains('\\') {
+        let literal = resolve_path_literal(path, ctx)?;
+        if let SkillPathVerdict::Denied(rel_opt) =
+            resolved_unlocked_repo_skill_verdict(&literal, engine)
+        {
+            return Ok(SkillPathVerdict::Denied(rel_opt));
+        }
+    }
+    Ok(SkillPathVerdict::Unlocked)
+}
+
+fn resolved_unlocked_repo_skill_verdict(
+    resolved: &ResolvedPath,
+    engine: &PolicyEngine,
+) -> SkillPathVerdict {
+    let Some(rel_lex) = resolved.repo_rel_lexical.as_deref() else {
+        return SkillPathVerdict::Denied(resolved.repo_rel_lexical.clone());
+    };
+    if !is_unlocked_candidate(&resolved.lexical, rel_lex, engine) {
+        return SkillPathVerdict::Denied(resolved.repo_rel_lexical.clone());
+    }
+    let Some(rel_canon) = resolved.repo_rel_canonical.as_deref() else {
+        return SkillPathVerdict::Denied(resolved.repo_rel_canonical.clone());
+    };
+    if !is_unlocked_candidate(&resolved.canonical, rel_canon, engine) {
+        return SkillPathVerdict::Denied(resolved.repo_rel_canonical.clone());
+    }
+    SkillPathVerdict::Unlocked
 }
 
 fn verify_policy_settings_path(

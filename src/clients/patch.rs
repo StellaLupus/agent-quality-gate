@@ -1,11 +1,15 @@
 //! Fail-closed `apply_patch` / `patch` parser and evaluator for `OpenCode`.
 
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::guards::paths::{PathContext, PathOp, check_path, resolve_path, strictest};
+use crate::guards::paths::{
+    PathContext, PathOp, check_path, is_unlocked_candidate, resolve_path, strictest,
+};
 use crate::guards::suppressions::check_suppressions;
 use crate::guards::test_tamper::check_test_tampering;
-use crate::policy::PolicyEngine;
+use crate::policy::{PolicyEngine, PolicyError};
 use crate::{Decision, DecisionKind};
 
 use super::mcp::check_manifest_path_tier;
@@ -595,6 +599,30 @@ fn eval_patch_file(file: &PatchFile, ctx: PathContext<'_>, engine: &PolicyEngine
     let mut verdict = Decision::allow();
 
     for entry in &file.paths {
+        if let Some(stripped) = ab_stripped_path(entry) {
+            match is_synthetic_unlocked_ab_prefix(entry, stripped, ctx, engine) {
+                Err(err) => return err.to_decision(),
+                Ok(true) => {
+                    let tier1 = engine.tier1_only();
+                    verdict = strictest(
+                        verdict,
+                        check_path(Path::new(&entry.raw), entry.op, ctx, &tier1),
+                    );
+                    if verdict.kind() == DecisionKind::Deny {
+                        return verdict;
+                    }
+                    verdict = strictest(
+                        verdict,
+                        eval_patch_candidate(stripped, entry.op, &added_text, ctx, engine),
+                    );
+                    if verdict.kind() == DecisionKind::Deny {
+                        return verdict;
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+            }
+        }
         for candidate in candidate_paths(entry) {
             verdict = strictest(
                 verdict,
@@ -608,18 +636,81 @@ fn eval_patch_file(file: &PatchFile, ctx: PathContext<'_>, engine: &PolicyEngine
     verdict
 }
 
+fn ab_stripped_path(entry: &PatchPathEntry) -> Option<&str> {
+    if !entry.strip_ab_prefix {
+        return None;
+    }
+    let stripped = entry
+        .raw
+        .strip_prefix("a/")
+        .or_else(|| entry.raw.strip_prefix("b/"))?;
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
 fn candidate_paths(entry: &PatchPathEntry) -> Vec<&str> {
     let mut out = vec![entry.raw.as_str()];
-    if entry.strip_ab_prefix
-        && let Some(stripped) = entry
-            .raw
-            .strip_prefix("a/")
-            .or_else(|| entry.raw.strip_prefix("b/"))
-        && !stripped.is_empty()
-    {
+    if let Some(stripped) = ab_stripped_path(entry) {
         out.push(stripped);
     }
     out
+}
+
+fn path_is_absent(path: &Path) -> Result<bool, PolicyError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(PolicyError::new(format!(
+            "failed to inspect '{}' (fail-closed): {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn is_synthetic_unlocked_ab_prefix(
+    entry: &PatchPathEntry,
+    stripped: &str,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Result<bool, PolicyError> {
+    if !entry.strip_ab_prefix {
+        return Ok(false);
+    }
+    let prefix_segment = if entry.raw.starts_with("a/") {
+        "a"
+    } else if entry.raw.starts_with("b/") {
+        "b"
+    } else {
+        return Ok(false);
+    };
+    if stripped.is_empty()
+        || Path::new(stripped).is_absolute()
+        || stripped.starts_with('/')
+        || stripped.split('/').any(|segment| segment == "..")
+    {
+        return Ok(false);
+    }
+    let resolved_stripped = resolve_path(Path::new(stripped), ctx)?;
+    let (Some(rel_lex), Some(rel_canon)) = (
+        resolved_stripped.repo_rel_lexical.as_deref(),
+        resolved_stripped.repo_rel_canonical.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+    if !is_unlocked_candidate(&resolved_stripped.lexical, rel_lex, engine)
+        || !is_unlocked_candidate(&resolved_stripped.canonical, rel_canon, engine)
+    {
+        return Ok(false);
+    }
+    let resolved_raw = resolve_path(Path::new(&entry.raw), ctx)?;
+    if !(path_is_absent(&resolved_raw.lexical)? && path_is_absent(&resolved_raw.canonical)?) {
+        return Ok(false);
+    }
+    let prefix_dir = ctx.effective_cwd().join(prefix_segment);
+    path_is_absent(&prefix_dir)
 }
 
 fn eval_patch_candidate(

@@ -7,6 +7,7 @@ use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
 use super::globs::check_shell_path_target;
+use super::js_scan::has_js_link_indicator;
 use super::mutators::{check_path_slice, cmd_basename, reject_dynamic_flag};
 use super::self_exec::{check_inline_self_exec_token, check_script_target, is_pure_syntax_check};
 use super::words::EvaluatedWord;
@@ -1163,9 +1164,10 @@ pub(super) fn scan_code_for_paths(
     engine: &PolicyEngine,
     mode: ScanMode,
 ) -> Decision {
+    let is_link = has_link_indicator(code, mode);
     let relax = matches!(mode, ScanMode::ReadOnlyL2 | ScanMode::Js);
     let scan_engine: Cow<'_, PolicyEngine> =
-        if relax && !has_write_or_exec_indicator(code, mode == ScanMode::Js) {
+        if relax && !is_link && !has_write_or_exec_indicator(code, mode == ScanMode::Js) {
             Cow::Owned(engine.tier1_only())
         } else {
             Cow::Borrowed(engine)
@@ -1210,7 +1212,7 @@ pub(super) fn scan_code_for_paths(
         let d = check_shell_path_target(
             raw_token,
             PathOp::DestructiveOrMove,
-            false,
+            is_link,
             &state.cwd,
             state.cwd_unknown,
             state.ctx,
@@ -1340,6 +1342,103 @@ const WRITE_OR_EXEC_INDICATORS: &[&str] = &[
     "function",
     "ctypes",
 ];
+
+const FULL_LINK_INDICATORS: &[&str] = &[
+    "ln",
+    "fileutils",
+    "send",
+    "public_send",
+    "__send__",
+    "exec",
+    "eval",
+    "method",
+    "public_method",
+    "singleton_method",
+    "instance_eval",
+    "class_eval",
+    "module_eval",
+];
+
+const PYTHON_CALL_TOKENS: &[&str] = &["exec", "eval", "compile", "chr"];
+
+fn has_link_indicator(code: &str, mode: ScanMode) -> bool {
+    let lower = code.to_ascii_lowercase();
+    let link_api = [
+        "link",
+        "symlink",
+        "linksync",
+        "symlinksync",
+        "link_to",
+        "symlink_to",
+        "ln_s",
+        "ln_sf",
+    ];
+    let call_tokens = ["compile", "function", "chr"];
+    let spawn_or_reflect = [
+        "getattr",
+        "vars",
+        "globals",
+        "locals",
+        "ctypes",
+        "importlib",
+        "builtins",
+        "__builtins__",
+        "syscall",
+        "system",
+        "popen",
+        "subprocess",
+        "child_process",
+        "spawn",
+        "spawnsync",
+        "execsync",
+        "execfile",
+        "execfilesync",
+        "execv",
+        "execvp",
+        "execve",
+        "execvpe",
+        "execl",
+        "execlp",
+        "execle",
+        "execlpe",
+        "posix_spawn",
+        "posix_spawnp",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+    ];
+    let substrings = [
+        "hardlink",
+        "__getattribute__",
+        "__dict__",
+        "__import__",
+        "attrgetter",
+        "methodcaller",
+        "getownpropertydescriptor",
+        "fromcharcode",
+        "fromhex",
+    ];
+    let call_indicator = match mode {
+        ScanMode::Js => has_js_link_indicator(code),
+        ScanMode::ReadOnlyL2 => has_python_code_word_token(code, PYTHON_CALL_TOKENS),
+        ScanMode::Full => call_tokens.iter().any(|name| has_call_token(&lower, name)),
+    };
+    link_api.iter().any(|name| has_word_token(&lower, name))
+        || call_indicator
+        || (mode == ScanMode::Full
+            && FULL_LINK_INDICATORS
+                .iter()
+                .any(|name| has_word_token(&lower, name)))
+        || spawn_or_reflect
+            .iter()
+            .any(|name| has_word_token(&lower, name))
+        || substrings.iter().any(|needle| lower.contains(needle))
+}
 
 fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
     if code.contains('>') {
@@ -1486,6 +1585,180 @@ fn has_word_token(haystack: &str, needle: &str) -> bool {
             .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
         before_ok && after_ok
     })
+}
+
+fn has_call_token(lower: &str, name: &str) -> bool {
+    lower.match_indices(name).any(|(idx, _)| {
+        let before_ok = lower[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
+        before_ok && has_call_paren_after(&lower[idx + name.len()..])
+    })
+}
+
+fn has_call_paren_after(mut rest: &str) -> bool {
+    loop {
+        rest = rest.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{FEFF}');
+        let Some(after) = strip_non_js_call_trivia(rest) else {
+            return rest.starts_with('(');
+        };
+        rest = after;
+    }
+}
+
+fn strip_non_js_call_trivia(rest: &str) -> Option<&str> {
+    if rest.starts_with('#') {
+        let end = rest.find(['\n', '\r']).unwrap_or(rest.len());
+        return Some(&rest[end..]);
+    }
+    let after = rest.strip_prefix('\\')?;
+    after
+        .strip_prefix('\n')
+        .or_else(|| after.strip_prefix("\r\n"))
+        .or_else(|| after.strip_prefix('\r'))
+}
+
+struct PythonStringStart {
+    prefix_len: usize,
+    quote: char,
+    is_interpolated: bool,
+    triple: bool,
+}
+
+fn has_python_code_word_token(code: &str, targets: &[&str]) -> bool {
+    let mut i = 0usize;
+    while let Some(ch) = code[i..].chars().next() {
+        let Some(next) = python_code_step(code, i, ch, targets) else {
+            return true;
+        };
+        i = next;
+    }
+    false
+}
+
+fn python_code_step(code: &str, i: usize, ch: char, targets: &[&str]) -> Option<usize> {
+    if ch == '#' {
+        return Some(skip_python_comment(code, i));
+    }
+    if let Some(start) = python_string_start(code, i) {
+        return python_string_step(code, i, &start);
+    }
+    if !ch.is_ascii() {
+        return None;
+    }
+    if ch == '\\' {
+        return python_backslash_step(code, i);
+    }
+    if is_python_ident_char(ch) {
+        let (next, word) = scan_python_ident(code, i);
+        if targets
+            .iter()
+            .any(|target| word.eq_ignore_ascii_case(target))
+        {
+            return None;
+        }
+        return Some(next);
+    }
+    Some(i + ch.len_utf8())
+}
+
+fn skip_python_comment(code: &str, i: usize) -> usize {
+    let rest = &code[i + 1..];
+    rest.find(['\n', '\r'])
+        .map_or(code.len(), |rel| i + 1 + rel)
+}
+
+fn python_string_step(code: &str, i: usize, start: &PythonStringStart) -> Option<usize> {
+    if start.is_interpolated {
+        return None;
+    }
+    let quote_start = i + start.prefix_len;
+    let delim_len = if start.triple { 3 } else { 1 };
+    skip_python_string(code, quote_start + delim_len, start.quote, start.triple)
+}
+
+fn python_backslash_step(code: &str, i: usize) -> Option<usize> {
+    let after = &code[i + 1..];
+    if after.starts_with("\r\n") {
+        return Some(i + 3);
+    }
+    if after.starts_with('\n') || after.starts_with('\r') {
+        return Some(i + 2);
+    }
+    None
+}
+
+fn scan_python_ident(code: &str, start: usize) -> (usize, &str) {
+    let mut i = start;
+    while let Some(ch) = code[i..].chars().next() {
+        if !is_python_ident_char(ch) {
+            break;
+        }
+        i += ch.len_utf8();
+    }
+    (i, &code[start..i])
+}
+
+fn python_string_start(code: &str, i: usize) -> Option<PythonStringStart> {
+    let bytes = code.as_bytes();
+    let mut prefix_len = 0usize;
+    let mut is_interpolated = false;
+    while prefix_len < 2 {
+        let &byte = bytes.get(i + prefix_len)?;
+        if !matches!(
+            byte,
+            b'r' | b'R' | b'b' | b'B' | b'u' | b'U' | b'f' | b'F' | b't' | b'T'
+        ) {
+            break;
+        }
+        if matches!(byte, b'f' | b'F' | b't' | b'T') {
+            is_interpolated = true;
+        }
+        prefix_len += 1;
+    }
+    let quote_idx = i + prefix_len;
+    let (quote, quote_byte) = match bytes.get(quote_idx) {
+        Some(b'\'') => ('\'', b'\''),
+        Some(b'"') => ('"', b'"'),
+        _ => return None,
+    };
+    let triple = bytes.get(quote_idx + 1) == Some(&quote_byte)
+        && bytes.get(quote_idx + 2) == Some(&quote_byte);
+    Some(PythonStringStart {
+        prefix_len,
+        quote,
+        is_interpolated,
+        triple,
+    })
+}
+
+fn skip_python_string(code: &str, start: usize, quote: char, triple: bool) -> Option<usize> {
+    let triple_delim = if quote == '\'' { "'''" } else { "\"\"\"" };
+    let mut i = start;
+    while let Some(ch) = code[i..].chars().next() {
+        if ch == '\\' {
+            i += 1;
+            let escaped = code[i..].chars().next()?;
+            i += escaped.len_utf8();
+            continue;
+        }
+        if triple {
+            if ch == quote && code[i..].starts_with(triple_delim) {
+                return Some(i + 3);
+            }
+        } else if ch == quote {
+            return Some(i + 1);
+        } else if matches!(ch, '\n' | '\r') {
+            return None;
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn is_python_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 fn has_python_module_indicator(lower: &str) -> bool {

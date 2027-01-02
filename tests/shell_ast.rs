@@ -6183,3 +6183,411 @@ fn audit_awk_sed_git_rce_sh_positional_and_env_builtins() -> Result<(), String> 
     }
     Ok(())
 }
+
+#[test]
+fn denies_llm_loop_role_unlock_turn_spoofing_unconditionally() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("llm-loop-env-protect")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "LLM_LOOP_ROLE=executor opencode run",
+        "LLM_LOOP_UNLOCK='[\"Makefile\"]' opencode run",
+        "LLM_LOOP_TURN=x cmd",
+        "export LLM_LOOP_ROLE=executor",
+        "export LLM_LOOP_UNLOCK='[\"Makefile\"]'",
+        "export LLM_LOOP_TURN=x",
+        "unset LLM_LOOP_ROLE",
+        "unset LLM_LOOP_UNLOCK",
+        "unset LLM_LOOP_TURN",
+        "env LLM_LOOP_ROLE=executor sh",
+        "env LLM_LOOP_UNLOCK='[\"Cargo.toml\"]' sh",
+        "env LLM_LOOP_TURN=x sh",
+        "env -u LLM_LOOP_ROLE sh",
+    ];
+    for cmd in deny_cases {
+        for (label, engine) in [("interactive", &interactive), ("global", &global)] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} should deny LLM_LOOP_* spoofing: {cmd}"
+            );
+        }
+    }
+
+    for cmd in [
+        "LLM_LOOP_RUN=1 cargo test",
+        "export LLM_LOOP_RUN=1",
+        "env LLM_LOOP_RUN=1 cargo test",
+    ] {
+        for (label, engine) in [("interactive", &interactive), ("global", &global)] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "{label} should still allow monotonic LLM_LOOP_RUN=1: {cmd}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn shell_unlock_env(home_dir: &Path, unlock: &str) -> GuardEnv {
+    GuardEnv {
+        home_dirs: vec![home_dir.to_path_buf()],
+        llm_loop_run: Some("1".to_owned()),
+        llm_loop_role: Some("executor".to_owned()),
+        llm_loop_turn: Some("turn-1".to_owned()),
+        llm_loop_unlock: Some(unlock.to_owned()),
+        ..GuardEnv::default()
+    }
+}
+
+fn shell_unlocked_engine(env: &GuardEnv, json: &str) -> Result<PolicyEngine, String> {
+    PolicyEngine::from_project_json(Some(json), env)
+        .and_then(PolicyEngine::with_session_unlocks_from_env)
+        .map_err(|err| err.to_string())
+}
+
+const SHELL_UNLOCK_JSON: &str = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":["skills/**","plugins/**"]}}"#;
+
+fn setup_unlock_repo(
+    label: &str,
+) -> Result<(TempDir, std::path::PathBuf, std::path::PathBuf), String> {
+    let tmp = TempDir::new(label)?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    for dir in [
+        repo.join("skills"),
+        repo.join("scripts"),
+        repo.join("src"),
+        repo.join("crates/foo"),
+        repo.join(".github/workflows"),
+    ] {
+        fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    }
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    for (rel, content) in [
+        ("Makefile", "all:\n"),
+        ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+        ("scripts/install.sh", "#!/bin/sh\n"),
+        ("clippy.toml", "line-length = 100\n"),
+        ("crates/foo/Cargo.toml", "[package]\nname = \"foo\"\n"),
+        ("skills/a.md", "a\n"),
+        ("skills/b.md", "b\n"),
+    ] {
+        fs::write(repo.join(rel), content).map_err(|err| err.to_string())?;
+    }
+    Ok((tmp, home, repo))
+}
+
+#[test]
+fn session_unlocks_shell_mutations_allow_level2_and_deny_others() -> Result<(), String> {
+    let (tmp, home, repo) = setup_unlock_repo("shell-unlock-mutations")?;
+    let env = shell_unlock_env(
+        &home,
+        r#"["Makefile","Cargo.toml","skills/**","scripts/install.sh"]"#,
+    );
+    let engine = shell_unlocked_engine(&env, SHELL_UNLOCK_JSON)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for cmd in [
+        "sed -i 's/a/b/' Makefile",
+        "echo \"\" > Cargo.toml",
+        "rm -rf skills",
+        "chmod +x scripts/install.sh",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &engine).kind(),
+            DecisionKind::Allow,
+            "unlocked shell mutation must allow: {cmd}"
+        );
+    }
+
+    let clippy = check_shell_command("sed -i 's/a/b/' clippy.toml", ctx, &engine);
+    assert_eq!(
+        clippy.kind(),
+        DecisionKind::Deny,
+        "clippy.toml must deny: {clippy:?}"
+    );
+    let nested = check_shell_command("echo \"\" > crates/foo/Cargo.toml", ctx, &engine);
+    assert_eq!(
+        nested.kind(),
+        DecisionKind::Deny,
+        "crates/foo/Cargo.toml must deny: {nested:?}"
+    );
+    assert!(
+        nested
+            .reason()
+            .unwrap_or_default()
+            .contains("use 'crates/foo/Cargo.toml' or '**/Cargo.toml'"),
+        "nested manifest deny must carry basename hint: {nested:?}"
+    );
+    let quality = check_shell_command("echo \"\" > .quality-gate.json", ctx, &engine);
+    assert_eq!(
+        quality.kind(),
+        DecisionKind::Deny,
+        ".quality-gate.json must deny: {quality:?}"
+    );
+
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir).map_err(|err| err.to_string())?;
+    let outside_cmd = format!("echo \"\" > {}/Cargo.toml", outside_dir.display());
+    let outside = check_shell_command(&outside_cmd, ctx, &engine);
+    assert_eq!(
+        outside.kind(),
+        DecisionKind::Deny,
+        "mixed manifest outside repo must deny: {outside:?}"
+    );
+
+    let sym_repo = tmp.path().join("sym-repo");
+    fs::create_dir_all(sym_repo.join("crates/foo")).map_err(|err| err.to_string())?;
+    fs::write(sym_repo.join("crates/foo/Cargo.toml"), "[package]\n")
+        .map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("crates/foo/Cargo.toml", sym_repo.join("Cargo.toml"))
+            .map_err(|err| err.to_string())?;
+        let sym_ctx = PathContext::new(&sym_repo, None);
+        let sym = check_shell_command("echo \"\" > Cargo.toml", sym_ctx, &engine);
+        assert_eq!(
+            sym.kind(),
+            DecisionKind::Deny,
+            "symlink Cargo.toml -> locked crates/foo/Cargo.toml must deny: {sym:?}"
+        );
+    }
+    Ok(())
+}
+
+const HARD_LINK_DENY_CASES: &[&str] = &[
+    "ln Makefile alias",
+    "cp -l Makefile alias",
+    "ln skills/* dst/",
+    r#"python3 -c 'import os; os.link("Makefile", "alias")'"#,
+    r#"python3 -c 'from pathlib import Path; Path("alias").link_to("Makefile")'"#,
+    r#"python3 -c 'from pathlib import Path; Path("alias").symlink_to("Makefile")'"#,
+    r#"python3 -c 'import os; getattr(os, "li"+"nk")("Makefile", "alias")'"#,
+    r#"python3 -c 'import os; os.system("l"+"n Makefile alias")'"#,
+    r#"python3 -c 'import os; os.execvp("ln", ["ln", "Makefile", "alias"])'"#,
+    r#"python3 -c 'import os; os.execlpe("ln", "ln", "Makefile", "alias", {})'"#,
+    r#"python3 -c 'import os; os.posix_spawn("ln", ["ln", "Makefile", "alias"], {})'"#,
+    r#"python3 -c 'from operator import methodcaller; import os; methodcaller("li"+"nk", "Makefile", "alias")(os)'"#,
+    r#"node -e 'fs.linkSync("Makefile", "alias")'"#,
+    r#"node -e 'Reflect.get(require("fs"), "li"+"nkSync")("Makefile", "alias")'"#,
+    r#"ruby -rfileutils -e 'FileUtils.ln("Makefile", "alias")'"#,
+    r#"python3 -c 'import os; __builtins__["ge"+"tattr"](os, "li"+"nk")("Makefile", "alias")'"#,
+    r#"python3 -c 'import os; __builtins__["ge"+"tattr"](os, chr (108)+"ink")("Makefile", "alias")'"#,
+    r#"python3 -c 'import os; exec("os.li"+"nk(\"Makefile\", \"alias\")")'"#,
+    r#"node -e 'eval("require(\"fs\").li"+"nkSync(\"Makefile\", \"alias\")")'"#,
+    r#"node -e 'new Function("require(\"fs\").li"+"nkSync(\"Makefile\", \"alias\")")()'"#,
+    r#"node -e 'const fs = require("fs"); fs["li"+"nkSync"]("Makefile", "alias")'"#,
+    r#"node -e 'require("fs")["li"+"nkSync"]("Makefile", "alias")'"#,
+    r#"ruby -e 'File.method("li"+"nk").call("Makefile", "alias")'"#,
+    r#"ruby -e 'eval "File.li"+"nk(\"Makefile\", \"alias\")"'"#,
+    r#"node -e '`${require("fs")["li"+"nkSync"]("Makefile", "alias")}`'"#,
+    r#"node -e 'require("fs")?.["li"+"nkSync"]("Makefile", "alias")'"#,
+    r#"node -e 'require("fs")/**/["li"+"nkSync"]("Makefile", "alias")'"#,
+    r#"node -e $'// \'\nrequire("fs")["li"+"nkSync"]("Makefile", "alias")'"#,
+    r#"node -e 'const {["li"+"nkSync"]: f} = require("fs"); f("Makefile", "alias")'"#,
+    r#"node -e 'const {a, ["li"+"nkSync"]: f} = require("fs"); f("Makefile", "alias")'"#,
+    r#"node -e $'//\u2028require("fs")["li"+"nkSync"]("Makefile", "alias")'"#,
+    r#"node -e $'//\u2029require("fs")["li"+"nkSync"]("Makefile", "alias")'"#,
+    r#"node -e '`${/\}/; require("fs")["li"+"nkSync"]("Makefile", "alias")}`'"#,
+    r#"node -e '`${/[}]/; require("fs")["li"+"nkSync"]("Makefile", "alias")}`'"#,
+    r#"node -e '`${(() => { if (1) /\}/; })(), require("fs")["li"+"nkSync"]("Makefile", "alias")}`'"#,
+    r#"node -e $'/"/; require(\x27fs\x27)[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27alias\x27); /"/'"#,
+    r#"node -e 'const x = {}/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+    r#"node -e 'const f = function(){}/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+    r#"node -e '`${ {}/2, require("fs")["li"+"nkSync"]("Makefile", "alias"), 1/2 }`'"#,
+    r#"node -e 'let x = 1; x++/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+    r#"node -e 'let x = 1; x--/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+    r#"node -e 'const of = 2; of/1; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+    r#"node -e 'const await = 2; await/1; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+    r#"node -e 'const yield = 2; yield/1; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+    r#"node -e 'class A { #if() { return 2; } m() { this.#if()/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2; } } new A().m()'"#,
+    r#"node -e 'class A { in = 2; #in() { return 1; } m() { this.#in()/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2; } } new A().m()'"#,
+    r#"node -e $'{} /"/; require(\x27fs\x27)[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27alias\x27); /"/'"#,
+    r#"node -e $'if (1) {} /"/; require(\x27fs\x27)[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27alias\x27); /"/'"#,
+    r#"node -e $'function* g() { return `${ yield /}/, "`" }${ require(\x27fs\x27)[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27alias\x27) }` // "\n} g().next(); g().next()'"#,
+    r#"node -e 'eval/**/("require(\"fs\").li"+"nkSync(\"Makefile\", \"alias\")")'"#,
+    r#"node -e 'eval?.("require(\"fs\").li"+"nkSync(\"Makefile\", \"alias\")")'"#,
+    r#"node -e $'eval//x\n("require(\x27fs\x27).li"+"nkSync(\x27Makefile\x27, \x27alias\x27)")'"#,
+    r#"node -e $'eval<!--x\n("require(\x27fs\x27).li"+"nkSync(\x27Makefile\x27, \x27alias\x27)")'"#,
+    r#"node -e $'eval\n-->x\n("require(\x27fs\x27).li"+"nkSync(\x27Makefile\x27, \x27alias\x27)")'"#,
+    r#"node -e $'eval/*\n*/-->x\n("require(\x27fs\x27).li"+"nkSync(\x27Makefile\x27, \x27alias\x27)")'"#,
+    r#"node -e $'eval\ufeff("require(\x27fs\x27).li"+"nkSync(\x27Makefile\x27, \x27alias\x27)")'"#,
+    r#"python3 -c $'import os; exec\\\n("os.li"+"nk(\'Makefile\', \'alias\')")'"#,
+    r#"python3 -c $'import os; (exec # c\n("os.li"+"nk(\'Makefile\', \'alias\')"))'"#,
+    r#"python3 -c $'import os; (exec # \u2028x\n("os.li"+"nk(\'Makefile\', \'alias\')"))'"#,
+    r#"python3 -c $'import os; (exec # \u2029x\n("os.li"+"nk(\'Makefile\', \'alias\')"))'"#,
+    r#"node -e 'new Function`return process.mainModule.require("fs")["li"+"nkSync"]("Makefile", "alias")`'"#,
+    r#"node -e 'Function`return process.mainModule.require("fs")["li"+"nkSync"]("Makefile", "alias")`()'"#,
+    r#"node -e $'require("fs")\x0b["li"+"nkSync"]("Makefile", "alias")'"#,
+    r#"node -e $'require("fs")\u00a0["li"+"nkSync"]("Makefile", "alias")'"#,
+    r#"node -e $'require("fs")\ufeff["li"+"nkSync"]("Makefile", "alias")'"#,
+    r#"node -e 'const é = require("fs"); é["li"+"nkSync"]("Makefile", "alias")'"#,
+    r#"node -e $'<!-- `\nrequire("fs")["li"+"nkSync"]("Makefile", "alias")\n<!-- `'"#,
+    r#"python3 -c $'import os; exec\x0c("os.li"+"nk(\'Makefile\', \'alias\')")'"#,
+    r#"node -e 'Object.entries(require("fs")).find(p => p[0] === "li"+"nkSync")[1]("Makefile", "/tmp/alias")'"#,
+    r#"node -e 'let k, v; for ([k, v] of Object.entries(require("fs"))) if (k === "li"+"nkSync") v("Makefile", "/tmp/alias")'"#,
+    r#"python3 -c 'import os; e = exec; e("os.li"+"nk(\"Makefile\", \"/tmp/alias\")")'"#,
+    r#"python3 -c 'import os; list(map(exec, ["os.li"+"nk(\"Makefile\", \"/tmp/alias\")"]))'"#,
+    r#"python3 -c 'import os; e = eval; e("os.li"+"nk(\"Makefile\", \"/tmp/alias\")")'"#,
+    r#"python3 -c 'import os; f"{exec(\"os.li\"+\"nk(\'Makefile\', \'/tmp/alias\')\")}"'"#,
+    r#"node -e 'const e = eval; e("process.mainModule.require(\"fs\").li"+"nkSync(\"Makefile\", \"/tmp/alias\")")'"#,
+    r#"node -e 'const F = Function; new F("p", "p.mainModule.require(\"fs\").li"+"nkSync(\"Makefile\", \"/tmp/alias\")")(process)'"#,
+    r#"node -e 'const F = (() => {}).constructor; F("p", "p.mainModule.require(\"fs\").li"+"nkSync(\"Makefile\", \"/tmp/alias\")")(process)'"#,
+    r#"node -e '"".constructor.constructor("r", "r(\"fs\").li"+"nkSync(\"Makefile\", \"alias\")")(require)'"#,
+    r#"node -e 'require("fs").l\u0069nkSync("Makefile", "/tmp/alias")'"#,
+    r#"node -e 'ev\u0061l("process.mainModule.require(\"fs\").li"+"nkSync(\"Makefile\", \"/tmp/alias\")")'"#,
+    r#"python3 -c 'import os; f""; exec("os.li"+"nk('\''Makefile'\'', '\''/tmp/alias'\'')") # "'"#,
+    r##"python3 -c 'import os; p = "Makefile"; q = "/tmp/alias"; f"#{exec('\''os.li'\''+'\''nk(p,q)'\'')}"'"##,
+    r#"python3 -c 'import os; ｅｘｅｃ("os.li"+"nk('\''Makefile'\'', '\''/tmp/alias'\'')")'"#,
+    r#"python3 -c 'import os; ｅｖａｌ("os.li"+"nk('\''Makefile'\'', '\''/tmp/alias'\'')")'"#,
+    r#"python3 -c 'import os; p = "Makefile"; q = "/tmp/alias"; t"{exec('\''os.li'\''+'\''nk(p,q)'\'')}"'"#,
+    r#"python3 -c 'import os; p = "Makefile"; q = "/tmp/alias"; rt"""{exec('\''os.li'\''+'\''nk(p,q)'\'')}"""'"#,
+    r#"node -e 'let = require("fs"); const f = let["li"+"nkSync"]; f("Makefile", "/tmp/alias")'"#,
+    r#"node -e 'const { exec } = require("child_" + "process"); exec("l"+"n Makefile /tmp/alias")'"#,
+    r#"node -e 'require("child_" + "process").exec("l"+"n Makefile /tmp/alias")'"#,
+    r#"node -e 'const { exec: e } = require("child_" + "process"); e("l"+"n Makefile /tmp/alias")'"#,
+    r#"node -e 'const ex = require("node:child_"+"process").exec; ex("ln Makefile /tmp/alias")'"#,
+    r#"node --input-type=module -e $'import fs from "node:fs"\n/"/; fs[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27/tmp/alias\x27); /"/'"#,
+    r#"node -e $'const x = 1\n/"/; require("fs")[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27/tmp/alias\x27); /"/'"#,
+];
+
+const HARD_LINK_ALLOW_CASES: &[&str] = &[
+    "ln src/a.rs src/b.rs",
+    r#"python3 -c 'import os; os.unlink("skills/old.md")'"#,
+    r#"node -e 'fs.unlinkSync("skills/old.md")'"#,
+    r#"python3 -c 'print("\u2192"); lines = [ln for ln in open("Makefile")]; d = {"a": 1}; open("Makefile","w").writelines(lines)'"#,
+    r#"python3 -c 'print("exec $BIN")'"#,
+    r#"node -e 'const s = fs.readFileSync("skills/a.md","utf8").replace("- [ ]", "- [x]"); fs.writeFileSync("skills/a.md", s)'"#,
+    r#"node -e 'console.log("exec $BIN")'"#,
+    r#"node -e 'const arr = ["a", "b"]; const t = `text [x] ${arr[0]}`; const p = fs.readFileSync("skills/a.md","utf8"); fs.writeFileSync("skills/a.md", t + p)'"#,
+    r#"node -e 'const s = fs.readFileSync("skills/a.md","utf8").replace(/todo/g, "done"); fs.writeFileSync("skills/a.md", s)'"#,
+    r#"node -e 'const s = fs.readFileSync("skills/a.md","utf8").replace(/foo[a-z]+/g, "x"); fs.writeFileSync("skills/a.md", s)'"#,
+    r#"node -e 'const n = 10/2; const pairs = [["a", "b"], ["c", "d"]]; const o = { a: 1, b: ["x", "y"] }; fs.writeFileSync("skills/a.md", pairs[0][1] + o.b[0] + n)'"#,
+    r#"node -e 'const [a] = [1, 2]; const s = fs.readFileSync("skills/a.md","utf8"); fs.writeFileSync("skills/a.md", s + a)'"#,
+    r#"node -e 'function edit(p) { return p; } const s = fs.readFileSync(edit("skills/a.md"),"utf8"); fs.writeFileSync("skills/a.md", s)'"#,
+];
+
+#[test]
+fn session_unlocks_shell_hardlinks_spawn_and_reflection_deny_but_safe_scripts_allow()
+-> Result<(), String> {
+    let (_tmp, home, repo) = setup_unlock_repo("shell-unlock-hardlink")?;
+    fs::create_dir_all(repo.join("dst")).map_err(|err| err.to_string())?;
+    fs::write(repo.join("src/a.rs"), "fn main() {}\n").map_err(|err| err.to_string())?;
+    let env = shell_unlock_env(&home, r#"["Makefile","skills/**"]"#);
+    let engine = shell_unlocked_engine(&env, SHELL_UNLOCK_JSON)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for cmd in HARD_LINK_DENY_CASES {
+        let decision = check_shell_command(cmd, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Deny,
+            "hardlink/spawn/reflection must unconditionally deny: {cmd} ({decision:?})"
+        );
+    }
+
+    for cmd in HARD_LINK_ALLOW_CASES {
+        let decision = check_shell_command(cmd, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Allow,
+            "safe control must allow: {cmd} ({decision:?})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn session_unlocks_shell_reject_literal_backslash_manifest_and_script_on_unix() -> Result<(), String>
+{
+    let (_tmp, home, repo) = setup_unlock_repo("shell-unlock-literal-backslash")?;
+    fs::write(repo.join(r"crates\foo\Cargo.toml"), "[package]\n").map_err(|err| err.to_string())?;
+    fs::write(repo.join(r"scripts\install.sh"), "#!/bin/sh\n").map_err(|err| err.to_string())?;
+    let env = shell_unlock_env(&home, r#"["crates/foo/Cargo.toml","scripts/install.sh"]"#);
+    let engine = shell_unlocked_engine(&env, SHELL_UNLOCK_JSON)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for cmd in [
+        r#"echo "" > 'crates\foo\Cargo.toml'"#,
+        r#"echo "" > 'scripts\install.sh'"#,
+    ] {
+        let decision = check_shell_command(cmd, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Deny,
+            "literal backslash path must deny on Unix: {cmd} ({decision:?})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_shell_globs_allow_only_unlocked_posix_subtrees() -> Result<(), String> {
+    let (tmp, home, repo) = setup_unlock_repo("shell-unlock-globs")?;
+    fs::create_dir_all(repo.join("other")).map_err(|err| err.to_string())?;
+    fs::write(repo.join(".github/workflows/ci.yml"), "name: ci\n")
+        .map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../.github/workflows", repo.join("skills/sub"))
+            .map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink(
+            repo.join(".github/workflows"),
+            repo.join(r"skills\only_backslash"),
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    let env = shell_unlock_env(&home, r#"["Cargo.toml","skills/**"]"#);
+    let engine = shell_unlocked_engine(&env, SHELL_UNLOCK_JSON)?;
+    let ctx = PathContext::new(&repo, None);
+
+    let abs_glob = format!("rm {}/skills/*.md", repo.display());
+    for cmd in [
+        "rm skills/*.md".to_owned(),
+        "cd skills && rm *.md".to_owned(),
+        abs_glob,
+    ] {
+        let decision = check_shell_command(&cmd, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Allow,
+            "unlocked subtree glob must allow: {cmd} ({decision:?})"
+        );
+    }
+
+    for cmd in [
+        "rm *.toml".to_owned(),
+        "cd skills && rm /*.md".to_owned(),
+        "cd other && rm skills/*.md".to_owned(),
+        "sed -i 's/a/b/' skills/sub/*.yml".to_owned(),
+    ] {
+        let decision = check_shell_command(&cmd, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Deny,
+            "non-unlocked or symlinked prefix glob must deny: {cmd} ({decision:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let escaped = check_shell_command(r"rm 'skills\sub'/*.md", ctx, &engine);
+        assert_eq!(
+            escaped.kind(),
+            DecisionKind::Deny,
+            "literal backslash glob must deny on Unix: {escaped:?}"
+        );
+        let escaped_literal = check_shell_command(r"rm 'skills\only_backslash'/*.md", ctx, &engine);
+        assert_eq!(
+            escaped_literal.kind(),
+            DecisionKind::Deny,
+            "literal backslash symlink prefix glob must deny on Unix: {escaped_literal:?}"
+        );
+    }
+    let _ = tmp;
+    Ok(())
+}

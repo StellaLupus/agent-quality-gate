@@ -2606,6 +2606,9 @@ fn run_isolated_git_commit(
         .env_remove("QUALITY_GATE_FAIL_ON_PROTECTED")
         .env_remove("CI")
         .env_remove("LLM_LOOP_RUN")
+        .env_remove("LLM_LOOP_ROLE")
+        .env_remove("LLM_LOOP_UNLOCK")
+        .env_remove("LLM_LOOP_TURN")
         .env_remove("AGY_AUTONOMOUS")
         .env_remove("QUALITY_GUARD_MODE");
     for &(k, v) in extra_envs {
@@ -2632,6 +2635,9 @@ fn assert_pre_commit_stub_mode_trimming(repo: &Path) -> Result<(), Box<dyn std::
             .env_remove("QUALITY_GATE_FAIL_ON_PROTECTED")
             .env_remove("CI")
             .env_remove("LLM_LOOP_RUN")
+            .env_remove("LLM_LOOP_ROLE")
+            .env_remove("LLM_LOOP_UNLOCK")
+            .env_remove("LLM_LOOP_TURN")
             .env_remove("AGY_AUTONOMOUS")
             .env_remove("QUALITY_GUARD_MODE")
             .env(k, v)

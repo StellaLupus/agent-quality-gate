@@ -1,5 +1,6 @@
 //! Shell path target checking with glob/brace expansion and mixed-manifest escalation.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -7,7 +8,7 @@ use std::path::Path;
 use globset::{GlobBuilder, GlobMatcher};
 
 use crate::guards::paths::{
-    PathContext, PathOp, check_path, classify_mixed_manifest, normalize_separators, resolve_path,
+    PathContext, PathOp, check_mixed_manifest_path, check_path, normalize_separators, resolve_path,
     strictest,
 };
 use crate::policy::PolicyEngine;
@@ -161,14 +162,25 @@ fn check_concrete_target(
     }
 
     let eff_ctx = PathContext::new(ctx.repo_root, Some(cwd));
-    let mut verdict = check_path(target_path, op, eff_ctx, engine);
-    verdict = apply_mixed_manifest_check(verdict, target, target_path, hardlink, eff_ctx, engine);
-
+    let eff_engine: Cow<'_, PolicyEngine> = if hardlink {
+        Cow::Owned(engine.without_session_unlocks())
+    } else {
+        Cow::Borrowed(engine)
+    };
+    let mut verdict = check_path(target_path, op, eff_ctx, eff_engine.as_ref());
     if hardlink && verdict.kind() != DecisionKind::Allow {
         return Decision::deny(format!(
             "hardlink operation on protected path '{target}' is denied (Level 1)"
         ));
     }
+    verdict = apply_mixed_manifest_check(
+        verdict,
+        target,
+        target_path,
+        hardlink,
+        eff_ctx,
+        eff_engine.as_ref(),
+    );
     verdict
 }
 
@@ -180,19 +192,20 @@ fn apply_mixed_manifest_check(
     eff_ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    if engine.is_level2_active() && is_mixed_manifest_target(display_target, target_path, eff_ctx) {
-        let mixed_decision = if hardlink {
-            Decision::deny(format!(
-                "hardlink operation on mixed manifest '{display_target}' is denied (Level 1)"
-            ))
-        } else {
-            engine.quality_config_decision(format!(
-                "shell mutation of mixed manifest '{display_target}' is denied"
-            ))
-        };
-        return strictest(verdict, mixed_decision);
+    let mixed = check_mixed_manifest_path(
+        target_path,
+        eff_ctx,
+        engine,
+        "shell mutation of mixed manifest",
+    );
+    let mixed_denied = mixed.kind() != DecisionKind::Allow;
+    let combined = strictest(verdict, mixed);
+    if hardlink && mixed_denied {
+        return Decision::deny(format!(
+            "hardlink operation on mixed manifest '{display_target}' is denied (Level 1)"
+        ));
     }
-    verdict
+    combined
 }
 
 fn check_unexpanded_tilde_target(
@@ -255,11 +268,23 @@ fn check_unexpanded_tilde_target(
     }
 
     let eff_ctx = PathContext::new(ctx.repo_root, Some(cwd));
+    let eff_engine: Cow<'_, PolicyEngine> = if hardlink {
+        Cow::Owned(engine.without_session_unlocks())
+    } else {
+        Cow::Borrowed(engine)
+    };
     let mut verdict = Decision::allow();
     for home in &engine.env().home_dirs {
         let candidate = home.join(&rel);
-        let d = check_path(&candidate, op, eff_ctx, engine);
-        let d = apply_mixed_manifest_check(d, target, &candidate, hardlink, eff_ctx, engine);
+        let d = check_path(&candidate, op, eff_ctx, eff_engine.as_ref());
+        let d = apply_mixed_manifest_check(
+            d,
+            target,
+            &candidate,
+            hardlink,
+            eff_ctx,
+            eff_engine.as_ref(),
+        );
         verdict = strictest(verdict, d);
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
@@ -271,43 +296,6 @@ fn check_unexpanded_tilde_target(
         ));
     }
     verdict
-}
-
-fn is_mixed_manifest_target(target: &str, target_path: &Path, eff_ctx: PathContext<'_>) -> bool {
-    if classify_mixed_manifest(target).is_some() {
-        return true;
-    }
-    if resolved_is_mixed_manifest(&resolve_path(target_path, eff_ctx)) {
-        return true;
-    }
-    #[cfg(unix)]
-    if target.contains('\\')
-        && resolved_is_mixed_manifest(&crate::guards::paths::resolve_path_literal(
-            target_path,
-            eff_ctx,
-        ))
-    {
-        return true;
-    }
-    false
-}
-
-fn resolved_is_mixed_manifest(
-    resolved: &Result<crate::guards::paths::ResolvedPath, crate::policy::PolicyError>,
-) -> bool {
-    let Ok(resolved) = resolved else {
-        return false;
-    };
-    if let Some(rel) = resolved.repo_rel_canonical.as_deref()
-        && classify_mixed_manifest(rel).is_some()
-    {
-        return true;
-    }
-    resolved
-        .canonical
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| classify_mixed_manifest(name).is_some())
 }
 
 fn check_glob_target(
@@ -461,7 +449,7 @@ fn match_glob_against_policies(
     }
 
     if engine.is_level2_active() {
-        return match_glob_against_level2(spec, &repo_candidates, engine);
+        return match_glob_against_level2(spec, &repo_candidates, cwd, ctx, engine);
     }
     Decision::allow()
 }
@@ -671,8 +659,13 @@ fn strip_dir_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 fn match_glob_against_level2(
     spec: &GlobMatchSpec<'_>,
     repo_candidates: &[String],
+    cwd: &Path,
+    ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
+    if is_glob_prefix_subtree_unlocked(spec, cwd, ctx, engine) {
+        return Decision::allow();
+    }
     for candidate in repo_candidates {
         let compiled;
         let cand_matcher = if candidate == spec.norm_pattern {
@@ -693,6 +686,58 @@ fn match_glob_against_level2(
         }
     }
     Decision::allow()
+}
+
+fn is_glob_prefix_subtree_unlocked(
+    spec: &GlobMatchSpec<'_>,
+    cwd: &Path,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> bool {
+    if spec.hardlink
+        || spec.mode != PathTargetMode::PosixShell
+        || spec.norm_pattern.starts_with('~')
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    if spec.raw_pattern.contains('\\') {
+        return false;
+    }
+    let is_abs = spec.norm_pattern.starts_with('/');
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in spec.norm_pattern.trim_start_matches('/').split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.contains(['*', '?', '[', '{']) {
+            break;
+        }
+        segs.push(seg);
+    }
+    let prefix = if is_abs {
+        if segs.is_empty() {
+            return false;
+        }
+        format!("/{}", segs.join("/"))
+    } else if segs.is_empty() {
+        ".".to_owned()
+    } else {
+        segs.join("/")
+    };
+    let Ok(resolved) = resolve_path(
+        Path::new(&prefix),
+        PathContext::new(ctx.repo_root, Some(cwd)),
+    ) else {
+        return false;
+    };
+    let (Some(lex), Some(canon)) = (
+        resolved.repo_rel_lexical.as_deref(),
+        resolved.repo_rel_canonical.as_deref(),
+    ) else {
+        return false;
+    };
+    lex == canon && engine.is_level2_subtree_unlocked(lex)
 }
 
 fn match_single_glob_against_level2(

@@ -402,6 +402,7 @@ fn check_resolved_path(
 
     let hardlink_verdict = check_hardlinks(
         resolved,
+        resolved.repo_rel_canonical.as_deref(),
         check_ctx.path_ctx,
         check_ctx.git_dirs,
         check_ctx.source_roots,
@@ -472,6 +473,25 @@ fn check_level1(
     include_global_absolute: bool,
     engine: &PolicyEngine,
 ) -> Result<Decision, PolicyError> {
+    let decision = check_level1_unsuffixed(
+        resolved,
+        op,
+        git_dirs,
+        source_roots,
+        include_global_absolute,
+        engine,
+    )?;
+    Ok(append_level1_suffix(decision, resolved, engine))
+}
+
+fn check_level1_unsuffixed(
+    resolved: &ResolvedPath,
+    op: PathOp,
+    git_dirs: &[PathBuf],
+    source_roots: &[PathBuf],
+    include_global_absolute: bool,
+    engine: &PolicyEngine,
+) -> Result<Decision, PolicyError> {
     let global = check_global_level1(resolved, op, include_global_absolute, engine)?;
     if global.kind() == DecisionKind::Deny {
         return Ok(global);
@@ -488,6 +508,29 @@ fn check_level1(
     }
 
     Ok(check_project_level1(resolved, engine))
+}
+
+fn append_deny_suffix(decision: Decision, suffix: &str) -> Decision {
+    if decision.kind() != DecisionKind::Deny || suffix.is_empty() {
+        return decision;
+    }
+    let reason = decision
+        .reason()
+        .unwrap_or("denied by policy (fail-closed)");
+    Decision::deny(format!("{reason}{suffix}"))
+}
+
+fn append_level1_suffix(
+    decision: Decision,
+    resolved: &ResolvedPath,
+    engine: &PolicyEngine,
+) -> Decision {
+    let rel = resolved
+        .repo_rel_canonical
+        .as_deref()
+        .or(resolved.repo_rel_lexical.as_deref());
+    let suffix = engine.format_unlock_deny_suffix(rel, true);
+    append_deny_suffix(decision, &suffix)
 }
 
 fn check_global_level1(
@@ -957,44 +1000,178 @@ fn check_project_level1(resolved: &ResolvedPath, engine: &PolicyEngine) -> Decis
     Decision::allow()
 }
 
+/// Checks whether a repo-relative path is unlocked under Level 2 session unlocks.
+///
+/// Defense-in-depth on Unix: callers pass `/`-normalized paths alongside
+/// [`repo_rel_has_literal_backslash`], but direct calls with raw `\` paths still
+/// fail closed instead of matching a slash-separated unlock rule.
+pub(crate) fn is_unlocked_repo_rel(rel: &str, engine: &PolicyEngine) -> bool {
+    #[cfg(unix)]
+    if rel.contains('\\') {
+        return false;
+    }
+    engine.is_level2_path_unlocked(rel)
+}
+
+pub(crate) fn is_unlocked_candidate(candidate: &Path, rel: &str, engine: &PolicyEngine) -> bool {
+    !repo_rel_has_literal_backslash(candidate, rel) && is_unlocked_repo_rel(rel, engine)
+}
+
+#[cfg(unix)]
+pub(crate) fn repo_rel_has_literal_backslash(candidate: &Path, rel: &str) -> bool {
+    !candidate.to_string_lossy().ends_with(rel)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn repo_rel_has_literal_backslash(_candidate: &Path, _rel: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub(super) fn name_has_literal_backslash(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().contains('\\')
+}
+
+#[cfg(not(unix))]
+pub(super) fn name_has_literal_backslash(_name: &std::ffi::OsStr) -> bool {
+    false
+}
+
+pub(super) fn check_level2_repo_rel(
+    rel_path: &str,
+    include_mixed_manifest: bool,
+    extra_globs: Option<&GlobSet>,
+    engine: &PolicyEngine,
+    label_prefix: &str,
+    literal_backslash: bool,
+) -> Decision {
+    if !engine.is_level2_active() || (!literal_backslash && is_unlocked_repo_rel(rel_path, engine))
+    {
+        return Decision::allow();
+    }
+    let embedded = engine.embedded();
+    let suffix = engine.format_unlock_deny_suffix(Some(rel_path), false);
+    let quality_config =
+        |reason: String| append_deny_suffix(engine.quality_config_decision(reason), &suffix);
+    if extra_globs.is_some_and(|set| set.is_match(rel_path)) {
+        return quality_config(format!(
+            "{label_prefix}protect.extra_globs path '{rel_path}' is denied"
+        ));
+    }
+    if embedded.quality_configs_set().is_match(rel_path) {
+        return quality_config(format!(
+            "{label_prefix}quality config '{rel_path}' is denied"
+        ));
+    }
+    if include_mixed_manifest && classify_mixed_manifest(rel_path).is_some() {
+        return quality_config(format!(
+            "{label_prefix}protected mixed manifest '{rel_path}' is denied"
+        ));
+    }
+    if embedded.governance_files_set().is_match(rel_path) {
+        return append_deny_suffix(
+            engine.governance_decision(format!(
+                "{label_prefix}governance file '{rel_path}' is denied in strict mode"
+            )),
+            &suffix,
+        );
+    }
+    Decision::allow()
+}
+
 fn check_level2(
     resolved: &ResolvedPath,
     extra_globs: Option<&GlobSet>,
     engine: &PolicyEngine,
 ) -> Decision {
+    let mut verdict = Decision::allow();
+    for (candidate, rel_opt) in [
+        (&resolved.lexical, resolved.repo_rel_lexical.as_deref()),
+        (&resolved.canonical, resolved.repo_rel_canonical.as_deref()),
+    ] {
+        let Some(rel) = rel_opt else {
+            continue;
+        };
+        let literal_backslash = repo_rel_has_literal_backslash(candidate, rel);
+        let step = check_level2_repo_rel(
+            rel,
+            false,
+            extra_globs,
+            engine,
+            "modification of ",
+            literal_backslash,
+        );
+        if step.kind() == DecisionKind::Deny {
+            return step;
+        }
+        verdict = strictest(verdict, step);
+    }
+    verdict
+}
+
+/// Checks whether `path` resolves to a protected mixed manifest in Level 2 and
+/// applies the session-unlock rules for both lexical and canonical representations.
+#[must_use]
+pub(crate) fn check_mixed_manifest_path(
+    path: &Path,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+    reason_prefix: &str,
+) -> Decision {
     if !engine.is_level2_active() {
         return Decision::allow();
     }
-
-    let embedded = engine.embedded();
-    let mut verdict = Decision::allow();
-    for rel in [
-        resolved.repo_rel_lexical.as_deref(),
-        resolved.repo_rel_canonical.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if extra_globs.is_some_and(|set| set.is_match(rel)) {
-            return engine.quality_config_decision(format!(
-                "modification of protect.extra_globs path '{rel}' is denied"
-            ));
-        }
-        if embedded.quality_configs_set().is_match(rel) {
-            return engine.quality_config_decision(format!(
-                "modification of quality config '{rel}' is denied"
-            ));
-        }
-        if embedded.governance_files_set().is_match(rel) {
-            verdict = strictest(
-                verdict,
-                engine.governance_decision(format!(
-                    "modification of governance file '{rel}' is denied in strict mode"
-                )),
-            );
-        }
+    match check_mixed_manifest_path_inner(path, ctx, engine, reason_prefix) {
+        Ok(decision) => decision,
+        Err(err) => err.to_decision(),
     }
-    verdict
+}
+
+fn check_mixed_manifest_path_inner(
+    path: &Path,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+    reason_prefix: &str,
+) -> Result<Decision, PolicyError> {
+    let resolved = resolve_path(path, ctx)?;
+    let mut verdict = check_mixed_manifest_resolved(&resolved, engine, reason_prefix);
+    if verdict.kind() == DecisionKind::Deny {
+        return Ok(verdict);
+    }
+    #[cfg(unix)]
+    if path.to_str().is_some_and(|s| s.contains('\\')) {
+        let literal = resolve_path_literal(path, ctx)?;
+        verdict = strictest(
+            verdict,
+            check_mixed_manifest_resolved(&literal, engine, reason_prefix),
+        );
+    }
+    Ok(verdict)
+}
+
+fn check_mixed_manifest_resolved(
+    resolved: &ResolvedPath,
+    engine: &PolicyEngine,
+    reason_prefix: &str,
+) -> Decision {
+    for (cand, rel_opt) in [
+        (&resolved.lexical, resolved.repo_rel_lexical.as_deref()),
+        (&resolved.canonical, resolved.repo_rel_canonical.as_deref()),
+    ] {
+        let normalized = path_to_normalized_string(cand);
+        if classify_mixed_manifest(&normalized).is_none() {
+            continue;
+        }
+        if rel_opt.is_some_and(|rel| is_unlocked_candidate(cand, rel, engine)) {
+            continue;
+        }
+        let suffix = engine.format_unlock_deny_suffix(rel_opt, false);
+        return engine.quality_config_decision(format!(
+            "{reason_prefix} '{}' is denied{suffix}",
+            cand.display()
+        ));
+    }
+    Decision::allow()
 }
 
 fn collect_source_roots(

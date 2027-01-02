@@ -489,6 +489,53 @@ fn cli_verify_sanitizes_poisoned_env_and_supports_skip_check() -> TestResult {
 }
 
 #[test]
+fn cli_verify_sanitizes_llm_loop_session_env_and_passes_all_canaries() -> TestResult {
+    let tmp = TempDir::new("verify-llm-loop-env")?;
+    let repo = tmp.path().join("repo");
+    // Full Contour A probe: any leaked LLM_LOOP_* env var fails the check command.
+    setup_initialized_repo(
+        &repo,
+        Some(
+            "#!/bin/sh\nset -eu\nif env | grep -q '^LLM_LOOP_'; then echo leaked >&2; exit 1; fi\nexit 0\n",
+        ),
+    )?;
+    patch_config_json(&repo, None, Some("receipt"), None, None)?;
+
+    // /usr/local/bin/quality-guard is deliberately checked by the CLI; skip the CLI
+    // smoke portion when an installed binary shadows this test build.
+    if !Path::new("/usr/local/bin/quality-guard").exists() {
+        for unlock in ["not-json", r#"[".qg-verify-canary/pyproject.toml"]"#] {
+            let poisoned_llm_env = [
+                ("LLM_LOOP_RUN", "1"),
+                ("LLM_LOOP_ROLE", "executor"),
+                ("LLM_LOOP_TURN", "turn-1"),
+                ("LLM_LOOP_UNLOCK", unlock),
+            ];
+            let out = run_verify_cli(&repo, &[], &poisoned_llm_env)?;
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "CLI verify under LLM_LOOP_* ({unlock}) failed: stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stderr, b"");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("quality-guard verify: ok"),
+                "unexpected stdout: {stdout}"
+            );
+            assert!(
+                stdout.contains("canary_3_mixed_manifest_ast")
+                    && stdout.contains("canary_6_stop_gate"),
+                "expected all canaries including mixed-manifest AST-diff and receipt Stop, got: {stdout}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn fail_open_shim_fails_verify_with_canary_name_and_cleans_temp() -> TestResult {
     let tmp = TempDir::new("verify-fail-open-shim")?;
     let repo = tmp.path().join("repo");
@@ -620,12 +667,150 @@ fn contour_a_and_b_hermetic_verify_sanitizes_poisoned_git_env_without_skip_check
 }
 
 #[test]
+fn hermetic_verify_sanitizes_llm_loop_env_in_contour_a_and_canaries() -> TestResult {
+    let tmp = TempDir::new("verify-child-llm-loop")?;
+    let repo = tmp.path().join("repo");
+    let verify_tmp = tmp.path().join("verify-tmp");
+    fs::create_dir_all(&verify_tmp)?;
+    setup_initialized_repo(
+        &repo,
+        Some(
+            "#!/bin/sh\nset -eu\nif env | grep -q '^LLM_LOOP_'; then echo leaked >&2; exit 1; fi\nexit 0\n",
+        ),
+    )?;
+    patch_config_json(&repo, None, Some("receipt"), None, None)?;
+
+    let exe = std::env::current_exe()?;
+    for unlock in ["not-json", r#"[".qg-verify-canary/pyproject.toml"]"#] {
+        let output = Command::new(&exe)
+            .args([
+                "--exact",
+                "child_hermetic_verify_full_under_poisoned_git_env",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("QG_TEST_REPO_DIR", &repo)
+            .env("QG_TEST_VERIFY_TMP", &verify_tmp)
+            .env("XDG_CONFIG_HOME", "/nonexistent/xdg")
+            .env("CI", "true")
+            .env("QUALITY_GUARD_MODE", "strict")
+            .env("LLM_LOOP_RUN", "1")
+            .env("LLM_LOOP_ROLE", "executor")
+            .env("LLM_LOOP_TURN", "turn-1")
+            .env("LLM_LOOP_UNLOCK", unlock)
+            .env("QG_TEST_EXPECT_LLM_LOOP_ENV", "1")
+            .env("AGY_AUTONOMOUS", "1")
+            .env("AGY_STOP_CHECK", "1")
+            .env("QUALITY_GUARD_SOURCE_ROOT", &repo)
+            .env("GIT_DIR", "/nonexistent/git-dir")
+            .env("GIT_INDEX_FILE", "/nonexistent/git-index")
+            .env("GIT_WORK_TREE", "/nonexistent/git-worktree")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "hermetic child verify under poisoned LLM_LOOP_* ({unlock}) failed: stdout={stdout}, stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "expected child verify test to run 1 passed test, got stdout={stdout}"
+        );
+        assert_eq!(count_entries(&verify_tmp), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn hermetic_verify_preserves_git_isolation_under_poisoned_git_config_env() -> TestResult {
+    let tmp = TempDir::new("verify-child-git-config")?;
+    let repo = tmp.path().join("repo");
+    let verify_tmp = tmp.path().join("verify-tmp");
+    let poison_home = tmp.path().join("poison-home");
+    let poison_gitconfig = poison_home.join(".gitconfig");
+    let poison_xdg_cfg = poison_home.join(".config/git/config");
+    fs::create_dir_all(&verify_tmp)?;
+    write_text(&poison_gitconfig, "[broken\n")?;
+    write_text(&poison_xdg_cfg, "[broken\n")?;
+    setup_initialized_repo(
+        &repo,
+        Some(
+            "#!/bin/sh\nset -eu\nif env | grep -qE '^(GIT_|LLM_LOOP_)'; then echo leaked >&2; exit 1; fi\nexit 0\n",
+        ),
+    )?;
+    patch_config_json(&repo, None, Some("receipt"), None, None)?;
+
+    let exe = std::env::current_exe()?;
+    let output = Command::new(&exe)
+        .args([
+            "--exact",
+            "child_hermetic_verify_full_under_poisoned_git_env",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HOME", &poison_home)
+        .env("XDG_CONFIG_HOME", poison_home.join(".config"))
+        .env("QG_TEST_REPO_DIR", &repo)
+        .env("QG_TEST_VERIFY_TMP", &verify_tmp)
+        .env("QG_TEST_EXPECT_GIT_CONFIG_ENV", "1")
+        .env("QG_TEST_EXPECT_LLM_LOOP_ENV", "1")
+        .env("GIT_DIR", "/nonexistent/git-dir")
+        .env("GIT_INDEX_FILE", "/nonexistent/git-index")
+        .env("GIT_WORK_TREE", "/nonexistent/git-worktree")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", "/nonexistent/hooks")
+        .env("GIT_CONFIG_GLOBAL", &poison_gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "0")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_NO_LAZY_FETCH", "0")
+        .env("GIT_LITERAL_PATHSPECS", "0")
+        .env("LLM_LOOP_RUN", "1")
+        .env("LLM_LOOP_ROLE", "executor")
+        .env("LLM_LOOP_TURN", "turn-1")
+        .env("LLM_LOOP_UNLOCK", r#"["Makefile"]"#)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "hermetic child verify under poisoned GIT_CONFIG_* env failed: stdout={stdout}, stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "expected child verify test to run 1 passed test, got stdout={stdout}"
+    );
+    assert_eq!(count_entries(&verify_tmp), 0);
+    Ok(())
+}
+
+#[test]
 #[ignore = "invoked in child process with poisoned GIT_* env by contour_a_and_b_hermetic_verify_sanitizes_poisoned_git_env_without_skip_check"]
 fn child_hermetic_verify_full_under_poisoned_git_env() -> TestResult {
     assert_eq!(
         std::env::var("GIT_DIR").ok().as_deref(),
         Some("/nonexistent/git-dir")
     );
+    if std::env::var("QG_TEST_EXPECT_GIT_CONFIG_ENV")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        assert_eq!(std::env::var("GIT_CONFIG_COUNT").ok().as_deref(), Some("1"));
+        assert!(std::env::var("GIT_CONFIG_GLOBAL").is_ok());
+        assert_eq!(
+            std::env::var("GIT_CONFIG_NOSYSTEM").ok().as_deref(),
+            Some("0")
+        );
+        assert_eq!(std::env::var("GIT_PAGER").ok().as_deref(), Some("cat"));
+    }
+    if std::env::var("QG_TEST_EXPECT_LLM_LOOP_ENV").ok().as_deref() == Some("1") {
+        assert_eq!(
+            std::env::var("LLM_LOOP_ROLE").ok().as_deref(),
+            Some("executor")
+        );
+        assert!(std::env::var("LLM_LOOP_UNLOCK").is_ok());
+    }
     let repo = PathBuf::from(std::env::var("QG_TEST_REPO_DIR")?);
     let verify_tmp = PathBuf::from(std::env::var("QG_TEST_VERIFY_TMP")?);
     let opts = VerifyOptions {
@@ -636,7 +821,7 @@ fn child_hermetic_verify_full_under_poisoned_git_env() -> TestResult {
         temp_base_dir: Some(verify_tmp),
     };
     let report = verify_with_options(&repo, &opts)?;
-    assert!(report.checks.len() >= 7);
+    assert_verify_steps(&report, true);
     Ok(())
 }
 
@@ -654,15 +839,15 @@ fn write_text(path: &Path, content: &str) -> TestResult {
 
 fn sanitize_test_cmd(cmd: &mut Command, home: Option<&Path>) {
     for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GIT_") {
-            cmd.env_remove(key);
+        let key = key.to_string_lossy();
+        if key.starts_with("GIT_") || key.starts_with("LLM_LOOP_") {
+            cmd.env_remove(key.as_ref());
         }
     }
     for var in [
         "XDG_CONFIG_HOME",
         "CI",
         "QUALITY_GUARD_MODE",
-        "LLM_LOOP_RUN",
         "AGY_AUTONOMOUS",
         "AGY_STOP_CHECK",
     ] {
