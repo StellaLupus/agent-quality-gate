@@ -6,10 +6,11 @@ use serde_json::{Map, Value};
 
 use crate::guards::paths::{
     PathContext, PathOp, ResolvedPath, check_path, check_path_level1_excluding_global_absolute,
-    check_path_strict_source_roots, path_starts_with_ci, resolve_path, validate_env_roots,
+    check_path_strict_source_roots, is_unlocked_candidate, path_starts_with_ci, resolve_path,
+    validate_env_roots,
 };
 use crate::guards::shell::check_shell_command;
-use crate::policy::{GuardEnv, GuardMode, PolicyEngine, ProofOfDoneMode, Scope};
+use crate::policy::{GuardEnv, GuardMode, PolicyEngine, PolicyError, ProofOfDoneMode, Scope};
 use crate::proof::{
     MAX_STOP_RETRIES, StopRetryState, claude_session_key, evaluate_stop_gate, load_stop_retries,
     proof_mode, record_hybrid_baseline, remove_hybrid_baseline, reset_stop_retries,
@@ -342,12 +343,47 @@ fn eval_skills_change(
     if engine.effective_mode() == GuardMode::Interactive {
         claude_allow_response("ConfigChange", Some(raw.to_owned()))
     } else {
-        fail_closed_response(
-            Client::Claude,
-            "ConfigChange",
-            "ConfigChange 'skills' is denied in strict mode",
-        )
+        match is_unlocked_repo_skill_path(raw, ctx, engine) {
+            Ok(true) => claude_allow_response("ConfigChange", Some(raw.to_owned())),
+            Ok(false) => fail_closed_response(
+                Client::Claude,
+                "ConfigChange",
+                "ConfigChange 'skills' is denied in strict mode",
+            ),
+            Err(err) => fail_closed_response(Client::Claude, "ConfigChange", &err.to_string()),
+        }
     }
+}
+
+fn is_unlocked_repo_skill_path(
+    raw: &str,
+    ctx: PathContext<'_>,
+    engine: &PolicyEngine,
+) -> Result<bool, PolicyError> {
+    let path = Path::new(raw);
+    let resolved = resolve_path(path, ctx)?;
+    if !resolved_is_unlocked_repo_skill(&resolved, engine) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    if raw.contains('\\') {
+        let literal = resolve_path_literal(path, ctx)?;
+        if !resolved_is_unlocked_repo_skill(&literal, engine) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn resolved_is_unlocked_repo_skill(resolved: &ResolvedPath, engine: &PolicyEngine) -> bool {
+    let (Some(rel_lex), Some(rel_canon)) = (
+        resolved.repo_rel_lexical.as_deref(),
+        resolved.repo_rel_canonical.as_deref(),
+    ) else {
+        return false;
+    };
+    is_unlocked_candidate(&resolved.lexical, rel_lex, engine)
+        && is_unlocked_candidate(&resolved.canonical, rel_canon, engine)
 }
 
 fn verify_policy_settings_path(

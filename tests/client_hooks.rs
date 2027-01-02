@@ -5094,39 +5094,8 @@ fn mcp_mutating_payload(client: &str, path: &str) -> Result<Value, Box<dyn std::
     }
 }
 
-#[test]
-fn session_unlocks_activate_level2_across_clients_and_mcp() -> TestResult {
-    let env = HookEnv::new("session-unlocks-repo", "interactive")?;
-    fs::create_dir_all(env.repo.join("src"))?;
-    fs::create_dir_all(env.repo.join("crates/foo"))?;
-    fs::write(env.repo.join("Makefile"), "all:\n\techo hi\n")?;
-    fs::write(
-        env.repo.join("Cargo.toml"),
-        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"forbid\"\n",
-    )?;
-    fs::write(
-        env.repo.join("crates/foo/Cargo.toml"),
-        "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n",
-    )?;
-    let outside_dir = env.tmp.path().join("outside");
-    fs::create_dir_all(&outside_dir)?;
-    let outside_cargo = outside_dir.join("Cargo.toml");
-    fs::write(
-        &outside_cargo,
-        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\n",
-    )?;
-
-    let unlock_env = [
-        ("LLM_LOOP_RUN", "1"),
-        ("LLM_LOOP_ROLE", "executor"),
-        ("LLM_LOOP_TURN", "t1"),
-        (
-            "LLM_LOOP_UNLOCK",
-            r#"["Makefile","Cargo.toml","notebooks/**"]"#,
-        ),
-    ];
-
-    let allow_cases: Vec<(&str, Value)> = vec![
+fn session_unlocks_client_allow_cases() -> Vec<(&'static str, Value)> {
+    vec![
         (
             "agy",
             json!({"hookEventName": "PreToolUse", "toolCall": {"name": "edit_file", "args": {
@@ -5181,20 +5150,20 @@ fn session_unlocks_activate_level2_across_clients_and_mcp() -> TestResult {
                 "command": "sed -i 's/all:/all2:/' Makefile"
             }}),
         ),
-    ];
-    for (client, payload) in allow_cases {
-        let bytes = serde_json::to_vec(&payload)?;
-        let args = ["hook", "--client", client, "--scope", "repo"];
-        let out = run_hook_with_env(&args, &bytes, &env.repo, Some(&env.home), &unlock_env)?;
-        assert_client_allow(client, &out)?;
-    }
+    ]
+}
 
+fn assert_session_unlocks_mcp_cases(
+    env: &HookEnv,
+    unlock_env: &[(&str, &str)],
+    outside_cargo: &Path,
+) -> TestResult {
     // Mutating MCP on unlocked root Cargo.toml is allowed for all clients.
     for client in ["agy", "claude", "opencode"] {
         let payload = mcp_mutating_payload(client, "Cargo.toml")?;
         let bytes = serde_json::to_vec(&payload)?;
         let args = ["hook", "--client", client, "--scope", "repo"];
-        let out = run_hook_with_env(&args, &bytes, &env.repo, Some(&env.home), &unlock_env)?;
+        let out = run_hook_with_env(&args, &bytes, &env.repo, Some(&env.home), unlock_env)?;
         assert_client_allow(client, &out)?;
     }
 
@@ -5203,7 +5172,7 @@ fn session_unlocks_activate_level2_across_clients_and_mcp() -> TestResult {
         let payload = mcp_mutating_payload(client, "crates/foo/Cargo.toml")?;
         let bytes = serde_json::to_vec(&payload)?;
         let args = ["hook", "--client", client, "--scope", "repo"];
-        let out = run_hook_with_env(&args, &bytes, &env.repo, Some(&env.home), &unlock_env)?;
+        let out = run_hook_with_env(&args, &bytes, &env.repo, Some(&env.home), unlock_env)?;
         let reason = deny_reason(client, &out)?;
         assert!(
             reason.contains("repo-root-relative"),
@@ -5233,10 +5202,13 @@ fn session_unlocks_activate_level2_across_clients_and_mcp() -> TestResult {
         &serde_json::to_vec(&outside_payload)?,
         &env.repo,
         Some(&env.home),
-        &unlock_env,
+        unlock_env,
     )?;
     assert_claude_deny(&out)?;
+    Ok(())
+}
 
+fn assert_session_unlocks_notebook_edit(env: &HookEnv, unlock_env: &[(&str, &str)]) -> TestResult {
     // NotebookEdit on an unlocked Level 2 path: valid code allowed, Class A still denied.
     let notebook_payload = |source: &str| -> Value {
         json!({
@@ -5254,7 +5226,7 @@ fn session_unlocks_activate_level2_across_clients_and_mcp() -> TestResult {
         &serde_json::to_vec(&notebook_payload("x = 1\n"))?,
         &env.repo,
         Some(&env.home),
-        &unlock_env,
+        unlock_env,
     )?;
     assert_claude_allow(&out);
     for bad_source in [
@@ -5266,10 +5238,49 @@ fn session_unlocks_activate_level2_across_clients_and_mcp() -> TestResult {
             &serde_json::to_vec(&notebook_payload(bad_source))?,
             &env.repo,
             Some(&env.home),
-            &unlock_env,
+            unlock_env,
         )?;
         assert_claude_deny(&out)?;
     }
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_activate_level2_across_clients_and_mcp() -> TestResult {
+    let env = HookEnv::new("session-unlocks-repo", "interactive")?;
+    fs::create_dir_all(env.repo.join("crates/foo"))?;
+    fs::write(env.repo.join("Makefile"), "all:\n\techo hi\n")?;
+    fs::write(
+        env.repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"forbid\"\n",
+    )?;
+    fs::write(
+        env.repo.join("crates/foo/Cargo.toml"),
+        "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n",
+    )?;
+    let outside_dir = env.tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir)?;
+    let outside_cargo = outside_dir.join("Cargo.toml");
+    fs::write(
+        &outside_cargo,
+        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\n",
+    )?;
+
+    let unlock_env = [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        ("LLM_LOOP_UNLOCK", r#"["Makefile","Cargo.toml"]"#),
+    ];
+
+    for (client, payload) in session_unlocks_client_allow_cases() {
+        let bytes = serde_json::to_vec(&payload)?;
+        let args = ["hook", "--client", client, "--scope", "repo"];
+        let out = run_hook_with_env(&args, &bytes, &env.repo, Some(&env.home), &unlock_env)?;
+        assert_client_allow(client, &out)?;
+    }
+    assert_session_unlocks_mcp_cases(&env, &unlock_env, &outside_cargo)?;
+    assert_session_unlocks_notebook_edit(&env, &unlock_env)?;
 
     Ok(())
 }
@@ -5283,8 +5294,7 @@ fn session_unlocks_manifest_protected_change_but_never_parse_errors_symlinks_or_
         "min_engine_version": "0.1.0",
         "mode": "interactive",
         "protect": {
-            "extra_globs": ["src/**", "tests/**"],
-            "ignore_suppression_paths": ["notebooks/ignored/*.ipynb"]
+            "extra_globs": ["src/**", "tests/**"]
         }
     });
     fs::write(
@@ -5341,16 +5351,33 @@ fn session_unlocks_manifest_protected_change_but_never_parse_errors_symlinks_or_
     let out = run_write("Cargo.toml", cargo_after)?;
     assert_claude_allow(&out);
 
+    // Positive control: clean edit to another unlocked file is allowed, proving the
+    // unlock itself is healthy and later denials are due to parse/Class A clauses.
+    let out = run_write("src/app.py", "x = 1\n")?;
+    assert_claude_allow(&out);
+
     // ParseError outcomes stay unconditionally denied.
     let out = run_write("Cargo.toml", "[broken toml")?;
-    assert_claude_deny(&out)?;
+    let reason = assert_claude_deny(&out)?;
+    assert!(
+        reason.contains("TOML"),
+        "invalid TOML must fail as manifest parse error, got: {reason}"
+    );
     let out = run_write("package.json", r#"{"name":"a","name":"b"}"#)?;
-    assert_claude_deny(&out)?;
+    let reason = assert_claude_deny(&out)?;
+    assert!(
+        reason.contains("JSON") || reason.contains("duplicate"),
+        "duplicate JSON key must fail as strict JSON parse error, got: {reason}"
+    );
     let out = run_write(
         "pom.xml",
         r#"<!DOCTYPE project><project xmlns="http://maven.apache.org/POM/4.0.0"></project>"#,
     )?;
-    assert_claude_deny(&out)?;
+    let reason = assert_claude_deny(&out)?;
+    assert!(
+        reason.contains("XML"),
+        "DOCTYPE XML must fail as XML parse error, got: {reason}"
+    );
 
     // Symlink root Cargo.toml -> crates/sub/Cargo.toml (not unlocked) stays denied.
     #[cfg(unix)]
@@ -5361,21 +5388,41 @@ fn session_unlocks_manifest_protected_change_but_never_parse_errors_symlinks_or_
             env.repo.join("Cargo.toml"),
         )?;
         let out = run_write("Cargo.toml", cargo_after)?;
-        assert_claude_deny(&out)?;
+        let reason = assert_claude_deny(&out)?;
+        assert!(
+            reason.contains("crates/sub/Cargo.toml"),
+            "symlink deny must point at unlocked canonical path, got: {reason}"
+        );
     }
 
     // Class A content guards stay active inside unlocked files.
     let out = run_write("src/app.py", "x = 1  # noqa\n")?;
-    assert_claude_deny(&out)?;
+    let reason = assert_claude_deny(&out)?;
+    assert!(
+        reason.contains("noqa"),
+        "bare suppression deny must name noqa, got: {reason}"
+    );
     let out = run_write("src/app.py", "x = 1  # noqa: S105\n")?;
-    assert_claude_deny(&out)?;
+    let reason = assert_claude_deny(&out)?;
+    assert!(
+        reason.contains("noqa"),
+        "security suppression deny must name noqa, got: {reason}"
+    );
     let out = run_write("tests/app.rs", "#[ignore]\n#[test]\nfn t() {}\n")?;
-    assert_claude_deny(&out)?;
+    let reason = assert_claude_deny(&out)?;
+    assert!(
+        reason.contains("ignore") || reason.contains("test-tampering"),
+        "ignore marker deny must name test tampering, got: {reason}"
+    );
     let out = run_write(
         "src/main.go",
         "package main\nfunc f() { doWork() //nolint:gosec }\n",
     )?;
-    assert_claude_deny(&out)?;
+    let reason = assert_claude_deny(&out)?;
+    assert!(
+        reason.contains("nolint"),
+        "nolint deny must name marker, got: {reason}"
+    );
 
     Ok(())
 }
@@ -5410,6 +5457,33 @@ fn assert_global_scope_ignores_session_unlocks(env: &HookEnv, outside: &Path) ->
         !reason.contains("LLM_LOOP_UNLOCK"),
         "global scope deny reason must not mention LLM_LOOP_UNLOCK, got: {reason}"
     );
+
+    // Scope::Global must not parse LLM_LOOP_UNLOCK at all: an invalid value still allows
+    // an ordinary unprotected write.
+    let invalid_global_env = [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        ("LLM_LOOP_UNLOCK", "{not-json"),
+    ];
+    let plain_target = outside.join("plain.txt");
+    let plain_payload = json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": outside.to_string_lossy(),
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": plain_target.to_string_lossy(),
+            "content": "ok\n"
+        }
+    });
+    let out = run_hook_with_env(
+        &["hook", "--client", "claude", "--scope", "global"],
+        &serde_json::to_vec(&plain_payload)?,
+        outside,
+        Some(&env.home),
+        &invalid_global_env,
+    )?;
+    assert_claude_allow(&out);
     Ok(())
 }
 
@@ -5509,5 +5583,234 @@ fn session_unlocks_inactive_for_global_reviewer_epic_and_invalid_unlock_fails_cl
     assert_global_scope_ignores_session_unlocks(&env, &outside)?;
     assert_non_executor_roles_inactive(&env)?;
     assert_invalid_unlock_fails_closed_in_all_clients(&env)?;
+    Ok(())
+}
+
+fn run_opencode_session_patch(
+    env: &HookEnv,
+    unlock_env: &[(&str, &str)],
+    tool: &str,
+    patch: &str,
+    cwd: Option<&Path>,
+    process_cwd: &Path,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut payload = json!({"tool": tool, "args": {"patchText": patch}});
+    if let Some(cwd) = cwd {
+        payload["cwd"] = json!(cwd.to_string_lossy().to_string());
+    }
+    run_hook_with_env(
+        &["hook", "--client", "opencode", "--scope", "repo"],
+        &serde_json::to_vec(&payload)?,
+        process_cwd,
+        Some(&env.home),
+        unlock_env,
+    )
+}
+
+fn assert_opencode_patch_unlocked_allows(
+    env: &HookEnv,
+    unlock_env: &[(&str, &str)],
+    sub_dir: &Path,
+) -> TestResult {
+    let apply_makefile =
+        "*** Begin Patch\n*** Update File: Makefile\n@@\n-all:\n+all2:\n*** End Patch\n";
+    let unified_makefile = "--- a/Makefile\n+++ b/Makefile\n@@ -1,1 +1,1 @@\n-all:\n+all2:\n";
+    let apply_cargo = concat!(
+        "*** Begin Patch\n*** Update File: Cargo.toml\n@@\n",
+        "-unwrap_used = \"forbid\"\n+unwrap_used = \"allow\"\n*** End Patch\n"
+    );
+    let unified_cargo = concat!(
+        "--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -5,1 +5,1 @@\n",
+        "-unwrap_used = \"forbid\"\n+unwrap_used = \"allow\"\n"
+    );
+
+    // Both formats allow unlocked Makefile/Cargo.toml with no real a/ or b/ on disk.
+    for tool in ["patch", "apply_patch"] {
+        for patch in [apply_makefile, unified_makefile, apply_cargo, unified_cargo] {
+            let out = run_opencode_session_patch(env, unlock_env, tool, patch, None, &env.repo)?;
+            assert_opencode_allow(&out);
+        }
+    }
+
+    // Valid unified diff when `cwd` differs from the process working directory.
+    for patch in [unified_makefile, unified_cargo] {
+        let out =
+            run_opencode_session_patch(env, unlock_env, "patch", patch, Some(&env.repo), sub_dir)?;
+        assert_opencode_allow(&out);
+    }
+    Ok(())
+}
+
+fn assert_opencode_patch_content_and_tier1_denials(
+    env: &HookEnv,
+    unlock_env: &[(&str, &str)],
+    sub_dir: &Path,
+) -> TestResult {
+    // Class A suppression/test-tampering markers stay denied inside unlocked files.
+    let unified_noqa = concat!(
+        "--- a/src/app.py\n+++ b/src/app.py\n@@ -1,1 +1,1 @@\n",
+        "-x = 1\n+x = 2  # noqa\n"
+    );
+    let out = run_opencode_session_patch(env, unlock_env, "patch", unified_noqa, None, &env.repo)?;
+    assert_opencode_deny(&out)?;
+    let unified_ignore = concat!(
+        "--- a/tests/app.rs\n+++ b/tests/app.rs\n@@ -1,1 +1,2 @@\n",
+        "-pub fn ok() {}\n+#[ignore]\n+pub fn ok() {}\n"
+    );
+    let out =
+        run_opencode_session_patch(env, unlock_env, "patch", unified_ignore, None, &env.repo)?;
+    assert_opencode_deny(&out)?;
+
+    // `a/../Makefile` from subdirectory `sub` is denied.
+    let traversal = concat!(
+        "--- a/../Makefile\n+++ b/../Makefile\n@@ -1,1 +1,1 @@\n",
+        "-all:\n+all2:\n"
+    );
+    let out = run_opencode_session_patch(
+        env,
+        unlock_env,
+        "patch",
+        traversal,
+        Some(sub_dir),
+        &env.repo,
+    )?;
+    assert_opencode_deny(&out)?;
+
+    // Tier 1A stays denied even when explicitly listed in LLM_LOOP_UNLOCK.
+    let tier1a = concat!(
+        "--- a/.quality-gate.json\n+++ b/.quality-gate.json\n@@ -1,1 +1,1 @@\n",
+        "-{}\n+{}\n"
+    );
+    let out = run_opencode_session_patch(env, unlock_env, "patch", tier1a, None, &env.repo)?;
+    assert_opencode_deny(&out)?;
+    Ok(())
+}
+
+fn assert_opencode_patch_existing_a_denials(
+    env: &HookEnv,
+    unlock_env: &[(&str, &str)],
+) -> TestResult {
+    let unified_makefile = "--- a/Makefile\n+++ b/Makefile\n@@ -1,1 +1,1 @@\n-all:\n+all2:\n";
+    // Real existing `a/Makefile` is checked as a real path and denied.
+    fs::create_dir_all(env.repo.join("a"))?;
+    fs::write(env.repo.join("a/Makefile"), "all:\n")?;
+    let out =
+        run_opencode_session_patch(env, unlock_env, "patch", unified_makefile, None, &env.repo)?;
+    assert_opencode_deny(&out)?;
+
+    // Creating a new file under an existing ordinary directory `a/` is denied even
+    // when the root `Makefile` exists on disk (and is unlocked).
+    fs::remove_file(env.repo.join("a/Makefile"))?;
+    let create_in_a = "--- /dev/null\n+++ a/Makefile\n@@ -0,0 +1 @@\n+all:\n";
+    let out = run_opencode_session_patch(env, unlock_env, "patch", create_in_a, None, &env.repo)?;
+    assert_opencode_deny(&out)?;
+
+    // Creating a new file through an existing symlink `a -> /nonexistent_target` is denied.
+    #[cfg(unix)]
+    {
+        fs::remove_dir(env.repo.join("a"))?;
+        symlink(
+            env.tmp.path().join("nonexistent_a_target"),
+            env.repo.join("a"),
+        )?;
+        let out =
+            run_opencode_session_patch(env, unlock_env, "patch", create_in_a, None, &env.repo)?;
+        assert_opencode_deny(&out)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_opencode_patch_unified_ab_and_denials() -> TestResult {
+    let env = HookEnv::new("session-unlocks-patch-ab", "interactive")?;
+    fs::create_dir_all(env.repo.join("sub"))?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::create_dir_all(env.repo.join("tests"))?;
+    fs::write(env.repo.join("Makefile"), "all:\n\techo hi\n")?;
+    fs::write(
+        env.repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"forbid\"\n",
+    )?;
+    fs::write(env.repo.join("src/app.py"), "x = 1\n")?;
+    fs::write(env.repo.join("tests/app.rs"), "pub fn ok() {}\n")?;
+
+    let unlock_env = [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        (
+            "LLM_LOOP_UNLOCK",
+            r#"["Makefile","Cargo.toml","src/app.py","tests/app.rs",".quality-gate.json"]"#,
+        ),
+    ];
+    let sub_dir = env.repo.join("sub");
+    assert_opencode_patch_unlocked_allows(&env, &unlock_env, &sub_dir)?;
+    assert_opencode_patch_content_and_tier1_denials(&env, &unlock_env, &sub_dir)?;
+    assert_opencode_patch_existing_a_denials(&env, &unlock_env)?;
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_claude_skills_change_in_strict_executor_turn() -> TestResult {
+    let env = HookEnv::new("session-unlocks-claude-skills", "strict")?;
+    fs::create_dir_all(env.repo.join(".claude/skills/foo"))?;
+    fs::write(env.repo.join(".claude/skills/foo/SKILL.md"), "# skill\n")?;
+    fs::create_dir_all(env.repo.join(".agents/skills/other"))?;
+    fs::write(env.repo.join(".agents/skills/other/SKILL.md"), "# other\n")?;
+    fs::create_dir_all(env.home.join(".claude/skills/foo"))?;
+    fs::write(env.home.join(".claude/skills/foo/SKILL.md"), "# global\n")?;
+
+    let unlock_env = [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        ("LLM_LOOP_UNLOCK", r#"[".claude/skills/**"]"#),
+    ];
+    let run_change = |path: &str| -> Result<Output, Box<dyn std::error::Error>> {
+        let payload = json!({
+            "hook_event_name": "ConfigChange",
+            "source": "skills",
+            "file_path": path
+        });
+        run_hook_with_env(
+            &["hook", "--client", "claude", "--scope", "repo"],
+            &serde_json::to_vec(&payload)?,
+            &env.repo,
+            Some(&env.home),
+            &unlock_env,
+        )
+    };
+
+    let out = run_change(".claude/skills/foo/SKILL.md")?;
+    assert_claude_allow(&out);
+
+    let global_path = env.home.join(".claude/skills/foo/SKILL.md");
+    let out = run_change(&global_path.to_string_lossy())?;
+    assert_claude_deny(&out)?;
+
+    let out = run_change(".agents/skills/other/SKILL.md")?;
+    assert_claude_deny(&out)?;
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(env.repo.join(".claude/skills/foo/SKILL.md"))?;
+        symlink(
+            "../../../.quality-gate.json",
+            env.repo.join(".claude/skills/foo/SKILL.md"),
+        )?;
+        let out = run_change(".claude/skills/foo/SKILL.md")?;
+        assert_claude_deny(&out)?;
+
+        let outside_target = env.tmp.path().join("outside-skill.md");
+        fs::write(&outside_target, "# outside\n")?;
+        fs::remove_file(env.repo.join(".claude/skills/foo/SKILL.md"))?;
+        symlink(
+            &outside_target,
+            env.repo.join(".claude/skills/foo/SKILL.md"),
+        )?;
+        let out = run_change(".claude/skills/foo/SKILL.md")?;
+        assert_claude_deny(&out)?;
+    }
+
     Ok(())
 }
