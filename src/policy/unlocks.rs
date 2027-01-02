@@ -74,7 +74,7 @@ impl SessionUnlocks {
 
     #[must_use]
     pub(crate) fn matches_path(&self, normalized_repo_rel: &str) -> bool {
-        if !self.active || normalized_repo_rel.is_empty() {
+        if !self.active || !is_clean_repo_rel(normalized_repo_rel) {
             return false;
         }
         self.set
@@ -84,7 +84,7 @@ impl SessionUnlocks {
 
     #[must_use]
     pub(crate) fn matches_subtree(&self, normalized_repo_rel_dir: &str) -> bool {
-        if !self.active || normalized_repo_rel_dir.is_empty() {
+        if !self.active || !is_clean_repo_rel(normalized_repo_rel_dir) {
             return false;
         }
         let lower = normalized_repo_rel_dir.to_ascii_lowercase();
@@ -116,10 +116,11 @@ impl SessionUnlocks {
         if let Some(hint) = self.basename_hint(&rel) {
             return hint;
         }
-        if self
-            .loose_star_set
-            .as_ref()
-            .is_some_and(|set| set.is_match(&rel))
+        if !self.matches_path(&rel)
+            && self
+                .loose_star_set
+                .as_ref()
+                .is_some_and(|set| set.is_match(&rel))
         {
             return " ('*' in LLM_LOOP_UNLOCK does not cross '/'; use '**' for subdirectories)"
                 .to_owned();
@@ -161,6 +162,15 @@ impl SessionUnlocks {
         }
         None
     }
+}
+
+fn is_clean_repo_rel(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains("//")
+        && !path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
 }
 
 /// Normalizes a repo-relative lookup path (`\` to `/`, strips leading `./` and trailing `/`).
@@ -444,6 +454,28 @@ mod tests {
     }
 
     #[test]
+    fn matches_path_and_subtree_reject_dirty_paths() -> Result<(), String> {
+        let env = executor_env(r#"["skills/**","Cargo.toml",".github/**"]"#);
+        let unlocks = SessionUnlocks::from_env(Scope::Repo, &env).map_err(|err| err.to_string())?;
+        assert!(!unlocks.matches_path("skills/../Cargo.toml"));
+        assert!(!unlocks.matches_path("skills/../.github"));
+        assert!(!unlocks.matches_subtree("skills/../.github"));
+        for dirty in [
+            "/skills/a.md",
+            "skills//a.md",
+            "./skills/a.md",
+            "skills/./a.md",
+            "skills/../a.md",
+        ] {
+            assert!(!unlocks.matches_path(dirty), "must reject '{dirty}'");
+        }
+        assert!(unlocks.matches_path("skills/a.md"));
+        assert!(unlocks.matches_subtree("skills"));
+        assert!(unlocks.matches_subtree("skills/sub"));
+        Ok(())
+    }
+
+    #[test]
     fn deny_suffix_hints_cover_tier1_literal_basename_and_loose_star() -> Result<(), String> {
         let env = executor_env(r#"["Makefile","scripts/*"]"#);
         let unlocks = SessionUnlocks::from_env(Scope::Repo, &env).map_err(|err| err.to_string())?;
@@ -467,10 +499,7 @@ mod tests {
             unlocks.format_deny_suffix(Some("scripts/lib/a.sh"), false),
             " ('*' in LLM_LOOP_UNLOCK does not cross '/'; use '**' for subdirectories)"
         );
-        assert_eq!(
-            unlocks.format_deny_suffix(Some("scripts/a.sh"), false),
-            " ('*' in LLM_LOOP_UNLOCK does not cross '/'; use '**' for subdirectories)"
-        );
+        assert_eq!(unlocks.format_deny_suffix(Some("scripts/a.sh"), false), "");
         assert_eq!(unlocks.format_deny_suffix(Some("other.txt"), false), "");
 
         let empty = SessionUnlocks::empty();

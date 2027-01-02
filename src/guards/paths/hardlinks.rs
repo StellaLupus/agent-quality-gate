@@ -39,6 +39,7 @@ use super::{PathContext, ResolvedPath};
 #[cfg(unix)]
 pub(super) fn check_hardlinks(
     resolved: &ResolvedPath,
+    target_repo_rel: Option<&str>,
     ctx: PathContext<'_>,
     git_dirs: &[PathBuf],
     foreign_source_roots: &[PathBuf],
@@ -48,6 +49,7 @@ pub(super) fn check_hardlinks(
     let targets = collect_target_file_ids(resolved)?;
     check_file_ids_hardlinks(
         &targets,
+        target_repo_rel,
         ctx,
         git_dirs,
         foreign_source_roots,
@@ -59,6 +61,7 @@ pub(super) fn check_hardlinks(
 #[cfg(unix)]
 pub(super) fn check_file_ids_hardlinks(
     targets: &HashSet<FileId>,
+    target_repo_rel: Option<&str>,
     ctx: PathContext<'_>,
     git_dirs: &[PathBuf],
     foreign_source_roots: &[PathBuf],
@@ -84,7 +87,8 @@ pub(super) fn check_file_ids_hardlinks(
         return Ok(src_verdict);
     }
 
-    let repo_verdict = check_repo_hardlinks(targets, ctx.repo_root, extra_globs, engine)?;
+    let repo_verdict =
+        check_repo_hardlinks(targets, target_repo_rel, ctx.repo_root, extra_globs, engine)?;
     Ok(strictest(
         strictest(global_verdict, git_verdict),
         strictest(src_verdict, repo_verdict),
@@ -94,6 +98,7 @@ pub(super) fn check_file_ids_hardlinks(
 #[cfg(not(unix))]
 pub(super) fn check_hardlinks(
     _resolved: &ResolvedPath,
+    _target_repo_rel: Option<&str>,
     _ctx: PathContext<'_>,
     _git_dirs: &[std::path::PathBuf],
     _foreign_source_roots: &[std::path::PathBuf],
@@ -430,6 +435,7 @@ fn check_roots_hardlinks(
 #[cfg(unix)]
 struct RepoWalkEnv<'a> {
     targets: &'a HashSet<FileId>,
+    target_repo_rel: Option<&'a str>,
     extra_globs: Option<&'a GlobSet>,
     engine: &'a PolicyEngine,
     active_project_globs: Vec<String>,
@@ -438,6 +444,7 @@ struct RepoWalkEnv<'a> {
 #[cfg(unix)]
 fn check_repo_hardlinks(
     targets: &HashSet<FileId>,
+    target_repo_rel: Option<&str>,
     repo_root: &Path,
     extra_globs: Option<&GlobSet>,
     engine: &PolicyEngine,
@@ -464,6 +471,7 @@ fn check_repo_hardlinks(
     };
     let env = RepoWalkEnv {
         targets,
+        target_repo_rel,
         extra_globs,
         engine,
         active_project_globs,
@@ -596,6 +604,7 @@ fn walk_repo_entry(
     if meta.nlink() > 1 && env.targets.contains(&(meta.dev(), meta.ino())) {
         return Ok(classify_hardlink_repo_file(
             child_rel,
+            env.target_repo_rel,
             env.extra_globs,
             env.engine,
         ));
@@ -635,7 +644,7 @@ fn check_repo_symlink_entry(
 ) -> Result<Decision, PolicyError> {
     let mut verdict =
         if link_meta.nlink() > 1 && env.targets.contains(&(link_meta.dev(), link_meta.ino())) {
-            classify_hardlink_repo_file(child_rel, env.extra_globs, env.engine)
+            classify_hardlink_repo_file(child_rel, env.target_repo_rel, env.extra_globs, env.engine)
         } else {
             Decision::allow()
         };
@@ -690,7 +699,12 @@ fn check_repo_symlink_entry(
             .targets
             .contains(&(target_meta.dev(), target_meta.ino()))
     {
-        let file_verdict = classify_hardlink_repo_file(child_rel, env.extra_globs, env.engine);
+        let file_verdict = classify_hardlink_repo_file(
+            child_rel,
+            env.target_repo_rel,
+            env.extra_globs,
+            env.engine,
+        );
         verdict = strictest(verdict, file_verdict);
     }
 
@@ -735,6 +749,7 @@ fn is_protected_or_ancestor_repo_dir(
 #[cfg(unix)]
 fn classify_hardlink_repo_file(
     rel_path: &str,
+    target_repo_rel: Option<&str>,
     extra_globs: Option<&GlobSet>,
     engine: &PolicyEngine,
 ) -> Decision {
@@ -744,28 +759,44 @@ fn classify_hardlink_repo_file(
         .is_match(rel_path)
     {
         return Decision::deny(format!(
-            "hardlink alias to active self-protected file '{rel_path}'"
+            "hardlink alias to active self-protected file '{rel_path}'{}",
+            engine.format_unlock_deny_suffix(Some(rel_path), true)
         ));
     }
     if !engine.is_level2_active() {
         return Decision::allow();
     }
+    let self_match = target_repo_rel
+        .is_some_and(|target| super::resolve::paths_equal(Path::new(target), Path::new(rel_path)));
+    if self_match && engine.is_level2_path_unlocked(rel_path) {
+        return Decision::allow();
+    }
+    let suffix = engine.format_unlock_deny_suffix(Some(rel_path), false);
     if embedded.quality_configs_set().is_match(rel_path)
         || extra_globs.is_some_and(|set| set.is_match(rel_path))
     {
-        return engine.quality_config_decision(format!(
-            "hardlink alias to quality config '{rel_path}' is denied"
-        ));
+        return super::append_deny_suffix(
+            engine.quality_config_decision(format!(
+                "hardlink alias to quality config '{rel_path}' is denied"
+            )),
+            &suffix,
+        );
     }
     if classify_mixed_manifest(rel_path).is_some() {
-        return engine.quality_config_decision(format!(
-            "hardlink alias to protected mixed manifest '{rel_path}' is denied"
-        ));
+        return super::append_deny_suffix(
+            engine.quality_config_decision(format!(
+                "hardlink alias to protected mixed manifest '{rel_path}' is denied"
+            )),
+            &suffix,
+        );
     }
     if embedded.governance_files_set().is_match(rel_path) {
-        return engine.governance_decision(format!(
-            "hardlink alias to governance file '{rel_path}' is denied in strict mode"
-        ));
+        return super::append_deny_suffix(
+            engine.governance_decision(format!(
+                "hardlink alias to governance file '{rel_path}' is denied in strict mode"
+            )),
+            &suffix,
+        );
     }
     Decision::allow()
 }
@@ -997,6 +1028,7 @@ mod tests {
         let targets = HashSet::new();
         let env = RepoWalkEnv {
             targets: &targets,
+            target_repo_rel: None,
             extra_globs: None,
             engine: &engine,
             active_project_globs: engine.active_project_globs(),

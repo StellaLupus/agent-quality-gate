@@ -1532,3 +1532,206 @@ fn assert_tier_1c_narrow_and_strict_home(
     }
     Ok(())
 }
+
+fn unlock_env(home_dir: &Path, unlock: &str) -> GuardEnv {
+    GuardEnv {
+        home_dirs: vec![home_dir.to_path_buf()],
+        llm_loop_run: Some("1".to_owned()),
+        llm_loop_role: Some("executor".to_owned()),
+        llm_loop_turn: Some("turn-1".to_owned()),
+        llm_loop_unlock: Some(unlock.to_owned()),
+        ..GuardEnv::default()
+    }
+}
+
+fn unlocked_engine(json: &str, env: &GuardEnv) -> Result<PolicyEngine, String> {
+    PolicyEngine::from_project_json(Some(json), env)
+        .and_then(PolicyEngine::with_session_unlocks_from_env)
+        .map_err(|err| err.to_string())
+}
+
+#[test]
+fn session_unlocks_allow_level2_but_never_tier1_or_symlink_targets() -> Result<(), String> {
+    let tmp = TempDir::new("unlock-level2")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("skills")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("plugins/quality-gate")).map_err(|err| err.to_string())?;
+
+    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive"}"#;
+    let env = unlock_env(
+        &home,
+        r#"["Makefile","scripts/install.sh","skills/**","plugins/**","AGENTS.md","REVIEW.md"]"#,
+    );
+    let engine = unlocked_engine(json, &env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for rel in [
+        "Makefile",
+        "scripts/install.sh",
+        "skills/setup-quality-gate/SKILL.md",
+        "plugins/quality-gate/run-hook.sh",
+        "AGENTS.md",
+        "REVIEW.md",
+    ] {
+        let decision = check_path(Path::new(rel), PathOp::Write, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Allow,
+            "unlocked Level 2 path '{rel}' must be allowed: {decision:?}"
+        );
+    }
+    for rel in [
+        ".quality-gate.json",
+        ".agents/hooks.json",
+        ".opencode/plugins/quality-gate.ts",
+        ".githooks/pre-commit",
+        ".git/config",
+    ] {
+        let decision = check_path(Path::new(rel), PathOp::Write, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Deny,
+            "Tier 1A path '{rel}' must stay denied even with active unlocks: {decision:?}"
+        );
+    }
+
+    let nested = check_path(Path::new("sub/Makefile"), PathOp::Write, ctx, &engine);
+    assert_eq!(
+        nested.kind(),
+        DecisionKind::Deny,
+        "sub/Makefile must not match root-relative 'Makefile' unlock: {nested:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        fs::write(repo.join("clippy.toml"), "line-length = 100\n")
+            .map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink("../clippy.toml", repo.join("skills/link"))
+            .map_err(|err| err.to_string())?;
+        let link = check_path(Path::new("skills/link"), PathOp::Write, ctx, &engine);
+        assert_eq!(
+            link.kind(),
+            DecisionKind::Deny,
+            "symlink skills/link -> ../clippy.toml must not be unlocked: {link:?}"
+        );
+    }
+
+    let hardened_json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","perimeter":"repo-hardened"}"#;
+    let env_1b = unlock_env(&home, r#"["opencode.json",".agents/**"]"#);
+    let hardened = unlocked_engine(hardened_json, &env_1b)?;
+    for rel in [
+        "opencode.json",
+        ".agents/environment.json",
+        ".agents/hooks.json",
+    ] {
+        let decision = check_path(Path::new(rel), PathOp::Write, ctx, &hardened);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Deny,
+            "Tier 1B/1A path '{rel}' must stay denied under active perimeter: {decision:?}"
+        );
+    }
+    let unlocked_skill = check_path(
+        Path::new(".agents/skills/custom/SKILL.md"),
+        PathOp::Write,
+        ctx,
+        &hardened,
+    );
+    assert_eq!(
+        unlocked_skill.kind(),
+        DecisionKind::Allow,
+        "Level 2 file under unlocked .agents/** must be allowed: {unlocked_skill:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn session_unlock_deny_hints_are_contextual_and_absent_outside_llm_loop() -> Result<(), String> {
+    let tmp = TempDir::new("unlock-hints")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&repo).map_err(|err| err.to_string())?;
+
+    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":["skills/**","plugins/**"]}}"#;
+    let env = unlock_env(
+        &home,
+        r#"["skills","plugins/quality-gate","Makefile","scripts/*"]"#,
+    );
+    let engine = unlocked_engine(json, &env)?;
+    let plain_env = make_env(&home);
+    let plain =
+        PolicyEngine::from_project_json(Some(json), &plain_env).map_err(|err| err.to_string())?;
+    let ctx = PathContext::new(&repo, None);
+
+    let tier1_hint = "Tier 1 self-protection cannot be unlocked via LLM_LOOP_UNLOCK / --unlock";
+    for (label, path, op) in [
+        (".agents/hooks.json", ".agents/hooks.json", PathOp::Write),
+        (".git/config", ".git/config", PathOp::Write),
+        ("rm -rf .agents", ".agents", PathOp::DestructiveOrMove),
+    ] {
+        let denied = check_path(Path::new(path), op, ctx, &engine);
+        let reason = denied.reason().unwrap_or_default();
+        assert_eq!(denied.kind(), DecisionKind::Deny, "{label}: {denied:?}");
+        assert!(
+            reason.contains(tier1_hint),
+            "{label}: expected Tier 1 hint, got '{reason}'"
+        );
+        let plain_denied = check_path(Path::new(path), op, ctx, &plain);
+        assert_eq!(
+            plain_denied.kind(),
+            DecisionKind::Deny,
+            "{label} plain: {plain_denied:?}"
+        );
+        assert!(
+            !plain_denied
+                .reason()
+                .unwrap_or_default()
+                .contains("LLM_LOOP_UNLOCK"),
+            "{label}: plain deny must not mention LLM_LOOP_UNLOCK"
+        );
+    }
+
+    for (rel, expected_hint) in [
+        (
+            "skills/a.md",
+            "LLM_LOOP_UNLOCK entry 'skills' matches only that exact path; use 'skills/' or 'skills/**'",
+        ),
+        (
+            "plugins/quality-gate/run-hook.sh",
+            "LLM_LOOP_UNLOCK entry 'plugins/quality-gate' matches only that exact path; use 'plugins/quality-gate/' or 'plugins/quality-gate/**'",
+        ),
+        (
+            "sub/Makefile",
+            "LLM_LOOP_UNLOCK patterns are repo-root-relative; use 'sub/Makefile' or '**/Makefile'",
+        ),
+        (
+            "scripts/lib/a.sh",
+            "'*' in LLM_LOOP_UNLOCK does not cross '/'; use '**' for subdirectories",
+        ),
+    ] {
+        let denied = check_path(Path::new(rel), PathOp::Write, ctx, &engine);
+        let reason = denied.reason().unwrap_or_default();
+        assert_eq!(denied.kind(), DecisionKind::Deny, "{rel}: {denied:?}");
+        assert!(
+            reason.contains(expected_hint),
+            "{rel}: expected hint '{expected_hint}' in '{reason}'"
+        );
+        let plain_denied = check_path(Path::new(rel), PathOp::Write, ctx, &plain);
+        assert_eq!(
+            plain_denied.kind(),
+            DecisionKind::Deny,
+            "{rel} plain: {plain_denied:?}"
+        );
+        assert!(
+            !plain_denied
+                .reason()
+                .unwrap_or_default()
+                .contains("LLM_LOOP_UNLOCK"),
+            "{rel}: plain deny must not mention LLM_LOOP_UNLOCK"
+        );
+    }
+    Ok(())
+}

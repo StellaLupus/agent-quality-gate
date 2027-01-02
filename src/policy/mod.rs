@@ -325,7 +325,7 @@ impl PolicyEngine {
     /// Returns `true` when a valid executor turn activated session unlocks.
     #[must_use]
     pub fn is_session_unlocks_active(&self) -> bool {
-        self.session_unlocks.is_active()
+        self.is_level2_active() && self.session_unlocks.is_active()
     }
 
     /// Returns `true` when the repo-relative path is unlocked for Level 2 in this turn.
@@ -350,7 +350,11 @@ impl PolicyEngine {
 
     /// Builds the contextual unlock hint suffix for a `Deny` reason.
     #[must_use]
-    pub fn format_unlock_deny_suffix(&self, repo_rel: Option<&str>, is_tier1: bool) -> String {
+    pub(crate) fn format_unlock_deny_suffix(
+        &self,
+        repo_rel: Option<&str>,
+        is_tier1: bool,
+    ) -> String {
         if !self.is_level2_active() {
             return String::new();
         }

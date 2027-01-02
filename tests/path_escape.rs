@@ -1411,3 +1411,192 @@ fn audit_dir_destructive_check_detects_descendant_hardlink_to_git_hook() -> Resu
     );
     Ok(())
 }
+
+fn unlock_env(home_dir: &Path, unlock: &str) -> GuardEnv {
+    GuardEnv {
+        home_dirs: vec![home_dir.to_path_buf()],
+        llm_loop_run: Some("1".to_owned()),
+        llm_loop_role: Some("executor".to_owned()),
+        llm_loop_turn: Some("turn-1".to_owned()),
+        llm_loop_unlock: Some(unlock.to_owned()),
+        ..GuardEnv::default()
+    }
+}
+
+fn unlocked_engine(json: &str, env: &GuardEnv) -> Result<PolicyEngine, String> {
+    PolicyEngine::from_project_json(Some(json), env)
+        .and_then(PolicyEngine::with_session_unlocks_from_env)
+        .map_err(|err| err.to_string())
+}
+
+#[test]
+fn session_unlocks_destructive_ancestors_allow_covered_subtree_and_non_dir_but_deny_dirs()
+-> Result<(), String> {
+    let tmp = TempDir::new("unlock-ancestors")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("skills")).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join(".agents/hooks")).map_err(|err| err.to_string())?;
+    fs::write(repo.join(".agents/hooks/h.sh"), "#!/bin/sh\n").map_err(|err| err.to_string())?;
+    fs::write(repo.join("skills/old.md"), "# old\n").map_err(|err| err.to_string())?;
+
+    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":["skills/**"]}}"#;
+    let ctx = PathContext::new(&repo, None);
+
+    let subtree_env = unlock_env(&home, r#"["skills/**"]"#);
+    let subtree = unlocked_engine(json, &subtree_env)?;
+    let decision = check_path(
+        Path::new("skills"),
+        PathOp::DestructiveOrMove,
+        ctx,
+        &subtree,
+    );
+    assert_eq!(
+        decision.kind(),
+        DecisionKind::Allow,
+        "rm -rf/mv skills must be allowed for skills/**: {decision:?}"
+    );
+
+    let single_env = unlock_env(&home, r#"["skills/old.md"]"#);
+    let single = unlocked_engine(json, &single_env)?;
+    let existing = check_path(
+        Path::new("skills/old.md"),
+        PathOp::DestructiveOrMove,
+        ctx,
+        &single,
+    );
+    assert_eq!(
+        existing.kind(),
+        DecisionKind::Allow,
+        "rm existing skills/old.md must be allowed for skills/old.md: {existing:?}"
+    );
+    fs::remove_file(repo.join("skills/old.md")).map_err(|err| err.to_string())?;
+    let absent = check_path(
+        Path::new("skills/old.md"),
+        PathOp::DestructiveOrMove,
+        ctx,
+        &single,
+    );
+    assert_eq!(
+        absent.kind(),
+        DecisionKind::Allow,
+        "rm absent skills/old.md must be allowed for skills/old.md: {absent:?}"
+    );
+    assert_eq!(
+        check_path(Path::new("skills"), PathOp::DestructiveOrMove, ctx, &single).kind(),
+        DecisionKind::Deny,
+        "rm -rf skills must stay denied for skills/old.md"
+    );
+
+    let bare_env = unlock_env(&home, r#"["skills"]"#);
+    let bare = unlocked_engine(json, &bare_env)?;
+    assert_eq!(
+        check_path(Path::new("skills"), PathOp::DestructiveOrMove, ctx, &bare).kind(),
+        DecisionKind::Deny,
+        "rm -rf skills must stay denied for bare skills"
+    );
+
+    let makefile_env = unlock_env(&home, r#"["Makefile"]"#);
+    let makefile = unlocked_engine(json, &makefile_env)?;
+    assert_eq!(
+        check_path(Path::new("."), PathOp::DestructiveOrMove, ctx, &makefile).kind(),
+        DecisionKind::Deny,
+        "rm -rf . must stay denied for Makefile"
+    );
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("skills", repo.join("dir_link"))
+            .map_err(|err| err.to_string())?;
+        let link_env = unlock_env(&home, r#"["dir_link"]"#);
+        let link_engine = unlocked_engine(json, &link_env)?;
+        let link = check_path(
+            Path::new("dir_link"),
+            PathOp::DestructiveOrMove,
+            ctx,
+            &link_engine,
+        );
+        assert_eq!(
+            link.kind(),
+            DecisionKind::Deny,
+            "removing symlink to directory dir_link -> skills must stay denied: {link:?}"
+        );
+    }
+
+    let agents_env = unlock_env(&home, r#"[".agents/**"]"#);
+    let agents = unlocked_engine(json, &agents_env)?;
+    let agents_dir = check_path(
+        Path::new(".agents"),
+        PathOp::DestructiveOrMove,
+        ctx,
+        &agents,
+    );
+    assert_eq!(
+        agents_dir.kind(),
+        DecisionKind::Deny,
+        "rm -rf .agents must stay denied even for .agents/**: {agents_dir:?}"
+    );
+    assert!(
+        agents_dir
+            .reason()
+            .unwrap_or_default()
+            .contains("Tier 1 self-protection cannot be unlocked"),
+        "rm -rf .agents must carry Tier 1 hint: {agents_dir:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn session_unlocks_hardlink_self_match_allows_but_alias_to_protected_is_denied()
+-> Result<(), String> {
+    let tmp = TempDir::new("unlock-hardlinks")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("scripts")).map_err(|err| err.to_string())?;
+
+    let makefile = repo.join("Makefile");
+    fs::write(&makefile, "all:\n").map_err(|err| err.to_string())?;
+    fs::hard_link(&makefile, repo.join("unprotected_alias.txt")).map_err(|err| err.to_string())?;
+
+    let check_sh = repo.join("scripts/check.sh");
+    fs::write(&check_sh, "#!/bin/sh\n").map_err(|err| err.to_string())?;
+    fs::hard_link(&check_sh, repo.join("evil.md")).map_err(|err| err.to_string())?;
+
+    let cargo = repo.join("Cargo.toml");
+    fs::write(&cargo, "[package]\nname = \"demo\"\n").map_err(|err| err.to_string())?;
+    fs::hard_link(&cargo, repo.join("evil2.md")).map_err(|err| err.to_string())?;
+
+    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive"}"#;
+    let env = unlock_env(&home, r#"["Makefile","scripts/check.sh","Cargo.toml"]"#);
+    let engine = unlocked_engine(json, &env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    let self_makefile = check_path(Path::new("Makefile"), PathOp::Write, ctx, &engine);
+    assert_eq!(
+        self_makefile.kind(),
+        DecisionKind::Allow,
+        "editing unlocked Makefile with nlink > 1 must be allowed: {self_makefile:?}"
+    );
+    let self_check = check_path(Path::new("scripts/check.sh"), PathOp::Write, ctx, &engine);
+    assert_eq!(
+        self_check.kind(),
+        DecisionKind::Allow,
+        "editing unlocked scripts/check.sh with alias must be allowed: {self_check:?}"
+    );
+    let evil_script = check_path(Path::new("evil.md"), PathOp::Write, ctx, &engine);
+    assert_eq!(
+        evil_script.kind(),
+        DecisionKind::Deny,
+        "writing to hardlink alias evil.md -> scripts/check.sh must be denied: {evil_script:?}"
+    );
+    let evil_cargo = check_path(Path::new("evil2.md"), PathOp::Write, ctx, &engine);
+    assert_eq!(
+        evil_cargo.kind(),
+        DecisionKind::Deny,
+        "writing to hardlink alias evil2.md -> Cargo.toml must be denied: {evil_cargo:?}"
+    );
+    Ok(())
+}
