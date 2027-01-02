@@ -3722,3 +3722,85 @@ fn sha256_repo_unborn_head_staged_base_and_merge_head_work() -> Result<(), Strin
     );
     Ok(())
 }
+
+#[test]
+fn check_diff_cli_is_isolated_from_llm_loop_session_unlocks_and_profile_env() -> Result<(), String>
+{
+    let tmp = TempDir::new("check-diff-unlock-isolation")?;
+    let repo = tmp.path();
+    init_repo_with_config(repo)?;
+    write_repo_file(repo, "Makefile", b"all:\n\techo ok\n")?;
+    run_git(repo, &["add", "Makefile"])?;
+    run_git(repo, &["commit", "-m", "add Makefile"])?;
+
+    let unlock_env = [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        ("LLM_LOOP_UNLOCK", r#"["Makefile","Cargo.toml"]"#),
+    ];
+
+    // working-tree: unstaged protected change to Makefile.
+    write_repo_file(repo, "Makefile", b"all:\n\techo changed\n")?;
+    let wt = run_qg_bin(repo, &["check-diff", "--format", "json"], &unlock_env, &[])?;
+    assert_eq!(
+        wt.status.code(),
+        Some(3),
+        "working-tree check-diff must ignore LLM_LOOP_UNLOCK: stderr={}",
+        String::from_utf8_lossy(&wt.stderr)
+    );
+    let wt_json = parse_json_stdout(&wt)?;
+    assert!(
+        wt_json["protected_changes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "expected protected_changes in working-tree report: {wt_json}"
+    );
+
+    // --staged: same protected change staged.
+    run_git(repo, &["add", "Makefile"])?;
+    let staged = run_qg_bin(
+        repo,
+        &["check-diff", "--staged", "--format", "json"],
+        &unlock_env,
+        &[],
+    )?;
+    assert_eq!(
+        staged.status.code(),
+        Some(3),
+        "--staged check-diff must ignore LLM_LOOP_UNLOCK: stderr={}",
+        String::from_utf8_lossy(&staged.stderr)
+    );
+    let staged_json = parse_json_stdout(&staged)?;
+    assert!(
+        staged_json["protected_changes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "expected protected_changes in --staged report: {staged_json}"
+    );
+
+    // --base main: committed protected change on a feature branch.
+    run_git(repo, &["checkout", "-b", "feature"])?;
+    run_git(repo, &["commit", "-m", "change Makefile"])?;
+    let base = run_qg_bin(
+        repo,
+        &["check-diff", "--base", "main", "--format", "json"],
+        &unlock_env,
+        &[],
+    )?;
+    assert_eq!(
+        base.status.code(),
+        Some(3),
+        "--base check-diff must ignore LLM_LOOP_UNLOCK: stderr={}",
+        String::from_utf8_lossy(&base.stderr)
+    );
+    let base_json = parse_json_stdout(&base)?;
+    assert!(
+        base_json["protected_changes"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "expected protected_changes in --base report: {base_json}"
+    );
+
+    Ok(())
+}

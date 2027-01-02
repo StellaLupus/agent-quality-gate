@@ -67,6 +67,9 @@ impl HookEnv {
             .env_remove("QUALITY_GUARD_MODE")
             .env_remove("CI")
             .env_remove("LLM_LOOP_RUN")
+            .env_remove("LLM_LOOP_ROLE")
+            .env_remove("LLM_LOOP_UNLOCK")
+            .env_remove("LLM_LOOP_TURN")
             .env_remove("AGY_AUTONOMOUS")
             .env_remove("AGY_STOP_CHECK")
             .stdin(Stdio::piped())
@@ -620,6 +623,9 @@ fn scope_global_ignores_xdg_config_home() -> TestResult {
         .env_remove("QUALITY_GUARD_MODE")
         .env_remove("CI")
         .env_remove("LLM_LOOP_RUN")
+        .env_remove("LLM_LOOP_ROLE")
+        .env_remove("LLM_LOOP_UNLOCK")
+        .env_remove("LLM_LOOP_TURN")
         .env_remove("AGY_AUTONOMOUS")
         .env_remove("AGY_STOP_CHECK")
         .stdin(Stdio::piped())
@@ -2541,6 +2547,9 @@ fn run_claude_with_source_root(
         .env_remove("QUALITY_GUARD_MODE")
         .env_remove("CI")
         .env_remove("LLM_LOOP_RUN")
+        .env_remove("LLM_LOOP_ROLE")
+        .env_remove("LLM_LOOP_UNLOCK")
+        .env_remove("LLM_LOOP_TURN")
         .env_remove("AGY_AUTONOMOUS")
         .env_remove("AGY_STOP_CHECK")
         .stdin(Stdio::piped())
@@ -3042,6 +3051,9 @@ fn run_hook_with_env(
         .env_remove("QUALITY_GUARD_MODE")
         .env_remove("CI")
         .env_remove("LLM_LOOP_RUN")
+        .env_remove("LLM_LOOP_ROLE")
+        .env_remove("LLM_LOOP_UNLOCK")
+        .env_remove("LLM_LOOP_TURN")
         .env_remove("AGY_AUTONOMOUS")
         .env_remove("AGY_STOP_CHECK")
         .stdin(Stdio::piped())
@@ -3442,6 +3454,9 @@ mod template_hooks {
             .env_remove("QUALITY_GUARD_MODE")
             .env_remove("CI")
             .env_remove("LLM_LOOP_RUN")
+            .env_remove("LLM_LOOP_ROLE")
+            .env_remove("LLM_LOOP_UNLOCK")
+            .env_remove("LLM_LOOP_TURN")
             .env_remove("AGY_AUTONOMOUS")
             .env_remove("AGY_STOP_CHECK")
             .stdin(Stdio::piped())
@@ -4778,13 +4793,12 @@ console.log(JSON.stringify({
             dangling_git_repo.join(".git"),
         )?;
 
-        let out = Command::new("node")
+        let out = clean_node_command()
             .args(["--input-type=module", "-e", OPENCODE_NODE_DRIVER])
             .current_dir(&missing_dir)
             .env("HOME", &env.home)
             .env_remove("QUALITY_GUARD_MODE")
             .env_remove("CI")
-            .env_remove("LLM_LOOP_RUN")
             .env_remove("AGY_AUTONOMOUS")
             .env_remove("AGY_STOP_CHECK")
             .env("PLUGIN_MJS", &plugin_mjs)
@@ -4799,6 +4813,15 @@ console.log(JSON.stringify({
             .env("DANGLING_GIT_REPO", &dangling_git_repo)
             .output()?;
         assert_opencode_e2e_output(&out, &rec_log, &rec_repo)
+    }
+
+    fn clean_node_command() -> Command {
+        let mut cmd = Command::new("node");
+        cmd.env_remove("LLM_LOOP_RUN")
+            .env_remove("LLM_LOOP_ROLE")
+            .env_remove("LLM_LOOP_UNLOCK")
+            .env_remove("LLM_LOOP_TURN");
+        cmd
     }
 }
 
@@ -5029,5 +5052,462 @@ fn repo_scope_quality_guard_upgrade_ask_and_dry_run_protocol_across_clients() ->
     )?;
     assert_claude_deny(&claude_strict)?;
 
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Packet 3 (3.1): SessionUnlocks activation in client adapters and check-diff isolation
+// ---------------------------------------------------------------------------
+
+fn deny_reason(client: &str, out: &Output) -> Result<String, Box<dyn std::error::Error>> {
+    match client {
+        "agy" => {
+            let parsed = parse_agy_stdout(out)?;
+            assert_eq!(parsed["decision"], "deny");
+            Ok(parsed["reason"].as_str().unwrap_or_default().to_owned())
+        }
+        "claude" => assert_claude_deny(out),
+        "opencode" => assert_opencode_deny(out),
+        other => Err(format!("unknown client '{other}'").into()),
+    }
+}
+
+fn mcp_mutating_payload(client: &str, path: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    match client {
+        "agy" => Ok(json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {"ToolName": "fs_mutate", "Arguments": {"path": path}}
+            }
+        })),
+        "claude" => Ok(json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__fs__mutate",
+            "tool_input": {"path": path}
+        })),
+        "opencode" => Ok(json!({
+            "tool": "mcp__fs__mutate",
+            "args": {"path": path}
+        })),
+        other => Err(format!("unknown client '{other}'").into()),
+    }
+}
+
+#[test]
+fn session_unlocks_activate_level2_across_clients_and_mcp() -> TestResult {
+    let env = HookEnv::new("session-unlocks-repo", "interactive")?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::create_dir_all(env.repo.join("crates/foo"))?;
+    fs::write(env.repo.join("Makefile"), "all:\n\techo hi\n")?;
+    fs::write(
+        env.repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"forbid\"\n",
+    )?;
+    fs::write(
+        env.repo.join("crates/foo/Cargo.toml"),
+        "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n",
+    )?;
+    let outside_dir = env.tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir)?;
+    let outside_cargo = outside_dir.join("Cargo.toml");
+    fs::write(
+        &outside_cargo,
+        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\n",
+    )?;
+
+    let unlock_env = [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        (
+            "LLM_LOOP_UNLOCK",
+            r#"["Makefile","Cargo.toml","notebooks/**"]"#,
+        ),
+    ];
+
+    let allow_cases: Vec<(&str, Value)> = vec![
+        (
+            "agy",
+            json!({"hookEventName": "PreToolUse", "toolCall": {"name": "edit_file", "args": {
+                "Path": "Makefile", "Target": "all:", "Replacement": "all2:"
+            }}}),
+        ),
+        (
+            "agy",
+            json!({"hookEventName": "PreToolUse", "toolCall": {"name": "write_file", "args": {
+                "Path": "Makefile", "Content": "all:\n\techo hi\n"
+            }}}),
+        ),
+        (
+            "agy",
+            json!({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {
+                "CommandLine": "sed -i 's/all:/all2:/' Makefile"
+            }}}),
+        ),
+        (
+            "opencode",
+            json!({"tool": "edit", "args": {
+                "filePath": "Makefile", "oldString": "all:", "newString": "all2:"
+            }}),
+        ),
+        (
+            "opencode",
+            json!({"tool": "write", "args": {
+                "filePath": "Makefile", "content": "all:\n\techo hi\n"
+            }}),
+        ),
+        (
+            "opencode",
+            json!({"tool": "shell", "args": {
+                "command": "sed -i 's/all:/all2:/' Makefile"
+            }}),
+        ),
+        (
+            "claude",
+            json!({"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {
+                "file_path": "Makefile", "old_string": "all:", "new_string": "all2:"
+            }}),
+        ),
+        (
+            "claude",
+            json!({"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {
+                "file_path": "Makefile", "content": "all:\n\techo hi\n"
+            }}),
+        ),
+        (
+            "claude",
+            json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {
+                "command": "sed -i 's/all:/all2:/' Makefile"
+            }}),
+        ),
+    ];
+    for (client, payload) in allow_cases {
+        let bytes = serde_json::to_vec(&payload)?;
+        let args = ["hook", "--client", client, "--scope", "repo"];
+        let out = run_hook_with_env(&args, &bytes, &env.repo, Some(&env.home), &unlock_env)?;
+        assert_client_allow(client, &out)?;
+    }
+
+    // Mutating MCP on unlocked root Cargo.toml is allowed for all clients.
+    for client in ["agy", "claude", "opencode"] {
+        let payload = mcp_mutating_payload(client, "Cargo.toml")?;
+        let bytes = serde_json::to_vec(&payload)?;
+        let args = ["hook", "--client", client, "--scope", "repo"];
+        let out = run_hook_with_env(&args, &bytes, &env.repo, Some(&env.home), &unlock_env)?;
+        assert_client_allow(client, &out)?;
+    }
+
+    // Locked nested Cargo.toml is denied with repo-root-relative hint while unlocks are active.
+    for client in ["agy", "claude", "opencode"] {
+        let payload = mcp_mutating_payload(client, "crates/foo/Cargo.toml")?;
+        let bytes = serde_json::to_vec(&payload)?;
+        let args = ["hook", "--client", client, "--scope", "repo"];
+        let out = run_hook_with_env(&args, &bytes, &env.repo, Some(&env.home), &unlock_env)?;
+        let reason = deny_reason(client, &out)?;
+        assert!(
+            reason.contains("repo-root-relative"),
+            "{client} deny reason must include repo-root-relative hint, got: {reason}"
+        );
+    }
+
+    // Without LLM_LOOP_* the same denial must not mention LLM_LOOP_UNLOCK.
+    let locked_payload = mcp_mutating_payload("claude", "crates/foo/Cargo.toml")?;
+    let out = run_hook_with_env(
+        &["hook", "--client", "claude", "--scope", "repo"],
+        &serde_json::to_vec(&locked_payload)?,
+        &env.repo,
+        Some(&env.home),
+        &[],
+    )?;
+    let reason = assert_claude_deny(&out)?;
+    assert!(
+        !reason.contains("LLM_LOOP_UNLOCK"),
+        "deny reason outside llm-loop must not mention LLM_LOOP_UNLOCK, got: {reason}"
+    );
+
+    // Outside-repo Cargo.toml is never unlocked via MCP.
+    let outside_payload = mcp_mutating_payload("claude", &outside_cargo.to_string_lossy())?;
+    let out = run_hook_with_env(
+        &["hook", "--client", "claude", "--scope", "repo"],
+        &serde_json::to_vec(&outside_payload)?,
+        &env.repo,
+        Some(&env.home),
+        &unlock_env,
+    )?;
+    assert_claude_deny(&out)?;
+
+    // NotebookEdit on an unlocked Level 2 path: valid code allowed, Class A still denied.
+    let notebook_payload = |source: &str| -> Value {
+        json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "NotebookEdit",
+            "tool_input": {
+                "notebook_path": "Makefile",
+                "cell_type": "code",
+                "new_source": source
+            }
+        })
+    };
+    let out = run_hook_with_env(
+        &["hook", "--client", "claude", "--scope", "repo"],
+        &serde_json::to_vec(&notebook_payload("x = 1\n"))?,
+        &env.repo,
+        Some(&env.home),
+        &unlock_env,
+    )?;
+    assert_claude_allow(&out);
+    for bad_source in [
+        "x = 1  # noqa\n",
+        "@pytest.mark.skip\ndef test_nb():\n    pass\n",
+    ] {
+        let out = run_hook_with_env(
+            &["hook", "--client", "claude", "--scope", "repo"],
+            &serde_json::to_vec(&notebook_payload(bad_source))?,
+            &env.repo,
+            Some(&env.home),
+            &unlock_env,
+        )?;
+        assert_claude_deny(&out)?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_manifest_protected_change_but_never_parse_errors_symlinks_or_class_a()
+-> TestResult {
+    let env = HookEnv::new("session-unlocks-manifests", "interactive")?;
+    let cfg = json!({
+        "schema_version": 1,
+        "min_engine_version": "0.1.0",
+        "mode": "interactive",
+        "protect": {
+            "extra_globs": ["src/**", "tests/**"],
+            "ignore_suppression_paths": ["notebooks/ignored/*.ipynb"]
+        }
+    });
+    fs::write(
+        env.repo.join(".quality-gate.json"),
+        serde_json::to_string(&cfg)?,
+    )?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::create_dir_all(env.repo.join("tests"))?;
+    fs::create_dir_all(env.repo.join("crates/sub"))?;
+    let cargo_before = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"forbid\"\n";
+    let cargo_after = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"allow\"\n";
+    fs::write(env.repo.join("Cargo.toml"), cargo_before)?;
+    fs::write(
+        env.repo.join("crates/sub/Cargo.toml"),
+        "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"forbid\"\n",
+    )?;
+    fs::write(
+        env.repo.join("package.json"),
+        r#"{"name":"demo","version":"0.1.0"}"#,
+    )?;
+    fs::write(
+        env.repo.join("pom.xml"),
+        r#"<project xmlns="http://maven.apache.org/POM/4.0.0"></project>"#,
+    )?;
+
+    let unlock_env = [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        (
+            "LLM_LOOP_UNLOCK",
+            r#"["Cargo.toml","package.json","pom.xml","src/app.py","tests/app.rs","src/main.go"]"#,
+        ),
+    ];
+    let write_payload = |path: &str, content: &str| -> Value {
+        json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Write",
+            "tool_input": {"file_path": path, "content": content}
+        })
+    };
+    let run_write = |path: &str, content: &str| -> Result<Output, Box<dyn std::error::Error>> {
+        let payload = write_payload(path, content);
+        run_hook_with_env(
+            &["hook", "--client", "claude", "--scope", "repo"],
+            &serde_json::to_vec(&payload)?,
+            &env.repo,
+            Some(&env.home),
+            &unlock_env,
+        )
+    };
+
+    // Valid protected-section edit in unlocked root Cargo.toml -> allow.
+    let out = run_write("Cargo.toml", cargo_after)?;
+    assert_claude_allow(&out);
+
+    // ParseError outcomes stay unconditionally denied.
+    let out = run_write("Cargo.toml", "[broken toml")?;
+    assert_claude_deny(&out)?;
+    let out = run_write("package.json", r#"{"name":"a","name":"b"}"#)?;
+    assert_claude_deny(&out)?;
+    let out = run_write(
+        "pom.xml",
+        r#"<!DOCTYPE project><project xmlns="http://maven.apache.org/POM/4.0.0"></project>"#,
+    )?;
+    assert_claude_deny(&out)?;
+
+    // Symlink root Cargo.toml -> crates/sub/Cargo.toml (not unlocked) stays denied.
+    #[cfg(unix)]
+    {
+        fs::remove_file(env.repo.join("Cargo.toml"))?;
+        symlink(
+            env.repo.join("crates/sub/Cargo.toml"),
+            env.repo.join("Cargo.toml"),
+        )?;
+        let out = run_write("Cargo.toml", cargo_after)?;
+        assert_claude_deny(&out)?;
+    }
+
+    // Class A content guards stay active inside unlocked files.
+    let out = run_write("src/app.py", "x = 1  # noqa\n")?;
+    assert_claude_deny(&out)?;
+    let out = run_write("src/app.py", "x = 1  # noqa: S105\n")?;
+    assert_claude_deny(&out)?;
+    let out = run_write("tests/app.rs", "#[ignore]\n#[test]\nfn t() {}\n")?;
+    assert_claude_deny(&out)?;
+    let out = run_write(
+        "src/main.go",
+        "package main\nfunc f() { doWork() //nolint:gosec }\n",
+    )?;
+    assert_claude_deny(&out)?;
+
+    Ok(())
+}
+
+fn assert_global_scope_ignores_session_unlocks(env: &HookEnv, outside: &Path) -> TestResult {
+    let global_target = env.home.join(".claude/settings.json");
+    // Scope::Global ignores LLM_LOOP_UNLOCK and never emits an unlock hint.
+    let global_env = [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        ("LLM_LOOP_UNLOCK", r#"["Makefile",".claude/settings.json"]"#),
+    ];
+    let global_payload = json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": outside.to_string_lossy(),
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": global_target.to_string_lossy(),
+            "content": "{}"
+        }
+    });
+    let out = run_hook_with_env(
+        &["hook", "--client", "claude", "--scope", "global"],
+        &serde_json::to_vec(&global_payload)?,
+        outside,
+        Some(&env.home),
+        &global_env,
+    )?;
+    let reason = assert_claude_deny(&out)?;
+    assert!(
+        !reason.contains("LLM_LOOP_UNLOCK"),
+        "global scope deny reason must not mention LLM_LOOP_UNLOCK, got: {reason}"
+    );
+    Ok(())
+}
+
+fn assert_non_executor_roles_inactive(env: &HookEnv) -> TestResult {
+    let write_makefile = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": {"file_path": "Makefile", "content": "all:\n\techo x\n"}
+    });
+    for role in ["reviewer", "epic"] {
+        let role_env = [
+            ("LLM_LOOP_RUN", "1"),
+            ("LLM_LOOP_ROLE", role),
+            ("LLM_LOOP_TURN", "t1"),
+            ("LLM_LOOP_UNLOCK", r#"["Makefile"]"#),
+        ];
+        let out = run_hook_with_env(
+            &["hook", "--client", "claude", "--scope", "repo"],
+            &serde_json::to_vec(&write_makefile)?,
+            &env.repo,
+            Some(&env.home),
+            &role_env,
+        )?;
+        let reason = assert_claude_deny(&out)?;
+        assert!(
+            !reason.contains("LLM_LOOP_UNLOCK"),
+            "role '{role}' deny reason must not mention LLM_LOOP_UNLOCK, got: {reason}"
+        );
+    }
+    Ok(())
+}
+
+fn assert_invalid_unlock_fails_closed_in_all_clients(env: &HookEnv) -> TestResult {
+    let invalid_env = [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        ("LLM_LOOP_UNLOCK", "{not-json"),
+    ];
+    let invalid_payloads = [
+        (
+            "agy",
+            json!({
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "write_file", "args": {
+                    "Path": "src/a.rs", "Content": "pub fn ok() {}\n"
+                }}
+            }),
+        ),
+        (
+            "claude",
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "src/a.rs", "content": "pub fn ok() {}\n"}
+            }),
+        ),
+        (
+            "opencode",
+            json!({
+                "tool": "write",
+                "args": {"filePath": "src/a.rs", "content": "pub fn ok() {}\n"}
+            }),
+        ),
+    ];
+    for (client, payload) in invalid_payloads {
+        let args = ["hook", "--client", client, "--scope", "repo"];
+        let out = run_hook_with_env(
+            &args,
+            &serde_json::to_vec(&payload)?,
+            &env.repo,
+            Some(&env.home),
+            &invalid_env,
+        )?;
+        let reason = deny_reason(client, &out)?;
+        assert!(
+            reason.contains("LLM_LOOP_UNLOCK"),
+            "{client} invalid unlock deny must mention LLM_LOOP_UNLOCK, got: {reason}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_inactive_for_global_reviewer_epic_and_invalid_unlock_fails_closed() -> TestResult
+{
+    let env = HookEnv::new("session-unlocks-inactive", "interactive")?;
+    fs::create_dir_all(env.repo.join("src"))?;
+    fs::write(env.repo.join("Makefile"), "all:\n\techo hi\n")?;
+    fs::write(env.repo.join("src/a.rs"), "pub fn ok() {}\n")?;
+    write_machine_config(
+        &env.home,
+        r#"{"schema_version":1,"global_perimeter":"agent-configs"}"#,
+    )?;
+    let outside = env.tmp.path().join("outside-global");
+    fs::create_dir_all(&outside)?;
+    assert_global_scope_ignores_session_unlocks(&env, &outside)?;
+    assert_non_executor_roles_inactive(&env)?;
+    assert_invalid_unlock_fails_closed_in_all_clients(&env)?;
     Ok(())
 }

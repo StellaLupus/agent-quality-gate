@@ -5,13 +5,8 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::Decision;
-use crate::guards::paths::{
-    PathContext, PathOp, check_path, classify_mixed_manifest, resolve_path, strictest,
-};
+use crate::guards::paths::{PathContext, PathOp, check_mixed_manifest_path, check_path, strictest};
 use crate::policy::PolicyEngine;
-
-#[cfg(unix)]
-use crate::guards::paths::resolve_path_literal;
 
 const BUILTIN_READ_ONLY_TOOLS: &[&str] = &[
     "read_file",
@@ -517,41 +512,7 @@ pub(crate) fn check_manifest_path_tier(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    if !engine.is_level2_active() {
-        return Decision::allow();
-    }
-    let resolved = match resolve_path(path, ctx) {
-        Ok(r) => r,
-        Err(err) => return err.to_decision(),
-    };
-    let mut verdict = check_resolved_manifest_tier(&resolved, engine);
-
-    #[cfg(unix)]
-    if path.to_str().is_some_and(|s| s.contains('\\')) {
-        match resolve_path_literal(path, ctx) {
-            Ok(literal) => {
-                verdict = strictest(verdict, check_resolved_manifest_tier(&literal, engine));
-            }
-            Err(err) => return err.to_decision(),
-        }
-    }
-    verdict
-}
-
-fn check_resolved_manifest_tier(
-    resolved: &crate::guards::paths::ResolvedPath,
-    engine: &PolicyEngine,
-) -> Decision {
-    for candidate in [&resolved.lexical, &resolved.canonical] {
-        let lossy = candidate.to_string_lossy();
-        if classify_mixed_manifest(&lossy).is_some() {
-            return engine.quality_config_decision(format!(
-                "modification of mixed manifest '{}' is denied",
-                candidate.display()
-            ));
-        }
-    }
-    Decision::allow()
+    check_mixed_manifest_path(path, ctx, engine, "modification of mixed manifest")
 }
 
 fn is_path_key(key: &str) -> bool {

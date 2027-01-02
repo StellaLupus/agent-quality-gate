@@ -6,7 +6,9 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::guards::manifests::{apply_replace, check_manifest_diff_by_kind};
+use crate::guards::manifests::{
+    ManifestDiffOutcome, apply_replace, classify_manifest_diff_by_kind_optional,
+};
 use crate::guards::paths::{
     PathContext, PathOp, ResolvedPath, check_path, classify_mixed_manifest, resolve_path, strictest,
 };
@@ -568,6 +570,44 @@ fn resolve_unique_paths(
     Ok(out)
 }
 
+fn check_resolved_manifests(
+    resolved: &ResolvedPath,
+    before: Option<&str>,
+    after: &str,
+    engine: &PolicyEngine,
+) -> Decision {
+    let mut verdict = Decision::allow();
+    for (candidate, rel_opt) in [
+        (&resolved.canonical, resolved.repo_rel_canonical.as_deref()),
+        (&resolved.lexical, resolved.repo_rel_lexical.as_deref()),
+    ] {
+        let lossy = candidate.to_string_lossy();
+        let Some(kind) = classify_mixed_manifest(&lossy) else {
+            continue;
+        };
+        let step = match classify_manifest_diff_by_kind_optional(kind, before, Some(after), engine)
+        {
+            ManifestDiffOutcome::Clean => Decision::allow(),
+            ManifestDiffOutcome::ParseError(err) => Decision::deny(err.to_string()),
+            ManifestDiffOutcome::ProtectedChange(reason) => {
+                if rel_opt.is_some_and(|r| engine.is_level2_path_unlocked(r)) {
+                    Decision::allow()
+                } else {
+                    engine.quality_config_decision(format!(
+                        "{reason}{}",
+                        engine.format_unlock_deny_suffix(rel_opt, false)
+                    ))
+                }
+            }
+        };
+        verdict = strictest(verdict, step);
+        if verdict.kind() == DecisionKind::Deny {
+            return verdict;
+        }
+    }
+    verdict
+}
+
 fn check_resolved_content(
     resolved: &ResolvedPath,
     before: Option<&str>,
@@ -575,19 +615,9 @@ fn check_resolved_content(
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
 ) -> Decision {
-    let mut verdict = Decision::allow();
-
-    for candidate in [&resolved.canonical, &resolved.lexical] {
-        let lossy = candidate.to_string_lossy();
-        if let Some(kind) = classify_mixed_manifest(&lossy) {
-            verdict = strictest(
-                verdict,
-                check_manifest_diff_by_kind(kind, before, after, engine),
-            );
-            if verdict.kind() == DecisionKind::Deny {
-                return verdict;
-            }
-        }
+    let mut verdict = check_resolved_manifests(resolved, before, after, engine);
+    if verdict.kind() == DecisionKind::Deny {
+        return verdict;
     }
 
     verdict = strictest(

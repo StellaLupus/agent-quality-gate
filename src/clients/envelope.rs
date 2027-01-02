@@ -80,8 +80,9 @@ pub(crate) fn load_context(
     match scope {
         Scope::Repo => {
             let repo_root = find_repo_root(effective_cwd)?;
-            let engine =
-                PolicyEngine::load(Scope::Repo, &repo_root, env).map_err(|err| err.to_string())?;
+            let engine = PolicyEngine::load(Scope::Repo, &repo_root, env)
+                .and_then(PolicyEngine::with_session_unlocks_from_env)
+                .map_err(|err| err.to_string())?;
             Ok((repo_root, engine))
         }
         Scope::Global => {
