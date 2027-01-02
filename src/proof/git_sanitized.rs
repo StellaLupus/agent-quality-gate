@@ -42,6 +42,7 @@ const ENV_REMOVE_PREFIXES: &[&str] = &[
     "HUSKY",
     "LEFTHOOK",
     "HK_SKIP",
+    "LLM_LOOP_",
 ];
 
 pub(crate) fn remove_runtime_env(command: &mut Command) {

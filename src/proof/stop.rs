@@ -13,7 +13,9 @@ use crate::git_diff::plumbing::{
     ls_tree_entries_with,
 };
 use crate::git_diff::{DiffMode, DiffReport, Finding, check_diff};
-use crate::guards::paths::{RepoPathTier, classify_mixed_manifest, classify_repo_rel_path};
+use crate::guards::paths::{
+    RepoPathTier, classify_mixed_manifest, classify_repo_rel_path, is_unlocked_repo_rel,
+};
 use crate::policy::{GuardEnv, GuardMode, PolicyEngine, ProofOfDoneMode};
 
 use super::worktree::{
@@ -330,11 +332,18 @@ pub(crate) fn evaluate_stop_gate(
 /// Runs the stateless `check-diff` gate (`2B`) for `Stop` and `TaskCompleted`.
 ///
 /// Blocks on:
-/// - any `hard_violations` (Class A) or `exit_code == 2`;
-/// - any `self_protection_changes` (Class B1);
-/// - any `protected_changes` (Class B2) except in `Interactive` mode where only the
-///   governance/justified-suppression allowlist (`governance_file_path`,
-///   `governance_file_symlink`, `security_suppression`) is skipped.
+/// - any `hard_violations` (Class A) or `exit_code == 2` (never unlockable);
+/// - any `self_protection_changes` (Class B1, never unlockable);
+/// - any `protected_changes` (Class B2) except when skipped by one of the two explicit
+///   allowlists:
+///   - `Interactive` mode: `governance_file_path`, `governance_file_symlink`,
+///     `security_suppression`;
+///   - active `SessionUnlocks`: strictly `quality_config_path`, `governance_file_path`,
+///     `mixed_manifest` whose finding path is a clean repo-relative path unlocked for
+///     Level 2 (`*_symlink`, `security_suppression`, `submodule_gitlink`, and
+///     `path: None` are never skipped).
+///
+/// `worktree_requires_fresh_check` remains on the pure engine and is never relaxed.
 ///
 /// # Errors
 ///
@@ -346,7 +355,13 @@ pub fn check_diff_stop_gate(repo_root: &Path, engine: &PolicyEngine) -> Result<(
     blocking.extend(report.self_protection_changes.iter());
     let interactive = engine.effective_mode() == GuardMode::Interactive;
     for finding in &report.protected_changes {
-        if !(interactive && is_stop_interactive_allowed_rule(&finding.rule)) {
+        let interactive_allowed = interactive && is_stop_interactive_allowed_rule(&finding.rule);
+        let unlock_allowed = is_stop_session_unlock_allowed_rule(&finding.rule)
+            && finding
+                .path
+                .as_deref()
+                .is_some_and(|path| is_unlocked_repo_rel(path, engine));
+        if !(interactive_allowed || unlock_allowed) {
             blocking.push(finding);
         }
     }
@@ -361,6 +376,13 @@ fn is_stop_interactive_allowed_rule(rule: &str) -> bool {
     matches!(
         rule,
         "governance_file_path" | "governance_file_symlink" | "security_suppression"
+    )
+}
+
+fn is_stop_session_unlock_allowed_rule(rule: &str) -> bool {
+    matches!(
+        rule,
+        "quality_config_path" | "governance_file_path" | "mixed_manifest"
     )
 }
 
@@ -530,6 +552,27 @@ mod tests {
             "unknown_rule",
         ] {
             assert!(!is_stop_interactive_allowed_rule(blocked), "{blocked}");
+        }
+    }
+
+    #[test]
+    fn is_stop_session_unlock_allowed_rule_only_allows_three_level2_rules() {
+        for allowed in [
+            "quality_config_path",
+            "governance_file_path",
+            "mixed_manifest",
+        ] {
+            assert!(is_stop_session_unlock_allowed_rule(allowed), "{allowed}");
+        }
+        for blocked in [
+            "quality_config_symlink",
+            "governance_file_symlink",
+            "security_suppression",
+            "submodule_gitlink",
+            "self_protection_config",
+            "unknown_rule",
+        ] {
+            assert!(!is_stop_session_unlock_allowed_rule(blocked), "{blocked}");
         }
     }
 }
