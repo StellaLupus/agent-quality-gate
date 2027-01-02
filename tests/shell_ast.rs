@@ -6446,6 +6446,12 @@ const HARD_LINK_DENY_CASES: &[&str] = &[
     r#"python3 -c 'import os; p = "Makefile"; q = "/tmp/alias"; t"{exec('\''os.li'\''+'\''nk(p,q)'\'')}"'"#,
     r#"python3 -c 'import os; p = "Makefile"; q = "/tmp/alias"; rt"""{exec('\''os.li'\''+'\''nk(p,q)'\'')}"""'"#,
     r#"node -e 'let = require("fs"); const f = let["li"+"nkSync"]; f("Makefile", "/tmp/alias")'"#,
+    r#"node -e 'const { exec } = require("child_" + "process"); exec("l"+"n Makefile /tmp/alias")'"#,
+    r#"node -e 'require("child_" + "process").exec("l"+"n Makefile /tmp/alias")'"#,
+    r#"node -e 'const { exec: e } = require("child_" + "process"); e("l"+"n Makefile /tmp/alias")'"#,
+    r#"node -e 'const ex = require("node:child_"+"process").exec; ex("ln Makefile /tmp/alias")'"#,
+    r#"node --input-type=module -e $'import fs from "node:fs"\n/"/; fs[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27/tmp/alias\x27); /"/'"#,
+    r#"node -e $'const x = 1\n/"/; require("fs")[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27/tmp/alias\x27); /"/'"#,
 ];
 
 const HARD_LINK_ALLOW_CASES: &[&str] = &[

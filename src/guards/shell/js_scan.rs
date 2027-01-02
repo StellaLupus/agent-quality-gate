@@ -78,7 +78,11 @@ fn scan_js_from_state(
     }
     let mut i = start;
     while let Some(ch) = code[i..].chars().next() {
-        if ch == '/' && state.prev == JsPrev::AmbiguousSlash && !is_js_comment_start(code, i) {
+        if ch == '/'
+            && !is_js_comment_start(code, i)
+            && (state.prev == JsPrev::AmbiguousSlash
+                || (state.saw_line_term && !can_start_js_regex(state.prev)))
+        {
             return branch_js_ambiguous_slash(
                 code,
                 i,
@@ -331,6 +335,7 @@ fn is_js_danger_word(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
         "eval"
+            | "exec"
             | "compile"
             | "chr"
             | "constructor"

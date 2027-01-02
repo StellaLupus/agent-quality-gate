@@ -1373,7 +1373,7 @@ fn has_link_indicator(code: &str, mode: ScanMode) -> bool {
         "ln_s",
         "ln_sf",
     ];
-    let call_tokens = ["exec", "eval", "compile", "function", "chr"];
+    let call_tokens = ["compile", "function", "chr"];
     let spawn_or_reflect = [
         "getattr",
         "vars",

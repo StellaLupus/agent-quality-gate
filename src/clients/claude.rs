@@ -371,28 +371,40 @@ fn check_unlocked_repo_skill_path(
 ) -> Result<SkillPathVerdict, PolicyError> {
     let path = Path::new(raw);
     let resolved = resolve_path(path, ctx)?;
-    if !resolved_is_unlocked_repo_skill(&resolved, engine) {
-        return Ok(SkillPathVerdict::Denied(resolved.repo_rel_canonical));
+    if let SkillPathVerdict::Denied(rel_opt) =
+        resolved_unlocked_repo_skill_verdict(&resolved, engine)
+    {
+        return Ok(SkillPathVerdict::Denied(rel_opt));
     }
     #[cfg(unix)]
     if raw.contains('\\') {
         let literal = resolve_path_literal(path, ctx)?;
-        if !resolved_is_unlocked_repo_skill(&literal, engine) {
-            return Ok(SkillPathVerdict::Denied(literal.repo_rel_canonical));
+        if let SkillPathVerdict::Denied(rel_opt) =
+            resolved_unlocked_repo_skill_verdict(&literal, engine)
+        {
+            return Ok(SkillPathVerdict::Denied(rel_opt));
         }
     }
     Ok(SkillPathVerdict::Unlocked)
 }
 
-fn resolved_is_unlocked_repo_skill(resolved: &ResolvedPath, engine: &PolicyEngine) -> bool {
-    let (Some(rel_lex), Some(rel_canon)) = (
-        resolved.repo_rel_lexical.as_deref(),
-        resolved.repo_rel_canonical.as_deref(),
-    ) else {
-        return false;
+fn resolved_unlocked_repo_skill_verdict(
+    resolved: &ResolvedPath,
+    engine: &PolicyEngine,
+) -> SkillPathVerdict {
+    let Some(rel_lex) = resolved.repo_rel_lexical.as_deref() else {
+        return SkillPathVerdict::Denied(resolved.repo_rel_lexical.clone());
     };
-    is_unlocked_candidate(&resolved.lexical, rel_lex, engine)
-        && is_unlocked_candidate(&resolved.canonical, rel_canon, engine)
+    if !is_unlocked_candidate(&resolved.lexical, rel_lex, engine) {
+        return SkillPathVerdict::Denied(resolved.repo_rel_lexical.clone());
+    }
+    let Some(rel_canon) = resolved.repo_rel_canonical.as_deref() else {
+        return SkillPathVerdict::Denied(resolved.repo_rel_canonical.clone());
+    };
+    if !is_unlocked_candidate(&resolved.canonical, rel_canon, engine) {
+        return SkillPathVerdict::Denied(resolved.repo_rel_canonical.clone());
+    }
+    SkillPathVerdict::Unlocked
 }
 
 fn verify_policy_settings_path(
