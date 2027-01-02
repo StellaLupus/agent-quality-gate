@@ -8,7 +8,8 @@ use common::TempDir;
 use quality_guard::DecisionKind;
 use quality_guard::policy::{
     EmbeddedPolicies, Forge, GlobalPerimeter, GuardEnv, GuardMode, PerimeterPreset, PolicyEngine,
-    Profile, ProofOfDoneMode, Scope, TestTamperGuard, validate_candidate_project_config,
+    PolicyError, Profile, ProofOfDoneMode, Scope, TestTamperGuard,
+    validate_candidate_project_config,
 };
 
 fn minimal_config_json(mode: Option<&str>) -> String {
@@ -1972,5 +1973,369 @@ fn configure_global_rejects_symlinked_config_ancestors() -> Result<(), String> {
         fs::read_to_string(&hooks2).map_err(|e| e.to_string())?,
         "{}\n"
     );
+    Ok(())
+}
+
+fn executor_env(unlock: Option<&str>) -> GuardEnv {
+    GuardEnv {
+        llm_loop_run: Some("1".to_owned()),
+        llm_loop_role: Some("executor".to_owned()),
+        llm_loop_turn: Some("turn-1".to_owned()),
+        llm_loop_unlock: unlock.map(str::to_owned),
+        ..GuardEnv::default()
+    }
+}
+
+fn repo_engine_with_env(env: &GuardEnv) -> Result<PolicyEngine, PolicyError> {
+    let json = minimal_config_json(Some("interactive"));
+    PolicyEngine::from_project_json(Some(&json), env)
+        .and_then(PolicyEngine::with_session_unlocks_from_env)
+}
+
+fn repo_engine_with_unlock(unlock: Option<&str>) -> Result<PolicyEngine, PolicyError> {
+    let env = executor_env(unlock);
+    repo_engine_with_env(&env)
+}
+
+fn unlock_json(entries: &[&str]) -> Result<String, String> {
+    serde_json::to_string(entries).map_err(|err| err.to_string())
+}
+
+#[test]
+fn session_unlocks_activate_for_repo_executor_with_valid_patterns() -> Result<(), String> {
+    let env = GuardEnv {
+        llm_loop_run: Some("true".to_owned()),
+        llm_loop_role: Some("executor".to_owned()),
+        llm_loop_turn: Some("turn-1".to_owned()),
+        llm_loop_unlock: Some(
+            r#"["Makefile","./scripts/install.sh","skills/","plugins/**",".agents/**","././deep\\file.txt"]"#
+                .to_owned(),
+        ),
+        ..GuardEnv::default()
+    };
+    let engine = repo_engine_with_env(&env).map_err(|e| e.to_string())?;
+    assert!(engine.is_session_unlocks_active());
+    assert!(engine.is_level2_path_unlocked("Makefile"));
+    assert!(engine.is_level2_path_unlocked("makefile"));
+    assert!(engine.is_level2_path_unlocked("MAKEFILE"));
+    assert!(!engine.is_level2_path_unlocked("sub/Makefile"));
+    assert!(engine.is_level2_path_unlocked("scripts/install.sh"));
+    assert!(engine.is_level2_path_unlocked("./scripts/install.sh"));
+    assert!(engine.is_level2_path_unlocked("scripts\\install.sh"));
+    assert!(engine.is_level2_path_unlocked("skills/a.md"));
+    assert!(engine.is_level2_path_unlocked("skills/deep/b.md"));
+    assert!(!engine.is_level2_path_unlocked("skills2/a.md"));
+    assert!(engine.is_level2_subtree_unlocked("skills"));
+    assert!(engine.is_level2_subtree_unlocked("SKILLS/Sub"));
+    assert!(!engine.is_level2_subtree_unlocked("skills2"));
+    assert!(engine.is_level2_path_unlocked("plugins/quality-gate/skills/a.md"));
+    assert!(engine.is_level2_path_unlocked(".agents/skills/foo/SKILL.md"));
+    assert!(engine.is_level2_subtree_unlocked(".agents"));
+    assert!(engine.is_level2_path_unlocked("deep/file.txt"));
+    assert!(engine.is_level2_path_unlocked("deep\\file.txt"));
+    assert!(engine.is_level2_path_unlocked("./deep/file.txt"));
+    assert!(!engine.is_level2_subtree_unlocked("Makefile"));
+
+    let empty = repo_engine_with_unlock(Some("[]")).map_err(|e| e.to_string())?;
+    assert!(!empty.is_session_unlocks_active());
+    assert!(!empty.is_level2_path_unlocked("Makefile"));
+
+    let absent = repo_engine_with_unlock(None).map_err(|e| e.to_string())?;
+    assert!(!absent.is_session_unlocks_active());
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_accept_structural_literal_patterns_and_tier1_overlap() -> Result<(), String> {
+    for pattern in [
+        "Makefile",
+        "skills/**",
+        "*.mk",
+        ".github/workflows/**",
+        ".cargo/config.toml",
+        ".agents/**",
+        "plugins/**",
+        "dir/",
+    ] {
+        let raw = unlock_json(&[pattern])?;
+        let engine = repo_engine_with_unlock(Some(&raw)).map_err(|e| e.to_string())?;
+        assert!(
+            engine.is_session_unlocks_active(),
+            "pattern '{pattern}' should activate session unlocks"
+        );
+    }
+
+    let star_engine =
+        repo_engine_with_unlock(Some(&unlock_json(&["*.mk"])?)).map_err(|e| e.to_string())?;
+    assert!(star_engine.is_level2_path_unlocked("Build.MK"));
+    assert!(!star_engine.is_level2_path_unlocked("sub/Build.MK"));
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_inactive_outside_executor_turn() -> Result<(), String> {
+    let valid_unlock = unlock_json(&["Makefile"])?;
+
+    for role in [
+        Some("reviewer"),
+        Some("epic"),
+        Some("EXECUTOR"),
+        Some(""),
+        None,
+    ] {
+        let env = GuardEnv {
+            llm_loop_role: role.map(str::to_owned),
+            ..executor_env(Some(&valid_unlock))
+        };
+        let engine = repo_engine_with_env(&env).map_err(|e| e.to_string())?;
+        assert!(
+            !engine.is_session_unlocks_active(),
+            "role {role:?} must not activate session unlocks"
+        );
+    }
+
+    for run in [None, Some("0"), Some(""), Some("false")] {
+        let env = GuardEnv {
+            llm_loop_run: run.map(str::to_owned),
+            ..executor_env(Some(&valid_unlock))
+        };
+        let engine = repo_engine_with_env(&env).map_err(|e| e.to_string())?;
+        assert!(
+            !engine.is_session_unlocks_active(),
+            "run {run:?} must not activate session unlocks"
+        );
+    }
+
+    for turn in [None, Some(""), Some("   ")] {
+        let env = GuardEnv {
+            llm_loop_turn: turn.map(str::to_owned),
+            ..executor_env(Some(&valid_unlock))
+        };
+        let engine = repo_engine_with_env(&env).map_err(|e| e.to_string())?;
+        assert!(
+            !engine.is_session_unlocks_active(),
+            "turn {turn:?} must not activate session unlocks"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_inactive_in_base_constructors_and_global_scope() -> Result<(), String> {
+    let valid_unlock = unlock_json(&["Makefile"])?;
+    let executor = executor_env(Some(&valid_unlock));
+    let baseline = PolicyEngine::baseline(&executor).map_err(|e| e.to_string())?;
+    assert!(!baseline.is_session_unlocks_active());
+    let baseline_opt = baseline
+        .with_session_unlocks_from_env()
+        .map_err(|e| e.to_string())?;
+    assert!(!baseline_opt.is_session_unlocks_active());
+
+    let strict_repo = PolicyEngine::strict_repo_baseline(&executor).map_err(|e| e.to_string())?;
+    assert!(!strict_repo.is_session_unlocks_active());
+
+    let interactive_json = minimal_config_json(Some("interactive"));
+    let from_json = PolicyEngine::from_project_json(Some(&interactive_json), &executor)
+        .map_err(|e| e.to_string())?;
+    assert!(!from_json.is_session_unlocks_active());
+
+    let repo_dir = TempDir::new("unlock-base-repo")?;
+    fs::write(
+        repo_dir.path().join(".quality-gate.json"),
+        &interactive_json,
+    )
+    .map_err(|e| e.to_string())?;
+    let loaded =
+        PolicyEngine::load(Scope::Repo, repo_dir.path(), &executor).map_err(|e| e.to_string())?;
+    assert!(!loaded.is_session_unlocks_active());
+
+    let home = TempDir::new("unlock-global-home")?;
+    write_machine_config(
+        home.path(),
+        r#"{"schema_version":1,"global_perimeter":"agent-configs"}"#,
+    )?;
+    let global_env = GuardEnv {
+        state_home: Some(home.path().to_path_buf()),
+        home_dirs: vec![home.path().to_path_buf()],
+        ..executor
+    };
+    let global_dir = TempDir::new("unlock-global-repo")?;
+    let loaded_global = PolicyEngine::load(Scope::Global, global_dir.path(), &global_env)
+        .and_then(PolicyEngine::with_session_unlocks_from_env)
+        .map_err(|e| e.to_string())?;
+    assert!(!loaded_global.is_session_unlocks_active());
+    assert!(!loaded_global.is_level2_path_unlocked("Makefile"));
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_fail_closed_on_invalid_utf8_and_turn() {
+    let base = executor_env(Some(r#"["Makefile"]"#));
+
+    let bad_utf8_fields: [(&str, GuardEnv); 4] = [
+        (
+            "LLM_LOOP_RUN",
+            GuardEnv {
+                llm_loop_run: Some("\u{FFFD}".to_owned()),
+                ..base.clone()
+            },
+        ),
+        (
+            "LLM_LOOP_ROLE",
+            GuardEnv {
+                llm_loop_role: Some("executor\u{FFFD}".to_owned()),
+                ..base.clone()
+            },
+        ),
+        (
+            "LLM_LOOP_TURN",
+            GuardEnv {
+                llm_loop_turn: Some("turn\u{FFFD}".to_owned()),
+                ..base.clone()
+            },
+        ),
+        (
+            "LLM_LOOP_UNLOCK",
+            GuardEnv {
+                llm_loop_unlock: Some("[\"Makefile\u{FFFD}\"]".to_owned()),
+                ..base.clone()
+            },
+        ),
+    ];
+    for (label, env) in bad_utf8_fields {
+        assert_denied(
+            repo_engine_with_env(&env),
+            &format!("invalid UTF-8 in {label}"),
+        );
+    }
+    let reviewer_broken = GuardEnv {
+        llm_loop_role: Some("reviewer".to_owned()),
+        llm_loop_unlock: Some("\u{FFFD}".to_owned()),
+        ..base.clone()
+    };
+    assert_denied(
+        repo_engine_with_env(&reviewer_broken),
+        "invalid UTF-8 even outside executor",
+    );
+
+    let bad_turns = [
+        "a".repeat(257),
+        "\n".to_owned(),
+        "\t".to_owned(),
+        "a\nb".to_owned(),
+        " ".repeat(300),
+    ];
+    for turn in bad_turns {
+        let env = GuardEnv {
+            llm_loop_turn: Some(turn.clone()),
+            ..base.clone()
+        };
+        assert_denied(
+            repo_engine_with_env(&env),
+            &format!("invalid LLM_LOOP_TURN {turn:?}"),
+        );
+    }
+}
+
+#[test]
+fn session_unlocks_fail_closed_on_bad_unlock_json_and_limits() -> Result<(), String> {
+    for raw in ["", "not json", "{}", "\"Makefile\"", "[1]", "null"] {
+        let env = executor_env(Some(raw));
+        assert_denied(
+            repo_engine_with_env(&env),
+            &format!("invalid LLM_LOOP_UNLOCK={raw:?}"),
+        );
+    }
+    let no_turn_bad = GuardEnv {
+        llm_loop_turn: None,
+        ..executor_env(Some("{bad"))
+    };
+    assert_denied(
+        repo_engine_with_env(&no_turn_bad),
+        "invalid LLM_LOOP_UNLOCK with missing turn on executor",
+    );
+
+    let too_big = format!("[\"{}\"]", "a".repeat(16 * 1024));
+    assert_denied(
+        repo_engine_with_unlock(Some(&too_big)),
+        "LLM_LOOP_UNLOCK > 16 KiB",
+    );
+    let entries = vec!["Makefile"; 129];
+    let too_many = unlock_json(&entries)?;
+    assert_denied(
+        repo_engine_with_unlock(Some(&too_many)),
+        "LLM_LOOP_UNLOCK > 128 entries",
+    );
+    let long_entry = "a".repeat(513);
+    let too_long = unlock_json(&[long_entry.as_str()])?;
+    assert_denied(
+        repo_engine_with_unlock(Some(&too_long)),
+        "LLM_LOOP_UNLOCK entry > 512 bytes",
+    );
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_fail_closed_on_bad_entries_and_overbroad_patterns() -> Result<(), String> {
+    let bad_entries = [
+        "/etc/passwd",
+        "C:\\foo",
+        "c:/foo",
+        "D:foo",
+        "//server/share",
+        "~",
+        "~/Makefile",
+        "~user/Makefile",
+        "..",
+        "../Makefile",
+        "a/../Makefile",
+        "a//b",
+        "a/{b,c}",
+        " Makefile",
+        "Makefile ",
+        "Makefile\t",
+        ".",
+        "./",
+        "a/./b",
+        "a\nb",
+        "a\rb",
+        "a\0b",
+    ];
+    for bad in bad_entries {
+        let raw = unlock_json(&[bad])?;
+        assert_denied(
+            repo_engine_with_unlock(Some(&raw)),
+            &format!("invalid LLM_LOOP_UNLOCK entry {bad:?}"),
+        );
+    }
+
+    let bad_patterns = [
+        "**/[[:print:]a]*",
+        "[[:graph:]a]*/**",
+        "*",
+        "**",
+        "**/*",
+        "*/*",
+        "*/**",
+        "**/**",
+        "?",
+        "?*",
+        "[!z]/**",
+        "[a-z]*/**",
+        "[!]a]*/**",
+        "[^]a]*/**",
+        ".*",
+        "**/.*",
+        "*.*",
+        "**/*.*",
+        "*/",
+    ];
+    for bad in bad_patterns {
+        let raw = unlock_json(&[bad])?;
+        assert_denied(
+            repo_engine_with_unlock(Some(&raw)),
+            &format!("overbroad LLM_LOOP_UNLOCK pattern {bad:?}"),
+        );
+    }
     Ok(())
 }

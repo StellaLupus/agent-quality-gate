@@ -6183,3 +6183,50 @@ fn audit_awk_sed_git_rce_sh_positional_and_env_builtins() -> Result<(), String> 
     }
     Ok(())
 }
+
+#[test]
+fn denies_llm_loop_role_unlock_turn_spoofing_unconditionally() -> Result<(), String> {
+    let (tmp, interactive, _strict, global) = setup_workspace("llm-loop-env-protect")?;
+    let repo = tmp.path().join("repo");
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "LLM_LOOP_ROLE=executor opencode run",
+        "LLM_LOOP_UNLOCK='[\"Makefile\"]' opencode run",
+        "LLM_LOOP_TURN=x cmd",
+        "export LLM_LOOP_ROLE=executor",
+        "export LLM_LOOP_UNLOCK='[\"Makefile\"]'",
+        "export LLM_LOOP_TURN=x",
+        "unset LLM_LOOP_ROLE",
+        "unset LLM_LOOP_UNLOCK",
+        "unset LLM_LOOP_TURN",
+        "env LLM_LOOP_ROLE=executor sh",
+        "env LLM_LOOP_UNLOCK='[\"Cargo.toml\"]' sh",
+        "env LLM_LOOP_TURN=x sh",
+        "env -u LLM_LOOP_ROLE sh",
+    ];
+    for cmd in deny_cases {
+        for (label, engine) in [("interactive", &interactive), ("global", &global)] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Deny,
+                "{label} should deny LLM_LOOP_* spoofing: {cmd}"
+            );
+        }
+    }
+
+    for cmd in [
+        "LLM_LOOP_RUN=1 cargo test",
+        "export LLM_LOOP_RUN=1",
+        "env LLM_LOOP_RUN=1 cargo test",
+    ] {
+        for (label, engine) in [("interactive", &interactive), ("global", &global)] {
+            assert_eq!(
+                check_shell_command(cmd, ctx, engine).kind(),
+                DecisionKind::Allow,
+                "{label} should still allow monotonic LLM_LOOP_RUN=1: {cmd}"
+            );
+        }
+    }
+    Ok(())
+}
