@@ -10,7 +10,8 @@ use crate::guards::manifests::{
     ManifestDiffOutcome, apply_replace, classify_manifest_diff_by_kind_optional,
 };
 use crate::guards::paths::{
-    PathContext, PathOp, ResolvedPath, check_path, classify_mixed_manifest, resolve_path, strictest,
+    PathContext, PathOp, ResolvedPath, check_path, classify_mixed_manifest, is_unlocked_candidate,
+    resolve_path, strictest,
 };
 use crate::guards::shell::check_shell_command;
 use crate::guards::suppressions::{
@@ -590,7 +591,8 @@ fn check_resolved_manifests(
             ManifestDiffOutcome::Clean => Decision::allow(),
             ManifestDiffOutcome::ParseError(err) => Decision::deny(err.to_string()),
             ManifestDiffOutcome::ProtectedChange(reason) => {
-                if rel_opt.is_some_and(|r| engine.is_level2_path_unlocked(r)) {
+                let unlocked = rel_opt.is_some_and(|r| is_unlocked_candidate(candidate, r, engine));
+                if unlocked {
                     Decision::allow()
                 } else {
                     engine.quality_config_decision(format!(

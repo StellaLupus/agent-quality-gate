@@ -6384,6 +6384,59 @@ fn session_unlocks_shell_hardlinks_spawn_and_reflection_deny_but_safe_scripts_al
         r#"node -e 'fs.linkSync("Makefile", "alias")'"#,
         r#"node -e 'Reflect.get(require("fs"), "li"+"nkSync")("Makefile", "alias")'"#,
         r#"ruby -rfileutils -e 'FileUtils.ln("Makefile", "alias")'"#,
+        r#"python3 -c 'import os; __builtins__["ge"+"tattr"](os, "li"+"nk")("Makefile", "alias")'"#,
+        r#"python3 -c 'import os; __builtins__["ge"+"tattr"](os, chr (108)+"ink")("Makefile", "alias")'"#,
+        r#"python3 -c 'import os; exec("os.li"+"nk(\"Makefile\", \"alias\")")'"#,
+        r#"node -e 'eval("require(\"fs\").li"+"nkSync(\"Makefile\", \"alias\")")'"#,
+        r#"node -e 'new Function("require(\"fs\").li"+"nkSync(\"Makefile\", \"alias\")")()'"#,
+        r#"node -e 'const fs = require("fs"); fs["li"+"nkSync"]("Makefile", "alias")'"#,
+        r#"node -e 'require("fs")["li"+"nkSync"]("Makefile", "alias")'"#,
+        r#"ruby -e 'File.method("li"+"nk").call("Makefile", "alias")'"#,
+        r#"ruby -e 'eval "File.li"+"nk(\"Makefile\", \"alias\")"'"#,
+        r#"node -e '`${require("fs")["li"+"nkSync"]("Makefile", "alias")}`'"#,
+        r#"node -e 'require("fs")?.["li"+"nkSync"]("Makefile", "alias")'"#,
+        r#"node -e 'require("fs")/**/["li"+"nkSync"]("Makefile", "alias")'"#,
+        r#"node -e $'// \'\nrequire("fs")["li"+"nkSync"]("Makefile", "alias")'"#,
+        r#"node -e 'const {["li"+"nkSync"]: f} = require("fs"); f("Makefile", "alias")'"#,
+        r#"node -e 'const {a, ["li"+"nkSync"]: f} = require("fs"); f("Makefile", "alias")'"#,
+        r#"node -e $'//\u2028require("fs")["li"+"nkSync"]("Makefile", "alias")'"#,
+        r#"node -e $'//\u2029require("fs")["li"+"nkSync"]("Makefile", "alias")'"#,
+        r#"node -e '`${/\}/; require("fs")["li"+"nkSync"]("Makefile", "alias")}`'"#,
+        r#"node -e '`${/[}]/; require("fs")["li"+"nkSync"]("Makefile", "alias")}`'"#,
+        r#"node -e '`${(() => { if (1) /\}/; })(), require("fs")["li"+"nkSync"]("Makefile", "alias")}`'"#,
+        r#"node -e $'/"/; require(\x27fs\x27)[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27alias\x27); /"/'"#,
+        r#"node -e 'const x = {}/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+        r#"node -e 'const f = function(){}/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+        r#"node -e '`${ {}/2, require("fs")["li"+"nkSync"]("Makefile", "alias"), 1/2 }`'"#,
+        r#"node -e 'let x = 1; x++/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+        r#"node -e 'let x = 1; x--/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+        r#"node -e 'const of = 2; of/1; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+        r#"node -e 'const await = 2; await/1; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+        r#"node -e 'const yield = 2; yield/1; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2'"#,
+        r#"node -e 'class A { #if() { return 2; } m() { this.#if()/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2; } } new A().m()'"#,
+        r#"node -e 'class A { in = 2; #in() { return 1; } m() { this.#in()/2; require("fs")["li"+"nkSync"]("Makefile", "alias"); 1/2; } } new A().m()'"#,
+        r#"node -e $'{} /"/; require(\x27fs\x27)[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27alias\x27); /"/'"#,
+        r#"node -e $'if (1) {} /"/; require(\x27fs\x27)[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27alias\x27); /"/'"#,
+        r#"node -e $'function* g() { return `${ yield /}/, "`" }${ require(\x27fs\x27)[\x27li\x27+\x27nkSync\x27](\x27Makefile\x27, \x27alias\x27) }` // "\n} g().next(); g().next()'"#,
+        r#"node -e 'eval/**/("require(\"fs\").li"+"nkSync(\"Makefile\", \"alias\")")'"#,
+        r#"node -e 'eval?.("require(\"fs\").li"+"nkSync(\"Makefile\", \"alias\")")'"#,
+        r#"node -e $'eval//x\n("require(\x27fs\x27).li"+"nkSync(\x27Makefile\x27, \x27alias\x27)")'"#,
+        r#"node -e $'eval<!--x\n("require(\x27fs\x27).li"+"nkSync(\x27Makefile\x27, \x27alias\x27)")'"#,
+        r#"node -e $'eval\n-->x\n("require(\x27fs\x27).li"+"nkSync(\x27Makefile\x27, \x27alias\x27)")'"#,
+        r#"node -e $'eval/*\n*/-->x\n("require(\x27fs\x27).li"+"nkSync(\x27Makefile\x27, \x27alias\x27)")'"#,
+        r#"node -e $'eval\ufeff("require(\x27fs\x27).li"+"nkSync(\x27Makefile\x27, \x27alias\x27)")'"#,
+        r#"python3 -c $'import os; exec\\\n("os.li"+"nk(\'Makefile\', \'alias\')")'"#,
+        r#"python3 -c $'import os; (exec # c\n("os.li"+"nk(\'Makefile\', \'alias\')"))'"#,
+        r#"python3 -c $'import os; (exec # \u2028x\n("os.li"+"nk(\'Makefile\', \'alias\')"))'"#,
+        r#"python3 -c $'import os; (exec # \u2029x\n("os.li"+"nk(\'Makefile\', \'alias\')"))'"#,
+        r#"node -e 'new Function`return process.mainModule.require("fs")["li"+"nkSync"]("Makefile", "alias")`'"#,
+        r#"node -e 'Function`return process.mainModule.require("fs")["li"+"nkSync"]("Makefile", "alias")`()'"#,
+        r#"node -e $'require("fs")\x0b["li"+"nkSync"]("Makefile", "alias")'"#,
+        r#"node -e $'require("fs")\u00a0["li"+"nkSync"]("Makefile", "alias")'"#,
+        r#"node -e $'require("fs")\ufeff["li"+"nkSync"]("Makefile", "alias")'"#,
+        r#"node -e 'const é = require("fs"); é["li"+"nkSync"]("Makefile", "alias")'"#,
+        r#"node -e $'<!-- `\nrequire("fs")["li"+"nkSync"]("Makefile", "alias")\n<!-- `'"#,
+        r#"python3 -c $'import os; exec\x0c("os.li"+"nk(\'Makefile\', \'alias\')")'"#,
     ];
     for cmd in deny_cases {
         let decision = check_shell_command(cmd, ctx, &engine);
@@ -6399,7 +6452,13 @@ fn session_unlocks_shell_hardlinks_spawn_and_reflection_deny_but_safe_scripts_al
         r#"python3 -c 'import os; os.unlink("skills/old.md")'"#,
         r#"node -e 'fs.unlinkSync("skills/old.md")'"#,
         r#"python3 -c 'print("\u2192"); lines = [ln for ln in open("Makefile")]; d = {"a": 1}; open("Makefile","w").writelines(lines)'"#,
+        r#"python3 -c 'print("exec $BIN")'"#,
         r#"node -e 'const s = fs.readFileSync("skills/a.md","utf8").replace("- [ ]", "- [x]"); fs.writeFileSync("skills/a.md", s)'"#,
+        r#"node -e 'console.log("exec $BIN")'"#,
+        r#"node -e 'const arr = ["a", "b"]; const t = `text [x] ${arr[0]}`; const p = fs.readFileSync("skills/a.md","utf8"); fs.writeFileSync("skills/a.md", t + p)'"#,
+        r#"node -e 'const s = fs.readFileSync("skills/a.md","utf8").replace(/todo/g, "done"); fs.writeFileSync("skills/a.md", s)'"#,
+        r#"node -e 'const s = fs.readFileSync("skills/a.md","utf8").replace(/foo[a-z]+/g, "x"); fs.writeFileSync("skills/a.md", s)'"#,
+        r#"node -e 'const n = 10/2; const pairs = [["a", "b"], ["c", "d"]]; const o = { a: 1, b: ["x", "y"] }; fs.writeFileSync("skills/a.md", pairs[0][1] + o.b[0] + n)'"#,
     ];
     for cmd in allow_cases {
         let decision = check_shell_command(cmd, ctx, &engine);
@@ -6407,6 +6466,31 @@ fn session_unlocks_shell_hardlinks_spawn_and_reflection_deny_but_safe_scripts_al
             decision.kind(),
             DecisionKind::Allow,
             "safe control must allow: {cmd} ({decision:?})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn session_unlocks_shell_reject_literal_backslash_manifest_and_script_on_unix() -> Result<(), String>
+{
+    let (_tmp, home, repo) = setup_unlock_repo("shell-unlock-literal-backslash")?;
+    fs::write(repo.join(r"crates\foo\Cargo.toml"), "[package]\n").map_err(|err| err.to_string())?;
+    fs::write(repo.join(r"scripts\install.sh"), "#!/bin/sh\n").map_err(|err| err.to_string())?;
+    let env = shell_unlock_env(&home, r#"["crates/foo/Cargo.toml","scripts/install.sh"]"#);
+    let engine = shell_unlocked_engine(&env, SHELL_UNLOCK_JSON)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for cmd in [
+        r#"echo "" > 'crates\foo\Cargo.toml'"#,
+        r#"echo "" > 'scripts\install.sh'"#,
+    ] {
+        let decision = check_shell_command(cmd, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Deny,
+            "literal backslash path must deny on Unix: {cmd} ({decision:?})"
         );
     }
     Ok(())

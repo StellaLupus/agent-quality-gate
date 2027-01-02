@@ -18,7 +18,10 @@ use super::resolve::{
     lexical_normalize, normalize_separators, path_starts_with, path_to_normalized_string,
     resolve_best_effort,
 };
-use super::{PathContext, ResolvedPath, check_level2_repo_rel, strictest};
+use super::{
+    PathContext, ResolvedPath, check_level2_repo_rel, is_unlocked_repo_rel,
+    name_has_literal_backslash, repo_rel_has_literal_backslash, strictest,
+};
 
 /// Evaluates whether a `DestructiveOrMove` operation on `resolved` affects any
 /// protected descendant statically (by pattern prefixes) or dynamically (on disk).
@@ -37,11 +40,15 @@ pub(super) fn check_destructive_ancestors(
     let repo_root = ctx.repo_root;
     let repo_lex = lexical_normalize(repo_root);
     let repo_canon = resolve_best_effort(repo_root)?;
+    let tier1_suffix = engine.format_unlock_deny_suffix(None, true);
 
     for candidate in [&resolved.lexical, &resolved.canonical] {
         if path_starts_with(&repo_lex, candidate) || path_starts_with(&repo_canon, candidate) {
-            return Ok(Decision::deny(
-                "destructive/move operation on repository root or its ancestor is denied (Level 1)",
+            return Ok(super::append_deny_suffix(
+                Decision::deny(
+                    "destructive/move operation on repository root or its ancestor is denied (Level 1)",
+                ),
+                &tier1_suffix,
             ));
         }
     }
@@ -54,15 +61,18 @@ pub(super) fn check_destructive_ancestors(
     ] {
         let step_verdict = match rel_opt {
             Some("") => {
-                return Ok(Decision::deny(
-                    "destructive/move operation on repository root is denied (Level 1)",
+                return Ok(super::append_deny_suffix(
+                    Decision::deny(
+                        "destructive/move operation on repository root is denied (Level 1)",
+                    ),
+                    &tier1_suffix,
                 ));
             }
-            Some(rel) => {
-                let target_is_dir = is_target_dir_fail_closed(candidate)?;
-                check_static_repo_ancestors(rel, target_is_dir, engine)
-            }
-            None => check_external_level1_ancestor(candidate, &project_globs),
+            Some(rel) => check_static_repo_ancestors(rel, candidate, engine)?,
+            None => super::append_deny_suffix(
+                check_external_level1_ancestor(candidate, &project_globs),
+                &tier1_suffix,
+            ),
         };
         verdict = strictest(verdict, step_verdict);
         if verdict.kind() == DecisionKind::Deny {
@@ -128,56 +138,61 @@ fn is_target_dir_fail_closed(candidate: &Path) -> Result<bool, PolicyError> {
 
 fn check_static_repo_ancestors(
     rel_dir: &str,
-    target_is_dir: bool,
+    candidate: &Path,
     engine: &PolicyEngine,
-) -> Decision {
+) -> Result<Decision, PolicyError> {
     let embedded = engine.embedded();
     let active_project_globs = engine.active_project_globs();
     if is_ancestor_of_any_pattern(rel_dir, &active_project_globs) {
-        return Decision::deny(format!(
+        return Ok(Decision::deny(format!(
             "directory '{rel_dir}' is an ancestor of Level 1 self-protected paths{}",
             engine.format_unlock_deny_suffix(Some(rel_dir), true)
-        ));
+        )));
     }
 
     if !engine.is_level2_active() {
-        return Decision::allow();
+        return Ok(Decision::allow());
     }
-    if engine.is_level2_subtree_unlocked(rel_dir)
-        || (!target_is_dir && engine.is_level2_path_unlocked(rel_dir))
+    let literal_backslash = repo_rel_has_literal_backslash(candidate, rel_dir);
+    if !literal_backslash && engine.is_level2_subtree_unlocked(rel_dir) {
+        return Ok(Decision::allow());
+    }
+    if !literal_backslash
+        && is_unlocked_repo_rel(rel_dir, engine)
+        && !is_target_dir_fail_closed(candidate)?
     {
-        return Decision::allow();
+        return Ok(Decision::allow());
     }
 
     let suffix = engine.format_unlock_deny_suffix(Some(rel_dir), false);
     if let Some(project) = engine.project()
         && is_ancestor_of_any_pattern(rel_dir, &project.protect.extra_globs)
     {
-        return super::append_deny_suffix(
+        return Ok(super::append_deny_suffix(
             engine.quality_config_decision(format!(
                 "directory '{rel_dir}' is an ancestor of protect.extra_globs"
             )),
             &suffix,
-        );
+        ));
     }
     if is_ancestor_of_any_pattern(rel_dir, &embedded.protected_globs.quality_configs) {
-        return super::append_deny_suffix(
+        return Ok(super::append_deny_suffix(
             engine.quality_config_decision(format!(
                 "directory '{rel_dir}' is an ancestor of quality configs"
             )),
             &suffix,
-        );
+        ));
     }
     if is_ancestor_of_any_pattern(rel_dir, &embedded.protected_globs.governance_files) {
-        return super::append_deny_suffix(
+        return Ok(super::append_deny_suffix(
             engine.governance_decision(format!(
                 "directory '{rel_dir}' is an ancestor of governance files"
             )),
             &suffix,
-        );
+        ));
     }
 
-    Decision::allow()
+    Ok(Decision::allow())
 }
 
 /// Computes a canonical signature of all active prefix-match states for `rel_dir`
@@ -320,13 +335,26 @@ fn scan_existing_directory_descendants(
         return Ok(Decision::allow());
     }
 
+    let base_literal_backslash = repo_rel_has_literal_backslash(dir_path, base_rel);
     #[cfg(unix)]
     let mut hardlink_ids: HashSet<(u64, u64)> = HashSet::new();
     #[cfg(unix)]
-    let mut verdict =
-        walk_dir_for_protected(dir_path, base_rel, extra_globs, engine, &mut hardlink_ids);
+    let mut verdict = walk_dir_for_protected(
+        dir_path,
+        base_rel,
+        base_literal_backslash,
+        extra_globs,
+        engine,
+        &mut hardlink_ids,
+    );
     #[cfg(not(unix))]
-    let verdict = walk_dir_for_protected(dir_path, base_rel, extra_globs, engine);
+    let verdict = walk_dir_for_protected(
+        dir_path,
+        base_rel,
+        base_literal_backslash,
+        extra_globs,
+        engine,
+    );
     #[cfg(not(unix))]
     let _ = (ctx, git_dirs, foreign_source_roots);
 
@@ -349,6 +377,7 @@ fn scan_existing_directory_descendants(
 fn walk_dir_for_protected(
     dir_path: &Path,
     rel_prefix: &str,
+    rel_has_literal_backslash: bool,
     extra_globs: Option<&GlobSet>,
     engine: &PolicyEngine,
     #[cfg(unix)] hardlink_ids: &mut HashSet<(u64, u64)>,
@@ -375,14 +404,18 @@ fn walk_dir_for_protected(
             }
         };
         let child_path = entry.path();
-        let child_name = path_to_normalized_string(Path::new(&entry.file_name()));
+        let raw_file_name = entry.file_name();
+        let child_name = path_to_normalized_string(Path::new(&raw_file_name));
+        let child_literal_backslash =
+            rel_has_literal_backslash || name_has_literal_backslash(&raw_file_name);
         let child_rel = if rel_prefix.is_empty() {
             child_name
         } else {
             format!("{rel_prefix}/{child_name}")
         };
 
-        let child_verdict = classify_descendant(&child_rel, extra_globs, engine);
+        let child_verdict =
+            classify_descendant(&child_rel, child_literal_backslash, extra_globs, engine);
         verdict = strictest(verdict, child_verdict);
         if verdict.kind() == DecisionKind::Deny {
             return verdict;
@@ -401,6 +434,7 @@ fn walk_dir_for_protected(
             let sub = walk_dir_for_protected(
                 &child_path,
                 &child_rel,
+                child_literal_backslash,
                 extra_globs,
                 engine,
                 #[cfg(unix)]
@@ -424,6 +458,7 @@ fn walk_dir_for_protected(
 
 fn classify_descendant(
     rel_path: &str,
+    literal_backslash: bool,
     extra_globs: Option<&GlobSet>,
     engine: &PolicyEngine,
 ) -> Decision {
@@ -436,7 +471,14 @@ fn classify_descendant(
             engine.format_unlock_deny_suffix(Some(rel_path), true)
         ));
     }
-    check_level2_repo_rel(rel_path, true, extra_globs, engine, "directory contains ")
+    check_level2_repo_rel(
+        rel_path,
+        true,
+        extra_globs,
+        engine,
+        "directory contains ",
+        literal_backslash,
+    )
 }
 
 #[cfg(test)]

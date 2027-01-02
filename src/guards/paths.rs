@@ -1000,14 +1000,53 @@ fn check_project_level1(resolved: &ResolvedPath, engine: &PolicyEngine) -> Decis
     Decision::allow()
 }
 
+/// Checks whether a repo-relative path is unlocked under Level 2 session unlocks.
+///
+/// Defense-in-depth on Unix: callers pass `/`-normalized paths alongside
+/// [`repo_rel_has_literal_backslash`], but direct calls with raw `\` paths still
+/// fail closed instead of matching a slash-separated unlock rule.
+pub(crate) fn is_unlocked_repo_rel(rel: &str, engine: &PolicyEngine) -> bool {
+    #[cfg(unix)]
+    if rel.contains('\\') {
+        return false;
+    }
+    engine.is_level2_path_unlocked(rel)
+}
+
+pub(crate) fn is_unlocked_candidate(candidate: &Path, rel: &str, engine: &PolicyEngine) -> bool {
+    !repo_rel_has_literal_backslash(candidate, rel) && is_unlocked_repo_rel(rel, engine)
+}
+
+#[cfg(unix)]
+pub(crate) fn repo_rel_has_literal_backslash(candidate: &Path, rel: &str) -> bool {
+    !candidate.to_string_lossy().ends_with(rel)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn repo_rel_has_literal_backslash(_candidate: &Path, _rel: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub(super) fn name_has_literal_backslash(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().contains('\\')
+}
+
+#[cfg(not(unix))]
+pub(super) fn name_has_literal_backslash(_name: &std::ffi::OsStr) -> bool {
+    false
+}
+
 pub(super) fn check_level2_repo_rel(
     rel_path: &str,
     include_mixed_manifest: bool,
     extra_globs: Option<&GlobSet>,
     engine: &PolicyEngine,
     label_prefix: &str,
+    literal_backslash: bool,
 ) -> Decision {
-    if !engine.is_level2_active() || engine.is_level2_path_unlocked(rel_path) {
+    if !engine.is_level2_active() || (!literal_backslash && is_unlocked_repo_rel(rel_path, engine))
+    {
         return Decision::allow();
     }
     let embedded = engine.embedded();
@@ -1046,14 +1085,22 @@ fn check_level2(
     engine: &PolicyEngine,
 ) -> Decision {
     let mut verdict = Decision::allow();
-    for rel in [
-        resolved.repo_rel_lexical.as_deref(),
-        resolved.repo_rel_canonical.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let step = check_level2_repo_rel(rel, false, extra_globs, engine, "modification of ");
+    for (candidate, rel_opt) in [
+        (&resolved.lexical, resolved.repo_rel_lexical.as_deref()),
+        (&resolved.canonical, resolved.repo_rel_canonical.as_deref()),
+    ] {
+        let Some(rel) = rel_opt else {
+            continue;
+        };
+        let literal_backslash = repo_rel_has_literal_backslash(candidate, rel);
+        let step = check_level2_repo_rel(
+            rel,
+            false,
+            extra_globs,
+            engine,
+            "modification of ",
+            literal_backslash,
+        );
         if step.kind() == DecisionKind::Deny {
             return step;
         }
@@ -1115,7 +1162,7 @@ fn check_mixed_manifest_resolved(
         if classify_mixed_manifest(&normalized).is_none() {
             continue;
         }
-        if rel_opt.is_some_and(|rel| engine.is_level2_path_unlocked(rel)) {
+        if rel_opt.is_some_and(|rel| is_unlocked_candidate(cand, rel, engine)) {
             continue;
         }
         let suffix = engine.format_unlock_deny_suffix(rel_opt, false);

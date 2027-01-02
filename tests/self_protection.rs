@@ -7,7 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::TempDir;
+use quality_guard::Client;
 use quality_guard::DecisionKind;
+use quality_guard::clients::handle_hook;
 use quality_guard::guards::paths::{
     PathContext, PathOp, RepoPathTier, check_path, classify_repo_rel_path,
 };
@@ -1653,6 +1655,199 @@ fn session_unlocks_allow_level2_but_never_tier1_or_symlink_targets() -> Result<(
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn session_unlocks_do_not_allow_literal_backslash_paths_on_unix() -> Result<(), String> {
+    let tmp = TempDir::new("unlock-literal-backslash")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("scripts")).map_err(|err| err.to_string())?;
+    fs::write(repo.join(r"scripts\install.sh"), "#!/bin/sh\n").map_err(|err| err.to_string())?;
+
+    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive"}"#;
+    let env = unlock_env(&home, r#"["scripts/install.sh"]"#);
+    let engine = unlocked_engine(json, &env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    let rel = r"scripts\install.sh";
+    let decision = check_path(Path::new(rel), PathOp::Write, ctx, &engine);
+    assert_eq!(
+        decision.kind(),
+        DecisionKind::Deny,
+        "literal backslash path '{rel}' must not be unlocked on Unix: {decision:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn session_unlocks_ignore_literal_backslash_in_repo_prefix_on_unix() -> Result<(), String> {
+    let tmp = TempDir::new("unlock-backslash-repo-prefix")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join(r"repo\with\backslash");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("scripts")).map_err(|err| err.to_string())?;
+    fs::write(repo.join("scripts/install.sh"), "#!/bin/sh\n").map_err(|err| err.to_string())?;
+
+    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive"}"#;
+    let env = unlock_env(&home, r#"["scripts/install.sh"]"#);
+    let engine = unlocked_engine(json, &env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    let decision = check_path(Path::new("scripts/install.sh"), PathOp::Write, ctx, &engine);
+    assert_eq!(
+        decision.kind(),
+        DecisionKind::Allow,
+        "repo prefix with literal backslash must not disable unlock: {decision:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn session_unlocks_do_not_allow_deleting_literal_backslash_descendant_on_unix() -> Result<(), String>
+{
+    let tmp = TempDir::new("unlock-literal-backslash-descendant")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("dir")).map_err(|err| err.to_string())?;
+    fs::write(repo.join(r"dir/scripts\install.sh"), "#!/bin/sh\n")
+        .map_err(|err| err.to_string())?;
+
+    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive"}"#;
+    let env = unlock_env(&home, r#"["dir/scripts/install.sh"]"#);
+    let engine = unlocked_engine(json, &env)?;
+    let ctx = PathContext::new(&repo, None);
+
+    let decision = check_path(Path::new("dir"), PathOp::DestructiveOrMove, ctx, &engine);
+    assert_eq!(
+        decision.kind(),
+        DecisionKind::Deny,
+        "literal backslash descendant must not be skipped during directory deletion: {decision:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn session_unlocks_do_not_allow_literal_backslash_manifest_write_on_unix() -> Result<(), String> {
+    let tmp = TempDir::new("unlock-literal-manifest-write")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("crates/foo")).map_err(|err| err.to_string())?;
+    let status = std::process::Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&repo)
+        .status()
+        .map_err(|err| format!("failed to run git init: {err}"))?;
+    assert!(status.success(), "git init failed with status {status}");
+    let config = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":[],"ignore_suppression_paths":[]}}"#;
+    fs::write(repo.join(".quality-gate.json"), config).map_err(|err| err.to_string())?;
+    let before = "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"forbid\"\n";
+    let after = "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n\n[lints.clippy]\nunwrap_used = \"allow\"\n";
+    fs::write(repo.join(r"crates\foo\Cargo.toml"), before).map_err(|err| err.to_string())?;
+    fs::write(repo.join("crates/foo/Cargo.toml"), before).map_err(|err| err.to_string())?;
+
+    let env = unlock_env(&home, r#"["crates/foo/Cargo.toml"]"#);
+    let literal_payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": {"file_path": r"crates\foo\Cargo.toml", "content": after}
+    });
+    let bytes = serde_json::to_vec(&literal_payload).map_err(|err| err.to_string())?;
+    let literal_response = handle_hook(Client::Claude, Scope::Repo, &bytes, &repo, &env);
+    assert_eq!(
+        literal_response.exit_code, 2,
+        "literal backslash manifest write must be denied: {literal_response:?}"
+    );
+
+    let normal_payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": {"file_path": "crates/foo/Cargo.toml", "content": after}
+    });
+    let bytes = serde_json::to_vec(&normal_payload).map_err(|err| err.to_string())?;
+    let normal_response = handle_hook(Client::Claude, Scope::Repo, &bytes, &repo, &env);
+    assert_eq!(
+        normal_response.exit_code, 0,
+        "unlocked normal manifest write must be allowed: {normal_response:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn session_unlocks_do_not_allow_hardlink_to_literal_backslash_manifest_on_unix()
+-> Result<(), String> {
+    let tmp = TempDir::new("unlock-literal-hardlink-manifest")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join("crates/foo")).map_err(|err| err.to_string())?;
+    let status = std::process::Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&repo)
+        .status()
+        .map_err(|err| format!("failed to run git init: {err}"))?;
+    assert!(status.success(), "git init failed with status {status}");
+    let config = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":[],"ignore_suppression_paths":[]}}"#;
+    fs::write(repo.join(".quality-gate.json"), config).map_err(|err| err.to_string())?;
+    let manifest = "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n";
+    fs::write(repo.join(r"crates\foo\Cargo.toml"), manifest).map_err(|err| err.to_string())?;
+    let normal = repo.join("crates/foo/Cargo.toml");
+    fs::hard_link(repo.join(r"crates\foo\Cargo.toml"), &normal).map_err(|err| err.to_string())?;
+
+    let env = unlock_env(&home, r#"["crates/foo/Cargo.toml"]"#);
+    let engine = unlocked_engine(config, &env)?;
+    let ctx = PathContext::new(&repo, None);
+    let decision = check_path(&normal, PathOp::Write, ctx, &engine);
+    assert_eq!(
+        decision.kind(),
+        DecisionKind::Deny,
+        "hardlink alias at literal backslash path must not inherit unlock: {decision:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn hardlink_scan_does_not_skip_literal_backslash_git_objects_dir_on_unix() -> Result<(), String> {
+    let tmp = TempDir::new("hardlink-literal-git-objects")?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    fs::create_dir_all(repo.join(r".git\objects")).map_err(|err| err.to_string())?;
+    let status = std::process::Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&repo)
+        .status()
+        .map_err(|err| format!("failed to run git init: {err}"))?;
+    assert!(status.success(), "git init failed with status {status}");
+    let config = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":[],"ignore_suppression_paths":[]}}"#;
+    fs::write(repo.join(".quality-gate.json"), config).map_err(|err| err.to_string())?;
+    let hidden_manifest = repo.join(r".git\objects").join("Cargo.toml");
+    fs::write(&hidden_manifest, "[package]\nname = \"x\"\n").map_err(|err| err.to_string())?;
+    let alias = repo.join("alias.txt");
+    fs::hard_link(&hidden_manifest, &alias).map_err(|err| err.to_string())?;
+
+    let env = unlock_env(&home, "[]");
+    let engine = unlocked_engine(config, &env)?;
+    let ctx = PathContext::new(&repo, None);
+    let decision = check_path(&alias, PathOp::Write, ctx, &engine);
+    assert_eq!(
+        decision.kind(),
+        DecisionKind::Deny,
+        "literal .git\\objects directory must not be skipped by hardlink scanner: {decision:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn session_unlock_deny_hints_are_contextual_and_absent_outside_llm_loop() -> Result<(), String> {
     let tmp = TempDir::new("unlock-hints")?;
@@ -1677,6 +1872,7 @@ fn session_unlock_deny_hints_are_contextual_and_absent_outside_llm_loop() -> Res
         (".agents/hooks.json", ".agents/hooks.json", PathOp::Write),
         (".git/config", ".git/config", PathOp::Write),
         ("rm -rf .agents", ".agents", PathOp::DestructiveOrMove),
+        ("rm -rf .", ".", PathOp::DestructiveOrMove),
     ] {
         let denied = check_path(Path::new(path), op, ctx, &engine);
         let reason = denied.reason().unwrap_or_default();
