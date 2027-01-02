@@ -343,36 +343,45 @@ fn eval_skills_change(
     if engine.effective_mode() == GuardMode::Interactive {
         claude_allow_response("ConfigChange", Some(raw.to_owned()))
     } else {
-        match is_unlocked_repo_skill_path(raw, ctx, engine) {
-            Ok(true) => claude_allow_response("ConfigChange", Some(raw.to_owned())),
-            Ok(false) => fail_closed_response(
-                Client::Claude,
-                "ConfigChange",
-                "ConfigChange 'skills' is denied in strict mode",
-            ),
+        match check_unlocked_repo_skill_path(raw, ctx, engine) {
+            Ok(SkillPathVerdict::Unlocked) => {
+                claude_allow_response("ConfigChange", Some(raw.to_owned()))
+            }
+            Ok(SkillPathVerdict::Denied(rel_opt)) => {
+                let reason = format!(
+                    "ConfigChange 'skills' is denied in strict mode{}",
+                    engine.format_unlock_deny_suffix(rel_opt.as_deref(), false)
+                );
+                fail_closed_response(Client::Claude, "ConfigChange", &reason)
+            }
             Err(err) => fail_closed_response(Client::Claude, "ConfigChange", &err.to_string()),
         }
     }
 }
 
-fn is_unlocked_repo_skill_path(
+enum SkillPathVerdict {
+    Unlocked,
+    Denied(Option<String>),
+}
+
+fn check_unlocked_repo_skill_path(
     raw: &str,
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
-) -> Result<bool, PolicyError> {
+) -> Result<SkillPathVerdict, PolicyError> {
     let path = Path::new(raw);
     let resolved = resolve_path(path, ctx)?;
     if !resolved_is_unlocked_repo_skill(&resolved, engine) {
-        return Ok(false);
+        return Ok(SkillPathVerdict::Denied(resolved.repo_rel_canonical));
     }
     #[cfg(unix)]
     if raw.contains('\\') {
         let literal = resolve_path_literal(path, ctx)?;
         if !resolved_is_unlocked_repo_skill(&literal, engine) {
-            return Ok(false);
+            return Ok(SkillPathVerdict::Denied(literal.repo_rel_canonical));
         }
     }
-    Ok(true)
+    Ok(SkillPathVerdict::Unlocked)
 }
 
 fn resolved_is_unlocked_repo_skill(resolved: &ResolvedPath, engine: &PolicyEngine) -> bool {

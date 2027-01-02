@@ -7,6 +7,7 @@ use crate::policy::PolicyEngine;
 use crate::{Decision, DecisionKind};
 
 use super::globs::check_shell_path_target;
+use super::js_scan::has_js_link_indicator;
 use super::mutators::{check_path_slice, cmd_basename, reject_dynamic_flag};
 use super::self_exec::{check_inline_self_exec_token, check_script_target, is_pure_syntax_check};
 use super::words::EvaluatedWord;
@@ -1358,6 +1359,8 @@ const FULL_LINK_INDICATORS: &[&str] = &[
     "module_eval",
 ];
 
+const PYTHON_CALL_TOKENS: &[&str] = &["exec", "eval", "compile", "chr"];
+
 fn has_link_indicator(code: &str, mode: ScanMode) -> bool {
     let lower = code.to_ascii_lowercase();
     let link_api = [
@@ -1420,10 +1423,13 @@ fn has_link_indicator(code: &str, mode: ScanMode) -> bool {
         "fromcharcode",
         "fromhex",
     ];
+    let call_indicator = match mode {
+        ScanMode::Js => has_js_link_indicator(code),
+        ScanMode::ReadOnlyL2 => has_python_code_word_token(code, PYTHON_CALL_TOKENS),
+        ScanMode::Full => call_tokens.iter().any(|name| has_call_token(&lower, name)),
+    };
     link_api.iter().any(|name| has_word_token(&lower, name))
-        || call_tokens
-            .iter()
-            .any(|name| has_call_token(&lower, name, mode))
+        || call_indicator
         || (mode == ScanMode::Full
             && FULL_LINK_INDICATORS
                 .iter()
@@ -1431,8 +1437,6 @@ fn has_link_indicator(code: &str, mode: ScanMode) -> bool {
         || spawn_or_reflect
             .iter()
             .any(|name| has_word_token(&lower, name))
-        || (mode == ScanMode::Js
-            && (has_word_token(&lower, "reflect") || has_js_computed_property_access(code)))
         || substrings.iter().any(|needle| lower.contains(needle))
 }
 
@@ -1583,43 +1587,23 @@ fn has_word_token(haystack: &str, needle: &str) -> bool {
     })
 }
 
-fn has_call_token(lower: &str, name: &str, mode: ScanMode) -> bool {
-    let allow_tagged_template = mode == ScanMode::Js && name == "function";
+fn has_call_token(lower: &str, name: &str) -> bool {
     lower.match_indices(name).any(|(idx, _)| {
         let before_ok = lower[..idx]
             .chars()
             .next_back()
             .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
-        before_ok && has_call_paren_after(&lower[idx + name.len()..], mode, allow_tagged_template)
+        before_ok && has_call_paren_after(&lower[idx + name.len()..])
     })
 }
 
-fn has_call_paren_after(mut rest: &str, mode: ScanMode, allow_tagged_template: bool) -> bool {
-    let mut at_line_start = false;
+fn has_call_paren_after(mut rest: &str) -> bool {
     loop {
-        let (trimmed, saw_lt) = trim_leading_ws(rest);
-        rest = trimmed;
-        at_line_start |= saw_lt;
-        if mode == ScanMode::Js {
-            match skip_js_comment_at(rest, 0, 1, at_line_start) {
-                JsComment::Consumed(next, comment_lt) => {
-                    at_line_start |= comment_lt;
-                    rest = &rest[next..];
-                    continue;
-                }
-                JsComment::Unterminated => return true,
-                JsComment::None => {}
-            }
-            if let Some(after) = rest.strip_prefix("?.") {
-                rest = after;
-                at_line_start = false;
-                continue;
-            }
-        } else if let Some(after) = strip_non_js_call_trivia(rest) {
-            rest = after;
-            continue;
-        }
-        return rest.starts_with('(') || (allow_tagged_template && rest.starts_with('`'));
+        rest = rest.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{FEFF}');
+        let Some(after) = strip_non_js_call_trivia(rest) else {
+            return rest.starts_with('(');
+        };
+        rest = after;
     }
 }
 
@@ -1635,530 +1619,146 @@ fn strip_non_js_call_trivia(rest: &str) -> Option<&str> {
         .or_else(|| after.strip_prefix('\r'))
 }
 
-fn trim_leading_ws(s: &str) -> (&str, bool) {
-    let mut saw_lt = false;
-    for (idx, ch) in s.char_indices() {
-        if is_js_whitespace(ch) {
-            saw_lt |= is_js_line_terminator(ch);
-            continue;
+struct PythonStringStart {
+    prefix_len: usize,
+    quote: char,
+    is_interpolated: bool,
+    triple: bool,
+}
+
+fn has_python_code_word_token(code: &str, targets: &[&str]) -> bool {
+    let mut i = 0usize;
+    while let Some(ch) = code[i..].chars().next() {
+        let Some(next) = python_code_step(code, i, ch, targets) else {
+            return true;
+        };
+        i = next;
+    }
+    false
+}
+
+fn python_code_step(code: &str, i: usize, ch: char, targets: &[&str]) -> Option<usize> {
+    if ch == '#' {
+        return Some(skip_python_comment(code, i));
+    }
+    if let Some(start) = python_string_start(code, i) {
+        return python_string_step(code, i, &start);
+    }
+    if !ch.is_ascii() {
+        return None;
+    }
+    if ch == '\\' {
+        return python_backslash_step(code, i);
+    }
+    if is_python_ident_char(ch) {
+        let (next, word) = scan_python_ident(code, i);
+        if targets
+            .iter()
+            .any(|target| word.eq_ignore_ascii_case(target))
+        {
+            return None;
         }
-        return (&s[idx..], saw_lt);
+        return Some(next);
     }
-    ("", saw_lt)
+    Some(i + ch.len_utf8())
 }
 
-fn has_js_computed_property_access(code: &str) -> bool {
-    let mut budget = JS_BRANCH_BUDGET;
-    scan_js_from_state(code, 0, 0, false, JsScanState::new(), &mut budget).0
+fn skip_python_comment(code: &str, i: usize) -> usize {
+    let rest = &code[i + 1..];
+    rest.find(['\n', '\r'])
+        .map_or(code.len(), |rel| i + 1 + rel)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum JsDelim {
-    Brace,
-    Bracket,
-    Paren,
-    ControlParen,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum JsPrev {
-    Other,
-    ExprEnd,
-    Value,
-    RegexPrefixKw,
-    ControlKw,
-    JumpKw,
-    Dot,
-    OpenBrace,
-    CommaInBrace,
-    AmbiguousSlash,
-}
-
-#[derive(Clone)]
-struct JsScanState {
-    prev: JsPrev,
-    delims: Vec<JsDelim>,
-    at_line_start: bool,
-    saw_line_term: bool,
-}
-
-impl JsScanState {
-    fn new() -> Self {
-        Self {
-            prev: JsPrev::Other,
-            delims: Vec::new(),
-            at_line_start: true,
-            saw_line_term: false,
-        }
+fn python_string_step(code: &str, i: usize, start: &PythonStringStart) -> Option<usize> {
+    if start.is_interpolated {
+        return None;
     }
+    let quote_start = i + start.prefix_len;
+    let delim_len = if start.triple { 3 } else { 1 };
+    skip_python_string(code, quote_start + delim_len, start.quote, start.triple)
+}
 
-    fn set_token(&mut self, prev: JsPrev) {
-        self.prev = prev;
-        self.at_line_start = false;
-        self.saw_line_term = false;
+fn python_backslash_step(code: &str, i: usize) -> Option<usize> {
+    let after = &code[i + 1..];
+    if after.starts_with("\r\n") {
+        return Some(i + 3);
     }
-}
-
-enum JsStep {
-    Continue(usize),
-    Done(bool, usize),
-}
-
-enum JsComment {
-    None,
-    Consumed(usize, bool),
-    Unterminated,
-}
-
-const JS_BRANCH_BUDGET: u8 = 8;
-
-fn scan_js_from_state(
-    code: &str,
-    start: usize,
-    depth: u8,
-    stop_at_closing_brace: bool,
-    mut state: JsScanState,
-    budget: &mut u8,
-) -> (bool, usize) {
-    if depth > 32 {
-        return (true, code.len());
+    if after.starts_with('\n') || after.starts_with('\r') {
+        return Some(i + 2);
     }
+    None
+}
+
+fn scan_python_ident(code: &str, start: usize) -> (usize, &str) {
     let mut i = start;
     while let Some(ch) = code[i..].chars().next() {
-        if ch == '/' && state.prev == JsPrev::AmbiguousSlash && !is_js_comment_start(code, i) {
-            return branch_js_ambiguous_slash(
-                code,
-                i,
-                depth,
-                stop_at_closing_brace,
-                &state,
-                budget,
-            );
+        if !is_python_ident_char(ch) {
+            break;
         }
-        match step_js_char(
-            code,
-            i,
-            ch,
-            depth,
-            stop_at_closing_brace,
-            &mut state,
-            budget,
+        i += ch.len_utf8();
+    }
+    (i, &code[start..i])
+}
+
+fn python_string_start(code: &str, i: usize) -> Option<PythonStringStart> {
+    let bytes = code.as_bytes();
+    let mut prefix_len = 0usize;
+    let mut is_interpolated = false;
+    while prefix_len < 2 {
+        let &byte = bytes.get(i + prefix_len)?;
+        if !matches!(
+            byte,
+            b'r' | b'R' | b'b' | b'B' | b'u' | b'U' | b'f' | b'F' | b't' | b'T'
         ) {
-            JsStep::Continue(next) => i = next,
-            JsStep::Done(found, next) => return (found, next),
+            break;
         }
-    }
-    (stop_at_closing_brace || !state.delims.is_empty(), i)
-}
-
-fn is_js_comment_start(code: &str, i: usize) -> bool {
-    let rest = &code[i + 1..];
-    rest.starts_with('/') || rest.starts_with('*')
-}
-
-fn branch_js_ambiguous_slash(
-    code: &str,
-    i: usize,
-    depth: u8,
-    stop_at_closing_brace: bool,
-    state: &JsScanState,
-    budget: &mut u8,
-) -> (bool, usize) {
-    if *budget == 0 {
-        return (true, code.len());
-    }
-    *budget -= 1;
-    let regex_result = match skip_js_regex(code, i) {
-        None => (true, code.len()),
-        Some(next) => {
-            let mut regex_state = state.clone();
-            regex_state.set_token(JsPrev::ExprEnd);
-            scan_js_from_state(
-                code,
-                next,
-                depth,
-                stop_at_closing_brace,
-                regex_state,
-                budget,
-            )
+        if matches!(byte, b'f' | b'F' | b't' | b'T') {
+            is_interpolated = true;
         }
+        prefix_len += 1;
+    }
+    let quote_idx = i + prefix_len;
+    let (quote, quote_byte) = match bytes.get(quote_idx) {
+        Some(b'\'') => ('\'', b'\''),
+        Some(b'"') => ('"', b'"'),
+        _ => return None,
     };
-    if regex_result.0 {
-        return (true, code.len());
-    }
-    let mut div_state = state.clone();
-    div_state.set_token(JsPrev::Other);
-    let div_result =
-        scan_js_from_state(code, i + 1, depth, stop_at_closing_brace, div_state, budget);
-    if div_result.0 || (stop_at_closing_brace && regex_result.1 != div_result.1) {
-        return (true, code.len());
-    }
-    (false, regex_result.1.min(div_result.1))
+    let triple = bytes.get(quote_idx + 1) == Some(&quote_byte)
+        && bytes.get(quote_idx + 2) == Some(&quote_byte);
+    Some(PythonStringStart {
+        prefix_len,
+        quote,
+        is_interpolated,
+        triple,
+    })
 }
 
-fn step_js_char(
-    code: &str,
-    i: usize,
-    ch: char,
-    depth: u8,
-    stop_at_closing_brace: bool,
-    state: &mut JsScanState,
-    budget: &mut u8,
-) -> JsStep {
-    if is_js_whitespace(ch) {
-        if is_js_line_terminator(ch) {
-            state.at_line_start = true;
-            state.saw_line_term = true;
-        }
-        return JsStep::Continue(i + ch.len_utf8());
-    }
-    if let Some(step) = step_js_lexical(code, i, ch, depth, state, budget) {
-        return step;
-    }
-    if is_js_ident_char(ch) {
-        return JsStep::Continue(scan_js_word(code, i, state));
-    }
-    step_js_punct(code, i, ch, stop_at_closing_brace, state)
-}
-
-fn step_js_lexical(
-    code: &str,
-    i: usize,
-    ch: char,
-    depth: u8,
-    state: &mut JsScanState,
-    budget: &mut u8,
-) -> Option<JsStep> {
-    match skip_js_comment_at(code, i, depth, state.at_line_start) {
-        JsComment::Consumed(next, saw_lt) => {
-            if saw_lt {
-                state.at_line_start = true;
-                state.saw_line_term = true;
-            }
-            return Some(JsStep::Continue(next));
-        }
-        JsComment::Unterminated => return Some(JsStep::Done(true, code.len())),
-        JsComment::None => {}
-    }
-    if ch == '/' && can_start_js_regex(state.prev) {
-        let Some(next) = skip_js_regex(code, i) else {
-            return Some(JsStep::Done(true, code.len()));
-        };
-        state.set_token(JsPrev::ExprEnd);
-        return Some(JsStep::Continue(next));
-    }
-    if matches!(ch, '\'' | '"') {
-        let Some(next) = skip_js_string(code, i, ch) else {
-            return Some(JsStep::Done(true, code.len()));
-        };
-        state.set_token(JsPrev::ExprEnd);
-        return Some(JsStep::Continue(next));
-    }
-    if ch == '`' {
-        let (found, next) = scan_js_template(code, i + 1, depth, budget);
-        if found {
-            return Some(JsStep::Done(true, code.len()));
-        }
-        state.set_token(JsPrev::ExprEnd);
-        return Some(JsStep::Continue(next));
-    }
-    None
-}
-
-fn step_js_punct(
-    code: &str,
-    i: usize,
-    ch: char,
-    stop_at_closing_brace: bool,
-    state: &mut JsScanState,
-) -> JsStep {
-    match ch {
-        '[' => return step_js_open_bracket(code, i, state),
-        ']' => {
-            if state.delims.pop() != Some(JsDelim::Bracket) {
-                return JsStep::Done(true, code.len());
-            }
-            state.set_token(JsPrev::ExprEnd);
-        }
-        '{' => {
-            state.delims.push(JsDelim::Brace);
-            state.set_token(JsPrev::OpenBrace);
-        }
-        '}' => {
-            if stop_at_closing_brace && state.delims.is_empty() {
-                return JsStep::Done(false, i + 1);
-            }
-            if state.delims.pop() != Some(JsDelim::Brace) {
-                return JsStep::Done(true, code.len());
-            }
-            state.set_token(JsPrev::AmbiguousSlash);
-        }
-        '(' => {
-            let delim = if state.prev == JsPrev::ControlKw {
-                JsDelim::ControlParen
-            } else {
-                JsDelim::Paren
-            };
-            state.delims.push(delim);
-            state.set_token(JsPrev::Other);
-        }
-        ')' => match state.delims.pop() {
-            Some(JsDelim::ControlParen) => state.set_token(JsPrev::RegexPrefixKw),
-            Some(JsDelim::Paren) => state.set_token(JsPrev::ExprEnd),
-            _ => return JsStep::Done(true, code.len()),
-        },
-        ',' => {
-            let prev = if state.delims.last() == Some(&JsDelim::Brace) {
-                JsPrev::CommaInBrace
-            } else {
-                JsPrev::Other
-            };
-            state.set_token(prev);
-        }
-        '.' | '#' => state.set_token(JsPrev::Dot),
-        '+' | '-' => {
-            if code[i + ch.len_utf8()..].starts_with(ch) {
-                state.set_token(JsPrev::Value);
-                return JsStep::Continue(i + 2);
-            }
-            state.set_token(JsPrev::Other);
-        }
-        _ => state.set_token(JsPrev::Other),
-    }
-    JsStep::Continue(i + ch.len_utf8())
-}
-
-fn step_js_open_bracket(code: &str, i: usize, state: &mut JsScanState) -> JsStep {
-    if is_computed_bracket_prefix(state.prev) {
-        let Some(close) = scan_numeric_js_index(code, i + 1) else {
-            return JsStep::Done(true, code.len());
-        };
-        state.set_token(JsPrev::ExprEnd);
-        return JsStep::Continue(close + 1);
-    }
-    state.delims.push(JsDelim::Bracket);
-    state.set_token(JsPrev::Other);
-    JsStep::Continue(i + 1)
-}
-
-fn scan_js_word(code: &str, start: usize, state: &mut JsScanState) -> usize {
-    let end = skip_js_ident_tail(code, start);
-    let word = &code[start..end];
-    let prev = if state.prev == JsPrev::Dot {
-        JsPrev::Value
-    } else if state.prev == JsPrev::JumpKw && !state.saw_line_term {
-        JsPrev::RegexPrefixKw
-    } else if (state.prev == JsPrev::ControlKw && word == "await")
-        || matches!(word, "if" | "while" | "for" | "with")
-    {
-        JsPrev::ControlKw
-    } else if matches!(word, "break" | "continue") {
-        JsPrev::JumpKw
-    } else if matches!(word, "of" | "await" | "yield") {
-        JsPrev::AmbiguousSlash
-    } else if is_js_regex_prefix_keyword(word) {
-        JsPrev::RegexPrefixKw
-    } else {
-        JsPrev::ExprEnd
-    };
-    state.set_token(prev);
-    end
-}
-
-fn skip_js_comment_at(code: &str, i: usize, depth: u8, at_line_start: bool) -> JsComment {
-    let rest = &code[i..];
-    if rest.starts_with("/*") {
-        return match skip_js_block_comment(code, i + 2) {
-            Some((next, saw_lt)) => JsComment::Consumed(next, saw_lt),
-            None => JsComment::Unterminated,
-        };
-    }
-    if rest.starts_with("//")
-        || rest.starts_with("<!--")
-        || (at_line_start && rest.starts_with("-->"))
-        || (i == 0 && depth == 0 && rest.starts_with("#!"))
-    {
-        return JsComment::Consumed(skip_js_line_comment(code, i + 2), false);
-    }
-    JsComment::None
-}
-
-fn skip_js_line_comment(code: &str, start: usize) -> usize {
-    for (rel, ch) in code[start..].char_indices() {
-        if is_js_line_terminator(ch) {
-            return start + rel;
-        }
-    }
-    code.len()
-}
-
-fn skip_js_block_comment(code: &str, start: usize) -> Option<(usize, bool)> {
-    let mut saw_lt = false;
-    let rest = &code[start..];
-    for (rel, ch) in rest.char_indices() {
-        if is_js_line_terminator(ch) {
-            saw_lt = true;
-        }
-        if ch == '*' && rest[rel + 1..].starts_with('/') {
-            return Some((start + rel + 2, saw_lt));
-        }
-    }
-    None
-}
-
-fn skip_js_regex(code: &str, start: usize) -> Option<usize> {
-    let mut in_class = false;
-    let mut chars = code[start + 1..].char_indices();
-    while let Some((rel, ch)) = chars.next() {
-        if is_js_line_terminator(ch) {
-            return None;
-        }
-        if ch == '\\' {
-            let (_, esc) = chars.next()?;
-            if is_js_line_terminator(esc) {
-                return None;
-            }
-            continue;
-        }
-        if in_class {
-            if ch == ']' {
-                in_class = false;
-            }
-            continue;
-        }
-        match ch {
-            '[' => in_class = true,
-            '/' => return Some(skip_js_ident_tail(code, start + 1 + rel + 1)),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn skip_js_string(code: &str, start: usize, quote: char) -> Option<usize> {
-    let mut chars = code[start + 1..].char_indices();
-    while let Some((rel, ch)) = chars.next() {
-        if ch == '\\' {
-            let (_, esc) = chars.next()?;
-            if esc == '\r' && chars.as_str().starts_with('\n') {
-                let _ = chars.next();
-            }
-            continue;
-        }
-        if matches!(ch, '\n' | '\r') {
-            return None;
-        }
-        if ch == quote {
-            return Some(start + 1 + rel + 1);
-        }
-    }
-    None
-}
-
-fn scan_js_template(code: &str, start: usize, depth: u8, budget: &mut u8) -> (bool, usize) {
+fn skip_python_string(code: &str, start: usize, quote: char, triple: bool) -> Option<usize> {
+    let triple_delim = if quote == '\'' { "'''" } else { "\"\"\"" };
     let mut i = start;
     while let Some(ch) = code[i..].chars().next() {
         if ch == '\\' {
             i += 1;
-            let Some(esc) = code[i..].chars().next() else {
-                return (true, code.len());
-            };
-            i += esc.len_utf8();
+            let escaped = code[i..].chars().next()?;
+            i += escaped.len_utf8();
             continue;
         }
-        if ch == '`' {
-            return (false, i + 1);
-        }
-        if ch == '$' && code[i + 1..].starts_with('{') {
-            let (found, next) =
-                scan_js_from_state(code, i + 2, depth + 1, true, JsScanState::new(), budget);
-            if found {
-                return (true, next);
+        if triple {
+            if ch == quote && code[i..].starts_with(triple_delim) {
+                return Some(i + 3);
             }
-            i = next;
-            continue;
-        }
-        i += ch.len_utf8();
-    }
-    (true, i)
-}
-
-fn scan_numeric_js_index(code: &str, start: usize) -> Option<usize> {
-    let mut saw_digit = false;
-    let mut saw_trailing_ws = false;
-    for (rel, ch) in code[start..].char_indices() {
-        if is_js_whitespace(ch) {
-            if saw_digit {
-                saw_trailing_ws = true;
-            }
-            continue;
-        }
-        if ch == ']' {
-            return saw_digit.then_some(start + rel);
-        }
-        if !ch.is_ascii_digit() || saw_trailing_ws {
+        } else if ch == quote {
+            return Some(i + 1);
+        } else if matches!(ch, '\n' | '\r') {
             return None;
         }
-        saw_digit = true;
+        i += ch.len_utf8();
     }
     None
 }
 
-fn is_js_line_terminator(ch: char) -> bool {
-    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-fn is_js_whitespace(ch: char) -> bool {
-    ch.is_whitespace() || ch == '\u{FEFF}'
-}
-
-fn is_js_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric()
-        || matches!(ch, '_' | '$')
-        || (!ch.is_ascii() && !is_js_whitespace(ch))
-}
-
-fn skip_js_ident_tail(code: &str, start: usize) -> usize {
-    for (rel, ch) in code[start..].char_indices() {
-        if !is_js_ident_char(ch) {
-            return start + rel;
-        }
-    }
-    code.len()
-}
-
-fn is_computed_bracket_prefix(prev: JsPrev) -> bool {
-    prev != JsPrev::Other
-}
-
-fn can_start_js_regex(prev: JsPrev) -> bool {
-    matches!(
-        prev,
-        JsPrev::Other
-            | JsPrev::OpenBrace
-            | JsPrev::CommaInBrace
-            | JsPrev::RegexPrefixKw
-            | JsPrev::JumpKw
-    )
-}
-
-fn is_js_regex_prefix_keyword(word: &str) -> bool {
-    matches!(
-        word,
-        "return"
-            | "case"
-            | "throw"
-            | "in"
-            | "instanceof"
-            | "typeof"
-            | "void"
-            | "delete"
-            | "new"
-            | "else"
-            | "do"
-            | "default"
-            | "debugger"
-    )
+fn is_python_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 fn has_python_module_indicator(lower: &str) -> bool {

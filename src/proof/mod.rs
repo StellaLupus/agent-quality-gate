@@ -4,7 +4,7 @@
 mod baseline;
 mod check_cmd;
 mod exec;
-mod git_sanitized;
+pub(crate) mod git_sanitized;
 mod stop;
 mod worktree;
 

@@ -5789,10 +5789,21 @@ fn session_unlocks_claude_skills_change_in_strict_executor_turn() -> TestResult 
     assert_claude_deny(&out)?;
 
     let out = run_change(".agents/skills/other/SKILL.md")?;
-    assert_claude_deny(&out)?;
+    let reason = assert_claude_deny(&out)?;
+    assert!(
+        reason.contains("denied in strict mode"),
+        "skills ConfigChange deny must include the strict-mode reason, got: {reason}"
+    );
 
     #[cfg(unix)]
     {
+        let out = run_change(r".claude\skills\foo\SKILL.md")?;
+        let reason = assert_claude_deny(&out)?;
+        assert!(
+            reason.contains("denied in strict mode"),
+            "literal-backslash skills ConfigChange must deny with strict-mode reason, got: {reason}"
+        );
+
         fs::remove_file(env.repo.join(".claude/skills/foo/SKILL.md"))?;
         symlink(
             "../../../.quality-gate.json",
@@ -5812,5 +5823,40 @@ fn session_unlocks_claude_skills_change_in_strict_executor_turn() -> TestResult 
         assert_claude_deny(&out)?;
     }
 
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_claude_skills_change_deny_includes_exact_path_hint() -> TestResult {
+    let env = HookEnv::new("session-unlocks-claude-skills-hint", "strict")?;
+    fs::create_dir_all(env.repo.join("notes/foo"))?;
+    fs::write(env.repo.join("notes/foo/file.md"), "# note\n")?;
+    let unlock_env = [
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "executor"),
+        ("LLM_LOOP_TURN", "t1"),
+        ("LLM_LOOP_UNLOCK", r#"["notes/foo"]"#),
+    ];
+    let payload = json!({
+        "hook_event_name": "ConfigChange",
+        "source": "skills",
+        "file_path": "notes/foo/file.md"
+    });
+    let out = run_hook_with_env(
+        &["hook", "--client", "claude", "--scope", "repo"],
+        &serde_json::to_vec(&payload)?,
+        &env.repo,
+        Some(&env.home),
+        &unlock_env,
+    )?;
+    let reason = assert_claude_deny(&out)?;
+    assert!(
+        reason.contains("ConfigChange 'skills' is denied in strict mode"),
+        "deny must come from the skills ConfigChange strict branch, got: {reason}"
+    );
+    assert!(
+        reason.contains("LLM_LOOP_UNLOCK entry 'notes/foo' matches only that exact path"),
+        "skills ConfigChange deny must include the unlock hint suffix, got: {reason}"
+    );
     Ok(())
 }

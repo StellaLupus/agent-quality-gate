@@ -800,7 +800,8 @@ fn strip_sanitized_env(cmd: &mut Command, mode: EnvStripMode) {
     for (key, _) in std::env::vars_os() {
         let key_bytes = key.as_encoded_bytes();
         if SANITIZED_ENV_PREFIXES.iter().any(|&prefix| {
-            !(preserve_git && prefix == "GIT_") && key_bytes.starts_with(prefix.as_bytes())
+            !(preserve_git && prefix == "GIT_")
+                && crate::proof::git_sanitized::ascii_starts_with(key_bytes, prefix.as_bytes())
         }) {
             cmd.env_remove(&key);
         }

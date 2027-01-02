@@ -84,12 +84,12 @@ fn ascii_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 #[cfg(unix)]
-fn ascii_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+pub(crate) fn ascii_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
     haystack.starts_with(prefix)
 }
 
 #[cfg(not(unix))]
-fn ascii_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+pub(crate) fn ascii_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
     haystack.len() >= prefix.len()
         && haystack
             .get(..prefix.len())
