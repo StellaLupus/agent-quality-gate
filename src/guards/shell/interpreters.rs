@@ -1163,9 +1163,10 @@ pub(super) fn scan_code_for_paths(
     engine: &PolicyEngine,
     mode: ScanMode,
 ) -> Decision {
+    let is_link = has_link_indicator(code, mode);
     let relax = matches!(mode, ScanMode::ReadOnlyL2 | ScanMode::Js);
     let scan_engine: Cow<'_, PolicyEngine> =
-        if relax && !has_write_or_exec_indicator(code, mode == ScanMode::Js) {
+        if relax && !is_link && !has_write_or_exec_indicator(code, mode == ScanMode::Js) {
             Cow::Owned(engine.tier1_only())
         } else {
             Cow::Borrowed(engine)
@@ -1210,7 +1211,7 @@ pub(super) fn scan_code_for_paths(
         let d = check_shell_path_target(
             raw_token,
             PathOp::DestructiveOrMove,
-            false,
+            is_link,
             &state.cwd,
             state.cwd_unknown,
             state.ctx,
@@ -1340,6 +1341,77 @@ const WRITE_OR_EXEC_INDICATORS: &[&str] = &[
     "function",
     "ctypes",
 ];
+
+fn has_link_indicator(code: &str, mode: ScanMode) -> bool {
+    let lower = code.to_ascii_lowercase();
+    let link_api = [
+        "link",
+        "symlink",
+        "linksync",
+        "symlinksync",
+        "link_to",
+        "symlink_to",
+        "ln_s",
+        "ln_sf",
+    ];
+    let full_link = ["ln", "fileutils", "send", "public_send", "__send__"];
+    let spawn_or_reflect = [
+        "getattr",
+        "vars",
+        "globals",
+        "locals",
+        "ctypes",
+        "importlib",
+        "builtins",
+        "syscall",
+        "system",
+        "popen",
+        "subprocess",
+        "child_process",
+        "spawn",
+        "spawnsync",
+        "execsync",
+        "execfile",
+        "execfilesync",
+        "execv",
+        "execvp",
+        "execve",
+        "execvpe",
+        "execl",
+        "execlp",
+        "execle",
+        "execlpe",
+        "posix_spawn",
+        "posix_spawnp",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+    ];
+    let substrings = [
+        "hardlink",
+        "__getattribute__",
+        "__dict__",
+        "__import__",
+        "attrgetter",
+        "methodcaller",
+        "getownpropertydescriptor",
+        "fromcharcode",
+        "chr(",
+        "fromhex",
+    ];
+    link_api.iter().any(|name| has_word_token(&lower, name))
+        || (mode == ScanMode::Full && full_link.iter().any(|name| has_word_token(&lower, name)))
+        || spawn_or_reflect
+            .iter()
+            .any(|name| has_word_token(&lower, name))
+        || (mode == ScanMode::Js && has_word_token(&lower, "reflect"))
+        || substrings.iter().any(|needle| lower.contains(needle))
+}
 
 fn has_write_or_exec_indicator(code: &str, js_mode: bool) -> bool {
     if code.contains('>') {

@@ -1559,7 +1559,7 @@ fn session_unlocks_allow_level2_but_never_tier1_or_symlink_targets() -> Result<(
     fs::create_dir_all(repo.join("skills")).map_err(|err| err.to_string())?;
     fs::create_dir_all(repo.join("plugins/quality-gate")).map_err(|err| err.to_string())?;
 
-    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive"}"#;
+    let json = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":["skills/**","plugins/**"]}}"#;
     let env = unlock_env(
         &home,
         r#"["Makefile","scripts/install.sh","skills/**","plugins/**","AGENTS.md","REVIEW.md"]"#,
@@ -1596,6 +1596,12 @@ fn session_unlocks_allow_level2_but_never_tier1_or_symlink_targets() -> Result<(
             "Tier 1A path '{rel}' must stay denied even with active unlocks: {decision:?}"
         );
     }
+    let clippy = check_path(Path::new("clippy.toml"), PathOp::Write, ctx, &engine);
+    assert_eq!(
+        clippy.kind(),
+        DecisionKind::Deny,
+        "unlocked Level 2 scope must not unlock unrelated clippy.toml: {clippy:?}"
+    );
 
     let nested = check_path(Path::new("sub/Makefile"), PathOp::Write, ctx, &engine);
     assert_eq!(

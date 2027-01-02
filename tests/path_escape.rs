@@ -1598,5 +1598,19 @@ fn session_unlocks_hardlink_self_match_allows_but_alias_to_protected_is_denied()
         DecisionKind::Deny,
         "writing to hardlink alias evil2.md -> Cargo.toml must be denied: {evil_cargo:?}"
     );
+    for (label, decision, pat) in [
+        ("evil.md", &evil_script, "scripts/check.sh"),
+        ("evil2.md", &evil_cargo, "Cargo.toml"),
+    ] {
+        let reason = decision.reason().unwrap_or_default();
+        assert!(
+            !reason.contains(&format!("use '{pat}/'")),
+            "{label}: hardlink alias deny must not suggest unlocking '{pat}/': {reason}"
+        );
+        assert!(
+            !reason.contains(&format!("use '{pat}/**'")),
+            "{label}: hardlink alias deny must not suggest unlocking '{pat}/**': {reason}"
+        );
+    }
     Ok(())
 }

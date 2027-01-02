@@ -6230,3 +6230,251 @@ fn denies_llm_loop_role_unlock_turn_spoofing_unconditionally() -> Result<(), Str
     }
     Ok(())
 }
+
+fn shell_unlock_env(home_dir: &Path, unlock: &str) -> GuardEnv {
+    GuardEnv {
+        home_dirs: vec![home_dir.to_path_buf()],
+        llm_loop_run: Some("1".to_owned()),
+        llm_loop_role: Some("executor".to_owned()),
+        llm_loop_turn: Some("turn-1".to_owned()),
+        llm_loop_unlock: Some(unlock.to_owned()),
+        ..GuardEnv::default()
+    }
+}
+
+fn shell_unlocked_engine(env: &GuardEnv, json: &str) -> Result<PolicyEngine, String> {
+    PolicyEngine::from_project_json(Some(json), env)
+        .and_then(PolicyEngine::with_session_unlocks_from_env)
+        .map_err(|err| err.to_string())
+}
+
+const SHELL_UNLOCK_JSON: &str = r#"{"schema_version":1,"min_engine_version":"0.1.0","mode":"interactive","protect":{"extra_globs":["skills/**","plugins/**"]}}"#;
+
+fn setup_unlock_repo(
+    label: &str,
+) -> Result<(TempDir, std::path::PathBuf, std::path::PathBuf), String> {
+    let tmp = TempDir::new(label)?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    for dir in [
+        repo.join("skills"),
+        repo.join("scripts"),
+        repo.join("src"),
+        repo.join("crates/foo"),
+        repo.join(".github/workflows"),
+    ] {
+        fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    }
+    fs::create_dir_all(&home).map_err(|err| err.to_string())?;
+    for (rel, content) in [
+        ("Makefile", "all:\n"),
+        ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+        ("scripts/install.sh", "#!/bin/sh\n"),
+        ("clippy.toml", "line-length = 100\n"),
+        ("crates/foo/Cargo.toml", "[package]\nname = \"foo\"\n"),
+        ("skills/a.md", "a\n"),
+        ("skills/b.md", "b\n"),
+    ] {
+        fs::write(repo.join(rel), content).map_err(|err| err.to_string())?;
+    }
+    Ok((tmp, home, repo))
+}
+
+#[test]
+fn session_unlocks_shell_mutations_allow_level2_and_deny_others() -> Result<(), String> {
+    let (tmp, home, repo) = setup_unlock_repo("shell-unlock-mutations")?;
+    let env = shell_unlock_env(
+        &home,
+        r#"["Makefile","Cargo.toml","skills/**","scripts/install.sh"]"#,
+    );
+    let engine = shell_unlocked_engine(&env, SHELL_UNLOCK_JSON)?;
+    let ctx = PathContext::new(&repo, None);
+
+    for cmd in [
+        "sed -i 's/a/b/' Makefile",
+        "echo \"\" > Cargo.toml",
+        "rm -rf skills",
+        "chmod +x scripts/install.sh",
+    ] {
+        assert_eq!(
+            check_shell_command(cmd, ctx, &engine).kind(),
+            DecisionKind::Allow,
+            "unlocked shell mutation must allow: {cmd}"
+        );
+    }
+
+    let clippy = check_shell_command("sed -i 's/a/b/' clippy.toml", ctx, &engine);
+    assert_eq!(
+        clippy.kind(),
+        DecisionKind::Deny,
+        "clippy.toml must deny: {clippy:?}"
+    );
+    let nested = check_shell_command("echo \"\" > crates/foo/Cargo.toml", ctx, &engine);
+    assert_eq!(
+        nested.kind(),
+        DecisionKind::Deny,
+        "crates/foo/Cargo.toml must deny: {nested:?}"
+    );
+    assert!(
+        nested
+            .reason()
+            .unwrap_or_default()
+            .contains("use 'crates/foo/Cargo.toml' or '**/Cargo.toml'"),
+        "nested manifest deny must carry basename hint: {nested:?}"
+    );
+    let quality = check_shell_command("echo \"\" > .quality-gate.json", ctx, &engine);
+    assert_eq!(
+        quality.kind(),
+        DecisionKind::Deny,
+        ".quality-gate.json must deny: {quality:?}"
+    );
+
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir).map_err(|err| err.to_string())?;
+    let outside_cmd = format!("echo \"\" > {}/Cargo.toml", outside_dir.display());
+    let outside = check_shell_command(&outside_cmd, ctx, &engine);
+    assert_eq!(
+        outside.kind(),
+        DecisionKind::Deny,
+        "mixed manifest outside repo must deny: {outside:?}"
+    );
+
+    let sym_repo = tmp.path().join("sym-repo");
+    fs::create_dir_all(sym_repo.join("crates/foo")).map_err(|err| err.to_string())?;
+    fs::write(sym_repo.join("crates/foo/Cargo.toml"), "[package]\n")
+        .map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("crates/foo/Cargo.toml", sym_repo.join("Cargo.toml"))
+            .map_err(|err| err.to_string())?;
+        let sym_ctx = PathContext::new(&sym_repo, None);
+        let sym = check_shell_command("echo \"\" > Cargo.toml", sym_ctx, &engine);
+        assert_eq!(
+            sym.kind(),
+            DecisionKind::Deny,
+            "symlink Cargo.toml -> locked crates/foo/Cargo.toml must deny: {sym:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_shell_hardlinks_spawn_and_reflection_deny_but_safe_scripts_allow()
+-> Result<(), String> {
+    let (_tmp, home, repo) = setup_unlock_repo("shell-unlock-hardlink")?;
+    fs::create_dir_all(repo.join("dst")).map_err(|err| err.to_string())?;
+    fs::write(repo.join("src/a.rs"), "fn main() {}\n").map_err(|err| err.to_string())?;
+    let env = shell_unlock_env(&home, r#"["Makefile","skills/**"]"#);
+    let engine = shell_unlocked_engine(&env, SHELL_UNLOCK_JSON)?;
+    let ctx = PathContext::new(&repo, None);
+
+    let deny_cases = [
+        "ln Makefile alias",
+        "cp -l Makefile alias",
+        "ln skills/* dst/",
+        r#"python3 -c 'import os; os.link("Makefile", "alias")'"#,
+        r#"python3 -c 'from pathlib import Path; Path("alias").link_to("Makefile")'"#,
+        r#"python3 -c 'from pathlib import Path; Path("alias").symlink_to("Makefile")'"#,
+        r#"python3 -c 'import os; getattr(os, "li"+"nk")("Makefile", "alias")'"#,
+        r#"python3 -c 'import os; os.system("l"+"n Makefile alias")'"#,
+        r#"python3 -c 'import os; os.execvp("ln", ["ln", "Makefile", "alias"])'"#,
+        r#"python3 -c 'import os; os.execlpe("ln", "ln", "Makefile", "alias", {})'"#,
+        r#"python3 -c 'import os; os.posix_spawn("ln", ["ln", "Makefile", "alias"], {})'"#,
+        r#"python3 -c 'from operator import methodcaller; import os; methodcaller("li"+"nk", "Makefile", "alias")(os)'"#,
+        r#"node -e 'fs.linkSync("Makefile", "alias")'"#,
+        r#"node -e 'Reflect.get(require("fs"), "li"+"nkSync")("Makefile", "alias")'"#,
+        r#"ruby -rfileutils -e 'FileUtils.ln("Makefile", "alias")'"#,
+    ];
+    for cmd in deny_cases {
+        let decision = check_shell_command(cmd, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Deny,
+            "hardlink/spawn/reflection must unconditionally deny: {cmd} ({decision:?})"
+        );
+    }
+
+    let allow_cases = [
+        "ln src/a.rs src/b.rs",
+        r#"python3 -c 'import os; os.unlink("skills/old.md")'"#,
+        r#"node -e 'fs.unlinkSync("skills/old.md")'"#,
+        r#"python3 -c 'print("\u2192"); lines = [ln for ln in open("Makefile")]; d = {"a": 1}; open("Makefile","w").writelines(lines)'"#,
+        r#"node -e 'const s = fs.readFileSync("skills/a.md","utf8").replace("- [ ]", "- [x]"); fs.writeFileSync("skills/a.md", s)'"#,
+    ];
+    for cmd in allow_cases {
+        let decision = check_shell_command(cmd, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Allow,
+            "safe control must allow: {cmd} ({decision:?})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn session_unlocks_shell_globs_allow_only_unlocked_posix_subtrees() -> Result<(), String> {
+    let (tmp, home, repo) = setup_unlock_repo("shell-unlock-globs")?;
+    fs::create_dir_all(repo.join("other")).map_err(|err| err.to_string())?;
+    fs::write(repo.join(".github/workflows/ci.yml"), "name: ci\n")
+        .map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../.github/workflows", repo.join("skills/sub"))
+            .map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink(
+            repo.join(".github/workflows"),
+            repo.join(r"skills\only_backslash"),
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    let env = shell_unlock_env(&home, r#"["Cargo.toml","skills/**"]"#);
+    let engine = shell_unlocked_engine(&env, SHELL_UNLOCK_JSON)?;
+    let ctx = PathContext::new(&repo, None);
+
+    let abs_glob = format!("rm {}/skills/*.md", repo.display());
+    for cmd in [
+        "rm skills/*.md".to_owned(),
+        "cd skills && rm *.md".to_owned(),
+        abs_glob,
+    ] {
+        let decision = check_shell_command(&cmd, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Allow,
+            "unlocked subtree glob must allow: {cmd} ({decision:?})"
+        );
+    }
+
+    for cmd in [
+        "rm *.toml".to_owned(),
+        "cd skills && rm /*.md".to_owned(),
+        "cd other && rm skills/*.md".to_owned(),
+        "sed -i 's/a/b/' skills/sub/*.yml".to_owned(),
+    ] {
+        let decision = check_shell_command(&cmd, ctx, &engine);
+        assert_eq!(
+            decision.kind(),
+            DecisionKind::Deny,
+            "non-unlocked or symlinked prefix glob must deny: {cmd} ({decision:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let escaped = check_shell_command(r"rm 'skills\sub'/*.md", ctx, &engine);
+        assert_eq!(
+            escaped.kind(),
+            DecisionKind::Deny,
+            "literal backslash glob must deny on Unix: {escaped:?}"
+        );
+        let escaped_literal = check_shell_command(r"rm 'skills\only_backslash'/*.md", ctx, &engine);
+        assert_eq!(
+            escaped_literal.kind(),
+            DecisionKind::Deny,
+            "literal backslash symlink prefix glob must deny on Unix: {escaped_literal:?}"
+        );
+    }
+    let _ = tmp;
+    Ok(())
+}

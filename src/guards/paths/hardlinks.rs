@@ -771,32 +771,22 @@ fn classify_hardlink_repo_file(
     if self_match && engine.is_level2_path_unlocked(rel_path) {
         return Decision::allow();
     }
-    let suffix = engine.format_unlock_deny_suffix(Some(rel_path), false);
     if embedded.quality_configs_set().is_match(rel_path)
         || extra_globs.is_some_and(|set| set.is_match(rel_path))
     {
-        return super::append_deny_suffix(
-            engine.quality_config_decision(format!(
-                "hardlink alias to quality config '{rel_path}' is denied"
-            )),
-            &suffix,
-        );
+        return engine.quality_config_decision(format!(
+            "hardlink alias to quality config '{rel_path}' is denied"
+        ));
     }
     if classify_mixed_manifest(rel_path).is_some() {
-        return super::append_deny_suffix(
-            engine.quality_config_decision(format!(
-                "hardlink alias to protected mixed manifest '{rel_path}' is denied"
-            )),
-            &suffix,
-        );
+        return engine.quality_config_decision(format!(
+            "hardlink alias to protected mixed manifest '{rel_path}' is denied"
+        ));
     }
     if embedded.governance_files_set().is_match(rel_path) {
-        return super::append_deny_suffix(
-            engine.governance_decision(format!(
-                "hardlink alias to governance file '{rel_path}' is denied in strict mode"
-            )),
-            &suffix,
-        );
+        return engine.governance_decision(format!(
+            "hardlink alias to governance file '{rel_path}' is denied in strict mode"
+        ));
     }
     Decision::allow()
 }

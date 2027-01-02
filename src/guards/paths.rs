@@ -1065,7 +1065,7 @@ fn check_level2(
 /// Checks whether `path` resolves to a protected mixed manifest in Level 2 and
 /// applies the session-unlock rules for both lexical and canonical representations.
 #[must_use]
-pub fn check_mixed_manifest_path(
+pub(crate) fn check_mixed_manifest_path(
     path: &Path,
     ctx: PathContext<'_>,
     engine: &PolicyEngine,
